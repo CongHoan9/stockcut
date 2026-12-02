@@ -544,11 +544,19 @@
     const projectJsonEncoder = new TextEncoder();
     const projectItemsDecoder = new TextDecoder();
     const nativeFontEncoder = new TextEncoder();
+    const mainKernel = (global.EngineKernel && typeof global.EngineKernel.create === 'function')
+        ? global.EngineKernel.create({
+            getModule: () => STATE.instance,
+            getAbi: () => STATE.abi,
+            getMemory: () => STATE.memory
+        })
+        : null;
     const WasmBridge = {
         init: initWasm,
         whenReady: () => _initPromise || initWasm(),
         isReady: () => STATE.ready,
         STATE: STATE,
+        kernel: mainKernel,
         getMode: () => STATE.mode,
         config: {
             _getScratch() {
@@ -693,14 +701,7 @@
                     typeof window.CanvasCompositor.WorkerPresenter.loadFontManifest === 'function') {
                     window.CanvasCompositor.WorkerPresenter.loadFontManifest(jsonText);
                 }
-                const fn = getExport('wasm_font_map_load_manifest');
-                if (!fn) return false;
-                const encoded = new TextEncoder().encode(jsonText);
-                const uploadPtr = getExport('wasm_font_map_get_upload_ptr')();
-                const uploadCap = getExport('wasm_font_map_get_upload_capacity')();
-                if (encoded.length > uploadCap) return false;
-                new Uint8Array(STATE.memory.buffer).set(encoded, uploadPtr);
-                return fn(uploadPtr, encoded.length) === 1;
+                return mainKernel ? mainKernel.font.loadManifest(jsonText) : false;
             },
             registerFile(path, bytes) {
                 ensureValidMemory();
@@ -709,23 +710,8 @@
                     typeof window.CanvasCompositor.WorkerPresenter.registerFontFile === 'function') {
                     window.CanvasCompositor.WorkerPresenter.registerFontFile(path, bytes);
                 }
-                const commitFn = getExport('wasm_font_map_commit_file');
-                const uploadPtrFn = getExport('wasm_font_map_get_upload_ptr');
-                const uploadCapFn = getExport('wasm_font_map_get_upload_capacity');
-                if (!commitFn || !uploadPtrFn || !uploadCapFn) return 0;
-                const uploadCap = uploadCapFn();
-                if (!(bytes instanceof Uint8Array) || bytes.length === 0 || bytes.length > uploadCap) return 0;
-                const uploadPtr = uploadPtrFn();
-                new Uint8Array(STATE.memory.buffer).set(bytes, uploadPtr);
-                const pathBytes = new TextEncoder().encode(path);
-                const pathPtr = uploadPtr + ((bytes.length + 15) & ~15);
-                if (pathPtr + pathBytes.length + 1 > uploadPtr + uploadCap) return 0;
-                new Uint8Array(STATE.memory.buffer).set(pathBytes, pathPtr);
-                new Uint8Array(STATE.memory.buffer)[pathPtr + pathBytes.length] = 0;
-                const fileId = commitFn(pathPtr, pathBytes.length, bytes.length);
+                const fileId = mainKernel ? mainKernel.font.registerFile(path, bytes) : 0;
                 if (fileId) {
-                    const invalidateTextCaches = getExport('wasm_renderer_invalidate_text_caches');
-                    if (invalidateTextCaches) invalidateTextCaches();
                     if (window.CanvasCompositor && typeof window.CanvasCompositor.invalidateScene === 'function') {
                         window.CanvasCompositor.invalidateScene('FONT_LOADED');
                     }
@@ -1140,26 +1126,10 @@
                     return false;
                 }
                 const count = Math.min(bass.level.length, bass.hit.length) >>> 0;
-                const getLevelsPtr = getExport('wasm_music_script_get_levels_ptr');
-                const getHitsPtr = getExport('wasm_music_script_get_hits_ptr');
-                const getCap = getExport('wasm_music_script_get_capacity');
-                const bakeInplace = getExport('wasm_music_script_bake_inplace');
-                const bakeFn = getExport('wasm_music_script_bake');
-                if (getLevelsPtr && getHitsPtr && bakeInplace && getCap) {
-                    const levelsPtr = getLevelsPtr();
-                    const hitsPtr = getHitsPtr();
-                    const capacity = getCap() >>> 0;
-                    if (levelsPtr && hitsPtr && capacity > 0) {
-                        const length = Math.min(count, capacity);
-                        const f32 = new Float32Array(STATE.memory.buffer, levelsPtr, length);
-                        const u16 = new Uint16Array(STATE.memory.buffer, hitsPtr, length);
-                        for (let i = 0; i < length; i++) {
-                            f32[i] = bass.level[i];
-                            u16[i] = bass.hit[i] & 0xFFFF;
-                        }
-                        return bakeInplace(length, Number(bass.hop), Number(durationMs) || 0) === 1;
-                    }
+                if (mainKernel && mainKernel.audio.bakeMusicScript(bass.level, bass.hit, count, Number(bass.hop), Number(durationMs) || 0)) {
+                    return true;
                 }
+                const bakeFn = getExport('wasm_music_script_bake');
                 if (!bakeFn || !STATE.textInputBufPtr) return false;
                 const maxChunk = 2048;
                 const inputF32 = new Float32Array(STATE.memory.buffer, STATE.textInputBufPtr, maxChunk);
@@ -1507,259 +1477,28 @@
             return this.readTelemetry();
         },
         readTelemetry(out) {
-            if (!STATE.ready || !STATE.memory) return null;
-            const v = getTelemetryViews();
-            if (!v) return null;
-            const t = out || {};
-            t.fps = v.f64[telemetryLayout.fps];
-            t.frameTimeMs = v.f64[telemetryLayout.frameTimeMs];
-            t.cpuTimeMs = v.f64[telemetryLayout.cpuTimeMs];
-            t.nowMs = v.f64[telemetryLayout.nowMs];
-            if (v.u64) {
-                t.currentHash = v.u64[telemetryLayout.currentHash];
-            } else {
-                t.currentHash = BigInt(v.u32[telemetryLayout.currentHashLo]) | (BigInt(v.u32[telemetryLayout.currentHashHi]) << 32n);
-            }
-            t.currentHashHex = '0x' + t.currentHash.toString(16).padStart(16, '0');
-            t.frameIndex = v.u32[telemetryLayout.frameIndex];
-            const mCode = v.u32[telemetryLayout.renderMode];
-            t.renderMode = RENDER_MODE_NAMES[mCode] || 'DIRTY';
-            t.dirtyN = v.u32[telemetryLayout.dirtyN];
-            t.culledCount = v.u32[telemetryLayout.culledCount];
-            t.activeFxCount = v.u32[telemetryLayout.activeFxCount];
-            t.activeLayersCount = v.u32[telemetryLayout.activeLayersCount];
-            t.styleEpoch = v.u32[telemetryLayout.styleEpoch];
-            t.fontsVer = v.u32[telemetryLayout.fontsVer];
-            t.mediaVer = v.u32[telemetryLayout.mediaVer];
-            t.baseW = v.u32[telemetryLayout.baseW];
-            t.baseH = v.u32[telemetryLayout.baseH];
-            t.previewW = v.u32[telemetryLayout.previewW];
-            t.previewH = v.u32[telemetryLayout.previewH];
-            t.scale = v.f32[telemetryLayout.scale];
-            t.dpr = v.f32[telemetryLayout.dpr];
-            t.ttHits = v.u32[telemetryLayout.ttHits];
-            t.ttMisses = v.u32[telemetryLayout.ttMisses];
-            t.zobristBreakers = v.u32[telemetryLayout.zobristBreakers];
-            t.dirtyAreaPx = v.u32[telemetryLayout.dirtyAreaPx];
-            t.isPlaying = (v.u32[telemetryLayout.flags] & 1) !== 0;
-            t.heartbeat = v.u32[telemetryLayout.heartbeat];
-            t.fullCount = v.u32[telemetryLayout.fullCount];
-            t.dirtyCount = v.u32[telemetryLayout.dirtyCount];
-            t.noneCount = v.u32[telemetryLayout.noneCount];
-            t.unifiedPullCount = v.u32[telemetryLayout.unifiedPullCount];
-            t.stageFxFusedCount = v.u32[telemetryLayout.stageFxFusedCount];
-            t.bloomOpCount = v.u32[telemetryLayout.bloomOpCount];
-            t.cpuFoldedFxCount = v.u32[telemetryLayout.cpuFoldedFxCount];
-            t.directScreenCount = v.u32[telemetryLayout.directScreenCount];
-            t.regimePlanHits = v.u32[telemetryLayout.regimePlanHits];
-            t.gpuTimeMs = v.f32[telemetryLayout.gpuTimeMs];
-            t.presentFps = v.f32[telemetryLayout.presentFps];
-            t.lateLatchMs = v.f32[telemetryLayout.lateLatchMs];
-            t.vsyncPeriodMs = v.f32[telemetryLayout.vsyncPeriodMs];
-            t.jitActiveArm = v.u32[telemetryLayout.jitActiveArm];
-            t.jitTierState = v.u32[telemetryLayout.jitTierState];
-            t.jitArmSwitches = v.u32[telemetryLayout.jitArmSwitches];
-            t.gpuInFlight = v.u32[telemetryLayout.gpuInFlight];
-            return t;
+            if (!STATE.ready || !STATE.memory || !mainKernel) return null;
+            return mainKernel.telemetry.readFull(out);
         },
         resetTelemetry() {
+            if (mainKernel) {
+                mainKernel.telemetry.reset();
+                return;
+            }
             const fn = getExport('wasm_telemetry_reset');
             fn();
         },
         getActiveLayers() {
-            if (!STATE.ready || !STATE.memory) return [];
+            if (!STATE.ready || !STATE.memory || !mainKernel) return [];
             ensureValidMemory();
-            const getAbiPtr = getOptionalExport('wasm_pos_get_eval_planes_ptr');
-            if (!getAbiPtr) return [];
-            const abiPtr = getAbiPtr() >>> 0;
-            if (!abiPtr) return [];
-            const buf = STATE.memory.buffer;
-            const dv = new DataView(buf, abiPtr, 32);
-            const box4Ptr  = dv.getUint32(0, true);
-            const metaPtr  = dv.getUint32(8, true);
-            const slotCap  = dv.getUint32(12, true);
-            const zRankPtr = dv.getUint32(24, true);
-            if (!box4Ptr || !metaPtr || !zRankPtr || slotCap === 0) return [];
-
-            const blocksFn = getOptionalExport('wasm_pos_get_mask_blocks');
-            const activeWordFn = getOptionalExport('wasm_pos_get_active_mask_word');
-            const visWordFn = getOptionalExport('wasm_pos_get_eval_visible_word');
-            const dynWordFn = getOptionalExport('wasm_pos_get_eval_dynamic_word');
-            const maskBlocks = blocksFn ? (blocksFn() >>> 0) : Math.ceil(slotCap / 64);
-            const maxSlots = Math.min(slotCap, maskBlocks * 64);
-
-            const box4F32 = new Float32Array(buf, box4Ptr, maxSlots * 4);
-            const metaU16 = new Uint16Array(buf, metaPtr, maxSlots * 8);
-            const zRankU16 = new Uint16Array(buf, zRankPtr, maxSlots);
-
-            const TYPE_NAMES = { 2: 'background', 3: 'text', 4: 'image', 5: 'video', 8: 'effect', 10: 'path' };
-            const typeCounters = { bg: 0, img: 0, text: 0, vid: 0, path: 0, layer: 0 };
-            const layers = [];
-
-            for (let b = 0; b < maskBlocks; b++) {
-                let visWord = visWordFn ? BigInt.asUintN(64, visWordFn(b)) : ~0n;
-                if (activeWordFn) {
-                    visWord &= BigInt.asUintN(64, activeWordFn(b));
-                }
-                if (visWord === 0n) continue;
-                const dynWord = dynWordFn ? BigInt.asUintN(64, dynWordFn(b)) : 0n;
-                const baseSlot = b * 64;
-                for (let bit = 0; bit < 64; bit++) {
-                    const slot = baseSlot + bit;
-                    if (slot >= maxSlots) break;
-                    const maskBit = 1n << BigInt(bit);
-                    if ((visWord & maskBit) === 0n) continue;
-                    const b4 = slot * 4;
-                    const x0 = box4F32[b4];
-                    const y0 = box4F32[b4 + 1];
-                    const x1 = box4F32[b4 + 2];
-                    const y1 = box4F32[b4 + 3];
-                    const w = Math.max(0, x1 - x0);
-                    const h = Math.max(0, y1 - y0);
-                    const opCode = metaU16[slot * 8 + 4];
-                    const zRank = zRankU16[slot];
-                    const tlItem = (global.state && global.state.timeline && global.state.timeline[slot]) || null;
-                    const rawType = TYPE_NAMES[opCode] || 'layer';
-                    const isPath = (opCode === 10) || (tlItem && tlItem.type === 'path');
-                    const displayType = isPath ? 'path' : (rawType !== 'layer' ? rawType : (tlItem && tlItem.type ? tlItem.type : rawType));
-                    let smartId = '';
-                    if (tlItem && tlItem.id && typeof tlItem.id === 'string' && tlItem.id.trim()) {
-                        smartId = tlItem.id.trim();
-                    } else {
-                        const prefix = displayType === 'background' ? 'bg'
-                            : displayType === 'image' ? 'img'
-                            : displayType === 'video' ? 'vid'
-                            : displayType === 'path' ? 'path'
-                            : (displayType === 'text' ? 'text' : 'layer');
-                        typeCounters[prefix] = (typeCounters[prefix] || 0) + 1;
-                        smartId = `${prefix}_${typeCounters[prefix]}`;
-                    }
-                    const isDynamic = ((dynWord & maskBit) !== 0n) ||
-                        (tlItem && (
-                            (Array.isArray(tlItem.keyframes) && tlItem.keyframes.length > 1) ||
-                            Array.isArray(tlItem.spans) || Array.isArray(tlItem.inlines) ||
-                            tlItem.onInit !== undefined || tlItem.onAdd !== undefined ||
-                            tlItem.spin || tlItem.spinSpeed ||
-                            tlItem.type === 'video'
-                        ));
-                    layers.push({
-                        id: smartId,
-                        type: displayType,
-                        z: zRank,
-                        bounds: `[${Math.round(x0)}, ${Math.round(y0)}, ${Math.round(w)}, ${Math.round(h)}]`,
-                        state: isDynamic ? 'dynamic' : 'static'
-                    });
-                }
-            }
-            layers.sort((a, b) => a.z - b.z);
-            const hasExplicitBg = layers.some(l => l.type === 'background');
-            if (!hasExplicitBg) {
-                const stageW = (global.state && global.state.renderConfig && global.state.renderConfig.baseW) || 1920;
-                const stageH = (global.state && global.state.renderConfig && global.state.renderConfig.baseH) || 1080;
-                layers.unshift({
-                    id: 'bg_0',
-                    type: 'background',
-                    z: -1,
-                    bounds: `[0, 0, ${Math.round(stageW)}, ${Math.round(stageH)}]`,
-                    state: 'static'
-                });
-            }
-            return layers;
+            const stageW = (global.state && global.state.renderConfig && global.state.renderConfig.baseW) || 1920;
+            const stageH = (global.state && global.state.renderConfig && global.state.renderConfig.baseH) || 1080;
+            return mainKernel.debug.extractActiveLayers(global.state && global.state.timeline, stageW, stageH);
         },
         getActiveEffects() {
-            if (!STATE.ready || !STATE.memory) return [];
+            if (!STATE.ready || !STATE.memory || !mainKernel) return [];
             ensureValidMemory();
-            const getPasses = getExport('wasm_timeline_runtime_get_passes');
-            const getPassCount = getExport('wasm_timeline_runtime_get_pass_count');
-            if (!getPasses || !getPassCount) return [];
-            const count = getPassCount();
-            if (!count || count <= 0 || count > 2048) return [];
-            const ptr = getPasses();
-            if (!ptr || (ptr + count * 40) > STATE.memory.buffer.byteLength) return [];
-            // Exact 1:1 match with C++ RuntimePassKind (native/timeline/runtime/runtime.h)
-            const PASS_NAMES = {
-                0: 'clear-scene',
-                1: 'draw-layer',
-                2: 'downsample',
-                3: 'gaussian-h',
-                4: 'gaussian-v',
-                5: 'composite-blur',
-                6: 'composite-glow',
-                7: 'composite-scene-blur',
-                8: 'copy-scene',
-                9: 'fuse-fx-chain',
-                10: 'bloom-pyramid'
-            };
-            const u8 = new Uint8Array(STATE.memory.buffer, ptr, count * 40);
-            const u32 = new Uint32Array(STATE.memory.buffer, ptr, count * 10);
-            const getStart = getExport('wasm_pos_get_item_start_ms');
-            const getEnd = getExport('wasm_pos_get_item_end_ms');
-            const getStageFxSlot = getOptionalExport('wasm_timeline_runtime_get_stage_fx_slot');
-            const seenSlots = new Set();
-            const effects = [];
-
-            const pushEffectSlot = (slot, fallbackName, pipelineName) => {
-                if (slot === 0xFFFF || seenSlots.has(slot)) return;
-                seenSlots.add(slot);
-                const item = (global.state && global.state.timeline && global.state.timeline[slot]) || null;
-                const effectName = (item && item.effect) ? item.effect : fallbackName;
-                let startMs = 0;
-                let endMs = 0;
-                if (item && item.start !== undefined && item.end !== undefined) {
-                    startMs = Number(item.start) || 0;
-                    endMs = Number(item.end) || 0;
-                } else if (getStart && getEnd) {
-                    startMs = Number(getStart(slot >>> 0));
-                    endMs = Number(getEnd(slot >>> 0));
-                }
-                const hasExplicitLayer = Boolean(
-                    item && (item.layer !== undefined || (item['z-index'] !== undefined && item['z-index'] < 9999))
-                );
-                let groupName = 'full-screen';
-                if (effectName === 'intro' || effectName === 'outro' || effectName.startsWith('transition-')) {
-                    groupName = 'transition';
-                } else if (item && item.type && item.type !== 'effect') {
-                    groupName = 'element';
-                } else if (hasExplicitLayer) {
-                    groupName = 'full-layer';
-                }
-                const zVal = hasExplicitLayer ? item['z-index'] : slot;
-                effects.push({
-                    name: effectName,
-                    kind: `${pipelineName} (WebGL)`,
-                    z: zVal,
-                    slot: slot,
-                    start: startMs,
-                    end: endMs,
-                    params: groupName,
-                    group: groupName
-                });
-            };
-
-            for (let i = 0; i < count; i++) {
-                const kind = u8[i * 40];
-                if (kind <= 1 || kind === 8) continue; // skip ClearScene, DrawLayer, CopyScene
-                if (kind === 9) {
-                    // FuseFxChain: slot = fxBegin, kernelIndex = fxLen
-                    const fxBegin = u32[i * 10 + 1];
-                    const fxLen = u8[i * 40 + 3];
-                    if (getStageFxSlot && fxLen > 0) {
-                        for (let k = 0; k < fxLen; k++) {
-                            pushEffectSlot(getStageFxSlot((fxBegin + k) >>> 0) >>> 0, 'fuse-fx-chain', 'UFE-Fused');
-                        }
-                    } else {
-                        pushEffectSlot(fxBegin, 'fuse-fx-chain', 'UFE-Fused');
-                    }
-                    continue;
-                }
-                const slot = u32[i * 10 + 1];
-                const fallbackName = PASS_NAMES[kind] || `effect-${kind}`;
-                const pipelineName = (kind === 10)
-                    ? 'MIP-Pyramid'
-                    : ((kind >= 2 && kind <= 7) ? 'Dual-Pass' : 'Ping-Pong');
-                pushEffectSlot(slot, fallbackName, pipelineName);
-            }
-            return effects;
+            return mainKernel.debug.extractActiveEffects(global.state && global.state.timeline);
         },
         recordFrameTime(deltaMs) {
             const fn = getExport('wasm_telemetry_record_frame_time');
@@ -3287,66 +3026,22 @@
         },
         selection: {
             computeOutlines(topLevelIndices) {
-                if (!STATE.ready) return 0;
-                const compFn = getOptionalExport('wasm_selection_compute_outlines');
-                if (!compFn) return 0;
-                if (!topLevelIndices || topLevelIndices.length === 0) {
-                    return compFn(0);
-                }
-                const getInPtr = getOptionalExport('wasm_selection_get_input_indices_ptr');
-                if (!getInPtr) return 0;
-                const inPtr = getInPtr();
-                const mem = (STATE.memory && STATE.memory.buffer) || (STATE.instance && STATE.instance.HEAPU32 && STATE.instance.HEAPU32.buffer);
-                if (!mem) return 0;
-                const u32 = new Uint32Array(mem);
-                const count = Math.min(topLevelIndices.length, 64);
-                const baseIdx = inPtr >> 2;
-                for (let i = 0; i < count; i++) {
-                    u32[baseIdx + i] = topLevelIndices[i] >>> 0;
-                }
-                return compFn(count);
+                return (STATE.ready && mainKernel) ? mainKernel.selection.computeOutlines(topLevelIndices) : 0;
             },
             getSegments(count) {
-                if (!STATE.ready || count <= 0) return null;
-                const getSegPtr = getOptionalExport('wasm_selection_get_segments_ptr');
-                if (!getSegPtr) return null;
-                const segPtr = getSegPtr();
-                const mem = (STATE.memory && STATE.memory.buffer) || (STATE.instance && STATE.instance.HEAPF32 && STATE.instance.HEAPF32.buffer);
-                if (!mem) return null;
-                return new Float32Array(mem, segPtr, count * 4);
+                return (STATE.ready && mainKernel) ? mainKernel.selection.getSegments(count) : null;
             },
             hitTest(stageX, stageY) {
-                if (!STATE.ready) return -1;
-                const fn = getOptionalExport('wasm_selection_hit_test');
-                if (!fn) return -1;
-                return fn(stageX, stageY);
+                return (STATE.ready && mainKernel) ? mainKernel.selection.hitTestRaw(stageX, stageY) : -1;
             },
             marqueeHitTest(x0, y0, x1, y1) {
-                if (!STATE.ready) return [];
-                const fn = getOptionalExport('wasm_selection_marquee_hit_test');
-                const getHitPtr = getOptionalExport('wasm_selection_get_hit_indices_ptr');
-                if (!fn || !getHitPtr) return [];
-                const count = fn(x0, y0, x1, y1);
-                if (count <= 0) return [];
-                const hitPtr = getHitPtr();
-                const mem = (STATE.memory && STATE.memory.buffer) || (STATE.instance && STATE.instance.HEAPU32 && STATE.instance.HEAPU32.buffer);
-                if (!mem) return [];
-                const u32 = new Uint32Array(mem, hitPtr, count);
-                return Array.from(u32);
+                return (STATE.ready && mainKernel) ? mainKernel.selection.marqueeHitTestRaw(x0, y0, x1, y1) : [];
             },
             renderOverlay(stageW, stageH, dx = 0, dy = 0, lineThick = 2.0) {
-                if (!STATE.ready) return;
-                const fn = getOptionalExport('wasm_render_selection_overlay');
-                if (fn) {
-                    fn(stageW, stageH, dx, dy, lineThick);
-                }
+                if (STATE.ready && mainKernel) mainKernel.selection.renderOverlay(stageW, stageH, dx, dy, lineThick);
             },
             clearOverlay(stageW, stageH) {
-                if (!STATE.ready) return;
-                const fn = getOptionalExport('wasm_clear_selection_overlay');
-                if (fn) {
-                    fn(stageW, stageH);
-                }
+                if (STATE.ready && mainKernel) mainKernel.selection.clearOverlay(stageW, stageH);
             }
         },
         get pos() {
@@ -3359,24 +3054,11 @@
             const _inFlight = new Map();
 
             function canonKey(raw) {
-                if (!raw) return '';
-                let s = String(raw).replace(/\\/g, '/');
-                const slash = s.lastIndexOf('/');
-                if (slash >= 0) s = s.slice(slash + 1);
-                s = s.replace(/^_+/, '');
-                if (/\.shader\.glsl$/i.test(s)) s = s.slice(0, -12);
-                else if (/\.glsl$/i.test(s)) s = s.slice(0, -5);
-                return s.toLowerCase().replace(/[- ]/g, '_');
+                return global.EngineKernel ? global.EngineKernel.canonKey(raw) : String(raw || '').toLowerCase();
             }
 
             function fnv1aCanon(raw) {
-                const s = canonKey(raw);
-                let h = 2166136261 >>> 0;
-                for (let i = 0; i < s.length; i++) {
-                    h ^= s.charCodeAt(i) & 0xFF;
-                    h = Math.imul(h, 16777619) >>> 0;
-                }
-                return h >>> 0;
+                return global.EngineKernel ? global.EngineKernel.fnv1aCanon(raw) : 0;
             }
 
             function fetchEffectIndex(forceRefresh = false) {
@@ -3430,55 +3112,9 @@
             }
 
             function registerGlsl(canonicalName, aliasName, glslText, defaultsList = []) {
-                if (!STATE.ready || !glslText) return 0;
+                if (!STATE.ready || !glslText || !mainKernel) return 0;
                 ensureValidMemory();
-                const getScratchPtr = getOptionalExport('wasm_fx_get_shader_scratch_ptr');
-                const getScratchCap = getOptionalExport('wasm_fx_get_shader_scratch_cap');
-                const getDefPtr     = getOptionalExport('wasm_fx_get_defaults_scratch_ptr');
-                const getDefCap     = getOptionalExport('wasm_fx_get_defaults_scratch_cap');
-                const regFn         = getOptionalExport('wasm_fx_register_glsl');
-                if (!getScratchPtr || !regFn) return 0;
-
-                const enc = new TextEncoder();
-                const srcBytes = enc.encode(glslText);
-                const nameBytes = enc.encode(canonicalName);
-                const cap = getScratchCap ? getScratchCap() : 262144;
-                if (srcBytes.length + 1 + nameBytes.length + 1 > cap) return 0;
-
-                const scratchPtr = getScratchPtr();
-                STATE.views.u8.set(srcBytes, scratchPtr);
-                STATE.views.u8[scratchPtr + srcBytes.length] = 0;
-                const namePtr = scratchPtr + srcBytes.length + 1;
-                STATE.views.u8.set(nameBytes, namePtr);
-                STATE.views.u8[namePtr + nameBytes.length] = 0;
-
-                let defCount = 0;
-                if (Array.isArray(defaultsList) && defaultsList.length > 0 && getDefPtr) {
-                    const maxDefs = getDefCap ? getDefCap() : 128;
-                    const defPtr = getDefPtr();
-                    const dv = new DataView(STATE.memory.buffer);
-                    for (let i = 0; i < defaultsList.length && defCount < maxDefs; i++) {
-                        const entry = defaultsList[i];
-                        if (!Array.isArray(entry) || entry.length < 2) continue;
-                        const pName = entry[0];
-                        const vals = Array.isArray(entry[1]) ? entry[1] : [Number(entry[1]) || 0];
-                        const comps = Math.min(4, Math.max(1, vals.length));
-                        const base = defPtr + defCount * 24;
-                        dv.setUint32(base, fnv1aCanon(pName), true);
-                        dv.setUint8(base + 4, comps);
-                        dv.setUint8(base + 5, 0);
-                        dv.setUint8(base + 6, 0);
-                        dv.setUint8(base + 7, 0);
-                        for (let c = 0; c < 4; c++) {
-                            dv.setFloat32(base + 8 + c * 4, c < comps ? (Number(vals[c]) || 0) : 0, true);
-                        }
-                        defCount++;
-                    }
-                }
-
-                const aliasHash = aliasName ? fnv1aCanon(aliasName) : 0;
-                const schemaId = regFn(namePtr, aliasHash >>> 0, srcBytes.length >>> 0, defCount >>> 0) >>> 0;
-
+                const { schemaId } = mainKernel.fx.registerGlsl(canonicalName, aliasName || '', glslText, defaultsList || []);
                 if (schemaId > 0) {
                     if (WasmBridge.effectMath) WasmBridge.effectMath._defaultsCache = null;
                     if (global.CanvasCompositor && typeof global.CanvasCompositor.registerExternalEffect === 'function') {
@@ -3489,22 +3125,12 @@
             }
 
             function registerZip(canonicalName, aliasName, zipBytes) {
-                if (!STATE.ready || !zipBytes) return 0;
+                if (!STATE.ready || !zipBytes || !mainKernel) return 0;
                 const u8 = (zipBytes instanceof Uint8Array) ? zipBytes : new Uint8Array(zipBytes);
                 if (u8.length < 22) return 0;
                 ensureValidMemory();
-                const allocFn = getOptionalExport('wasm_fx_alloc_zip_buf');
-                const regFn   = getOptionalExport('wasm_fx_register_zip');
-                if (!allocFn || !regFn) return 0;
-
-                const ptr = allocFn(u8.length >>> 0) >>> 0;
-                if (!ptr) return 0;
+                const { schemaId } = mainKernel.fx.registerZip(canonicalName, aliasName || '', u8);
                 ensureValidMemory(); // Re-bind views in case WASM memory grew during alloc!
-                STATE.views.u8.set(u8, ptr);
-
-                const aliasHash = aliasName ? fnv1aCanon(aliasName) : 0;
-                const schemaId = regFn(u8.length >>> 0, aliasHash >>> 0) >>> 0;
-
                 if (schemaId > 0) {
                     if (WasmBridge.effectMath) WasmBridge.effectMath._defaultsCache = null;
                     if (global.CanvasCompositor && typeof global.CanvasCompositor.registerExternalEffectZip === 'function') {

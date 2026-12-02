@@ -993,7 +993,8 @@
         syncNativeBassHits(state.timeline);
         preloadProjectFonts(state.timeline, state.templates || []);
         for (const k in dirtyStats) dirtyStats[k] = 0;
-        if (bridge.resetTelemetry) bridge.resetTelemetry();
+        if (global.EngineClient && global.EngineClient.telemetry) global.EngineClient.telemetry.reset();
+        else if (bridge.resetTelemetry) bridge.resetTelemetry();
         if (global.DebugInspector && global.DebugInspector.reset) {
             global.DebugInspector.reset();
         }
@@ -1074,7 +1075,8 @@
         syncNativeBassHits(state.timeline);
         preloadProjectFonts(state.timeline, state.templates || []);
         for (const k in dirtyStats) dirtyStats[k] = 0;
-        if (bridge.resetTelemetry) bridge.resetTelemetry();
+        if (global.EngineClient && global.EngineClient.telemetry) global.EngineClient.telemetry.reset();
+        else if (bridge.resetTelemetry) bridge.resetTelemetry();
         if (global.DebugInspector && global.DebugInspector.reset) {
             global.DebugInspector.reset();
         }

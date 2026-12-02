@@ -13,13 +13,26 @@
 // ============================================================================
 'use strict';
 
-const WORKER_CACHE_VER = '20261202_v2';
+const WORKER_CACHE_VER = '20261202_v3';
+
+if (typeof self !== 'undefined' && typeof self.EngineKernel === 'undefined' && typeof importScripts === 'function') {
+    try {
+        importScripts(`engine-kernel.js?v=${WORKER_CACHE_VER}`);
+    } catch (_) {
+        try {
+            importScripts(`../js/engine-kernel.js?v=${WORKER_CACHE_VER}`);
+        } catch (__) {
+            // Optional in bare VM unit test harnesses
+        }
+    }
+}
 
 let gl = null;
 let offscreenCanvas = null;
 let wasmModule = null;
 let wasmReady = false;
 let workerAbi = null;
+let workerKernel = null;
 let telemetryIndex = null;
 let telemetryBase32 = 0;
 let telemetryBase64 = 0;
@@ -28,6 +41,16 @@ let lastRenderedNowMs = 0;
 let lastWorkerProject = null;
 let lastWorkerMusicScript = null;
 let frameTick = 0;
+
+function getWorkerKernel() {
+    if (!workerKernel && typeof self !== 'undefined' && self.EngineKernel && typeof self.EngineKernel.create === 'function') {
+        workerKernel = self.EngineKernel.create({
+            getModule: () => wasmModule,
+            getAbi: () => workerAbi
+        });
+    }
+    return workerKernel;
+}
 
 // Event-Driven Coalesced Worker Scheduler (0 busy loop, 0 self.rAF beating, ~0.05ms wake)
 let workerStepScheduled = false;
@@ -44,13 +67,55 @@ let lastPublishedSeq = 0;
 // MessageTransport Coalesced Mailbox (used when SharedArrayBuffer unavailable)
 let msgPendingCmd = null;
 
-// Worker-Owned Selection Overlay State (rendered atomically onto offscreen fbo=0 before transferToImageBitmap)
-const workerSelection = {
-    indices: [],
-    stageW: 1920,
-    stageH: 1080,
-    lineThick: 2.0
-};
+// Unified EngineKernel Command Dispatcher (same contract & logic as Main InlineTransport)
+function handleWorkerEngineCall(op, payload = {}) {
+    const k = getWorkerKernel();
+    if (!k || !wasmModule) return null;
+    const res = k.dispatch(op, payload);
+    switch (op) {
+        case 'selection.hitTest':
+        case 'selection.marquee':
+        case 'selection.set':
+        case 'selection.clear':
+            workerSelectionDirty = true;
+            scheduleWorkerStep();
+            break;
+        case 'telemetry.reset':
+            workerNonRafRenders = 0;
+            workerBackpressureSkips = 0;
+            break;
+        case 'fx.registerGlsl':
+        case 'fx.registerZip':
+            if (res && res.schemaId > 0 && res.prevMissing > 0) {
+                reloadWorkerProjectAfterFxReg();
+            }
+            break;
+        case 'font.loadManifest':
+            if (res) {
+                workerFontManifestLoaded = true;
+                syncWorkerCompiledAssets();
+                markWorkerDirty(true);
+                requestWorkerVsync();
+            }
+            break;
+        case 'font.registerFile':
+            if (res) {
+                if (payload && payload.path) workerLoadedFontPaths.add(payload.path);
+                markWorkerDirty(true);
+                requestWorkerVsync();
+            }
+            break;
+        case 'audio.bakeMusicScript':
+            if (res) {
+                markWorkerDirty(true);
+                requestWorkerVsync();
+            }
+            break;
+        default:
+            break;
+    }
+    return res;
+}
 
 // Dedicated Export Readback Buffer (never touches live preview offscreenCanvas!)
 let exportScratchPtr = 0;
@@ -202,6 +267,9 @@ const workerVideoDims = new Map();     // texId -> { w, h }
 let workerWorkspaceRoot = '';
 let workerProjectBaseUrl = '';
 let workerProjectRootPath = '';
+let workerDebugListsEnabled = false;
+let workerLastDebugListsSig = '';
+let workerCompiledItems = [];
 const workerLoadedFontPaths = new Set();
 const workerFetchingFontPaths = new Set();
 let workerFontManifestLoaded = false;
@@ -266,23 +334,10 @@ function requestWorkerVsync() {
 
 function applyWorkerMusicScript() {
     if (!wasmModule || !lastWorkerMusicScript) return false;
-    const getLevelsPtr = wasmModule._wasm_music_script_get_levels_ptr;
-    const getHitsPtr   = wasmModule._wasm_music_script_get_hits_ptr;
-    const getCap       = wasmModule._wasm_music_script_get_capacity;
-    const bakeInplace  = wasmModule._wasm_music_script_bake_inplace;
-    if (!getLevelsPtr || !getHitsPtr || !getCap || !bakeInplace) return false;
+    const k = getWorkerKernel();
+    if (!k) return false;
     const ms = lastWorkerMusicScript;
-    const cap = getCap() >>> 0;
-    const count = Math.min(ms.sampleCount >>> 0, cap);
-    if (count === 0 || !(ms.hopSec > 0)) return false;
-    const levelsPtr = getLevelsPtr();
-    const hitsPtr   = getHitsPtr();
-    if (!levelsPtr || !hitsPtr) return false;
-    const f32 = new Float32Array(wasmModule.HEAPU8.buffer, levelsPtr, count);
-    const u16 = new Uint16Array(wasmModule.HEAPU8.buffer, hitsPtr, count);
-    f32.set(ms.levels.subarray(0, count));
-    u16.set(ms.hits.subarray(0, count));
-    return bakeInplace(count >>> 0, Number(ms.hopSec), Number(ms.durationMs) || 0) === 1;
+    return k.audio.bakeMusicScript(ms.levels, ms.hits, ms.sampleCount, ms.hopSec, ms.durationMs);
 }
 
 function reloadWorkerProjectAfterFxReg() {
@@ -311,6 +366,9 @@ function reloadWorkerProjectAfterFxReg() {
 async function initWasmInWorker(wasmBinary = null, fontManifest = null) {
     try {
         importScripts(`native-abi.js?v=${WORKER_CACHE_VER}`);
+        if (typeof self.EngineKernel === 'undefined') {
+            importScripts(`engine-kernel.js?v=${WORKER_CACHE_VER}`);
+        }
         if (typeof importScripts === 'function') {
             try {
                 importScripts(`stockcut_runtime.js?v=${WORKER_CACHE_VER}`);
@@ -516,35 +574,19 @@ function resolveWorkerMediaUrl(src) {
 }
 
 function loadFontManifestInWorker(jsonText) {
-    if (!wasmModule || !jsonText || !wasmModule._wasm_font_map_load_manifest || !wasmModule._wasm_font_map_get_upload_ptr) return false;
-    const bytes = _workerUtf8Encoder.encode(jsonText);
-    const ptr = wasmModule._wasm_font_map_get_upload_ptr();
-    const cap = wasmModule._wasm_font_map_get_upload_capacity ? wasmModule._wasm_font_map_get_upload_capacity() : 0;
-    if (!ptr || bytes.length > cap) return false;
-    wasmModule.HEAPU8.set(bytes, ptr);
-    const ok = wasmModule._wasm_font_map_load_manifest(ptr, bytes.length) === 1;
+    const k = getWorkerKernel();
+    if (!k || !wasmModule || !jsonText) return false;
+    const ok = k.font.loadManifest(jsonText);
     if (ok) workerFontManifestLoaded = true;
     return ok;
 }
 
 function registerFontFileInWorker(fontPath, bytes) {
-    if (!wasmModule || !fontPath || !(bytes instanceof Uint8Array) || bytes.length === 0) return 0;
-    if (!wasmModule._wasm_font_map_commit_file || !wasmModule._wasm_font_map_get_upload_ptr) return 0;
-    const cap = wasmModule._wasm_font_map_get_upload_capacity ? wasmModule._wasm_font_map_get_upload_capacity() : 0;
-    const ptr = wasmModule._wasm_font_map_get_upload_ptr();
-    if (!ptr || bytes.length > cap) return 0;
-    const pathBytes = _workerUtf8Encoder.encode(fontPath);
-    const pathPtr = ptr + ((bytes.length + 15) & ~15);
-    if (pathPtr + pathBytes.length + 1 > ptr + cap) return 0;
-    wasmModule.HEAPU8.set(bytes, ptr);
-    wasmModule.HEAPU8.set(pathBytes, pathPtr);
-    wasmModule.HEAPU8[pathPtr + pathBytes.length] = 0;
-    const fileId = wasmModule._wasm_font_map_commit_file(pathPtr, pathBytes.length, bytes.length);
+    const k = getWorkerKernel();
+    if (!k || !wasmModule || !fontPath) return 0;
+    const fileId = k.font.registerFile(fontPath, bytes);
     if (fileId) {
         workerLoadedFontPaths.add(fontPath);
-        if (wasmModule._wasm_renderer_invalidate_text_caches) {
-            wasmModule._wasm_renderer_invalidate_text_caches();
-        }
         markWorkerDirty(true);
         requestWorkerVsync();
     }
@@ -754,70 +796,31 @@ function renderFrameInWorker(nowMs, width, height, sceneValid = 1, bgR = 0, bgG 
     ) >>> 0;
 }
 
-// Draw Worker-Owned Selection Outlines directly onto fbo=0 before swap (Zero Main-Thread GL calls!)
+// Draw Worker-Owned Selection Outlines via single EngineKernel directly onto fbo=0 before swap
 function drawWorkerSelectionOverlay() {
-    if (!wasmReady || !wasmModule || workerSelection.indices.length === 0) return;
-    const getPtr = wasmModule._wasm_selection_get_input_indices_ptr;
-    const computeFn = wasmModule._wasm_selection_compute_outlines;
-    const renderFn = wasmModule._wasm_render_selection_overlay;
-    if (!getPtr || !computeFn || !renderFn) return;
-    const ptr = getPtr();
-    if (!ptr) return;
-    const u32 = wasmModule.HEAPU32;
-    const count = Math.min(workerSelection.indices.length, 256);
-    const base = ptr >> 2;
-    for (let i = 0; i < count; ++i) {
-        u32[base + i] = workerSelection.indices[i] >>> 0;
-    }
-    computeFn(count >>> 0);
-    renderFn(workerSelection.stageW, workerSelection.stageH, 0.0, 0.0, workerSelection.lineThick);
+    if (!wasmReady || !wasmModule) return;
+    const k = getWorkerKernel();
+    if (!k) return;
+    k.selection.drawOverlay();
 }
 
-// 4. Unified Zero-Allocation C++ Telemetry Snapshot (includes real GPU ms, Present FPS, FrameJit Arm/Tier!)
+// 4. Unified Zero-Allocation C++ Telemetry Snapshot (delegated to EngineKernel)
 function publishTelemetry(drawnCount, seq = 0, nowMs = lastRenderedNowMs) {
-    const f64 = wasmModule.HEAPF64;
-    const f32 = wasmModule.HEAPF32;
-    const u32 = wasmModule.HEAPU32;
-    const p8 = telemetryBase64;
-    const p4 = telemetryBase32;
-
     const seqU = (seq | 0) >>> 0;
     if (seqU > lastPublishedSeq) lastPublishedSeq = seqU;
 
     const snap = workerTelemSnap;
-    snap.fps               = f64[p8 + telemetryIndex.fps];
-    snap.frameTimeMs       = f64[p8 + telemetryIndex.frameTimeMs];
-    snap.cpuTimeMs         = f64[p8 + telemetryIndex.cpuTimeMs];
-    snap.nowMs             = nowMs;
-    snap.hashLow           = u32[p4 + telemetryIndex.currentHashLo] >>> 0;
-    snap.hashHigh          = u32[p4 + telemetryIndex.currentHashHi] >>> 0;
-    snap.frameIndex        = u32[p4 + telemetryIndex.frameIndex] >>> 0;
-    snap.mode              = u32[p4 + telemetryIndex.renderMode] >>> 0;
-    snap.dirtyN            = u32[p4 + telemetryIndex.dirtyN] >>> 0;
-    snap.activeFxCount     = u32[p4 + telemetryIndex.activeFxCount] >>> 0;
-    snap.activeLayers      = u32[p4 + telemetryIndex.activeLayersCount] >>> 0;
-    snap.baseW             = u32[p4 + telemetryIndex.baseW] >>> 0;
-    snap.baseH             = u32[p4 + telemetryIndex.baseH] >>> 0;
-    snap.ttHits            = u32[p4 + telemetryIndex.ttHits] >>> 0;
-    snap.ttMisses          = u32[p4 + telemetryIndex.ttMisses] >>> 0;
-    snap.zobristBreakers   = u32[p4 + telemetryIndex.zobristBreakers] >>> 0;
-    snap.dirtyAreaPx       = u32[p4 + telemetryIndex.dirtyAreaPx] >>> 0;
-    snap.fullCount         = u32[p4 + telemetryIndex.fullCount] >>> 0;
-    snap.dirtyCount        = u32[p4 + telemetryIndex.dirtyCount] >>> 0;
-    snap.noneCount         = u32[p4 + telemetryIndex.noneCount] >>> 0;
-    // Smart Reflex VSync & Continuous Frame JIT Hardware Fields (Telemetry offsets [40..47])
-    snap.gpuTimeMs         = f32[p4 + telemetryIndex.gpuTimeMs];
-    snap.presentFps        = f32[p4 + telemetryIndex.presentFps];
-    snap.lateLatchMs       = f32[p4 + telemetryIndex.lateLatchMs];
-    snap.vsyncPeriodMs     = f32[p4 + telemetryIndex.vsyncPeriodMs];
-    snap.jitActiveArm      = u32[p4 + telemetryIndex.jitActiveArm] >>> 0;
-    snap.jitTierState      = u32[p4 + telemetryIndex.jitTierState] >>> 0;
-    snap.jitArmSwitches    = u32[p4 + telemetryIndex.jitArmSwitches] >>> 0;
-    snap.gpuInFlight       = u32[p4 + telemetryIndex.gpuInFlight] >>> 0;
-    snap.nonRafRenders     = workerNonRafRenders >>> 0;
-    snap.backpressureSkips = workerBackpressureSkips >>> 0;
-    snap.drawnCount        = drawnCount >>> 0;
-    snap.seq               = lastPublishedSeq;
+    const k = getWorkerKernel();
+    if (k) {
+        k.telemetry.readWorkerSnapshot(
+            snap,
+            drawnCount,
+            lastPublishedSeq,
+            nowMs,
+            workerNonRafRenders,
+            workerBackpressureSkips
+        );
+    }
 
     if (consumer) {
         consumer.writeTelemetry(snap);
@@ -881,6 +884,7 @@ function executeWorkerStep() {
     const playing = cmd ? !!cmd.isPlaying : workerClockPlaying;
     const isInteractive = cmd ? !!cmd.isInteractive : (!playing && workerSelectionDirty);
     const ackSeq = (cmd && (cmd.seq >>> 0) > 0) ? (cmd.seq >>> 0) : lastPublishedSeq;
+    const wasSelectionDirty = workerSelectionDirty;
 
     pendingResizeW = 0;
     pendingResizeH = 0;
@@ -901,8 +905,14 @@ function executeWorkerStep() {
 
     // 3. Render frame into standalone offscreenCanvas back buffer + optional selection outlines
     const drawn = renderFrameInWorker(targetMs, w, h, sceneValid, bgR, bgG, bgB, bgA, playing, 1);
-    if (workerSelection.indices.length > 0) {
-        drawWorkerSelectionOverlay();
+    const k = getWorkerKernel();
+    if (k) {
+        const selState = k.selection.getState();
+        if (selState.indices.length > 0) {
+            drawWorkerSelectionOverlay();
+        } else if (wasSelectionDirty) {
+            k.selection.clearOverlay(selState.stageW, selState.stageH);
+        }
     }
     const snap = publishTelemetry(drawn, ackSeq, targetMs);
 
@@ -927,7 +937,12 @@ function executeWorkerStep() {
         self.postMessage(payload);
     }
 
-    // 5. Continue immediately ONLY if new work arrived during render; otherwise Futex-sleep at 0% CPU!
+    // 5. Debug Inspector live lists (ONLY extracted when Effects/Layers tab is open)
+    if (workerDebugListsEnabled) {
+        maybePostWorkerDebugLists(false);
+    }
+
+    // 6. Continue immediately ONLY if new work arrived during render; otherwise Futex-sleep at 0% CPU!
     const hasMore = workerSceneDirty ||
                     workerSelectionDirty ||
                     pendingResizeW > 0 ||
@@ -1034,6 +1049,7 @@ function syncWorkerCompiledAssets() {
         const jsonStr = new TextDecoder().decode(wasmModule.HEAPU8.subarray(outPtr, outPtr + outLen));
         const items = JSON.parse(jsonStr);
         if (!Array.isArray(items)) return;
+        workerCompiledItems = items;
 
         const nearItems = [];
         const laterItems = [];
@@ -1106,6 +1122,27 @@ function syncWorkerCompiledAssets() {
     }
 }
 
+function extractWorkerDebugLists() {
+    const k = getWorkerKernel();
+    if (!wasmReady || !wasmModule || !k) {
+        return { activeLayersList: [], activeFxList: [] };
+    }
+    const stW = offscreenCanvas ? offscreenCanvas.width : 1920;
+    const stH = offscreenCanvas ? offscreenCanvas.height : 1080;
+    return k.debug.extractLists(workerCompiledItems, stW, stH);
+}
+
+function maybePostWorkerDebugLists(force = false) {
+    const k = getWorkerKernel();
+    const { activeLayersList, activeFxList } = extractWorkerDebugLists();
+    const sig = k
+        ? k.debug.computeListsSignature(activeLayersList, activeFxList)
+        : `${activeLayersList.length}/${activeFxList.length}`;
+    if (!force && sig === workerLastDebugListsSig) return;
+    workerLastDebugListsSig = sig;
+    postWorkerMessage('DEBUG_LISTS', { activeLayersList, activeFxList });
+}
+
 // 7. Message Dispatcher (Standalone OffscreenCanvas + Zero-Copy transferToImageBitmap Pipeline)
 self.onmessage = async function (e) {
     const data = e.data;
@@ -1175,13 +1212,43 @@ self.onmessage = async function (e) {
             scheduleWorkerStep();
             break;
         }
+        case 'ENGINE_CALL': {
+            const reqId = data.reqId >>> 0;
+            try {
+                const result = handleWorkerEngineCall(data.op, data.payload);
+                if (reqId > 0) {
+                    postWorkerMessage('ENGINE_RESULT', { reqId, ok: true, result });
+                }
+            } catch (err) {
+                if (reqId > 0) {
+                    postWorkerMessage('ENGINE_RESULT', {
+                        reqId,
+                        ok: false,
+                        error: err && err.message ? err.message : String(err)
+                    });
+                }
+            }
+            break;
+        }
         case 'SET_SELECTION': {
-            workerSelection.indices   = Array.isArray(data.indices) ? data.indices : [];
-            workerSelection.stageW    = Number(data.stageW) || 1920;
-            workerSelection.stageH    = Number(data.stageH) || 1080;
-            workerSelection.lineThick = Number(data.lineThick) || 2.0;
-            workerSelectionDirty = true;
-            scheduleWorkerStep();
+            handleWorkerEngineCall('selection.set', data);
+            break;
+        }
+        case 'SELECTION_HIT_TEST': {
+            const res = handleWorkerEngineCall('selection.hitTest', data) || { hit: -1, indices: [] };
+            postWorkerMessage('SELECTION_HIT_RESULT', {
+                reqId: data.reqId >>> 0,
+                hit: res.hit,
+                indices: res.indices
+            });
+            break;
+        }
+        case 'SELECTION_MARQUEE_HIT_TEST': {
+            const res = handleWorkerEngineCall('selection.marquee', data) || { indices: [] };
+            postWorkerMessage('SELECTION_MARQUEE_RESULT', {
+                reqId: data.reqId >>> 0,
+                indices: res.indices
+            });
             break;
         }
         case 'UPDATE_VIDEO_BITMAP': {
@@ -1241,90 +1308,11 @@ self.onmessage = async function (e) {
             break;
         }
         case 'REGISTER_FX_GLSL': {
-            if (wasmModule && data.canonicalName && data.glslText && wasmModule._wasm_fx_register_glsl) {
-                const srcBytes = _workerUtf8Encoder.encode(data.glslText);
-                const nameBytes = _workerUtf8Encoder.encode(data.canonicalName);
-                const cap = wasmModule._wasm_fx_get_shader_scratch_cap ? wasmModule._wasm_fx_get_shader_scratch_cap() : 262144;
-                const scratchPtr = wasmModule._wasm_fx_get_shader_scratch_ptr ? wasmModule._wasm_fx_get_shader_scratch_ptr() : 0;
-                if (scratchPtr && srcBytes.length + 1 + nameBytes.length + 1 <= cap) {
-                    wasmModule.HEAPU8.set(srcBytes, scratchPtr);
-                    wasmModule.HEAPU8[scratchPtr + srcBytes.length] = 0;
-                    const namePtr = scratchPtr + srcBytes.length + 1;
-                    wasmModule.HEAPU8.set(nameBytes, namePtr);
-                    wasmModule.HEAPU8[namePtr + nameBytes.length] = 0;
-
-                    const fnv1aCanon = (raw) => {
-                        let s = String(raw || '').replace(/\\/g, '/');
-                        const sl = s.lastIndexOf('/');
-                        if (sl >= 0) s = s.slice(sl + 1);
-                        s = s.replace(/^_+/, '');
-                        if (/\.shader\.glsl$/i.test(s)) s = s.slice(0, -12);
-                        else if (/\.glsl$/i.test(s)) s = s.slice(0, -5);
-                        s = s.toLowerCase().replace(/[- ]/g, '_');
-                        let h = 2166136261 >>> 0;
-                        for (let i = 0; i < s.length; i++) {
-                            h ^= s.charCodeAt(i) & 0xFF;
-                            h = Math.imul(h, 16777619) >>> 0;
-                        }
-                        return h >>> 0;
-                    };
-
-                    let defCount = 0;
-                    const defs = data.defaultsList;
-                    if (Array.isArray(defs) && defs.length > 0 && wasmModule._wasm_fx_get_defaults_scratch_ptr) {
-                        const maxDefs = wasmModule._wasm_fx_get_defaults_scratch_cap ? wasmModule._wasm_fx_get_defaults_scratch_cap() : 128;
-                        const defPtr = wasmModule._wasm_fx_get_defaults_scratch_ptr();
-                        const dv = new DataView(wasmModule.HEAPU8.buffer);
-                        for (let i = 0; i < defs.length && defCount < maxDefs; i++) {
-                            const entry = defs[i];
-                            if (!Array.isArray(entry) || entry.length < 2) continue;
-                            const vals = Array.isArray(entry[1]) ? entry[1] : [Number(entry[1]) || 0];
-                            const comps = Math.min(4, Math.max(1, vals.length));
-                            const base = defPtr + defCount * 24;
-                            dv.setUint32(base, fnv1aCanon(entry[0]), true);
-                            dv.setUint8(base + 4, comps);
-                            dv.setUint8(base + 5, 0); dv.setUint8(base + 6, 0); dv.setUint8(base + 7, 0);
-                            for (let c = 0; c < 4; c++) {
-                                dv.setFloat32(base + 8 + c * 4, c < comps ? (Number(vals[c]) || 0) : 0, true);
-                            }
-                            defCount++;
-                        }
-                    }
-
-                    const aliasHash = data.aliasName ? fnv1aCanon(data.aliasName) : 0;
-                    const prevMissing = wasmModule._wasm_fx_get_missing_count ? (wasmModule._wasm_fx_get_missing_count() >>> 0) : 0;
-                    const sid = wasmModule._wasm_fx_register_glsl(namePtr, aliasHash >>> 0, srcBytes.length >>> 0, defCount >>> 0) >>> 0;
-                    if (sid > 0 && prevMissing > 0) reloadWorkerProjectAfterFxReg();
-                }
-            }
+            handleWorkerEngineCall('fx.registerGlsl', data);
             break;
         }
         case 'REGISTER_FX_ZIP': {
-            if (wasmModule && data.bytes && wasmModule._wasm_fx_alloc_zip_buf && wasmModule._wasm_fx_register_zip) {
-                const u8 = (data.bytes instanceof Uint8Array) ? data.bytes : new Uint8Array(data.bytes);
-                if (u8.length >= 22) {
-                    const ptr = wasmModule._wasm_fx_alloc_zip_buf(u8.length >>> 0) >>> 0;
-                    if (ptr) {
-                        wasmModule.HEAPU8.set(u8, ptr);
-                        let aliasHash = 0;
-                        if (data.aliasName) {
-                            let s = String(data.aliasName).replace(/\\/g, '/');
-                            const sl = s.lastIndexOf('/');
-                            if (sl >= 0) s = s.slice(sl + 1);
-                            s = s.replace(/^_+/, '').replace(/\.zip$/i, '').toLowerCase().replace(/[- ]/g, '_');
-                            let h = 2166136261 >>> 0;
-                            for (let i = 0; i < s.length; i++) {
-                                h ^= s.charCodeAt(i) & 0xFF;
-                                h = Math.imul(h, 16777619) >>> 0;
-                            }
-                            aliasHash = h >>> 0;
-                        }
-                        const prevMissing = wasmModule._wasm_fx_get_missing_count ? (wasmModule._wasm_fx_get_missing_count() >>> 0) : 0;
-                        const sid = wasmModule._wasm_fx_register_zip(u8.length >>> 0, aliasHash >>> 0) >>> 0;
-                        if (sid > 0 && prevMissing > 0) reloadWorkerProjectAfterFxReg();
-                    }
-                }
-            }
+            handleWorkerEngineCall('fx.registerZip', data);
             break;
         }
         case 'LOAD_FONT_MANIFEST': {
@@ -1455,15 +1443,25 @@ self.onmessage = async function (e) {
             }
             break;
         }
+        case 'SET_DEBUG_INSPECTOR': {
+            workerDebugListsEnabled = !!data.active;
+            if (workerDebugListsEnabled) {
+                maybePostWorkerDebugLists(true);
+            }
+            break;
+        }
         case 'RESET_PROJECT': {
             lastWorkerProject = null;
             lastWorkerMusicScript = null;
+            workerCompiledItems = [];
+            workerLastDebugListsSig = '';
             msgPendingCmd = null;
             workerClockPlaying = false;
             workerSceneDirty = false;
             workerForceInvalidate = false;
             workerSelectionDirty = false;
-            workerSelection.indices = [];
+            const resetK = getWorkerKernel();
+            if (resetK) resetK.selection.clear();
             workerVideoDims.clear();
             slotTexMap.fill(0);
             workerAssetUrlMap.clear();

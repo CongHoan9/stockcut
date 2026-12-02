@@ -17,7 +17,7 @@
 (function(global) {
     'use strict';
 
-    const WORKER_SCRIPT_URL = 'js/render-worker.js?v=20261202_v2';
+    const WORKER_SCRIPT_URL = 'js/render-worker.js?v=20261202_v3';
 
     let _workerCapabilityChecked = false;
     let _supportsWorkerSurface = false;
@@ -295,6 +295,17 @@
         _displayVsyncMs: 16.6667,
         _framesPresentedCount: 0,
         _bitmapsDroppedCount: 0,
+        _debugActiveLayersList: [],
+        _debugActiveFxList: [],
+        _debugInspectorSubscribed: false,
+        setDebugInspectorActive(active) {
+            const next = !!active;
+            if (next === this._debugInspectorSubscribed) return;
+            this._debugInspectorSubscribed = next;
+            if (this.enabled && this.worker && this.ready) {
+                this.worker.postMessage({ type: 'SET_DEBUG_INSPECTOR', active: next });
+            }
+        },
         canUseWorker() {
             return checkWorkerCapabilityOnce();
         },
@@ -504,6 +515,13 @@
                         waiter.resolve(null);
                         this._exportWaiters.delete(id);
                     }
+                    if (this._engineWaiters) {
+                        for (const [id, waiter] of this._engineWaiters.entries()) {
+                            clearTimeout(waiter.timer);
+                            waiter.resolve(null);
+                            this._engineWaiters.delete(id);
+                        }
+                    }
                     while (this._seqWaiters.length > 0) {
                         const w = this._seqWaiters.pop();
                         clearTimeout(w.timer);
@@ -540,9 +558,23 @@
                         }
                         return;
                     }
+                    if (msg.type === 'DEBUG_LISTS') {
+                        this._debugActiveLayersList = Array.isArray(msg.activeLayersList) ? msg.activeLayersList : [];
+                        this._debugActiveFxList = Array.isArray(msg.activeFxList) ? msg.activeFxList : [];
+                        return;
+                    }
                     if (msg.type === 'RESOURCE_MISSING') {
                         if (global.ResourceSystem && typeof global.ResourceSystem.reportMissingResource === 'function') {
                             global.ResourceSystem.reportMissingResource(msg.src, msg.url, msg.reason, true, msg.kind || '');
+                        }
+                        return;
+                    }
+                    if (msg.type === 'ENGINE_RESULT') {
+                        const waiter = this._engineWaiters && this._engineWaiters.get(msg.reqId);
+                        if (waiter) {
+                            this._engineWaiters.delete(msg.reqId);
+                            clearTimeout(waiter.timer);
+                            waiter.resolve(msg.ok ? msg.result : null);
                         }
                         return;
                     }
@@ -624,12 +656,15 @@
                             }, [lvlCopy.buffer, hitCopy.buffer]);
                         }
                         if (this._pendingSelection) {
-                            this.worker.postMessage({ type: 'SET_SELECTION', ...this._pendingSelection });
+                            this.sendEngine('selection.set', this._pendingSelection);
                         }
                         if (this._pendingAnchor) {
                             const a = this._pendingAnchor;
                             this._pendingAnchor = null;
                             this.setPlaybackAnchor(a.playing, a.baseTimelineMs, a.rate, a.durMs, a.driftMs, a.invalidate);
+                        }
+                        if (this._debugInspectorSubscribed) {
+                            this.worker.postMessage({ type: 'SET_DEBUG_INSPECTOR', active: true });
                         }
                         if (typeof global.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
                             global.dispatchEvent(new CustomEvent('render-worker-ready'));
@@ -789,16 +824,73 @@
             }
             return 0;
         },
+        callEngine(op, payload = {}, transferables = null, timeoutMs = 1500) {
+            if (!this.enabled || !this.worker || !this.ready) return Promise.resolve(null);
+            if (!this._engineWaiters) this._engineWaiters = new Map();
+            this._engineReqSeq = ((this._engineReqSeq || 0) + 1) >>> 0;
+            const reqId = this._engineReqSeq || 1;
+            this._engineReqSeq = reqId;
+            return new Promise((resolve) => {
+                const timer = setTimeout(() => {
+                    this._engineWaiters.delete(reqId);
+                    resolve(null);
+                }, timeoutMs);
+                this._engineWaiters.set(reqId, { resolve, timer });
+                const msg = { type: 'ENGINE_CALL', reqId, op, payload };
+                if (Array.isArray(transferables) && transferables.length > 0) {
+                    this.worker.postMessage(msg, transferables);
+                } else {
+                    this.worker.postMessage(msg);
+                }
+            });
+        },
+        sendEngine(op, payload = {}, transferables = null) {
+            if (op === 'selection.set') {
+                this._pendingSelection = payload;
+            } else if (op === 'selection.clear') {
+                this._pendingSelection = {
+                    indices: [],
+                    stageW: (payload && payload.stageW) || 1920,
+                    stageH: (payload && payload.stageH) || 1080,
+                    lineThick: 2.0
+                };
+            }
+            if (!this.enabled || !this.worker || !this.ready) return;
+            const msg = { type: 'ENGINE_CALL', reqId: 0, op, payload };
+            if (Array.isArray(transferables) && transferables.length > 0) {
+                this.worker.postMessage(msg, transferables);
+            } else {
+                this.worker.postMessage(msg);
+            }
+        },
         setSelection(indices, stageW = 1920, stageH = 1080, lineThick = 2.0) {
-            const payload = {
+            this.sendEngine('selection.set', {
                 indices: Array.isArray(indices) ? indices.slice() : [],
                 stageW: Number(stageW) || 1920,
                 stageH: Number(stageH) || 1080,
                 lineThick: Number(lineThick) || 2.0
-            };
-            this._pendingSelection = payload;
-            if (!this.enabled || !this.worker || !this.ready) return;
-            this.worker.postMessage({ type: 'SET_SELECTION', ...payload });
+            });
+        },
+        hitTestSelection(stageX, stageY, stageW = 1920, stageH = 1080, lineThick = 2.0, additive = false) {
+            return this.callEngine('selection.hitTest', {
+                stageX: Number(stageX) || 0,
+                stageY: Number(stageY) || 0,
+                stageW: Number(stageW) || 1920,
+                stageH: Number(stageH) || 1080,
+                lineThick: Number(lineThick) || 2.0,
+                additive: !!additive
+            });
+        },
+        marqueeHitTestSelection(x0, y0, x1, y1, stageW = 1920, stageH = 1080, lineThick = 2.0) {
+            return this.callEngine('selection.marquee', {
+                x0: Number(x0) || 0,
+                y0: Number(y0) || 0,
+                x1: Number(x1) || 0,
+                y1: Number(y1) || 0,
+                stageW: Number(stageW) || 1920,
+                stageH: Number(stageH) || 1080,
+                lineThick: Number(lineThick) || 2.0
+            });
         },
         _awaitWorkerBitmap(messagePayload, timeoutMs = 4000) {
             if (!this.enabled || !this.worker || !this.ready) return Promise.resolve(null);
@@ -867,6 +959,8 @@
             this._pendingAnchor = null;
             this._pendingSelection = null;
             this._pendingRender = null;
+            this._debugActiveLayersList = [];
+            this._debugActiveFxList = [];
             this._inFlightSeq0 = 0;
             this._inFlightSeq1 = 0;
             this._lastPresentSwapTs = 0;

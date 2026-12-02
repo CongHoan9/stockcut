@@ -67,7 +67,9 @@ function resetActiveProjectSession(revokeBlobs = true) {
     if (window.WasmBridge && window.WasmBridge.manager && window.WasmBridge.manager.resetProjectState) {
         window.WasmBridge.manager.resetProjectState();
     }
-    if (window.WasmBridge && window.WasmBridge.resetTelemetry) {
+    if (window.EngineClient && window.EngineClient.telemetry) {
+        window.EngineClient.telemetry.reset();
+    } else if (window.WasmBridge && window.WasmBridge.resetTelemetry) {
         window.WasmBridge.resetTelemetry();
     }
     if (window.DebugInspector && window.DebugInspector.reset) {

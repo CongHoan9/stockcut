@@ -333,19 +333,14 @@
         // Throttle 10Hz (100ms/lần): triệt tiêu 100% hiện tượng sụt giảm FPS render
         if (!force && (now - lastDomUpdate < 100)) return;
         lastDomUpdate = now;
-        // Đọc trực tiếp từ Địa chỉ bộ nhớ dùng chung giữa Core và DOM (Ưu tiên SharedArrayBuffer nếu RenderWorker đang chạy)
-        let telem = null;
-        if (window.CanvasCompositor && window.CanvasCompositor.WorkerPresenter && window.CanvasCompositor.WorkerPresenter.enabled) {
-            telem = window.CanvasCompositor.WorkerPresenter.getTelemetry(sharedTelem);
-        }
-        if (!telem && window.WasmBridge && window.WasmBridge.isReady() && window.WasmBridge.readTelemetry) {
-            telem = window.WasmBridge.readTelemetry(sharedTelem);
-        }
+        // Đọc trực tiếp qua Hợp đồng thống nhất EngineClient (Zero-Allocation SAB trên Worker / Cached Views trên Main)
+        const engineClient = window.EngineClient;
+        let telem = (engineClient && engineClient.telemetry) ? engineClient.telemetry.read(sharedTelem) : null;
         if (!telem) {
             telem = window.__timelineTelemetry;
         }
         if (!telem) return;
-        // Bổ sung các danh sách chi tiết từ timeline telemetry và C++ shared memory
+        // Bổ sung các danh sách chi tiết từ timeline telemetry và EngineClient
         if (window.__timelineTelemetry) {
             telem.activeFxList = window.__timelineTelemetry.activeFxList;
             telem.activeLayersList = window.__timelineTelemetry.activeLayersList;
@@ -353,18 +348,15 @@
             telem.commandCacheMode = window.__timelineTelemetry.commandCacheMode;
             telem.fullReason = window.__timelineTelemetry.fullReason;
         }
-        const isWorkerActive = !!(typeof window !== 'undefined' &&
-                                  window.CanvasCompositor &&
-                                  window.CanvasCompositor.WorkerPresenter &&
-                                  window.CanvasCompositor.WorkerPresenter.enabled &&
-                                  window.CanvasCompositor.WorkerPresenter.ready);
-        if (window.WasmBridge) {
-            if (window.WasmBridge.getActiveLayers) {
-                telem.activeLayersList = window.WasmBridge.getActiveLayers();
-            }
-            if (window.WasmBridge.getActiveEffects) {
-                telem.activeFxList = window.WasmBridge.getActiveEffects();
-            }
+        const engineMode = (engineClient && typeof engineClient.mode === 'function') ? engineClient.mode() : 'main';
+        const isWorkerActive = (engineMode === 'worker');
+        if (engineClient && engineClient.debug) {
+            const needLists = (currentDrawerHeight > 0 || (document.getElementById('pane-debug') && document.getElementById('pane-debug').classList.contains('active'))) &&
+                (activeTabId === 'effects' || activeTabId === 'layers');
+            engineClient.debug.setSubscribed(needLists);
+            const lists = engineClient.debug.getLists();
+            telem.activeLayersList = (lists && lists.activeLayersList) || [];
+            telem.activeFxList = (lists && lists.activeFxList) || [];
         }
         if (telem.activeLayersList && telem.activeLayersList.length >= 0) {
             if (!isWorkerActive || !(telem.activeLayersCount > 0) || telem.activeLayersList.length > 0) {
@@ -376,15 +368,17 @@
                 telem.activeFxCount = telem.activeFxList.length;
             }
         }
-        // 1. Cập nhật Status Bar Chips (ưu tiên Main-Thread Unified VSync Present FPS chuẩn xác kể cả khi Pause!)
-        const wpDbg = (typeof window !== 'undefined' && window.CanvasCompositor && window.CanvasCompositor.WorkerPresenter) || null;
-        const wpVsyncMs = (isWorkerActive && wpDbg && typeof wpDbg.getVsyncPeriodMs === 'function') ? wpDbg.getVsyncPeriodMs() : 0;
+        // 1. Cập nhật Status Bar Chips (ưu tiên Unified VSync Present FPS chuẩn xác kể cả khi Pause!)
+        const presentMetrics = (engineClient && engineClient.telemetry)
+            ? engineClient.telemetry.getPresentMetrics()
+            : { vsyncMs: 0, presentFps: 0 };
+        const wpVsyncMs = presentMetrics.vsyncMs || 0;
         const vsyncMs = (wpVsyncMs > 2.0 && wpVsyncMs < 100.0)
             ? wpVsyncMs
             : ((telem.vsyncPeriodMs > 2.0 && telem.vsyncPeriodMs < 100.0) ? telem.vsyncPeriodMs : 16.6667);
         telem.vsyncPeriodMs = vsyncMs;
         const nominalFps = 1000.0 / vsyncMs;
-        const wpPresentFps = (isWorkerActive && wpDbg && typeof wpDbg.getPresentFps === 'function') ? wpDbg.getPresentFps() : 0;
+        const wpPresentFps = presentMetrics.presentFps || 0;
         const rawPresentFps = (wpPresentFps > 0.5 && wpPresentFps <= 1000.0)
             ? wpPresentFps
             : (Number(telem.presentFps) || 0);
@@ -406,16 +400,11 @@
         if (chipTimeText) chipTimeText.textContent = formatTimeMs(telem.nowMs || 0);
         if (chipFrameText) chipFrameText.textContent = `F${telem.frameIndex || 0}`;
         if (chevronEl) {
-            const isWorker = !!(typeof window !== 'undefined' &&
-                                window.CanvasCompositor &&
-                                window.CanvasCompositor.WorkerPresenter &&
-                                window.CanvasCompositor.WorkerPresenter.enabled &&
-                                window.CanvasCompositor.WorkerPresenter.ready);
-            const targetText = isWorker ? 'WORKER' : 'MAIN';
+            const targetText = isWorkerActive ? 'WORKER' : 'MAIN';
             if (chevronEl.textContent !== targetText) {
                 chevronEl.textContent = targetText;
-                chevronEl.title = isWorker ? 'Render Context: Dedicated Web Worker' : 'Render Context: Main Thread';
-                if (isWorker) {
+                chevronEl.title = isWorkerActive ? 'Render Context: Dedicated Web Worker' : 'Render Context: Main Thread';
+                if (isWorkerActive) {
                     chevronEl.classList.add('is-worker');
                     chevronEl.classList.remove('is-main');
                 } else {
@@ -520,9 +509,9 @@
         if (layersTbody) layersTbody.innerHTML = '';
         sharedTelem.activeLayersList = null;
         sharedTelem.activeFxList = null;
-        // Xóa sạch bộ nhớ telemetry C++ Native
-        if (window.WasmBridge && window.WasmBridge.resetTelemetry) {
-            window.WasmBridge.resetTelemetry();
+        // Xóa sạch bộ nhớ telemetry C++ Native qua Hợp đồng thống nhất EngineClient (Worker & Main)
+        if (window.EngineClient && window.EngineClient.telemetry) {
+            window.EngineClient.telemetry.reset();
         }
         // Xóa sạch dirtyStats JS
         if (window.TimelineEngine && window.TimelineEngine.dirtyStats) {
@@ -828,35 +817,6 @@
             if (statFullVal) statFullVal.textContent = String(telem.fullCount !== undefined ? telem.fullCount : (stats.full || 0));
             if (statDirtyVal) statDirtyVal.textContent = String(telem.dirtyCount !== undefined ? telem.dirtyCount : (stats.dirty || 0));
             if (statNoneVal) statNoneVal.textContent = String(telem.noneCount !== undefined ? telem.noneCount : (stats.none || 0));
-            let totalDefined = 0;
-            let totalKf = 0;
-            let staticCount = 0;
-            const tl = (typeof window !== 'undefined' && window.state && window.state.timeline) || [];
-            const bridge = window.WasmBridge;
-            const posSub = bridge && (bridge.position || bridge.pos);
-            if (bridge && bridge.isReady() && posSub && typeof posSub.getTotalDefinedCount === 'function') {
-                // Rule 9 GEMINI.md: 100% C++ Core Engine cung cấp số liệu telemetry, JS zero-business!
-                totalDefined = posSub.getTotalDefinedCount();
-                totalKf = posSub.getTotalKeyframedCount();
-                staticCount = posSub.getStaticSlotCount();
-            } else {
-                for (let i = 0; i < tl.length; i++) {
-                    const it = tl[i];
-                    if (!it) continue;
-                    if (it._definedMask && typeof it._definedMask.popcount === 'function') {
-                        totalDefined += it._definedMask.popcount();
-                        totalKf += (it._keyframedMask && typeof it._keyframedMask.popcount === 'function') ? it._keyframedMask.popcount() : 0;
-                        if (it._isStatic) staticCount++;
-                    } else if (it._definedProps !== undefined) {
-                        const cBit = (window.TimelineEngine && window.TimelineEngine.countBits64) ? window.TimelineEngine.countBits64 : null;
-                        if (cBit) {
-                            totalDefined += cBit(it._definedProps);
-                            totalKf += cBit(it._keyframedProps);
-                        }
-                        if (it._isStatic) staticCount++;
-                    }
-                }
-            }
             if (cacheHitRateVal) {
                 cacheHitRateVal.textContent = cacheLookups > 0
                     ? `${((ttHits / cacheLookups) * 100).toFixed(1)}%`
@@ -869,11 +829,12 @@
     let lastLayersSig = '';
     // Hiển thị bảng Effects - CƠ CHẾ KHÔNG RENDER LẠI CONTROL MÀ THAY NỘI DUNG IN-PLACE
     function renderEffectsTable(telem) {
-        const count = telem.activeFxCount || 0;
+        const list = Array.isArray(telem.activeFxList) ? telem.activeFxList : [];
+        const count = list.length;
         // Tính signature nhanh: nếu không đổi thật sự thì tuyệt đối không chạm DOM
         let sig = count + ':';
         for (let i = 0; i < count; i++) {
-            const fx = telem.activeFxList && telem.activeFxList[i];
+            const fx = list[i];
             if (fx) {
                 sig += `${fx.name}|${fx.z}|${fx.kind}|${fx.start}|${fx.end}|${fx.params};`;
             }
@@ -905,7 +866,7 @@
         }
         // Tái sử dụng control/div row cũ, thay thế nội dung các ô (Zero InnerHTML recreation)
         for (let i = 0; i < count; i++) {
-            const fx = telem.activeFxList[i];
+            const fx = list[i];
             if (!fx) continue;
             const row = effectsTbody.children[i];
             const cIdx = row.children[0];
@@ -923,7 +884,8 @@
             if (cZ.textContent !== zStr) cZ.textContent = zStr;
             if (isValid && fx.kind) {
                 let kindText = 'Ping-Pong';
-                if (fx.kind.includes('MIP-Pyramid')) kindText = 'MIP-Pyramid';
+                if (fx.kind.includes('UFE-Fused')) kindText = 'UFE-Fused';
+                else if (fx.kind.includes('MIP-Pyramid')) kindText = 'MIP-Pyramid';
                 else if (fx.kind.includes('Dual-Pass')) kindText = 'Dual-Pass';
                 else if (fx.kind.includes('Ping-Pong')) kindText = 'Ping-Pong';
                 else kindText = 'Shader';
@@ -952,10 +914,11 @@
     }
     // Hiển thị bảng Layers - CƠ CHẾ PURE CSS GRID KHÔNG RENDER LẠI CONTROL MÀ THAY NỘI DUNG IN-PLACE
     function renderLayersTable(telem) {
-        const count = telem.activeLayersCount || 0;
+        const list = Array.isArray(telem.activeLayersList) ? telem.activeLayersList : [];
+        const count = list.length;
         let sig = count + ':';
         for (let i = 0; i < count; i++) {
-            const lyr = telem.activeLayersList && telem.activeLayersList[i];
+            const lyr = list[i];
             if (lyr) {
                 sig += `${lyr.id}|${lyr.type}|${lyr.z}|${lyr.bounds}|${lyr.state};`;
             }
@@ -986,7 +949,7 @@
             layersTbody.appendChild(row);
         }
         for (let i = 0; i < count; i++) {
-            const lyr = telem.activeLayersList[i];
+            const lyr = list[i];
             if (!lyr) continue;
             const row = layersTbody.children[i];
             const cIdx = row.children[0];
