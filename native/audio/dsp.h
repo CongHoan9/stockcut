@@ -4,7 +4,7 @@
 #pragma once
 
 #include "types.h"
-#include "core/data_structures.h"
+#include "core/ds.h"
 
 namespace stockcut {
 
@@ -38,17 +38,17 @@ u32 audio_analyze_pcm_and_bake(
     const SuperFluxParams& params
 );
 
-struct AudioVolumePoint {
+struct VolPt {
     i32   offsetMs;
     float volume;
 };
 
-struct alignas(16) AudioVolumeEnvelope {
+struct alignas(16) VolEnv {
     float initialVolume;
     u32   count;
-    MultiArray<AudioVolumePoint, MAX_AUDIO_VOL_KF> points;
+    MultiArray<VolPt, MAX_AUDIO_VOL_KF> points;
 };
-static_assert(sizeof(AudioVolumeEnvelope) == 144, "AudioVolumeEnvelope Wasm layout changed");
+static_assert(sizeof(VolEnv) == 144, "VolEnv Wasm layout changed");
 
 enum AudioActionMask : u32 {
     AUDIO_ACT_NONE       = 0u,
@@ -58,14 +58,14 @@ enum AudioActionMask : u32 {
     AUDIO_ACT_PAUSE      = 1u << 3
 };
 
-struct alignas(16) AudioSyncResult {
+struct alignas(16) SyncInfo {
     u32   actionMask;
     float targetSec;
     float targetVolume;
     float driftEma;
 };
 
-struct alignas(64) AudioTrackSlot {
+struct alignas(64) AudioSlot {
     u16   mediaType;
     i64   startMs;
     i64   endMs;
@@ -89,14 +89,14 @@ void                 audio_tracks_reset();
 template <MediaType Type>
 void                 audio_track_configure(u32 slot, i64 startMs, i64 endMs, float trimOffsetSec, float baseVolume, u32 volKfCount);
 void                 audio_track_set_vol_kf(u32 slot, u32 kfIdx, i32 offsetMs, float volume);
-AudioSyncResult*     audio_get_sync_result_ptr();
+SyncInfo*     audio_get_sync_result_ptr();
 u32                  audio_track_sync(u32 slot, double timelineNowMs, double mediaCurrentSec, double wallNowMs, u32 isPlaying, u32 isPaused, u32 isSeeking);
-AudioVolumeEnvelope* audio_get_volume_envelopes_ptr();
+VolEnv* audio_get_volume_envelopes_ptr();
 
 template <MediaType Type, bool HasKeyframes>
 void timeline_build_audio_volume_envelope(
-    const AudioTrackSlot& track,
-    AudioVolumeEnvelope& envelope
+    const AudioSlot& track,
+    VolEnv& envelope
 );
 
 } // namespace stockcut

@@ -100,7 +100,6 @@
     box-sizing: border-box;
     white-space: nowrap !important;
     text-decoration: none;
-    text-transform: uppercase !important;
     user-select: none;
     transition: color 0.15s ease, border-color 0.15s ease;
 }
@@ -120,7 +119,7 @@
 }
 
 /* Active: Màu trắng tinh với gạch chân Accent (#43ad6a) */
-.tab-btn.active:not(.editor-tab-btn):not(.media-sub-btn) {
+.tab-btn.active:not(.editor-tab-btn):not(.media-sub-btn):not(.dock-sub-btn) {
     background: transparent !important;
     color: #ffffff !important;
     border-bottom: 2px solid var(--text-accent, #43ad6a) !important;
@@ -133,9 +132,10 @@
 .tab-btn.editor-tab-btn,
 .tab-btn.editor-tab-btn.active,
 .tab-btn.media-sub-btn,
-.tab-btn.media-sub-btn.active {
+.tab-btn.media-sub-btn.active,
+.tab-btn.dock-sub-btn,
+.tab-btn.dock-sub-btn.active {
     border-bottom: none !important;
-    border: none !important;
     box-shadow: none !important;
     outline: none !important;
 }

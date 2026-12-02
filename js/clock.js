@@ -14,6 +14,19 @@ function ensureVirtualClock() {
     }
     return state.virtualClock;
 }
+function publishWorkerPlaybackAnchor(playing, baseMs, rate, invalidate = false) {
+    if (window.CanvasCompositor && window.CanvasCompositor.WorkerPresenter &&
+        typeof window.CanvasCompositor.WorkerPresenter.setPlaybackAnchor === 'function') {
+        window.CanvasCompositor.WorkerPresenter.setPlaybackAnchor(
+            !!playing,
+            Number(baseMs) || 0,
+            Number(rate) || 1.0,
+            getProjectDurationMs(),
+            0,
+            !!invalidate
+        );
+    }
+}
 function startVirtualClock(fromMs) {
     const vc = ensureVirtualClock();
     vc.baseMs = fromMs || 0;
@@ -22,6 +35,7 @@ function startVirtualClock(fromMs) {
     vc.playing = true;
     vc.lastRafTime = vc.startedAt;
     vc.hiddenAt = 0;
+    vc.lastAnchorSyncAt = vc.startedAt;
     state.isPlaying = true;
     state.sceneValid = false;
     // C++ LIVING CORE: Kích hoạt Master Active Clock
@@ -46,16 +60,27 @@ function startVirtualClock(fromMs) {
     if (window.TimelineEngine && TimelineEngine.syncMedia) {
         TimelineEngine.syncMedia(vc.baseMs, true);
     }
+    // Single-Owner VSync: publish Playback Anchor once -> Worker drives all playback frames autonomously!
+    publishWorkerPlaybackAnchor(true, vc.baseMs, vc.rate, true);
 }
 function stopVirtualClock() {
     const vc = ensureVirtualClock();
     if (vc.playing) vc.baseMs = getAccurateTimeMs();
     vc.playing = false;
     state.isPlaying = false;
+    if (state.animationFrameId) {
+        cancelAnimationFrame(state.animationFrameId);
+        state.animationFrameId = 0;
+    }
     // C++ LIVING CORE: Dừng Master Clock
     if (window.WasmBridge && window.WasmBridge.clock) {
         window.WasmBridge.clock.pause();
     }
+    if (window.CanvasCompositor && window.CanvasCompositor.WorkerPresenter &&
+        typeof window.CanvasCompositor.WorkerPresenter.setPlaybackLoopActive === 'function') {
+        window.CanvasCompositor.WorkerPresenter.setPlaybackLoopActive(false);
+    }
+    publishWorkerPlaybackAnchor(false, vc.baseMs, vc.rate, false);
     if (typeof UI !== 'undefined' && UI.mediaPlayer && !UI.mediaPlayer.paused) {
         try { UI.mediaPlayer.pause(); } catch (e) {}
     }
@@ -63,6 +88,61 @@ function stopVirtualClock() {
     if (window.TimelineEngine && TimelineEngine.pauseMedia) {
         TimelineEngine.pauseMedia();
     }
+}
+function startPlaybackRafLoop() {
+    const vc = ensureVirtualClock();
+    if (!vc.playing) return;
+    if (state.animationFrameId) {
+        cancelAnimationFrame(state.animationFrameId);
+        state.animationFrameId = 0;
+    }
+    vc.lastRafTime = performance.now();
+    const wpInit = window.CanvasCompositor && window.CanvasCompositor.WorkerPresenter;
+    if (wpInit && typeof wpInit.setPlaybackLoopActive === 'function') {
+        wpInit.setPlaybackLoopActive(true);
+    }
+    const loop = (rafTime) => {
+        if (!vc.playing) {
+            state.animationFrameId = 0;
+            const wpStop = window.CanvasCompositor && window.CanvasCompositor.WorkerPresenter;
+            if (wpStop && typeof wpStop.setPlaybackLoopActive === 'function') {
+                wpStop.setPlaybackLoopActive(false);
+            }
+            return;
+        }
+        const curRaf = rafTime || performance.now();
+        const deltaMs = Math.max(0, Math.min(100, curRaf - vc.lastRafTime));
+        vc.lastRafTime = curRaf;
+        if (state.isExporting) {
+            state.animationFrameId = requestAnimationFrame(loop);
+            return;
+        }
+        const prevMs = vc.baseMs;
+        // C++ LIVING CORE: Master Clock Tick (Tính toán frame logic, sinh DisplayList, loop timeline)
+        if (window.WasmBridge && window.WasmBridge.isReady() && window.WasmBridge.clock) {
+            window.WasmBridge.clock.tickPreview(deltaMs);
+        }
+        let timeMs = getAccurateTimeMs();
+        const durMs = getProjectDurationMs();
+        if (timeMs >= durMs || (prevMs > 0 && timeMs < prevMs)) {
+            if (window.TimelineEngine && typeof window.TimelineEngine.resetRenderStats === 'function') {
+                window.TimelineEngine.resetRenderStats();
+            }
+            startVirtualClock(0);
+            timeMs = 0;
+        }
+        vc.baseMs = timeMs;
+        const wp = window.CanvasCompositor && window.CanvasCompositor.WorkerPresenter;
+        if (!wp || !wp.isActive || !wp.isActive() || !wp.ready) {
+            throw new Error('[Clock] WorkerPresenter must be active during playback.');
+        }
+        // Architecture 2 — Unified Single-Surface Atomic VSync:
+        wp.presentLatestFrame(curRaf, true);
+        updateFrame(timeMs, { uiOnly: true });
+        wp.pumpPlaybackFrame(timeMs, vc.rate, durMs);
+        state.animationFrameId = requestAnimationFrame(loop);
+    };
+    state.animationFrameId = requestAnimationFrame(loop);
 }
 function toggleVirtualPlay() {
     if (!window.WasmBridge || !window.WasmBridge.isReady()) {
@@ -72,37 +152,12 @@ function toggleVirtualPlay() {
     const vc = ensureVirtualClock();
     if (vc.playing) {
         stopVirtualClock();
-        cancelAnimationFrame(state.animationFrameId);
         updateFrame(vc.baseMs);
     } else {
         const dur = getProjectDurationMs();
         if (vc.baseMs >= dur) vc.baseMs = 0;
         startVirtualClock(vc.baseMs);
-        vc.lastRafTime = performance.now();
-        const loop = (rafTime) => {
-            if (!vc.playing) return;
-            const curRaf = rafTime || performance.now();
-            const deltaMs = Math.max(0, Math.min(100, curRaf - vc.lastRafTime));
-            vc.lastRafTime = curRaf;
-            if (state.isExporting) {
-                state.animationFrameId = requestAnimationFrame(loop);
-                return;
-            }
-            const prevMs = vc.baseMs;
-            // C++ LIVING CORE: Master Clock Tick (Tính toán frame logic, sinh DisplayList, loop timeline)
-            if (window.WasmBridge && window.WasmBridge.isReady() && window.WasmBridge.clock) {
-                window.WasmBridge.clock.tickPreview(deltaMs);
-            }
-            let timeMs = getAccurateTimeMs();
-            if (timeMs >= getProjectDurationMs() || (prevMs > 0 && timeMs < prevMs)) {
-                startVirtualClock(0);
-                timeMs = 0;
-            }
-            vc.baseMs = timeMs;
-            updateFrame(timeMs);
-            state.animationFrameId = requestAnimationFrame(loop);
-        };
-        state.animationFrameId = requestAnimationFrame(loop);
+        startPlaybackRafLoop();
     }
     updateVirtualPlayBtn();
 }
@@ -171,12 +226,14 @@ function initVirtualPlayerUI() {
             window.WasmBridge.clock.seek(targetMs);
             window.WasmBridge.clock.play();
         }
-        updateFrame(targetMs);
+        publishWorkerPlaybackAnchor(true, targetMs, vc.rate, true);
+        updateFrame(targetMs, { uiOnly: true });
     });
     let dragging = false;
     let wasPlayingBeforeDrag = false;
     seek.addEventListener('pointerdown', () => {
         dragging = true;
+        state.isScrubbing = true;
         const vc = ensureVirtualClock();
         wasPlayingBeforeDrag = vc.playing;
         if (wasPlayingBeforeDrag) stopVirtualClock();
@@ -184,9 +241,11 @@ function initVirtualPlayerUI() {
     seek.addEventListener('pointerup', () => {
         if (!dragging) return;
         dragging = false;
+        state.isScrubbing = false;
         const targetMs = (seek.value / 1000) * getProjectDurationMs();
         if (wasPlayingBeforeDrag) {
             startVirtualClock(targetMs);
+            startPlaybackRafLoop();
         }
     });
     seek.addEventListener('input', () => {
@@ -200,15 +259,17 @@ function initVirtualPlayerUI() {
         if (window.WasmBridge && window.WasmBridge.clock) {
             window.WasmBridge.clock.seek(targetMs);
         }
-        updateFrame(targetMs);
+        updateFrame(targetMs, { interactive: true });
         time.textContent = fmtClock(targetMs) + ' / ' + fmtClock(getProjectDurationMs());
     });
     seek.addEventListener('change', () => {
         if (dragging) return;
+        state.isScrubbing = false;
         seek.style.setProperty('--seek-pct', (seek.value / 10) + '%');
         const targetMs = (seek.value / 1000) * getProjectDurationMs();
         if (wasPlayingBeforeDrag) {
             startVirtualClock(targetMs);
+            startPlaybackRafLoop();
         }
     });
     // Xử lý thay đổi tốc độ preview mượt mà — triệt tiêu 100% hiện tượng giật mốc thời gian (time jump)
@@ -223,13 +284,14 @@ function initVirtualPlayerUI() {
                 vc.baseMs = nowMs;
                 vc.startedAt = performance.now();
                 vc.rate = newRate;
+                publishWorkerPlaybackAnchor(true, nowMs, newRate, false);
             } else {
                 vc.rate = newRate;
             }
             if (window.TimelineEngine && TimelineEngine.setPlaybackRate) {
                 TimelineEngine.setPlaybackRate(newRate);
             }
-            updateFrame(vc.playing ? getAccurateTimeMs() : vc.baseMs);
+            updateFrame(vc.playing ? getAccurateTimeMs() : vc.baseMs, vc.playing ? { uiOnly: true } : null);
         };
         UI.speedSelect.addEventListener('change', onSpeedChange);
         UI.speedSelect.addEventListener('input', onSpeedChange);
@@ -255,18 +317,18 @@ function initVirtualPlayerUI() {
         updateVirtualPlayBtn();
     }, 100);
 }
-// Tổng thời lượng dự án (ms): mốc end lớn nhất trong timeline (hoặc config.durationMs nếu lớn hơn)
+// Tổng thời lượng dự án (ms): nguồn từ native project compiler hoặc config
 function getProjectDurationMs() {
     let d = (window.TimelineEngine && TimelineEngine.getDurationMs()) || 0;
     if (state.config && state.config.durationMs > d) d = state.config.durationMs;
-    return d > 0 ? d : 30000;
+    if (d > 0) return d;
+    const abiDef = (window.WasmBridge && window.WasmBridge.abi && window.WasmBridge.abi.limits && window.WasmBridge.abi.limits.defaultDurationMs) || 0;
+    return abiDef > 0 ? abiDef : 30000;
 }
 // 3. Đồng hồ dự án: luôn là đồng hồ C++ Wasm (Zero-Copy từ Shared Memory 0ns)
 function getAccurateTimeMs() {
     if (window.WasmBridge && typeof window.WasmBridge.isReady === 'function' && window.WasmBridge.isReady() && window.WasmBridge.clock) {
-        try {
-            return window.WasmBridge.clock.getTime();
-        } catch (_) {}
+        return window.WasmBridge.clock.getTime();
     }
     return (window.state && window.state.currentTime) || 0.0;
 }

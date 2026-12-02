@@ -157,7 +157,7 @@ static bool ioComputeWarp(float tau, MultiArray<float, 7>& outWarp7) noexcept {
     return dev >= 0.004f;
 }
 
-static IntroOutroGLState g_introOutroState{};
+static IntroState g_introOutroState{};
 
 void effect_engine_init() {
     g_introOutroState = {};
@@ -166,8 +166,7 @@ void effect_engine_init() {
 }
 
 template<bool IsOutro>
-bool effect_compute_intro_outro_state(float u, IntroOutroGLState* outState) {
-    if (!outState) outState = &g_introOutroState;
+bool effect_compute_intro_outro_state(float u, IntroState& outState) {
     u = clamp(u, 0.0f, 1.0f);
     float tau = 0.0f;
     if constexpr (IsOutro) {
@@ -176,19 +175,20 @@ bool effect_compute_intro_outro_state(float u, IntroOutroGLState* outState) {
         tau = u * IO_END;
     }
     tau = max(0.0f, tau);
-    outState->tau = tau;
-    outState->flip = IsOutro ? 1.0f : 0.0f;
+    outState.tau = tau;
+    outState.progress = u;
+    outState.flip = IsOutro ? 1.0f : 0.0f;
 
     const float ts = tau + IO_SHIFT;
-    outState->m = (ts <= IO_M[0][0]) ? 0.0f : ioLerp1D(IO_M, ts);
+    outState.m = (ts <= IO_M[0][0]) ? 0.0f : ioLerp1D(IO_M, ts);
 
-    MultiArray<float, 7> warp7{};
-    if (outState->m > DELTA_EPSILON && ioComputeWarp(tau, warp7)) {
-        outState->warpX = {{warp7[0], warp7[1], warp7[2], warp7[3]}};
-        outState->warpY = {{warp7[4], warp7[5], warp7[6], 0.0f}};
+    MultiArray<float, 7> warp7; // KHONG CO {}: ioComputeWarp writes all 7 floats when returning true
+    if (outState.m > DELTA_EPSILON && ioComputeWarp(tau, warp7)) {
+        outState.warpX = {{warp7[0], warp7[1], warp7[2], warp7[3]}};
+        outState.warpY = {{warp7[4], warp7[5], warp7[6], 0.0f}};
     } else {
-        outState->warpX = {{0.0f, 0.0f, 0.0f, 0.0f}};
-        outState->warpY = {{1.0f, 0.0f, 0.0f, 0.0f}};
+        outState.warpX = {{0.0f, 0.0f, 0.0f, 0.0f}};
+        outState.warpY = {{1.0f, 0.0f, 0.0f, 0.0f}};
     }
 
     if (ts < 6.2f) {
@@ -200,52 +200,52 @@ bool effect_compute_intro_outro_state(float u, IntroOutroGLState* outState) {
         const float R = (rA > 0.0f && rB > 0.0f)
             ? std::exp(std::log(rA) * (1.0f - f) + std::log(rB) * f)
             : (rA + (rB - rA) * f);
-        outState->ring1 = {{
+        outState.ring1 = {{
             R,
             IO_RING[i][2] + (IO_RING[i + 1][2] - IO_RING[i][2]) * f,
             IO_RING[i][3] + (IO_RING[i + 1][3] - IO_RING[i][3]) * f,
             IO_RING[i][4] + (IO_RING[i + 1][4] - IO_RING[i][4]) * f
         }};
-        outState->ring2 = {{
+        outState.ring2 = {{
             IO_RING[i][5] + (IO_RING[i + 1][5] - IO_RING[i][5]) * f,
             IO_RING[i][6] + (IO_RING[i + 1][6] - IO_RING[i][6]) * f,
             0.0f, 0.0f
         }};
     } else {
-        outState->ring1 = {};
-        outState->ring2 = {};
+        outState.ring1 = {};
+        outState.ring2 = {};
     }
 
-    outState->bar1 = {};
-    outState->bar2 = {};
+    outState.bar1 = {};
+    outState.bar2 = {};
     for (u32 b = 0; b < IO_BARS_NB; ++b) {
         if (tau >= IO_BARS[b][0] && tau < IO_BARS[b][1]) {
-            outState->bar1 = {{IO_BARS[b][2], IO_BARS[b][3], IO_BARS[b][4], IO_BARS[b][5]}};
-            outState->bar2 = {{IO_BARS[b][6], IO_BARS[b][7], IO_BARS[b][8], 1.0f}};
+            outState.bar1 = {{IO_BARS[b][2], IO_BARS[b][3], IO_BARS[b][4], IO_BARS[b][5]}};
+            outState.bar2 = {{IO_BARS[b][6], IO_BARS[b][7], IO_BARS[b][8], 1.0f}};
             break;
         }
     }
 
-    outState->line1 = {};
-    outState->line2 = {};
+    outState.line1 = {};
+    outState.line2 = {};
     for (u32 l = 0; l < IO_LINES_NB; ++l) {
         if (tau >= IO_LINES[l][0] && tau < IO_LINES[l][1]) {
-            outState->line1 = {{IO_LINES[l][2], IO_LINES[l][3], IO_LINES[l][4], IO_LINES[l][5]}};
-            outState->line2 = {{IO_LINES[l][6], IO_LINES[l][7], 0.0f, 1.0f}};
+            outState.line1 = {{IO_LINES[l][2], IO_LINES[l][3], IO_LINES[l][4], IO_LINES[l][5]}};
+            outState.line2 = {{IO_LINES[l][6], IO_LINES[l][7], 0.0f, 1.0f}};
             break;
         }
     }
 
-    const bool hasVisual = (outState->m < OPACITY_OPAQUE_MIN) ||
-                           (outState->ring1[0] > 0.0f && outState->ring1[3] > 0.01f) ||
-                           (outState->bar2[3] > 0.5f) ||
-                           (outState->line2[3] > 0.5f) ||
-                           (abs_val(outState->warpX[0] - 1.0f) > OPACITY_EPSILON);
-    outState->active = hasVisual ? 1u : 0u;
+    const bool hasVisual = (outState.m < OPACITY_OPAQUE_MIN) ||
+                           (outState.ring1[0] > 0.0f && outState.ring1[3] > 0.01f) ||
+                           (outState.bar2[3] > 0.5f) ||
+                           (outState.line2[3] > 0.5f) ||
+                           (abs_val(outState.warpX[0] - 1.0f) > OPACITY_EPSILON);
+    outState.active = hasVisual ? 1u : 0u;
     return hasVisual;
 }
 
-template bool effect_compute_intro_outro_state<false>(float, IntroOutroGLState*);
-template bool effect_compute_intro_outro_state<true>(float, IntroOutroGLState*);
+template bool effect_compute_intro_outro_state<false>(float, IntroState&);
+template bool effect_compute_intro_outro_state<true>(float, IntroState&);
 
 } // namespace stockcut

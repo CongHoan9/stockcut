@@ -89,36 +89,49 @@
             return [];
         },
 
-        // Vẽ trực tiếp overlay lên WebGL canvas bằng C++ Render
+        // Vẽ trực tiếp overlay lên WebGL canvas bằng C++ Render (Worker-owned khi RenderWorker hoạt động)
         renderOutlines() {
-            if (!window.WasmBridge || !window.WasmBridge.selection) return;
             const { w, h } = this.getStageDimensions();
+            const wp = window.CanvasCompositor && window.CanvasCompositor.WorkerPresenter;
+            const useWorkerOverlay = !!(wp && typeof wp.isActive === 'function' && wp.isActive());
 
             if (this.selectedIndices.size === 0) {
+                if (useWorkerOverlay) {
+                    wp.setSelection([], w, h, 2.0);
+                    return;
+                }
+                if (!window.WasmBridge || !window.WasmBridge.selection) return;
                 window.WasmBridge.selection.computeOutlines([]);
                 window.WasmBridge.selection.clearOverlay(w, h);
                 return;
             }
 
             const indices = Array.from(this.selectedIndices);
-            window.WasmBridge.selection.computeOutlines(indices);
-
             const displayScale = this.getDisplayScale();
             // Constant screen line thickness of 2.0px regardless of zoom, pan, or resize
             const lineThick = (displayScale > 0.001) ? (2.0 / displayScale) : 2.0;
 
-            window.WasmBridge.selection.renderOverlay(
-                w, h, 0, 0, lineThick
-            );
+            if (useWorkerOverlay) {
+                wp.setSelection(indices, w, h, lineThick);
+                return;
+            }
+            if (!window.WasmBridge || !window.WasmBridge.selection) return;
+            window.WasmBridge.selection.computeOutlines(indices);
+            window.WasmBridge.selection.renderOverlay(w, h, 0, 0, lineThick);
         },
 
         clearSelection() {
             this.selectedIndices.clear();
             this.isMarquee = false;
             this.hideMarqueeBox();
+            const { w, h } = this.getStageDimensions();
+            const wp = window.CanvasCompositor && window.CanvasCompositor.WorkerPresenter;
+            if (wp && typeof wp.isActive === 'function' && wp.isActive()) {
+                wp.setSelection([], w, h, 2.0);
+                return;
+            }
             if (window.WasmBridge && window.WasmBridge.selection) {
                 window.WasmBridge.selection.computeOutlines([]);
-                const { w, h } = this.getStageDimensions();
                 window.WasmBridge.selection.clearOverlay(w, h);
             }
         },

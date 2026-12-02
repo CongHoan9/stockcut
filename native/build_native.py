@@ -1,91 +1,102 @@
+"""Stage a reproducible WASM build. Publishing is a separate, explicit action."""
+import argparse
+import hashlib
+import json
 import os
+import platform
 import sys
 import subprocess
 import shutil
 import re
+from datetime import datetime, timezone
+from dataclasses import dataclass
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 
 NATIVE_DIR = os.path.dirname(os.path.abspath(__file__))
-EMSDK_ENV_BAT = r"C:\emsdk\emsdk_env.bat"
 
 SRCS = [
+    # 1. Pure Kernel
     'core/memory.cpp',
-    'core/templates.cpp',
-    'core/cut_project.cpp',
-    'core/math_utils.cpp',
-    'cache/transposition_table.cpp',
+    'core/ctrl.cpp',
+    'core/vm.cpp',
+    'core/calc.cpp',
+    'core/mat4.cpp',
+    # 2. Geometry & Spatial Fields
+    'geom/rect.cpp',
+    # 3. Cache & Zobrist
     'cache/zobrist.cpp',
-    'spatial/dirty_rect.cpp',
-    'timeline/transfer.cpp',
-    'timeline/effect.cpp',
-    'render/renderer.cpp',
-    'render/graph.cpp',
-    'render/subpass.cpp',
+    'cache/comp.cpp',
+    # 4. Audio & Text
     'audio/dsp.cpp',
     'audio/script.cpp',
-    'core/telemetry.cpp',
-    'core/display_list.cpp',
-    'core/style.cpp',
+    'text/flow.cpp',
+    'text/preset.cpp',
+    'text/font.cpp',
+    'text/fmap.cpp',
     'text/layout.cpp',
-    'core/geometry.cpp',
-    'core/filter.cpp',
-    'core/pipeline.cpp',
-    'timeline/position/timeline_position.cpp',
-    'timeline/position/display_list.cpp',
-    'timeline/position/wasm_exports.cpp',
-    'timeline/runtime/runtime.cpp',
-    'text/reveal.cpp',
-    'text/font_engine.cpp',
-    'text/font_map.cpp',
-    'core/tracker.cpp',
-    'vbo/batcher.cpp',
-    'core/shared_state.cpp',
+    # 5. Effects & Fusion
     'effect/engine.cpp',
-    'effect/fx_math.cpp',
-    'effect/raindrop_suite_fx.cpp',
-    'effect/fusion_kernel.cpp',
-    'cache/computation_cache.cpp',
-    'core/obs_matrix.cpp',
-    'spatial/roi.cpp',
-    'core/scale.cpp',
-    'core/manager.cpp',
-    'core/nnue_project.cpp',
-    'core/config.cpp',
-    'core/undo.cpp',
-    'core/stream.cpp',
-    'core/registry.cpp',
-    'timeline/project/json_reader.cpp',
+    'effect/fxmath.cpp',
+    'effect/graph.cpp',
+    'effect/registry.cpp',
+    'effect/fuse.cpp',
+    # 6. Timeline, Position, Project & Runtime
+    'timeline/transfer.cpp',
+    'timeline/effect.cpp',
+    'timeline/position/pos.cpp',
+    'timeline/position/wasm.cpp',
+    'timeline/project/json.cpp',
     'timeline/project/compiler.cpp',
     'timeline/project/duration.cpp',
-    'timeline/project/json_buffer.cpp',
-    'core/wasm_entry.cpp',
-    'core/engine.cpp'
+    'timeline/runtime/runtime.cpp',
+    # 7. Renderer
+    'render/renderer.cpp',
+    # 8. Media I/O & Streaming
+    'io/registry.cpp',
+    'io/stream.cpp',
+    # 9. Application Orchestrator & WASM ABI
+    'app/config.cpp',
+    'app/templates.cpp',
+    'app/shared.cpp',
+    'app/telemetry.cpp',
+    'app/tracker.cpp',
+    'app/nnue.cpp',
+    'app/undo.cpp',
+    'app/proj.cpp',
+    'app/manager.cpp',
+    'app/engine.cpp',
+    'app/entry.cpp',
 ]
 
 CXXFLAGS = [
     '-O3',
+    '-DNDEBUG',
     '-std=c++20',
     '-msimd128',
     '-mbulk-memory',
+    '-mnontrapping-fptoint',
+    '-msign-ext',
+    '-ffunction-sections',
+    '-fdata-sections',
     '-fno-exceptions',
     '-fno-rtti',
     '-sUSE_FREETYPE=1',
     '-sUSE_HARFBUZZ=1',
     '-I.',
     '-Icore',
+    '-Igeom',
     '-Icache',
-    '-Ispatial',
     '-Ieffect',
     '-Itext',
     '-Iaudio',
-    '-Ivbo',
     '-Irender',
-    '-Iquantum',
     '-Itimeline',
     '-Itimeline/position',
     '-Itimeline/project',
     '-Itimeline/runtime',
+    '-Iio',
+    '-Iapp',
     '-Iagent',
     '-I../LLM/native',
     '-I.build/woff2/_deps/woff2_source-src/include',
@@ -97,6 +108,7 @@ CXXFLAGS = [
 
 LDFLAGS = [
     '-Wl,--no-entry',
+    '-Wl,--gc-sections',
     '-Wl,--export-all',
     '-sUSE_FREETYPE=1',
     '-sUSE_HARFBUZZ=1',
@@ -112,8 +124,7 @@ LDFLAGS = [
     '-sSTACK_SIZE=4194304',
     '-sALLOW_MEMORY_GROWTH=1',
     '-sDISABLE_EXCEPTION_THROWING=0',
-    '-fexceptions',
-    '-sWASM_BIGINT=1'
+    '-fexceptions'
 ]
 
 LDLIBS = [
@@ -124,110 +135,177 @@ LDLIBS = [
     '-lbrotlicommon'
 ]
 
-env = os.environ.copy()
-env['PATH'] = r'C:\emsdk;C:\emsdk\upstream\emscripten;C:\emsdk\node\24.19.0_64bit;' + env.get('PATH', '')
-env['EMSDK'] = 'C:/emsdk'
-env['EMSDK_NODE'] = r'C:\emsdk\node\24.19.0_64bit\node.exe'
-env['EMSDK_PYTHON'] = r'C:\emsdk\python\3.13.3_64bit\python.exe'
+@dataclass(frozen=True)
+class Toolchain:
+    emxx: str
+    node: str
+    env: dict
 
-EMXX = r'C:\emsdk\upstream\emscripten\em++.exe'
 
-def object_is_current(obj: Path, depfile: Path) -> bool:
+def add_toolchain_arguments(parser):
+    parser.add_argument('--emsdk', type=Path, help='Emscripten SDK root (or EMSDK environment variable)')
+    parser.add_argument('--emxx', help='Compiler executable (or EMXX / PATH)')
+    parser.add_argument('--node', help='Node executable (or EMSDK_NODE / PATH)')
+    parser.add_argument('--jobs', type=int, default=min(8, os.cpu_count() or 1))
+
+
+def resolve_toolchain(emsdk=None, emxx=None, node=None):
+    environment = os.environ.copy()
+    sdk = Path(emsdk or environment['EMSDK']).resolve() if emsdk or environment.get('EMSDK') else None
+    if sdk:
+        environment['EMSDK'] = str(sdk)
+        environment['PATH'] = os.pathsep.join((str(sdk), str(sdk / 'upstream' / 'emscripten'), environment.get('PATH', '')))
+    compiler = emxx or environment.get('EMXX') or shutil.which('em++', path=environment.get('PATH'))
+    if not compiler:
+        raise RuntimeError('Emscripten not found. Activate emsdk_env, set EMSDK, or pass --emsdk / --emxx.')
+    runtime = node or environment.get('EMSDK_NODE')
+    if not runtime and sdk:
+        candidates = sorted((sdk / 'node').glob('*/node.exe')) if os.name == 'nt' else sorted((sdk / 'node').glob('*/bin/node'))
+        if candidates:
+            runtime = str(candidates[-1])
+    runtime = runtime or shutil.which('node', path=environment.get('PATH'))
+    if not runtime:
+        raise RuntimeError('Node not found. Set EMSDK_NODE or pass --node.')
+    # The SDK compiler can bootstrap from its own configuration; no fixed Python version.
+    environment['EMSDK_NODE'] = str(runtime)
+    environment.setdefault('EMSDK_PYTHON', sys.executable)
+    return Toolchain(str(compiler), str(runtime), environment)
+
+
+def file_hash(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def source_manifest():
+    root = Path(NATIVE_DIR)
+    paths = [p for p in root.rglob('*') if p.is_file() and
+             p.suffix in ('.cpp', '.h', '.hpp', '.inl', '.py', '.js', '.wgsl') and
+             not any(part in ('.build', 'previous', '__pycache__', 'vendor') for part in p.relative_to(root).parts) and
+             p.name != 'stockcut.js']
+    paths += [p for p in (root.parent / 'LLM' / 'native').glob('*.h*') if p.is_file()]
+    files = {p.relative_to(root.parent).as_posix(): file_hash(p) for p in sorted(set(paths))}
+    digest = hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
+    return {'sha256': digest, 'files': files}
+
+
+def command_text(command, environment):
+    return subprocess.check_output(command, cwd=NATIVE_DIR, env=environment, text=True, stderr=subprocess.STDOUT).strip()
+
+
+def build_metadata(toolchain, sources=None):
     try:
+        revision = command_text(['git', 'rev-parse', 'HEAD'], toolchain.env)
+        dirty = bool(command_text(['git', 'status', '--porcelain', '--untracked-files=normal'], toolchain.env))
+    except (OSError, subprocess.CalledProcessError):
+        revision, dirty = None, None
+    libraries = {p.name: file_hash(p) for p in sorted((Path(NATIVE_DIR) / '.build' / 'woff2').glob('*.a'))}
+    return {
+        'schema_version': 1,
+        'created_utc': datetime.now(timezone.utc).isoformat(),
+        'source': sources or source_manifest(),
+        'git': {'revision': revision, 'dirty': dirty},
+        'toolchain': {'compiler': toolchain.emxx, 'compiler_version': command_text([toolchain.emxx, '--version'], toolchain.env),
+                      'node': toolchain.node, 'node_version': command_text([toolchain.node, '--version'], toolchain.env)},
+        'host': {'system': platform.platform(), 'machine': platform.machine(), 'processor': platform.processor(),
+                 'hostname': platform.node(), 'logical_cpus': os.cpu_count(), 'python': platform.python_version()},
+        'compile_flags': CXXFLAGS,
+        'link_flags': LDFLAGS,
+        'libraries': libraries,
+    }
+
+
+def object_is_current(obj: Path, depfile: Path, signature: str) -> bool:
+    try:
+        if obj.with_suffix('.signature').read_text() != signature:
+            return False
         rule = depfile.read_text(encoding='utf-8').replace('\\\n', ' ').splitlines()[0]
         names = re.findall(r'(?:\\ |[^\s])+', rule.split(': ', 1)[1])
         stamp = obj.stat().st_mtime_ns
-        return bool(names) and stamp > Path(__file__).stat().st_mtime_ns and all(
-            stamp > (Path(NATIVE_DIR) / name.replace(r'\ ', ' ')).stat().st_mtime_ns
-            for name in names
-        )
+        return bool(names) and all(stamp > (Path(NATIVE_DIR) / name.replace(r'\ ', ' ')).stat().st_mtime_ns for name in names)
     except (OSError, IndexError):
         return False
 
-def compile_src(src: str):
-    obj = src.rsplit('.', 1)[0] + '.o'
-    obj_path = Path(NATIVE_DIR) / obj
-    depfile = obj_path.with_suffix('.d')
-    if object_is_current(obj_path, depfile):
-        return obj, True
-    cmd = [EMXX] + CXXFLAGS
-    if src in ('timeline/project/json_reader.cpp', 'timeline/project/duration.cpp'):
-        cmd.append('-fno-builtin')
-    cmd += ['-MMD', '-MP', '-MF', str(depfile), '-c', src, '-o', obj]
-    res = subprocess.run(cmd, cwd=NATIVE_DIR, env=env, capture_output=True, text=True)
-    if res.returncode != 0:
-        print(f"FAILED {src}:")
-        print(res.stderr)
-        return obj, False
-    print(f"Compiled {src}")
-    return obj, True
 
-def backup_previous_wasm():
-    backup_dir = os.path.join(NATIVE_DIR, 'previous')
-    wasm_path = os.path.join(NATIVE_DIR, 'stockcut.wasm')
-    if not os.path.exists(wasm_path):
-        wasm_js_path = os.path.join(NATIVE_DIR, '..', 'js', 'stockcut.wasm')
-        if os.path.exists(wasm_js_path):
-            wasm_path = wasm_js_path
-    if os.path.exists(wasm_path):
-        os.makedirs(backup_dir, exist_ok=True)
-        backup_wasm = os.path.join(backup_dir, 'stockcut.wasm')
-        shutil.copy2(wasm_path, backup_wasm)
-        js_path = os.path.join(NATIVE_DIR, 'stockcut.js')
-        if os.path.exists(js_path):
-            shutil.copy2(js_path, os.path.join(backup_dir, 'stockcut.js'))
-        runtime_path = os.path.join(NATIVE_DIR, '..', 'js', 'stockcut_runtime.js')
-        if os.path.exists(runtime_path):
-            shutil.copy2(runtime_path, os.path.join(backup_dir, 'stockcut_runtime.js'))
-        size_bytes = os.path.getsize(backup_wasm)
-        import datetime
-        import json
-        meta = {
-            'timestamp': datetime.datetime.now().isoformat(),
-            'size_bytes': size_bytes,
-            'source': wasm_path
-        }
-        with open(os.path.join(backup_dir, 'build_meta.json'), 'w', encoding='utf-8') as f:
-            json.dump(meta, f, indent=2)
-        print(f"[PRE-BUILD BACKUP] Archived prior WASM ({size_bytes:,} bytes) to native/previous/stockcut.wasm")
-    else:
-        print("[PRE-BUILD BACKUP] No existing WASM found to archive.")
+def compile_source(source, directory, toolchain, compiler_version):
+    obj = directory / 'objects' / (source.replace('/', '_') + '.o')
+    obj.parent.mkdir(parents=True, exist_ok=True)
+    depfile = obj.with_suffix('.d')
+    flags = CXXFLAGS + (['-fno-builtin'] if source in ('timeline/project/json.cpp', 'timeline/project/duration.cpp') else [])
+    signature = hashlib.sha256(json.dumps([toolchain.emxx, compiler_version, flags]).encode()).hexdigest()
+    if object_is_current(obj, depfile, signature):
+        return obj
+    command = [toolchain.emxx, *flags, '-MMD', '-MP', '-MF', str(depfile), '-c', source, '-o', str(obj)]
+    result = subprocess.run(command, cwd=NATIVE_DIR, env=toolchain.env, capture_output=True, text=True)
+    if result.returncode:
+        raise RuntimeError(f'Compilation failed: {source}\n{result.stderr}')
+    obj.with_suffix('.signature').write_text(signature)
+    print(f'Compiled {source}', flush=True)
+    return obj
 
-def main():
-    backup_previous_wasm()
-    print("Compiling modules...")
-    objs = []
-    with ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as executor:
-        results = list(executor.map(compile_src, SRCS))
-    for obj, ok in results:
-        if not ok:
-            print("Compilation error, aborting.")
-            sys.exit(1)
-        objs.append(obj)
-    print("Linking stockcut.js...")
-    link_cmd = [EMXX] + CXXFLAGS + LDFLAGS + ['-o', 'stockcut.js'] + objs + LDLIBS
-    res = subprocess.run(link_cmd, cwd=NATIVE_DIR, env=env, capture_output=True, text=True)
-    if res.returncode != 0:
-        print("LINKING FAILED:")
-        print(res.stderr)
-        sys.exit(1)
-    print("Linking complete!")
-    wasm_src = os.path.join(NATIVE_DIR, 'stockcut.wasm')
-    js_src = os.path.join(NATIVE_DIR, 'stockcut.js')
-    wasm_dst = os.path.join(NATIVE_DIR, '..', 'js', 'stockcut.wasm')
-    js_dst = os.path.join(NATIVE_DIR, '..', 'js', 'stockcut_runtime.js')
-    shutil.copy2(wasm_src, wasm_dst)
-    shutil.copy2(js_src, js_dst)
-    print(f"Copied artifacts to js/ (wasm size: {os.path.getsize(wasm_src)} bytes)")
-    print("Running update_b64.js...")
-    node_exe = env.get('EMSDK_NODE', 'node')
-    res = subprocess.run([node_exe, 'update_b64.js'], cwd=NATIVE_DIR, env=env, capture_output=True, text=True)
-    if res.returncode != 0:
-        print("update_b64.js failed:")
-        print(res.stderr)
-        sys.exit(1)
-    print(res.stdout)
-    print("BUILD SUCCESSFUL!")
+
+def validate_stage(directory):
+    metadata = json.loads((directory / 'build.json').read_text(encoding='utf-8'))
+    for name in ('stockcut.js', 'stockcut.wasm'):
+        if metadata.get('artifacts', {}).get(name) != file_hash(directory / name):
+            raise RuntimeError(f'Staged artifact hash mismatch: {name}')
+    return metadata
+
+
+def publish(directory):
+    validate_stage(directory)
+    target = Path(NATIVE_DIR).parent / 'js'
+    # Prepare and verify both files before replacing either. No source rewriting or backups.
+    destinations = (('stockcut.js', 'stockcut_runtime.js'), ('stockcut.wasm', 'stockcut.wasm'))
+    pending = []
+    try:
+        for source, name in destinations:
+            temp = target / (name + '.publish-tmp')
+            shutil.copyfile(directory / source, temp)
+            pending.append((temp, target / name))
+        for temp, destination in pending:
+            os.replace(temp, destination)
+    finally:
+        for temp, _ in pending:
+            temp.unlink(missing_ok=True)
+    print(f'Published runtime and WASM from {directory}; restart the page/worker together.')
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_toolchain_arguments(parser)
+    parser.add_argument('--output-dir', type=Path, default=Path(NATIVE_DIR) / '.build' / 'staged')
+    parser.add_argument('--publish', action='store_true', help='Explicitly copy successful staged artifacts to js/')
+    parser.add_argument('--publish-only', action='store_true', help='Publish an existing verified stage without compiling')
+    args = parser.parse_args(argv)
+    directory = args.output_dir.resolve()
+    if args.publish_only:
+        publish(directory)
+        return 0
+    if args.jobs < 1:
+        parser.error('--jobs must be positive')
+    toolchain = resolve_toolchain(args.emsdk, args.emxx, args.node)
+    sources = source_manifest()
+    metadata = build_metadata(toolchain, sources)
+    directory.mkdir(parents=True, exist_ok=True)
+    with ThreadPoolExecutor(max_workers=args.jobs) as executor:
+        objects = list(executor.map(lambda source: compile_source(source, directory, toolchain, metadata['toolchain']['compiler_version']), SRCS))
+    output = directory / 'stockcut.js'
+    command = [toolchain.emxx, *CXXFLAGS, *LDFLAGS, '-o', str(output), *map(str, objects), *LDLIBS]
+    subprocess.run(command, cwd=NATIVE_DIR, env=toolchain.env, check=True)
+    if source_manifest()['sha256'] != sources['sha256']:
+        raise RuntimeError('Sources changed during compilation; rebuild from a stable source tree before publishing.')
+    metadata['link_command'] = command
+    metadata['artifacts'] = {name: file_hash(directory / name) for name in ('stockcut.js', 'stockcut.wasm')}
+    (directory / 'build.json').write_text(json.dumps(metadata, indent=2), encoding='utf-8')
+    print(f'Build staged at {directory}; application artifacts unchanged.')
+    if args.publish:
+        publish(directory)
+    return 0
+
 
 if __name__ == '__main__':
-    main()
+    try:
+        sys.exit(main())
+    except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
+        print(error, file=sys.stderr)
+        sys.exit(1)

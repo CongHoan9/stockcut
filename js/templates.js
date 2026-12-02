@@ -7,48 +7,47 @@
     'use strict';
     const _compiled = new Map();
     const _raw = new Map();
-    // Micro fallback compiler nếu Handlebars chưa nạp kịp hoặc chạy offline
-    function microCompile(templateStr) {
-        return function (context) {
-            context = context || {};
-            let output = templateStr;
-            // Xử lý {{#if var}}...{{else}}...{{/if}}
-            output = output.replace(/\{\{#if\s+([\w\.]+)\}\}([\s\S]*?)(?:\{\{else\}\}([\s\S]*?))?\{\{\/if\}\}/g, (_, key, yesBlock, noBlock) => {
-                const val = getVal(context, key);
-                return val ? yesBlock : (noBlock || '');
-            });
-            // Xử lý {{#unless var}}...{{/unless}}
-            output = output.replace(/\{\{#unless\s+([\w\.]+)\}\}([\s\S]*?)\{\{\/unless\}\}/g, (_, key, block) => {
-                const val = getVal(context, key);
-                return !val ? block : '';
-            });
-            // Xử lý {{var}} và {{{var}}}
-            output = output.replace(/\{\{\{?([\w\.]+)\}?\}\}/g, (_, key) => {
-                const val = getVal(context, key);
-                return val !== undefined && val !== null ? val : '';
-            });
-            return output;
-        };
+    function escapeHtml(v) {
+        if (v === null || v === undefined) return '';
+        return String(v)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
     }
-    function getVal(obj, path) {
-        if (!obj) return undefined;
-        const parts = path.split('.');
-        let cur = obj;
-        for (const p of parts) {
-            if (cur == null) return undefined;
-            cur = cur[p];
+    function renderBlockTags(str, data) {
+        // Resolve innermost {{#if key}}...{{/if}} and {{#unless key}}...{{/unless}} leaf blocks iteratively
+        const leafBlockRe = /\{\{#(if|unless)\s+([a-zA-Z0-9_$.]+)\}\}((?:(?!\{\{#(?:if|unless)\s)[\s\S])*?)\{\{\/\1\}\}/;
+        let out = str;
+        let guard = 0;
+        while (guard++ < 64) {
+            const m = leafBlockRe.exec(out);
+            if (!m) break;
+            const kind = m[1];
+            const key = m[2];
+            const body = m[3];
+            const val = Boolean(data && data[key]);
+            const pass = (kind === 'if') ? val : !val;
+            const elseIdx = body.indexOf('{{else}}');
+            const chosen = elseIdx >= 0
+                ? (pass ? body.slice(0, elseIdx) : body.slice(elseIdx + 8))
+                : (pass ? body : '');
+            out = out.slice(0, m.index) + chosen + out.slice(m.index + m[0].length);
         }
-        return cur;
+        return out;
     }
     function compileTemplate(source) {
         if (window.Handlebars && typeof window.Handlebars.compile === 'function') {
-            try {
-                return window.Handlebars.compile(source);
-            } catch (e) {
-                console.warn('[Templates] Lỗi biên dịch Handlebars, chuyển sang micro-compiler:', e);
-            }
+            return window.Handlebars.compile(source);
         }
-        return microCompile(source);
+        return (data) => {
+            const ctx = data || {};
+            const withBlocks = renderBlockTags(source, ctx);
+            return withBlocks
+                .replace(/\{\{\{\s*([a-zA-Z0-9_$.]+)\s*\}\}\}/g, (_, k) => (ctx[k] != null ? String(ctx[k]) : ''))
+                .replace(/\{\{\s*([a-zA-Z0-9_$.]+)\s*\}\}/g, (_, k) => escapeHtml(ctx[k]));
+        };
     }
     const Templates = {
         // Đăng ký template với tên và mã nguồn
@@ -113,13 +112,10 @@
     Templates.register('media-card', `<div class="media-card" data-path="{{path}}" title="{{name}}{{#if durationText}} ({{durationText}}){{/if}}&#10;Click để thêm vào Timeline">
     <div class="media-card-thumb-wrap">
         {{#if isVideo}}
-        <div class="media-placeholder-icon" style="{{#if hasThumb}}display:none;{{/if}}">
-            <span class="media-placeholder-tag">VIDEO</span>
-        </div>
-        <img class="media-card-thumb-img" src="{{thumb}}" alt="{{name}}" loading="lazy" style="{{#unless hasThumb}}display:none;{{/unless}}">
-        <span class="media-card-badge" style="{{#unless durationText}}display:none;{{/unless}}">{{durationText}}</span>
+        {{#if hasThumb}}<img class="media-card-thumb-img" src="{{thumb}}" alt="" style="display:none" onload="if(this.naturalWidth>0)this.style.display='block'" onerror="this.style.display='none'">{{/if}}
+        {{#if durationText}}<span class="media-card-badge">{{durationText}}</span>{{/if}}
         {{else}}
-        <img class="media-card-thumb-img" src="{{src}}" alt="{{name}}" loading="lazy">
+        {{#if src}}<img class="media-card-thumb-img" src="{{src}}" alt="" loading="lazy" style="display:none" onload="if(this.naturalWidth>0)this.style.display='block'" onerror="this.style.display='none'">{{/if}}
         {{/if}}
     </div>
     <div class="media-card-info">
@@ -149,9 +145,6 @@
     <span class="export-spec-label">{{label}}:</span>
     <span class="export-spec-value" id="{{id}}">{{value}}</span>
 </div>`);
-    // Tự động nạp cập nhật từ các file .hbs trong thư mục templates/ nếu đang chạy trên HTTP/HTTPS
-    if (typeof window !== 'undefined' && window.location && window.location.protocol.startsWith('http')) {
-        Templates.loadAll().catch(() => {});
-    }
+    // Pre-registered inline templates eliminate boot-time .hbs network fetches (call Templates.loadAll() on demand if overridden).
     window.Templates = Templates;
 })(window);

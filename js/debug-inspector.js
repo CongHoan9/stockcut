@@ -353,6 +353,11 @@
             telem.commandCacheMode = window.__timelineTelemetry.commandCacheMode;
             telem.fullReason = window.__timelineTelemetry.fullReason;
         }
+        const isWorkerActive = !!(typeof window !== 'undefined' &&
+                                  window.CanvasCompositor &&
+                                  window.CanvasCompositor.WorkerPresenter &&
+                                  window.CanvasCompositor.WorkerPresenter.enabled &&
+                                  window.CanvasCompositor.WorkerPresenter.ready);
         if (window.WasmBridge) {
             if (window.WasmBridge.getActiveLayers) {
                 telem.activeLayersList = window.WasmBridge.getActiveLayers();
@@ -362,13 +367,31 @@
             }
         }
         if (telem.activeLayersList && telem.activeLayersList.length >= 0) {
-            telem.activeLayersCount = telem.activeLayersList.length;
+            if (!isWorkerActive || !(telem.activeLayersCount > 0) || telem.activeLayersList.length > 0) {
+                telem.activeLayersCount = telem.activeLayersList.length;
+            }
         }
         if (telem.activeFxList && telem.activeFxList.length >= 0) {
-            telem.activeFxCount = telem.activeFxList.length;
+            if (!isWorkerActive || !(telem.activeFxCount > 0) || telem.activeFxList.length > 0) {
+                telem.activeFxCount = telem.activeFxList.length;
+            }
         }
-        // 1. Cập nhật Status Bar Chips (luôn hiển thị trên waveform)
-        const fpsVal = telem.fps || 60;
+        // 1. Cập nhật Status Bar Chips (ưu tiên Main-Thread Unified VSync Present FPS chuẩn xác kể cả khi Pause!)
+        const wpDbg = (typeof window !== 'undefined' && window.CanvasCompositor && window.CanvasCompositor.WorkerPresenter) || null;
+        const wpVsyncMs = (isWorkerActive && wpDbg && typeof wpDbg.getVsyncPeriodMs === 'function') ? wpDbg.getVsyncPeriodMs() : 0;
+        const vsyncMs = (wpVsyncMs > 2.0 && wpVsyncMs < 100.0)
+            ? wpVsyncMs
+            : ((telem.vsyncPeriodMs > 2.0 && telem.vsyncPeriodMs < 100.0) ? telem.vsyncPeriodMs : 16.6667);
+        telem.vsyncPeriodMs = vsyncMs;
+        const nominalFps = 1000.0 / vsyncMs;
+        const wpPresentFps = (isWorkerActive && wpDbg && typeof wpDbg.getPresentFps === 'function') ? wpDbg.getPresentFps() : 0;
+        const rawPresentFps = (wpPresentFps > 0.5 && wpPresentFps <= 1000.0)
+            ? wpPresentFps
+            : (Number(telem.presentFps) || 0);
+        const fpsVal = (rawPresentFps > 0.5 && rawPresentFps <= 1000.0) ? rawPresentFps : nominalFps;
+        const frameIntervalMs = fpsVal > 0.5 ? (1000.0 / fpsVal) : vsyncMs;
+        telem.displayFps = fpsVal;
+        telem.displayFrameIntervalMs = frameIntervalMs;
         const fpsColor = fpsVal >= 50 ? '#10b981' : (fpsVal >= 30 ? '#f59e0b' : '#ef4444');
         if (chipFpsNum) {
             chipFpsNum.textContent = fpsVal.toFixed(1);
@@ -376,7 +399,7 @@
         } else if (chipFpsText) {
             chipFpsText.innerHTML = `<b style="color: ${fpsColor}; font-weight: 600;">${fpsVal.toFixed(1)}</b> FPS`;
         }
-        if (chipMsText) chipMsText.textContent = `(${(telem.frameTimeMs || 16.6).toFixed(1)}ms)`;
+        if (chipMsText) chipMsText.textContent = `(${frameIntervalMs.toFixed(1)}ms)`;
         if (chipFpsDot) {
             chipFpsDot.style.display = 'none';
         }
@@ -423,7 +446,55 @@
         // 2. Cập nhật buffer biến động FPS & Dashboard (luôn ghi nhận, chỉ vẽ khi Drawer mở)
         const shouldRenderCanvas = currentDrawerHeight > 0 && activeTabId === 'telemetry';
         updateFpsGraph(fpsVal, telem.cpuTimeMs || 0, telem, shouldRenderCanvas);
-        // 3. Nếu Drawer đang mở (currentDrawerHeight > 0), cập nhật chi tiết các tab
+        // 3. Cập nhật Left Sidebar #pane-debug nếu đang hiển thị
+        const sidePane = document.getElementById('pane-debug');
+        if (sidePane && sidePane.style.display !== 'none') {
+            const sideFps = document.getElementById('side-dbg-fps');
+            if (sideFps) {
+                sideFps.textContent = fpsVal.toFixed(1);
+                sideFps.style.color = fpsColor;
+                const sub = sideFps.nextElementSibling;
+                if (sub) sub.textContent = `FPS (${frameIntervalMs.toFixed(1)}ms)`;
+            }
+            const sideCpu = document.getElementById('side-dbg-cpu');
+            if (sideCpu) {
+                const cpuVal = Number(telem.cpuTimeMs) || 0;
+                sideCpu.textContent = cpuVal.toFixed(2);
+                const sub = sideCpu.nextElementSibling;
+                if (sub) {
+                    const pct = Math.min(100, Math.max(0, (cpuVal / vsyncMs) * 100));
+                    sub.textContent = `ms (${pct.toFixed(1)}%)`;
+                }
+            }
+            const sideFrame = document.getElementById('side-dbg-frame');
+            if (sideFrame) {
+                sideFrame.textContent = formatTimeMs(telem.nowMs || 0);
+                const sub = sideFrame.nextElementSibling;
+                if (sub) sub.textContent = `(F${telem.frameIndex || 0})`;
+            }
+            const sideModePill = sidePane.querySelector('.debug-mode-pill');
+            if (sideModePill) {
+                const mSide = telem.renderMode || 'DIRTY';
+                const lblSide = mSide === 'FULL' ? 'FULL' : (mSide === 'ZOBRIST_SKIP' ? 'O(1)' : (mSide === 'NONE' ? 'NONE' : 'DIRTY'));
+                const clsSide = mSide === 'FULL' ? 'full' : (mSide === 'ZOBRIST_SKIP' ? 'breaker' : (mSide === 'NONE' ? 'none' : 'dirty'));
+                sideModePill.textContent = lblSide;
+                sideModePill.className = `debug-mode-pill ${clsSide}`;
+                const det = sideModePill.nextElementSibling;
+                if (det) det.textContent = mSide === 'ZOBRIST_SKIP' ? 'BREAKER' : (mSide === 'FULL' ? 'PASSES' : 'RUNS');
+                const modeLine = sideModePill.closest('.debug-stat-line');
+                const statsEl = modeLine && modeLine.querySelector('.debug-stat-sub-info');
+                if (statsEl) statsEl.textContent = `(${telem.dirtyN || 0} rects)`;
+            }
+            const sideZob = document.getElementById('side-dbg-zobrist');
+            if (sideZob && telem.currentHashHex) sideZob.textContent = telem.currentHashHex;
+            const sideHits = document.getElementById('side-dbg-hits');
+            if (sideHits) sideHits.textContent = String(telem.ttHits || 0);
+            const sideMisses = document.getElementById('side-dbg-misses');
+            if (sideMisses) sideMisses.textContent = String(telem.ttMisses || 0);
+            const sideFull = document.getElementById('side-dbg-full');
+            if (sideFull) sideFull.textContent = String(telem.fullCount || 0);
+        }
+        // 4. Nếu Drawer đang mở (currentDrawerHeight > 0), cập nhật chi tiết các tab
         if (currentDrawerHeight > 0) {
             updateDrawerPanes(telem);
         }
@@ -531,13 +602,15 @@
         if (fpsMinVal && fpsMinVal.textContent !== minStr) fpsMinVal.textContent = minStr;
         if (fpsAvgVal && fpsAvgVal.textContent !== avgStr) fpsAvgVal.textContent = avgStr;
         if (fpsMaxVal && fpsMaxVal.textContent !== maxStr) fpsMaxVal.textContent = maxStr;
-        // Ngân sách khung hình chuẩn VSync 60 FPS = 16.6ms (Theo GEMINI.md Rule 6)
-        const targetMs = 16.6667;
-        const budgetPercent = Math.min(100, Math.max(0, (cpuTimeMs / targetMs) * 100));
+        // Ngân sách khung hình chuẩn VSync động (từ ReflexVSyncPacer, mặc định 16.6ms)
+        const targetMs = (telem && telem.vsyncPeriodMs > 2.0) ? telem.vsyncPeriodMs : 16.6667;
+        const effectiveFrameCostMs = Math.max(cpuTimeMs || 0, (telem && telem.gpuTimeMs) ? telem.gpuTimeMs : 0);
+        const budgetPercent = Math.min(100, Math.max(0, (effectiveFrameCostMs / targetMs) * 100));
         const budgetStr = budgetPercent.toFixed(1) + '%';
         const budgetMeterLbl = document.querySelector('.debug-budget-meter-lbl');
-        if (budgetMeterLbl && budgetMeterLbl.textContent !== 'BUDGET (16.6ms):') {
-            budgetMeterLbl.textContent = 'BUDGET (16.6ms):';
+        const expectedLbl = `BUDGET (${targetMs.toFixed(1)}ms):`;
+        if (budgetMeterLbl && budgetMeterLbl.textContent !== expectedLbl) {
+            budgetMeterLbl.textContent = expectedLbl;
         }
         if (budgetTextVal) {
             budgetTextVal.textContent = `(${budgetStr})`;
@@ -637,8 +710,14 @@
     }
     // Cập nhật nội dung trong Drawer khi đang mở
     function updateDrawerPanes(telem) {
-        // Tab 1: Telemetry & Cards
-        const currentFps = telem.fps || 60;
+        // Tab 1: Telemetry & Cards (dùng thống nhất VSync Present FPS & frame interval — tuyệt đối không nhảy lên 1000/cpuMs khi Pause!)
+        const vsyncMs = (telem.vsyncPeriodMs > 2.0 && telem.vsyncPeriodMs < 100.0) ? telem.vsyncPeriodMs : 16.6667;
+        const currentFps = (telem.displayFps > 0.5 && telem.displayFps <= 1000.0)
+            ? telem.displayFps
+            : ((telem.presentFps > 0.5 && telem.presentFps <= 1000.0) ? telem.presentFps : (1000.0 / vsyncMs));
+        const frameIntervalMs = (telem.displayFrameIntervalMs > 0.5)
+            ? telem.displayFrameIntervalMs
+            : (1000.0 / currentFps);
         if (cardFpsVal) {
             cardFpsVal.textContent = currentFps.toFixed(1);
             cardFpsVal.style.color = currentFps >= 50 ? '#10b981' : (currentFps >= 30 ? '#f59e0b' : '#ef4444');
@@ -646,7 +725,7 @@
         if (cardFpsDot) {
             cardFpsDot.style.display = 'none';
         }
-        if (cardFrameTimeVal) cardFrameTimeVal.textContent = (telem.frameTimeMs || 16.6).toFixed(1);
+        if (cardFrameTimeVal) cardFrameTimeVal.textContent = frameIntervalMs.toFixed(1);
         if (cardCpuTimeVal) cardCpuTimeVal.textContent = (telem.cpuTimeMs || 0).toFixed(2);
         if (cardTimeVal) cardTimeVal.textContent = formatTimeMs(telem.nowMs || 0);
         if (cardFrameVal) cardFrameVal.textContent = `F${telem.frameIndex || 0}`;

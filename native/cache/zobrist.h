@@ -3,8 +3,8 @@
 // ============================================================================
 #pragma once
 #include "types.h"
-#include "hash_primitives.h"
-#include "data_structures.h"
+#include "hash.h"
+#include "ds.h"
 #include <cmath>
 
 #if defined(__wasm_simd128__)
@@ -42,10 +42,10 @@ namespace stockcut
         GeomWH   = 2,
         Rotate   = 3,
         Opacity  = 4,
-        Resource = 5,
-        Reveal   = 6,
-        Effect   = 7,
-        ChannelNb = 8
+        Resource    = 5,
+        ContentStep = 6,
+        Effect      = 7,
+        ChannelNb   = 8
     };
 
     [[nodiscard]] constexpr Key hzobrist_mix64(u64 x) noexcept
@@ -79,6 +79,41 @@ namespace stockcut
         return hzobrist_mix64(L ^ ((R << 23) | (R >> 41)));
     }
 
+    // Compile-time / pre-baked invariant R_rot23 for hi == 0ULL (cuts 1 full SplitMix64 on pure-geom slots!)
+    [[nodiscard]] constexpr Key hzobrist_zero_hi_r_rot23(u32 slot) noexcept
+    {
+        const u64 slotSeed = static_cast<u64>(slot + 1u) * HASH_GOLDEN_64;
+        const u64 R = hzobrist_mix64(slotSeed * ZOBRIST_MUL_A);
+        return (R << 23) | (R >> 41);
+    }
+
+    [[nodiscard]] [[gnu::always_inline]] inline Key hzobrist_bijective_zero_hi(u32 slot, u64 lo) noexcept
+    {
+        // Fast LUT for slots 0..255 (2KB L1-resident): eliminates 1/3 of all SplitMix64 work per kinematic slot!
+        static constexpr auto kZeroHiRot = []() constexpr {
+            MultiArray<u64, 256> t{};
+            for (u32 s = 0u; s < 256u; ++s) t[s] = hzobrist_zero_hi_r_rot23(s);
+            return t;
+        }();
+        const u64 slotSeed = static_cast<u64>(slot + 1u) * HASH_GOLDEN_64;
+        const u64 L = hzobrist_mix64(lo ^ slotSeed);
+        const u64 Rrot = (__builtin_expect(slot < 256u, 1))
+            ? kZeroHiRot[slot]
+            : hzobrist_zero_hi_r_rot23(slot);
+        return hzobrist_mix64(L ^ Rrot);
+    }
+
+#if defined(__wasm_simd128__)
+    [[nodiscard]] [[gnu::always_inline]] inline u64 hzobrist_pack_geom64_v128(v128_t geom) noexcept
+    {
+        const v128_t scaled  = wasm_f32x4_add(wasm_f32x4_mul(geom, wasm_f32x4_splat(8.0f)), wasm_f32x4_splat(0.5f));
+        const v128_t floored = wasm_f32x4_floor(scaled);
+        const v128_t i32s    = wasm_i32x4_trunc_sat_f32x4(floored);
+        const v128_t packed  = wasm_i16x8_shuffle(i32s, i32s, 0, 2, 4, 6, 0, 0, 0, 0);
+        return wasm_u64x2_extract_lane(packed, 0);
+    }
+#endif
+
     [[nodiscard]] inline Key hzobrist_identity(u32 slot, u16 type, i32 zIndex, u8 tier, u8 flags) noexcept
     {
         const u64 packed = (static_cast<u64>(type) << 48) |
@@ -95,11 +130,8 @@ namespace stockcut
         const v128_t scaled = wasm_f32x4_add(wasm_f32x4_mul(geom, wasm_f32x4_splat(8.0f)), wasm_f32x4_splat(0.5f));
         const v128_t floored = wasm_f32x4_floor(scaled);
         const v128_t i32s = wasm_i32x4_trunc_sat_f32x4(floored);
-        const u64 q0 = static_cast<u64>(static_cast<u16>(wasm_i32x4_extract_lane(i32s, 0)));
-        const u64 q1 = static_cast<u64>(static_cast<u16>(wasm_i32x4_extract_lane(i32s, 1)));
-        const u64 q2 = static_cast<u64>(static_cast<u16>(wasm_i32x4_extract_lane(i32s, 2)));
-        const u64 q3 = static_cast<u64>(static_cast<u16>(wasm_i32x4_extract_lane(i32s, 3)));
-        return q0 | (q1 << 16) | (q2 << 32) | (q3 << 48);
+        const v128_t packed = wasm_i16x8_shuffle(i32s, i32s, 0, 2, 4, 6, 0, 0, 0, 0);
+        return wasm_u64x2_extract_lane(packed, 0);
 #else
         const u64 qx0 = static_cast<u64>(hzobrist_quantize_u16(x0, 8.0f));
         const u64 qy0 = static_cast<u64>(hzobrist_quantize_u16(y0, 8.0f));
@@ -143,10 +175,10 @@ namespace stockcut
         return hzobrist_channel_token_T<HZobristChannel::Resource>(slot, packed);
     }
 
-    [[nodiscard]] inline Key hzobrist_reveal(u32 slot, u16 progressPermille, u32 filterPacked) noexcept
+    [[nodiscard]] inline Key hzobrist_content_step(u32 slot, u16 stateHi, u32 stateLo) noexcept
     {
-        const u64 packed = (static_cast<u64>(progressPermille) << 32) | static_cast<u64>(filterPacked);
-        return hzobrist_channel_token_T<HZobristChannel::Reveal>(slot, packed);
+        const u64 packed = (static_cast<u64>(stateHi) << 32) | static_cast<u64>(stateLo);
+        return hzobrist_channel_token_T<HZobristChannel::ContentStep>(slot, packed);
     }
 
     [[nodiscard]] inline Key hzobrist_effect(u32 slot, i64 startMs, i64 endMs, u32 fxId, i32 zIndex) noexcept

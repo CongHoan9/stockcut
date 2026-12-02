@@ -1,0 +1,18 @@
+{
+  "id": "heat_wave",
+  "name": "Heat Wave",
+  "category": "Distort",
+  "aliases": ["heat_water", "heatwave", "_heatwave"],
+  "domains": ["D5"],
+  "shader": "shaders/heat_wave.glsl",
+  "options": [
+    { "key": "direction", "uniform": "_direction", "type": "float", "default": -125.0,   "range": [-360.0, 360.0] },
+    { "key": "speed",     "uniform": "_speed",     "type": "float", "default": 0.5,      "range": [0.0, 2.0] },
+    { "key": "offset",    "uniform": "_offset",    "type": "vec2",  "default": [0.0, 0.0] },
+    { "key": "scale",     "uniform": "_scale",     "type": "float", "default": 1.0,      "range": [0.0, 2.0] },
+    { "key": "amplitude", "uniform": "_amplitude", "type": "float", "default": 0.2,      "range": [-1.0, 1.0] },
+    { "key": "frequency", "uniform": "_frequency", "type": "float", "default": 0.5,      "range": [0.0, 1.0] },
+    { "key": "octaves",   "uniform": "_octaves",   "type": "float", "default": 6.0,      "range": [1.0, 10.0] },
+    { "key": "keep_edge", "uniform": "_keep_edge", "type": "int",   "default": 1,        "range": [0, 1] }
+  ]
+}

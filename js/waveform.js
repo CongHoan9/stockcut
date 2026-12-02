@@ -5,6 +5,9 @@
 // ============================================================================
 // --- Waveform Rendering Engine (Olive / Premiere NLE Background Worker Peak Generator) ---
 let cachedAudioBuffer = null;
+let _waveOverviewPeaks = null;
+let _waveDurationMs = 0;
+let _waveHydratingPromise = null;
 const _wavePeakCache = new Map();
 let _waveWorker = null;
 let _waveJobId = 0;
@@ -78,18 +81,67 @@ function _drawPeaksToCanvas(peaks, totalWidth) {
 // Xoá sóng âm + đưa con trỏ tiến độ về 0 (gọi khi nạp dự án mới)
 function resetWaveform() {
     cachedAudioBuffer = null;
+    _waveOverviewPeaks = null;
+    _waveDurationMs = 0;
+    _waveHydratingPromise = null;
     _wavePeakCache.clear();
     UI.waveformCanvas.getContext("2d").clearRect(0, 0, UI.waveformCanvas.width, UI.waveformCanvas.height);
     UI.waveformProgress.style.setProperty('--progress', 0);
+}
+function _computePeakBins(rawData, binCount) {
+    const out = new Float32Array(binCount);
+    const blockSize = Math.max(1, Math.floor(rawData.length / binCount));
+    const step = blockSize > 256 ? Math.floor(blockSize / 128) : 1;
+    for (let i = 0; i < binCount; i++) {
+        let sum = 0;
+        let count = 0;
+        const base = i * blockSize;
+        const limit = Math.min(rawData.length, base + blockSize);
+        for (let j = base; j < limit; j += step) {
+            sum += Math.abs(rawData[j]);
+            count++;
+        }
+        out[i] = count > 0 ? (sum / count) : 0;
+    }
+    return out;
+}
+function _resampleOverviewPeaks(src, totalWidth) {
+    const out = new Float32Array(totalWidth);
+    if (!src || !src.length || totalWidth <= 0) return out;
+    const ratio = src.length / totalWidth;
+    if (ratio >= 1) {
+        for (let i = 0; i < totalWidth; i++) {
+            const start = Math.floor(i * ratio);
+            const end = Math.min(src.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
+            let sum = 0;
+            for (let j = start; j < end; j++) sum += src[j];
+            out[i] = sum / Math.max(1, end - start);
+        }
+    } else {
+        for (let i = 0; i < totalWidth; i++) {
+            const pos = i * ratio;
+            const i0 = Math.min(src.length - 1, Math.floor(pos));
+            const i1 = Math.min(src.length - 1, i0 + 1);
+            const f = pos - i0;
+            out[i] = src[i0] * (1 - f) + src[i1] * f;
+        }
+    }
+    return out;
 }
 // [TIMELINE] Vẽ sóng âm từ các item audio/video trong timeline (khi không có audio kiểu objects)
 let tlWaveSig = '';
 async function refreshTimelineWaveform() {
     if (!window.TimelineEngine) return;
     const dur = getProjectDurationMs();
+    const sources = TimelineEngine.audioSources();
+    if (!sources.length || !(dur > 0)) {
+        tlWaveSig = '';
+        resetWaveform();
+        return;
+    }
     const sig = JSON.stringify([
         dur,
-        TimelineEngine.audioSources().map(it => [
+        sources.map(it => [
             it.src,
             it.start,
             it.end,
@@ -97,22 +149,51 @@ async function refreshTimelineWaveform() {
             Array.isArray(it.keyframes || it.keyframe) ? (it.keyframes || it.keyframe).map(k => [k.offset !== undefined ? k.offset : k.time, (k.css && k.css['--volume']) !== undefined ? k.css['--volume'] : (k.volume !== undefined ? k.volume : (k.volunm !== undefined ? k.volunm : k.vol))]) : []
         ])
     ]);
-    if (sig === tlWaveSig && cachedAudioBuffer) return;
+    if (sig === tlWaveSig && (cachedAudioBuffer || _waveOverviewPeaks)) return;
     tlWaveSig = sig;
+    _waveDurationMs = dur;
+    const cacheKey = 'wave:' + sig;
     try {
+        if (typeof window.getAudioArtifactCache === 'function') {
+            const cached = await window.getAudioArtifactCache(cacheKey);
+            if (sig !== tlWaveSig) return;
+            if (cached && cached.peaks) {
+                const overview = (cached.peaks instanceof Float32Array) ? cached.peaks : new Float32Array(cached.peaks);
+                if (overview.length > 0) {
+                    cachedAudioBuffer = null;
+                    _waveOverviewPeaks = overview;
+                    _wavePeakCache.clear();
+                    currentZoomLevel = 1;
+                    renderWaveform(currentZoomLevel);
+                    return;
+                }
+            }
+        }
         const buf = await TimelineEngine.buildWaveformBuffer(dur);
         if (sig !== tlWaveSig) return;   // đã có yêu cầu mới hơn
         cachedAudioBuffer = buf;
         _wavePeakCache.clear();
         if (buf) {
+            const raw = buf.getChannelData(0);
+            const overview = _computePeakBins(raw, 2048);
+            _waveOverviewPeaks = overview;
+            if (typeof window.saveAudioArtifactCache === 'function') {
+                window.saveAudioArtifactCache({
+                    key: cacheKey,
+                    peaks: overview.buffer.slice(0),
+                    durationMs: dur,
+                    updatedAt: Date.now()
+                }).catch(() => {});
+            }
             const worker = _getWaveformWorker();
             if (worker) {
-                const rawCopy = new Float32Array(buf.getChannelData(0));
+                const rawCopy = new Float32Array(raw);
                 worker.postMessage({ type: 'INIT_SAMPLES', samples: rawCopy }, [rawCopy.buffer]);
             }
             currentZoomLevel = 1;
             renderWaveform(currentZoomLevel);
         } else {
+            _waveOverviewPeaks = null;
             UI.waveformCanvas.getContext("2d").clearRect(0, 0, UI.waveformCanvas.width, UI.waveformCanvas.height);
         }
     } catch (e) {
@@ -121,7 +202,7 @@ async function refreshTimelineWaveform() {
 }
 let currentZoomLevel = 1;
 function renderWaveform(zoomLevel) {
-    if (!cachedAudioBuffer) return;
+    if (!cachedAudioBuffer && !_waveOverviewPeaks) return;
     const containerWidth = UI.waveformContainer.clientWidth || 800;
     const totalWidth = Math.max(1, Math.floor(containerWidth * zoomLevel));
     UI.waveformInner.style.setProperty('--wave-w', totalWidth + 'px');
@@ -130,28 +211,33 @@ function renderWaveform(zoomLevel) {
         _drawPeaksToCanvas(cachedPeaks, totalWidth);
         return;
     }
-    const worker = _getWaveformWorker();
-    if (worker) {
-        _waveJobId++;
-        worker.postMessage({ type: 'COMPUTE_PEAKS', jobId: _waveJobId, totalWidth: totalWidth });
+    if (!cachedAudioBuffer && _waveOverviewPeaks) {
+        const peaks = _resampleOverviewPeaks(_waveOverviewPeaks, totalWidth);
+        _wavePeakCache.set(totalWidth, peaks);
+        _drawPeaksToCanvas(peaks, totalWidth);
+        if (totalWidth > _waveOverviewPeaks.length && !_waveHydratingPromise && _waveDurationMs > 0 && window.TimelineEngine) {
+            const activeSig = tlWaveSig;
+            _waveHydratingPromise = TimelineEngine.buildWaveformBuffer(_waveDurationMs).then((buf) => {
+                _waveHydratingPromise = null;
+                if (!buf || activeSig !== tlWaveSig) return;
+                cachedAudioBuffer = buf;
+                _wavePeakCache.clear();
+                const worker = _getWaveformWorker();
+                if (worker) {
+                    const rawCopy = new Float32Array(buf.getChannelData(0));
+                    worker.postMessage({ type: 'INIT_SAMPLES', samples: rawCopy }, [rawCopy.buffer]);
+                }
+                renderWaveform(currentZoomLevel);
+            }).catch(() => { _waveHydratingPromise = null; });
+        }
         return;
     }
-    // Fallback đồng bộ nếu môi trường không hỗ trợ Web Worker
-    const rawData = cachedAudioBuffer.getChannelData(0);
-    const blockSize = Math.max(1, Math.floor(rawData.length / totalWidth));
-    const step = blockSize > 256 ? Math.floor(blockSize / 128) : 1;
-    const peaks = new Float32Array(totalWidth);
-    for (let i = 0; i < totalWidth; i++) {
-        let sum = 0, count = 0;
-        const base = i * blockSize;
-        for (let j = 0; j < blockSize; j += step) {
-            sum += Math.abs(rawData[base + j]);
-            count++;
-        }
-        peaks[i] = count > 0 ? (sum / count) : 0;
+    const worker = _getWaveformWorker();
+    if (!worker) {
+        throw new Error('[Waveform] Web Worker unavailable; synchronous main-thread fallback removed.');
     }
-    _wavePeakCache.set(totalWidth, peaks);
-    _drawPeaksToCanvas(peaks, totalWidth);
+    _waveJobId++;
+    worker.postMessage({ type: 'COMPUTE_PEAKS', jobId: _waveJobId, totalWidth: totalWidth });
 }
 // Hỗ trợ cuộn ngang và Zoom bằng chuột giữa (Mouse Wheel)
 UI.waveformContainer.addEventListener('wheel', (e) => {

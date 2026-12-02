@@ -58,8 +58,6 @@ function resetActiveProjectSession(revokeBlobs = true) {
     }
     stopVirtualClock();
     cancelAnimationFrame(state.animationFrameId);
-    if (UI.lyricContainer) UI.lyricContainer.innerHTML = '';
-    if (UI.watermark) UI.watermark.innerHTML = '';
     if (window.TimelineEngine && TimelineEngine.resetProject) {
         TimelineEngine.resetProject();
     }
@@ -78,47 +76,57 @@ function resetActiveProjectSession(revokeBlobs = true) {
     window.dispatchEvent(new CustomEvent('project-reset'));
 }
 // 3. Ánh xạ tài nguyên cho dự án có baseUrl hoặc rootPath trên ổ cứng
-function registerProjectBaseUrlAssets(timelineItems, baseUrl, rootPath = '') {
-    if (!Array.isArray(timelineItems) || (!baseUrl && !rootPath)) return;
+function registerProjectBaseUrlAssets(timelineItems, baseUrl, rootPath = '', syncToWorker = true) {
+    if (!Array.isArray(timelineItems) || (!baseUrl && !rootPath)) return 0;
     const cleanBase = (baseUrl || '').replace(/\/+$/, '');
     const cleanRoot = (rootPath || '').replace(/\\/g, '/').replace(/\/+$/, '');
+    let addedCount = 0;
     const visit = (items) => {
         if (!Array.isArray(items)) return;
         for (const it of items) {
             if (!it) continue;
             if (it.src && !it.src.startsWith('data:') && !it.src.startsWith('blob:') && !it.src.startsWith('http')) {
-                let mediaUrl = it.src;
-                const cleanSrc = it.src.replace(/\\/g, '/').replace(/^\/+/, '').replace(/^\.\//, '');
-                if (cleanSrc.startsWith('Asset/') || cleanSrc.startsWith('asset/')) {
-                    mediaUrl = '/Asset/' + cleanSrc.slice(6);
-                } else if (/^[A-Za-z]:\//.test(it.src.replace(/\\/g, '/')) && window.StockCutDiskBridge) {
-                    mediaUrl = window.StockCutDiskBridge.toFsUrl(it.src);
-                } else if (window.resolveFileUrl) {
-                    mediaUrl = window.resolveFileUrl(it.src);
-                } else if (window.ResourceSystem && window.ResourceSystem.resolveUrl) {
-                    mediaUrl = window.ResourceSystem.resolveUrl(it.src);
-                }
+                const prevUrl = (window.TimelineEngine && TimelineEngine.getAssetBlob) ? TimelineEngine.getAssetBlob(it.src) : null;
+                let mediaUrl = window.resolveFileUrl ? window.resolveFileUrl(it.src) : it.src;
+                const normSrc = it.src.replace(/\\/g, '/');
+                const cleanSrc = normSrc.replace(/^\/+/, '').replace(/^\.\//, '');
                 if ((!mediaUrl || mediaUrl === it.src) && !mediaUrl.startsWith('/Asset/') && !mediaUrl.startsWith('/@fs/')) {
                     if (cleanRoot && window.StockCutDiskBridge) {
                         mediaUrl = window.StockCutDiskBridge.toFsUrl(`${cleanRoot}/${cleanSrc}`);
                     } else if (cleanBase) {
-                        mediaUrl = `${cleanBase}/${cleanSrc.split('/').map(encodeURIComponent).join('/')}`;
+                        const encodedTail = cleanSrc.split('/').map(encodeURIComponent).join('/');
+                        const rawJoined = `${cleanBase}/${encodedTail}`;
+                        mediaUrl = (rawJoined.startsWith('/') || rawJoined.includes('://')) ? rawJoined : ('/' + rawJoined);
                     }
                 }
-                if (window.TimelineEngine && TimelineEngine.registerAssetBlob) {
+                if (mediaUrl && window.TimelineEngine && TimelineEngine.registerAssetBlob) {
+                    const isBuiltinAsset = (typeof window.isBuiltinServerAsset === 'function')
+                        ? window.isBuiltinServerAsset(it.src)
+                        : mediaUrl.startsWith('/Asset/');
                     TimelineEngine.registerAssetBlob(it.src, mediaUrl, {
-                        absPath: (cleanRoot && !cleanSrc.startsWith('Asset/')) ? `${cleanRoot}/${cleanSrc}` : ''
+                        isProjectFile: true,
+                        absPath: (cleanRoot && !isBuiltinAsset && !/^[A-Za-z]:\//.test(normSrc)) ? `${cleanRoot}/${cleanSrc}` : ''
                     });
+                    if (prevUrl !== mediaUrl) addedCount++;
                 }
             }
-            if (Array.isArray(it.children)) visit(it.children);
-            if (Array.isArray(it.childrent)) visit(it.childrent);
+            if (Array.isArray(it.spans)) visit(it.spans);
+            if (Array.isArray(it.inlines)) visit(it.inlines);
         }
     };
     visit(timelineItems);
+    if (syncToWorker && addedCount > 0 &&
+        window.CanvasCompositor && typeof window.CanvasCompositor.syncAssetUrls === 'function' &&
+        window.TimelineEngine && typeof window.TimelineEngine.getAssetUrlMap === 'function') {
+        window.CanvasCompositor.syncAssetUrls(window.TimelineEngine.getAssetUrlMap(), baseUrl, rootPath);
+    }
+    return addedCount;
 }
+let _projectMountEpoch = 0;
+
 // 4. Pipeline nạp dự án hợp nhất (Unified Project Mount Pipeline - Instant Non-Blocking Compile)
 async function mountProjectPayload(options) {
+    ++_projectMountEpoch;
     const {
         name = 'Project',
         sourceType = 'demo',
@@ -126,7 +134,7 @@ async function mountProjectPayload(options) {
         rootPath = '',
         dirHandle = null,
         configFileHandle = null,
-        templateFileHandle = null,
+        controlsFileHandle = null,
         timelineFileHandle = null,
         styleFileHandle = null,
         lyricsFileHandle = null,
@@ -140,7 +148,7 @@ async function mountProjectPayload(options) {
     const epoch = window.ResourceSystem ? window.ResourceSystem.currentProjectEpoch() : 0;
     state.dirHandle = dirHandle;
     state.configFileHandle = configFileHandle;
-    state.templateFileHandle = templateFileHandle;
+    state.controlsFileHandle = controlsFileHandle;
     state.timelineFileHandle = timelineFileHandle;
     state.styleFileHandle = styleFileHandle;
     state.lyricsFileHandle = lyricsFileHandle;
@@ -164,7 +172,7 @@ async function mountProjectPayload(options) {
     try {
         const parsed = JSON.parse(rawText);
         state.config = parsed.config || {};
-        state.templates = parsed.template || parsed.templates || [];
+        state.templates = Array.isArray(parsed.controls) ? parsed.controls : [];
         pTimeline = parsed.timeline || [];
         pTemplates = state.templates;
         // Đưa config vào C++ Core Engine quản lý tập trung
@@ -173,7 +181,8 @@ async function mountProjectPayload(options) {
                 window.WasmBridge.config.setJson(JSON.stringify(state.config));
             }
         }
-    } catch (_) {
+    } catch (parseErr) {
+        console.warn('[Project] Failed to parse project JSON:', parseErr);
         state.config = {};
         state.templates = [];
     }
@@ -199,7 +208,7 @@ async function mountProjectPayload(options) {
         initViewportSize();
     }
     if (baseUrl || rootPath) {
-        registerProjectBaseUrlAssets(pTimeline, baseUrl, rootPath);
+        registerProjectBaseUrlAssets(pTimeline, baseUrl, rootPath, false);
     }
     // Compile ngay lập tức vào C++ WASM Core (không chờ mạng tải ảnh/font)
     const bufToLoad = arrayBuf || new TextEncoder().encode(rawText).buffer;
@@ -209,14 +218,17 @@ async function mountProjectPayload(options) {
         window.WasmBridge.renderer.invalidateTextCaches();
     }
     if (baseUrl || rootPath) {
-        registerProjectBaseUrlAssets(state.timeline, baseUrl, rootPath);
+        registerProjectBaseUrlAssets(state.timeline, baseUrl, rootPath, true);
     }
     if (typeof window.syncProjectTabsFromRam === 'function') {
         window.syncProjectTabsFromRam(state.ram.projectJson);
     } else if (UI.jsonEditor) {
         UI.jsonEditor.value = state.ram.projectJson;
     }
-    UI.statusText.textContent = `${name}`;
+    UI.statusText.textContent = compiled.compileError ? compiled.compileError : `${name}`;
+    if (UI.jsonEditor) {
+        UI.jsonEditor.classList.toggle('error', Boolean(compiled.compileError));
+    }
     const projectTitleEl = document.getElementById('header-project-title');
     if (projectTitleEl) projectTitleEl.textContent = name;
     UI.exportBtn.disabled = false;
@@ -243,6 +255,10 @@ async function mountProjectPayload(options) {
     window.dispatchEvent(new CustomEvent('project-loaded', {
         detail: { name, sourceType, rootPath, dirHandle }
     }));
+    // Vẽ sóng âm ngay không chờ font/ảnh (tận dụng IndexedDB cache <5ms)
+    if (typeof refreshTimelineWaveform === 'function') {
+        Promise.resolve().then(() => refreshTimelineWaveform()).catch(() => {});
+    }
     // Tiền nạp font nhị phân và tài nguyên media bất đồng bộ có bảo vệ Epoch (Olive CancelAtom)
     const fontPromise = (window.TimelineEngine && typeof window.TimelineEngine.preloadProjectFonts === 'function')
         ? window.TimelineEngine.preloadProjectFonts(pTimeline, pTemplates, false)
@@ -254,8 +270,10 @@ async function mountProjectPayload(options) {
         if (epoch && window.ResourceSystem && window.ResourceSystem.currentProjectEpoch() !== epoch) {
             return;
         }
-        if (missing && missing.length) {
-            UI.statusText.textContent = `Cảnh báo: thiếu file ${missing.join(', ')}`;
+        if (missing && missing.length && window.ResourceSystem && typeof window.ResourceSystem.reportMissingResource === 'function') {
+            for (const m of missing) {
+                window.ResourceSystem.reportMissingResource(m, '', 'missing_in_project');
+            }
         }
         if (window.WasmBridge && window.WasmBridge.renderer && typeof window.WasmBridge.renderer.invalidateTextCaches === 'function') {
             window.WasmBridge.renderer.invalidateTextCaches();
@@ -263,7 +281,6 @@ async function mountProjectPayload(options) {
         if (window.CanvasCompositor && CanvasCompositor.invalidateScene) {
             CanvasCompositor.invalidateScene('PRELOAD_COMPLETE');
         }
-        refreshTimelineWaveform();
         const curMs = typeof getAccurateTimeMs === 'function' ? getAccurateTimeMs() : targetMs;
         updateFrame(curMs);
     }).catch((err) => {
@@ -284,65 +301,57 @@ async function loadProjectFromHandle(dirHandle, restoreOptions = null) {
         } catch (sessionError) {
             console.warn('[Project] Không thể lưu handle phiên làm việc:', sessionError);
         }
-        const configHandle = await dirHandle.getFileHandle('config.json', { create: true });
-        const templateHandle = await dirHandle.getFileHandle('template.json', { create: true });
-        const timelineHandle = await dirHandle.getFileHandle('timeline.json', { create: true });
-        let styleHandle = null;
-        try {
-            styleHandle = await dirHandle.getFileHandle('style.json', { create: true });
-        } catch (_) {}
-        const configFile = await configHandle.getFile();
-        const templateFile = await templateHandle.getFile();
-        const timelineFile = await timelineHandle.getFile();
-        let styleFile = null;
-        if (styleHandle) {
-            try { styleFile = await styleHandle.getFile(); } catch (_) {}
-        }
+        const [configHandle, templateHandle, timelineHandle, styleHandle] = await Promise.all([
+            dirHandle.getFileHandle('config.json', { create: true }),
+            dirHandle.getFileHandle('controls.json', { create: true }),
+            dirHandle.getFileHandle('timeline.json', { create: true }),
+            dirHandle.getFileHandle('style.json', { create: true }).catch(() => null)
+        ]);
+        const [configFile, templateFile, timelineFile, styleFile] = await Promise.all([
+            configHandle.getFile(),
+            templateHandle.getFile(),
+            timelineHandle.getFile(),
+            styleHandle ? styleHandle.getFile().catch(() => null) : Promise.resolve(null)
+        ]);
+        const [cfgTxt, tmplTxt, tlTxt, styleTxt] = await Promise.all([
+            configFile.text(),
+            templateFile.text(),
+            timelineFile.text(),
+            styleFile ? styleFile.text() : Promise.resolve('')
+        ]);
+        const parseJsonSection = (text, label, defaultVal) => {
+            if (!text || !text.trim()) return defaultVal;
+            try {
+                return JSON.parse(text);
+            } catch (parseErr) {
+                throw new Error(`[Project] Invalid JSON in ${label}: ${parseErr.message}`);
+            }
+        };
+        const ensureDefaultJson = async (handle, fallbackObj) => {
+            if (!handle) return;
+            const w = await handle.createWritable();
+            await w.write(JSON.stringify(fallbackObj, null, " "));
+            await w.close();
+        };
         let cfgObj = { aspectRatio: "original" };
-        try {
-            const txt = await configFile.text();
-            if (txt.trim()) {
-                cfgObj = JSON.parse(txt);
-                if (cfgObj && cfgObj.lyricSize !== undefined) delete cfgObj.lyricSize;
-            } else {
-                const w = await configHandle.createWritable();
-                await w.write(JSON.stringify(cfgObj, null, " "));
-                await w.close();
-            }
-        } catch (_) {}
+        if (cfgTxt.trim()) {
+            cfgObj = parseJsonSection(cfgTxt, 'config.json', cfgObj);
+            if (cfgObj && cfgObj.lyricSize !== undefined) delete cfgObj.lyricSize;
+        } else {
+            await ensureDefaultJson(configHandle, cfgObj);
+        }
         let tmplObj = [];
-        try {
-            const txt = await templateFile.text();
-            if (txt.trim()) tmplObj = JSON.parse(txt);
-            else {
-                const w = await templateHandle.createWritable();
-                await w.write(JSON.stringify(tmplObj, null, " "));
-                await w.close();
-            }
-        } catch (_) {}
+        if (tmplTxt.trim()) tmplObj = parseJsonSection(tmplTxt, 'controls.json', tmplObj);
+        else await ensureDefaultJson(templateHandle, tmplObj);
         let tlObj = [];
-        try {
-            const txt = await timelineFile.text();
-            if (txt.trim()) tlObj = JSON.parse(txt);
-            else {
-                const w = await timelineHandle.createWritable();
-                await w.write(JSON.stringify(tlObj, null, " "));
-                await w.close();
-            }
-        } catch (_) {}
+        if (tlTxt.trim()) tlObj = parseJsonSection(tlTxt, 'timeline.json', tlObj);
+        else await ensureDefaultJson(timelineHandle, tlObj);
         let styleObj = [];
         if (styleFile) {
-            try {
-                const txt = await styleFile.text();
-                if (txt.trim()) styleObj = JSON.parse(txt);
-                else if (styleHandle) {
-                    const w = await styleHandle.createWritable();
-                    await w.write(JSON.stringify(styleObj, null, " "));
-                    await w.close();
-                }
-            } catch (_) {}
+            if (styleTxt.trim()) styleObj = parseJsonSection(styleTxt, 'style.json', styleObj);
+            else await ensureDefaultJson(styleHandle, styleObj);
         }
-        const projectData = { config: cfgObj, template: tmplObj, timeline: tlObj, style: styleObj };
+        const projectData = { config: cfgObj, controls: tmplObj, timeline: tlObj, style: styleObj };
         rawText = JSON.stringify(projectData, null, " ");
         let arrayBuf = new TextEncoder().encode(rawText).buffer;
         let isJsonDirty = false;
@@ -374,9 +383,10 @@ async function loadProjectFromHandle(dirHandle, restoreOptions = null) {
             name: dirHandle.name,
             sourceType: 'handle',
             baseUrl: '',
+            rootPath: (restoreOptions && restoreOptions.rootPath) || '',
             dirHandle,
             configFileHandle: configHandle,
-            templateFileHandle: templateHandle,
+            controlsFileHandle: templateHandle,
             timelineFileHandle: timelineHandle,
             styleFileHandle: styleHandle,
             lyricsFileHandle: lyricsHandle,
@@ -387,6 +397,35 @@ async function loadProjectFromHandle(dirHandle, restoreOptions = null) {
             isLyricsDirty,
             playheadMs: (restoreOptions && restoreOptions.playheadMs) || 0
         });
+        // Khi có disk bridge (.stockcut): giải đường dẫn thư mục dự án thật trên ổ đĩa trong nền để F5 nhớ link trực tiếp
+        if (window.StockCutDiskBridge && typeof window.StockCutDiskBridge.isAvailable === 'function' && window.StockCutDiskBridge.isAvailable()) {
+            const curRoot = (state.projectContext && state.projectContext.rootPath) || '';
+            if (!curRoot && configFile) {
+                window.StockCutDiskBridge.resolveFilePath(configFile.name, configFile.size || 0)
+                    .then((cfgAbs) => {
+                        if (!cfgAbs) return;
+                        const resolvedRoot = cfgAbs.replace(/\\/g, '/').replace(/\/[^/]+$/, '');
+                        if (!resolvedRoot) return;
+                        if (state.projectContext && state.projectContext.name === dirHandle.name) {
+                            state.projectContext.rootPath = resolvedRoot;
+                            persistSessionProject(dirHandle.name, rawText, lyricsText, {
+                                sourceType: 'handle',
+                                rootPath: resolvedRoot,
+                                isJsonDirty,
+                                isLyricsDirty
+                            }).catch(() => {});
+                        }
+                        window.StockCutDiskBridge.saveProject({
+                            name: dirHandle.name,
+                            rootPath: resolvedRoot,
+                            projectData,
+                            lyricsTxt: lyricsText,
+                            playheadMs: (restoreOptions && restoreOptions.playheadMs) || 0
+                        }).catch(() => {});
+                    })
+                    .catch(() => {});
+            }
+        }
     } catch (error) {
         UI.statusText.textContent = `Lỗi: ${error.message}`;
         if (rawText) UI.jsonEditor.value = rawText;
@@ -398,7 +437,7 @@ async function loadProjectFromFileList(fileList, restoreOptions = null) {
     if (!fileList || fileList.length === 0) return;
     const files = Array.from(fileList);
     const configFile = files.find(f => f.name.toLowerCase() === 'config.json');
-    const templateFile = files.find(f => f.name.toLowerCase() === 'template.json');
+    const templateFile = files.find(f => f.name.toLowerCase() === 'controls.json');
     const timelineFile = files.find(f => f.name.toLowerCase() === 'timeline.json');
     const styleFile = files.find(f => f.name.toLowerCase() === 'style.json');
     if (!configFile || !timelineFile) {
@@ -410,68 +449,49 @@ async function loadProjectFromFileList(fileList, restoreOptions = null) {
             await window.WasmBridge.whenReady();
         }
         resetActiveProjectSession(true);
-        let cfgObj = { aspectRatio: "original" };
-        try {
-            cfgObj = JSON.parse(await configFile.text());
-            if (cfgObj && cfgObj.lyricSize !== undefined) delete cfgObj.lyricSize;
-        } catch (_) {}
-        let tmplObj = [];
-        if (templateFile) {
-            try { tmplObj = JSON.parse(await templateFile.text()); } catch (_) {}
-        }
-        let tlObj = [];
-        try { tlObj = JSON.parse(await timelineFile.text()); } catch (_) {}
-        let styleObj = [];
-        if (styleFile) {
-            try { styleObj = JSON.parse(await styleFile.text()); } catch (_) {}
-        }
-        const projectData = { config: cfgObj, template: tmplObj, timeline: tlObj, style: styleObj };
+        const lyricsFile = files.find(f => f.name.toLowerCase() === 'lyrics.txt');
+        const [cfgTxt, tmplTxt, tlTxt, styleTxt, lyricsText] = await Promise.all([
+            configFile.text(),
+            templateFile ? templateFile.text() : Promise.resolve(''),
+            timelineFile.text(),
+            styleFile ? styleFile.text() : Promise.resolve(''),
+            lyricsFile ? lyricsFile.text() : Promise.resolve('')
+        ]);
+        const parseJsonFile = (txt, fname, def) => {
+            if (!txt || !txt.trim()) return def;
+            try {
+                return JSON.parse(txt);
+            } catch (err) {
+                throw new Error(`[Project] Invalid JSON in ${fname}: ${err.message}`);
+            }
+        };
+        let cfgObj = parseJsonFile(cfgTxt, 'config.json', { aspectRatio: "original" });
+        if (cfgObj && cfgObj.lyricSize !== undefined) delete cfgObj.lyricSize;
+        const tmplObj = parseJsonFile(tmplTxt, 'controls.json', []);
+        const tlObj = parseJsonFile(tlTxt, 'timeline.json', []);
+        const styleObj = parseJsonFile(styleTxt, 'style.json', []);
+        const projectData = { config: cfgObj, controls: tmplObj, timeline: tlObj, style: styleObj };
         const rawText = JSON.stringify(projectData, null, " ");
         const arrayBuf = new TextEncoder().encode(rawText).buffer;
-        const lyricsFile = files.find(f => f.name.toLowerCase() === 'lyrics.txt');
-        let lyricsText = "";
-        if (lyricsFile) {
-            lyricsText = await lyricsFile.text();
-        }
         const folderName = (restoreOptions && restoreOptions.name) ||
             (configFile.webkitRelativePath ? configFile.webkitRelativePath.split('/')[0] : 'Project');
         let resolvedRootPath = (restoreOptions && restoreOptions.rootPath) || '';
-        if (!resolvedRootPath && window.StockCutDiskBridge) {
-            const cfgAbs = await window.StockCutDiskBridge.resolveFilePath(configFile.name, configFile.size || 0);
-            if (cfgAbs) {
-                resolvedRootPath = cfgAbs.replace(/\\/g, '/').replace(/\/[^/]+$/, '');
-            }
-        }
+        const pendingDiskFiles = [];
         for (const f of files) {
             const lower = f.name.toLowerCase();
-            if (['config.json', 'template.json', 'timeline.json', 'style.json', 'lyrics.txt'].includes(lower)) continue;
+            if (['config.json', 'controls.json', 'timeline.json', 'style.json', 'lyrics.txt'].includes(lower)) continue;
             let rel = f.name;
             if (f.webkitRelativePath) {
                 const parts = f.webkitRelativePath.split('/');
                 if (parts.length > 1) parts.shift();
                 rel = parts.join('/');
             }
-            let diskStreamUrl = '';
-            let diskAbsPath = '';
-            if (window.StockCutDiskBridge) {
-                if (resolvedRootPath) {
-                    diskAbsPath = `${resolvedRootPath}/${rel}`;
-                } else {
-                    diskAbsPath = await window.StockCutDiskBridge.resolveFilePath(f.name, f.size || 0);
-                }
-                if (diskAbsPath) {
-                    diskStreamUrl = window.StockCutDiskBridge.toFsUrl(diskAbsPath);
-                    window.StockCutDiskBridge.addLink({
-                        absPath: diskAbsPath,
-                        name: f.name,
-                        size: f.size || 0
-                    }).catch(() => {});
-                }
-            }
+            const diskAbsPath = resolvedRootPath ? `${resolvedRootPath}/${rel}` : '';
+            const diskStreamUrl = (diskAbsPath && window.StockCutDiskBridge) ? window.StockCutDiskBridge.toFsUrl(diskAbsPath) : '';
             if (window.TimelineEngine && TimelineEngine.registerAssetBlob) {
                 TimelineEngine.registerAssetBlob(rel, diskStreamUrl || f, {
-                    file: diskStreamUrl ? null : f,
-                    blob: diskStreamUrl ? null : f,
+                    file: f,
+                    blob: f,
                     absPath: diskAbsPath || '',
                     relPath: rel,
                     name: f.name,
@@ -479,15 +499,9 @@ async function loadProjectFromFileList(fileList, restoreOptions = null) {
                     lastModified: f.lastModified || 0
                 });
             }
-        }
-        if (window.StockCutDiskBridge && resolvedRootPath) {
-            window.StockCutDiskBridge.saveProject({
-                name: folderName,
-                rootPath: resolvedRootPath,
-                projectData,
-                lyricsTxt: lyricsText,
-                playheadMs: (restoreOptions && restoreOptions.playheadMs) || 0
-            }).catch(() => {});
+            if (window.StockCutDiskBridge && !diskStreamUrl) {
+                pendingDiskFiles.push({ f, rel });
+            }
         }
         if (typeof clearSessionHandle === 'function' && (!restoreOptions || !restoreOptions.keepHandle)) {
             clearSessionHandle().catch(() => {});
@@ -505,6 +519,50 @@ async function loadProjectFromFileList(fileList, restoreOptions = null) {
             isLyricsDirty: !!(restoreOptions && restoreOptions.isLyricsDirty),
             playheadMs: (restoreOptions && restoreOptions.playheadMs) || 0
         });
+        // Đăng ký đường dẫn ổ cứng (~/.stockcut) trong nền sau khi scene đã hiển thị
+        if (window.StockCutDiskBridge && (!resolvedRootPath || pendingDiskFiles.length > 0)) {
+            (async () => {
+                try {
+                    if (!resolvedRootPath) {
+                        const cfgAbs = await window.StockCutDiskBridge.resolveFilePath(configFile.name, configFile.size || 0);
+                        if (cfgAbs) {
+                            resolvedRootPath = cfgAbs.replace(/\\/g, '/').replace(/\/[^/]+$/, '');
+                            if (state.projectContext) state.projectContext.rootPath = resolvedRootPath;
+                            window.StockCutDiskBridge.saveProject({
+                                name: folderName,
+                                rootPath: resolvedRootPath,
+                                projectData,
+                                lyricsTxt: lyricsText,
+                                playheadMs: (restoreOptions && restoreOptions.playheadMs) || 0
+                            }).catch(() => {});
+                        }
+                    }
+                    await Promise.all(pendingDiskFiles.map(async ({ f, rel }) => {
+                        const absPath = resolvedRootPath
+                            ? `${resolvedRootPath}/${rel}`
+                            : await window.StockCutDiskBridge.resolveFilePath(f.name, f.size || 0);
+                        if (!absPath) return;
+                        const diskUrl = window.StockCutDiskBridge.toFsUrl(absPath);
+                        if (diskUrl && window.TimelineEngine && TimelineEngine.registerAssetBlob) {
+                            TimelineEngine.registerAssetBlob(rel, diskUrl, {
+                                file: f,
+                                blob: f,
+                                absPath,
+                                relPath: rel,
+                                name: f.name,
+                                byteLength: f.size || 0,
+                                lastModified: f.lastModified || 0
+                            });
+                        }
+                        window.StockCutDiskBridge.addLink({
+                            absPath,
+                            name: f.name,
+                            size: f.size || 0
+                        }).catch(() => {});
+                    }));
+                } catch (_) {}
+            })();
+        }
     } catch (err) {
         UI.statusText.textContent = `Lỗi: ${err.message}`;
         console.error('[Project] Lỗi loadProjectFromFileList:', err);
@@ -522,7 +580,7 @@ async function loadProjectFromDiskPayload(diskPayload, restoreOptions = null) {
         if (cfgObj && cfgObj.lyricSize !== undefined) delete cfgObj.lyricSize;
         const projectData = {
             config: cfgObj,
-            template: Array.isArray(diskPayload.template) ? diskPayload.template : [],
+            controls: Array.isArray(diskPayload.controls) ? diskPayload.controls : [],
             timeline: Array.isArray(diskPayload.timeline) ? diskPayload.timeline : [],
             style: Array.isArray(diskPayload.style) ? diskPayload.style : []
         };
@@ -595,18 +653,21 @@ async function loadProjectFromSnapshot(snapshot, pendingDirHandle = null) {
 }
 // 8. Nạp dự án từ thư mục src/ hoặc đường dẫn tuyệt đối trong ~/.stockcut/projects.json
 async function loadDemoProject(projectName = 'Hotel Room', restoreOptions = null) {
+    const loadEpoch = _projectMountEpoch;
     try {
         if (window.WasmBridge && window.WasmBridge.whenReady) {
             await window.WasmBridge.whenReady();
         }
+        if (_projectMountEpoch !== loadEpoch) return;
         // Ưu tiên nạp 1 chạm trực tiếp từ ổ cứng qua StockCutDiskBridge (1 request gộp cả 5 file)
         if (window.StockCutDiskBridge && typeof window.StockCutDiskBridge.loadProject === 'function') {
             const diskProj = await window.StockCutDiskBridge.loadProject(projectName);
+            if (_projectMountEpoch !== loadEpoch) return;
             if (diskProj && await loadProjectFromDiskPayload(diskProj, restoreOptions)) {
                 return;
             }
         }
-        resetActiveProjectSession(true);
+        if (_projectMountEpoch !== loadEpoch) return;
         const baseUrl = `src/${encodeURIComponent(projectName)}`;
         const fetchJson = async (fileName) => {
             for (const p of [`${baseUrl}/${fileName}`, `/${baseUrl}/${fileName}`]) {
@@ -619,17 +680,18 @@ async function loadDemoProject(projectName = 'Hotel Room', restoreOptions = null
         };
         const [cfgObj, tmplObj, tlObj, styleObj] = await Promise.all([
             fetchJson('config.json'),
-            fetchJson('template.json'),
+            fetchJson('controls.json'),
             fetchJson('timeline.json'),
             fetchJson('style.json')
         ]);
+        if (_projectMountEpoch !== loadEpoch) return;
         if (!cfgObj || !tlObj) {
             throw new Error(`Không thể nạp đủ các file cấu trúc cho dự án ${projectName}`);
         }
         if (cfgObj && cfgObj.lyricSize !== undefined) delete cfgObj.lyricSize;
         const projectData = {
             config: cfgObj || { aspectRatio: "original" },
-            template: tmplObj || [],
+            controls: tmplObj || [],
             timeline: Array.isArray(tlObj) ? tlObj : [],
             style: Array.isArray(styleObj) ? styleObj : []
         };
@@ -654,6 +716,8 @@ async function loadDemoProject(projectName = 'Hotel Room', restoreOptions = null
                 }
             } catch (_) {}
         }
+        if (_projectMountEpoch !== loadEpoch) return;
+        resetActiveProjectSession(true);
         let isLyricsDirty = false;
         if (restoreOptions && restoreOptions.isLyricsDirty && typeof restoreOptions.lyricsTxt === 'string') {
             lyricsText = restoreOptions.lyricsTxt;
@@ -715,19 +779,20 @@ function setupFallbackFolderInput() {
 }
 // 10. Khởi tạo phiên làm việc song song (Parallel Streaming WASM + ~/.stockcut Single-Trip Bootstrap)
 async function initProjectSession() {
+    const bootEpoch = _projectMountEpoch;
     setupDefaultLoadBtn();
     setupFallbackFolderInput();
     const wasmPromise = (window.WasmBridge && window.WasmBridge.whenReady)
         ? window.WasmBridge.whenReady()
         : Promise.resolve(true);
     const bootPromise = (window.StockCutDiskBridge && typeof window.StockCutDiskBridge.bootstrap === 'function')
-        ? window.StockCutDiskBridge.bootstrap().catch(() => null)
+        ? window.StockCutDiskBridge.bootstrap().catch((err) => { console.warn('[Project] Disk bootstrap unavailable:', err); return null; })
         : Promise.resolve(null);
     const snapshotPromise = (typeof getSessionProject === 'function')
-        ? getSessionProject().catch(() => null)
+        ? getSessionProject().catch((err) => { console.warn('[Project] Session snapshot load failed:', err); return null; })
         : Promise.resolve(null);
     const handlePromise = (typeof getSessionHandle === 'function')
-        ? getSessionHandle().catch(() => null)
+        ? getSessionHandle().catch((err) => { console.warn('[Project] Session handle load failed:', err); return null; })
         : Promise.resolve(null);
     let boot = null;
     let snapshot = null;
@@ -742,6 +807,8 @@ async function initProjectSession() {
         UI.statusText.textContent = `Lỗi khởi tạo engine: ${e.message}`;
         return;
     }
+    // Abort auto-boot if a project was already mounted explicitly while awaiting startup I/O
+    if (_projectMountEpoch !== bootEpoch) return;
     // Ưu tiên 1: Nạp tức thì từ ~/.stockcut/bootstrap (0 extra HTTP round-trips, đọc thẳng từ ổ cứng)
     if (boot && boot.activeProject) {
         const ws = boot.workspace || {};
@@ -778,7 +845,8 @@ async function initProjectSession() {
             await loadProjectFromHandle(handle, matchSnap);
             if (state.ram && state.ram.projectJson) return;
         } else if (snapshot) {
-            if (await loadProjectFromSnapshot(snapshot, handle)) {
+            state.pendingDirHandle = handle;
+            if (await loadProjectFromSnapshot(snapshot, null)) {
                 return;
             }
         }

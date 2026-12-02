@@ -175,24 +175,28 @@ def align_lyrics_lines_to_whisper(
         for l in valid_lines:
             words = [w for w in l.split() if w.strip()]
             dur = max(1500, len(words) * 350)
-            kfs = []
             word_dur = dur / max(1, len(words))
+            spans = []
             for idx, w in enumerate(words):
-                kfs.append({
+                spans.append({
                     "content": w if idx == 0 else f" {w}",
-                    "offset": int(idx * word_dur)
+                    "start": int(idx * word_dur),
+                    "keyframes": [
+                        {"offset": 0, "opacity": 0},
+                        {"offset": 100, "opacity": 1}
+                    ]
                 })
             timeline_items.append({
-                "type": "lyric",
+                "type": "text",
+                "class": "lyric",
                 "start": cur_t,
                 "end": cur_t + dur,
                 "left": "50cqw",
                 "top": "50cqh",
                 "textAlign": "center",
-                "revealMode": "add",
+                "onAdd": {"flowBefore": 0},
                 "transform": "translate(-50%, -50%)",
-                "revealDuration": 100,
-                "keyframes": kfs
+                "spans": spans
             })
             cur_t += dur + 400
         return timeline_items
@@ -330,27 +334,31 @@ def align_lyrics_lines_to_whisper(
         b_end_ms = blk["end_ms"]
         b_start_sec = blk["start_sec"]
 
-        keyframes = []
+        spans = []
         for idx, tok in enumerate(blk["tokens"]):
             w_ts = token_timestamps[tok["global_idx"]]
             offset_ms = 0 if idx == 0 else max(0, int((w_ts[0] - b_start_sec) * 1000))
             content = tok["word"] if idx == 0 else f" {tok['word']}"
-            keyframes.append({
+            spans.append({
                 "content": content,
-                "offset": offset_ms
+                "start": offset_ms,
+                "keyframes": [
+                    {"offset": 0, "opacity": 0},
+                    {"offset": 100, "opacity": 1}
+                ]
             })
 
         timeline_items.append({
-            "type": "lyric",
+            "type": "text",
+            "class": "lyric",
             "start": b_start_ms,
             "end": b_end_ms,
             "left": "50cqw",
             "top": "50cqh",
             "textAlign": "center",
-            "revealMode": "add",
+            "onAdd": {"flowBefore": 0},
             "transform": "translate(-50%, -50%)",
-            "revealDuration": 100,
-            "keyframes": keyframes
+            "spans": spans
         })
 
     return timeline_items
@@ -365,7 +373,7 @@ def structure_words_to_timeline(
     - Gom nhóm dựa trên khoảng lặng (gap_sec >= 0.55s) hoặc dấu câu (.?!;).
     - Cho phép câu tự nhiên dài tối đa 9 từ hoặc 4.8 giây trước khi ngắt.
     - Tích hợp track_vocal_hold để giữ nốt ngân nga và khử va chạm/vội vàng giữa các câu.
-    - Gán chuẩn các thông số render: type='lyric', revealMode='add', text-align='center'.
+    - Gán chuẩn các thông số render: type='text', class='lyric', onAdd={'flowBefore': 0}, textAlign='center', spans=[Span].
     """
     if not words:
         return []
@@ -437,27 +445,31 @@ def structure_words_to_timeline(
         block_start_ms = int(b_start * 1000)
         block_end_ms = int(final_end * 1000)
 
-        keyframes = []
+        spans = []
         for idx, w in enumerate(block):
             clean_text = w["word"].strip()
             offset_ms = max(0, int((float(w["start"]) - b_start) * 1000))
             content = clean_text if idx == 0 else f" {clean_text}"
-            keyframes.append({
+            spans.append({
                 "content": content,
-                "offset": offset_ms
+                "start": offset_ms,
+                "keyframes": [
+                    {"offset": 0, "opacity": 0},
+                    {"offset": 100, "opacity": 1}
+                ]
             })
 
         timeline_items.append({
-            "type": "lyric",
+            "type": "text",
+            "class": "lyric",
             "start": block_start_ms,
             "end": block_end_ms,
             "left": "50cqw",
             "top": "50cqh",
             "textAlign": "center",
-            "revealMode": "add",
+            "onAdd": {"flowBefore": 0},
             "transform": "translate(-50%, -50%)",
-            "revealDuration": 100,
-            "keyframes": keyframes
+            "spans": spans
         })
 
     return timeline_items

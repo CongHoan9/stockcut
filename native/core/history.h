@@ -4,8 +4,8 @@
 // [STOCKFISH DATA-STRUCTURE-CENTRIC & AUTONOMOUS STATS]:
 // - RelaxedAtomic<T>: Truy cập nguyên tử không khóa std::memory_order_relaxed.
 // - StatsEntry<T, D, Shared>: Cấu trúc số liệu tự chủ với toán tử trọng lực <<.
-// - BoundedGravityReal: Trọng lực tự co trên số thực với bound D bất biến.
-// - UnitGravityEnvelope & ReciprocalFadeEnvelope: Bao hàm suy giảm trơn 0-branch.
+// - BoundVal: Trọng lực tự co trên số thực với bound D bất biến.
+// - UnitEnv & FadeEnv: Bao hàm suy giảm trơn 0-branch.
 // - DynStats<T, SizeMultiplier>: Mảng động căn lề Large Page (Stockfish history.h).
 // ============================================================================
 #pragma once
@@ -67,15 +67,15 @@ public:
 };
 
 // ----------------------------------------------------------------------------
-// 3. BoundedGravityReal: Trọng lực tự co trên số thực với bound D bất biến
+// 3. BoundVal: Trọng lực tự co trên số thực với bound D bất biến
 // ----------------------------------------------------------------------------
 template<typename Real = float>
-struct BoundedGravityReal {
+struct BoundVal {
     Real value = Real(0);
     Real invD  = Real(1);
 
-    constexpr BoundedGravityReal() noexcept = default;
-    constexpr explicit BoundedGravityReal(Real boundD, Real initVal = Real(0)) noexcept
+    constexpr BoundVal() noexcept = default;
+    constexpr explicit BoundVal(Real boundD, Real initVal = Real(0)) noexcept
         : value(initVal), invD(boundD > Real(0) ? Real(1) / boundD : Real(0)) {}
 
     inline void operator<<(Real delta) noexcept {
@@ -93,13 +93,13 @@ struct BoundedGravityReal {
 };
 
 // ----------------------------------------------------------------------------
-// 4. UnitGravityEnvelope: Bao hàm trọng lực đơn vị [-1, 1]
+// 4. UnitEnv: Bao hàm trọng lực đơn vị [-1, 1]
 // ----------------------------------------------------------------------------
-struct UnitGravityEnvelope {
+struct UnitEnv {
     float value = 0.0f;
 
-    constexpr UnitGravityEnvelope() noexcept = default;
-    constexpr explicit UnitGravityEnvelope(float initVal) noexcept : value(initVal) {}
+    constexpr UnitEnv() noexcept = default;
+    constexpr explicit UnitEnv(float initVal) noexcept : value(initVal) {}
 
     inline void operator<<(float delta) noexcept {
         const float d = clamp(delta, -1.0f, 1.0f);
@@ -112,13 +112,13 @@ struct UnitGravityEnvelope {
 };
 
 // ----------------------------------------------------------------------------
-// 5. ReciprocalFadeEnvelope: Đường cong mờ dần đa thức Hermite
+// 5. FadeEnv: Đường cong mờ dần đa thức Hermite
 // ----------------------------------------------------------------------------
-struct ReciprocalFadeEnvelope {
+struct FadeEnv {
     float invFade = 0.0f;
     float bias    = 1.0f;
 
-    static constexpr ReciprocalFadeEnvelope bake(float fadeMs) noexcept {
+    static constexpr FadeEnv bake(float fadeMs) noexcept {
         const bool hasFade = (fadeMs > 0.0f);
         return {
             hasFade ? (1.0f / fadeMs) : 0.0f,
@@ -174,16 +174,16 @@ private:
 };
 
 // ----------------------------------------------------------------------------
-// 7. RcuDualBank<T>: Lock-Free Read-Copy-Update Dual-Epoch Utility (VideoOS Kernel)
+// 7. Rcu<T>: Lock-Free Read-Copy-Update Dual-Epoch Utility (VideoOS Kernel)
 // Zero-mutex, zero-branch acquire/release bank flip with 64B cacheline isolation.
 // ----------------------------------------------------------------------------
 template <typename T>
-struct alignas(64) RcuDualBank {
-    alignas(64) MultiArray<T, 2> banks{};
+struct alignas(64) Rcu {
+    alignas(64) MultiArray<T, 2> banks; // KHONG CO {}: default-init T (no bulk zero-fill of payload arrays)
     alignas(64) std::atomic<u32> activeIdx{0u};
     RelaxedAtomic<u64>           epoch{1ULL};
 
-    constexpr RcuDualBank() noexcept = default;
+    constexpr Rcu() noexcept = default;
 
     // Hot Reader Path (60/120/240 FPS): 1 acquire load, 0 locks, 0 branches
     [[nodiscard]] [[gnu::always_inline]] inline const T& read() const noexcept {

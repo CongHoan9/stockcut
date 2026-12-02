@@ -2,7 +2,7 @@
 // CoreEngine - Audio DSP & Fast FFT Implementation
 // ============================================================================
 #include "dsp.h"
-#include "math_utils.h"
+#include "calc.h"
 #include "script.h"
 #include <cmath>
 #include <cstdlib>
@@ -129,11 +129,11 @@ void audio_compute_superflux(const float* currBands, const float* prevBands, u32
 // ============================================================================
 // C++ NATIVE AUDIO TRACK MANAGER & <T> TEMPLATE DRIFT SYNCHRONIZER
 // ============================================================================
-alignas(64) static MultiArray<AudioTrackSlot, MAX_AUDIO_TRACKS>      g_audioTracks{};
-alignas(16) static AudioSyncResult                                    g_audioSyncResult{};
-alignas(16) static MultiArray<AudioVolumeEnvelope, MAX_AUDIO_TRACKS> g_audioVolumeEnvelopes{};
+alignas(64) static MultiArray<AudioSlot, MAX_AUDIO_TRACKS>      g_audioTracks{};
+alignas(16) static SyncInfo                                    g_audioSyncResult{};
+alignas(16) static MultiArray<VolEnv, MAX_AUDIO_TRACKS> g_audioVolumeEnvelopes{};
 
-static void bake_audio_volume_sentinels(AudioTrackSlot& tr) noexcept {
+static void bake_audio_volume_sentinels(AudioSlot& tr) noexcept {
     const u32 n = (tr.volKfCount <= MAX_AUDIO_VOL_KF) ? tr.volKfCount : MAX_AUDIO_VOL_KF;
     if (n == 0u) {
         tr.bakedOffsetMs.left_sentinel()   = KF_GATEKEEPER_MIN_I32;
@@ -170,9 +170,9 @@ static void bake_audio_volume_sentinels(AudioTrackSlot& tr) noexcept {
 }
 
 static void update_audio_volume_envelope(u32 slot) {
-    AudioTrackSlot& track = g_audioTracks[slot];
+    AudioSlot& track = g_audioTracks[slot];
     bake_audio_volume_sentinels(track);
-    AudioVolumeEnvelope& envelope = g_audioVolumeEnvelopes[slot];
+    VolEnv& envelope = g_audioVolumeEnvelopes[slot];
     if (!track.activeFlag) {
         envelope.initialVolume = 0.0f;
         envelope.count = 0u;
@@ -195,7 +195,7 @@ void audio_tracks_reset() {
     g_audioTracks.clear();
     std::memset(&g_audioSyncResult, 0, sizeof(g_audioSyncResult));
     g_audioVolumeEnvelopes.clear();
-    for (AudioTrackSlot* tr = g_audioTracks.begin(), *const trEnd = g_audioTracks.end(); tr < trEnd; ++tr) {
+    for (AudioSlot* tr = g_audioTracks.begin(), *const trEnd = g_audioTracks.end(); tr < trEnd; ++tr) {
         tr->baseVolume     = 1.0f;
         tr->lastAppliedVol = -1.0f;
         tr->lastSeekWallMs = AUDIO_INITIAL_SEEK_WALL_MS;
@@ -203,14 +203,14 @@ void audio_tracks_reset() {
     }
 }
 
-inline AudioTrackSlot& audio_track_slot(u32 slot) noexcept {
+inline AudioSlot& audio_track_slot(u32 slot) noexcept {
     return g_audioTracks[slot & (MAX_AUDIO_TRACKS - 1u)];
 }
 
 template <MediaType Type>
 void audio_track_configure(u32 slot, i64 startMs, i64 endMs, float trimOffsetSec, float baseVolume, u32 volKfCount) {
     static_assert(Type == MediaType::Audio || Type == MediaType::Video);
-    AudioTrackSlot& tr = audio_track_slot(slot);
+    AudioSlot& tr = audio_track_slot(slot);
     tr.mediaType      = static_cast<u16>(Type);
     tr.startMs        = startMs;
     tr.endMs          = endMs;
@@ -226,22 +226,22 @@ template void audio_track_configure<MediaType::Audio>(u32, i64, i64, float, floa
 template void audio_track_configure<MediaType::Video>(u32, i64, i64, float, float, u32);
 
 void audio_track_set_vol_kf(u32 slot, u32 kfIdx, i32 offsetMs, float volume) {
-    AudioTrackSlot& tr = audio_track_slot(slot);
+    AudioSlot& tr = audio_track_slot(slot);
     const u32 safeKf = kfIdx & (MAX_AUDIO_VOL_KF - 1u);
     tr.volKfOffsetMs[safeKf] = offsetMs;
     tr.volKfVal[safeKf]      = volume;
     update_audio_volume_envelope(slot & (MAX_AUDIO_TRACKS - 1u));
 }
 
-AudioSyncResult* audio_get_sync_result_ptr() {
+SyncInfo* audio_get_sync_result_ptr() {
     return &g_audioSyncResult;
 }
 
-AudioVolumeEnvelope* audio_get_volume_envelopes_ptr() {
+VolEnv* audio_get_volume_envelopes_ptr() {
     return g_audioVolumeEnvelopes.data();
 }
 
-inline float evaluate_audio_volume(AudioTrackSlot& tr, double timelineNowMs) noexcept {
+inline float evaluate_audio_volume(AudioSlot& tr, double timelineNowMs) noexcept {
     const i32 relMs = static_cast<i32>(timelineNowMs - static_cast<double>(tr.startMs));
     const u32 idx = tr.bakedOffsetMs.walk_cursor(tr.lastKfCursor, relMs, [](i32 t) noexcept { return t; });
     tr.lastKfCursor = idx;
@@ -251,7 +251,7 @@ inline float evaluate_audio_volume(AudioTrackSlot& tr, double timelineNowMs) noe
 
 template <bool PlayMode, bool IsPaused, bool IsSeeking>
 inline u32 audio_sync_slot_T(
-    AudioTrackSlot& tr,
+    AudioSlot& tr,
     double timelineNowMs,
     double mediaCurrentSec,
     double wallNowMs
@@ -302,7 +302,7 @@ inline u32 audio_sync_slot_T(
     return mask;
 }
 
-using AudioSyncFn = u32 (*)(AudioTrackSlot&, double, double, double);
+using AudioSyncFn = u32 (*)(AudioSlot&, double, double, double);
 static constexpr MultiArray<AudioSyncFn, 8> kAudioSyncTable = {{
     &audio_sync_slot_T<false, false, false>,
     &audio_sync_slot_T<false, false, true>,
@@ -418,18 +418,20 @@ u32 audio_analyze_pcm_and_bake(
     midFilterbank.build(static_cast<float>(sampleRate), static_cast<u32>(FFT_FRAME_SIZE), 350.0f, 2200.0f, 4u);
     const u32 numMidBands = midFilterbank.count;
 
-    static MultiArray<float, MAX_SCRIPT_SAMPLES> s_superflux{};
-    static MultiArray<float, MAX_SCRIPT_SAMPLES> s_midFlux{};
-    static MultiArray<float, MAX_SCRIPT_SAMPLES> s_midLog{};
-    static MultiArray<float, MAX_LOG_BANDS>      s_currBands{};
-    static MultiArray<float, MAX_LOG_BANDS>      s_prevBands{};
-    static MultiArray<u8, MAX_SCRIPT_SAMPLES>    s_isHit{};
+    // Transient analysis scratch sized strictly to numFrames (0 bytes permanent BSS!)
+    AlignedPtr<float[]> s_superflux = make_unique_aligned_uninit<float[]>(numFrames);
+    AlignedPtr<float[]> s_midFlux   = make_unique_aligned_uninit<float[]>(numFrames);
+    AlignedPtr<float[]> s_midLog    = make_unique_aligned_uninit<float[]>(numFrames);
+    AlignedPtr<u8[]>    s_isHit     = make_unique_aligned_uninit<u8[]>(numFrames);
+    MultiArray<float, MAX_LOG_BANDS> s_currBands{};
+    MultiArray<float, MAX_LOG_BANDS> s_prevBands{};
+    if (!s_superflux || !s_midFlux || !s_midLog || !s_isHit) return 0u;
 
-    std::memset(s_superflux.data(), 0, sizeof(float) * numFrames);
-    std::memset(s_midFlux.data(), 0, sizeof(float) * numFrames);
-    std::memset(s_midLog.data(), 0, sizeof(float) * numFrames);
+    std::memset(s_superflux.get(), 0, sizeof(float) * numFrames);
+    std::memset(s_midFlux.get(), 0, sizeof(float) * numFrames);
+    std::memset(s_midLog.get(), 0, sizeof(float) * numFrames);
     s_prevBands.clear();
-    std::memset(s_isHit.data(), 0, sizeof(u8) * numFrames);
+    std::memset(s_isHit.get(), 0, sizeof(u8) * numFrames);
 
     float maxFlux = 1.0f;
     for (u32 t = 0; t < numFrames; ++t) {
@@ -475,8 +477,10 @@ u32 audio_analyze_pcm_and_bake(
     const i32 postMax     = static_cast<i32>(std::round(0.03f * static_cast<float>(SUPERFLUX_ANALYSIS_FPS)));
     const i32 combine     = max(5, static_cast<i32>(std::round(0.06f * static_cast<float>(SUPERFLUX_ANALYSIS_FPS))));
 
-    auto* script = get_active_music_script();
-    if (!script) return 0u;
+    auto& script = *get_active_music_script();
+    float* lvlDst = script.levels_mut(numFrames);
+    u16*   hitDst = script.hits_mut(numFrames);
+    if (!lvlDst || !hitDst) return 0u;
 
     u32 count = 0u;
     i32 lastHit = -combine;
@@ -505,7 +509,7 @@ u32 audio_analyze_pcm_and_bake(
                 s_isHit[t] = 1u;
             }
         }
-        script->hitIndices[t] = static_cast<u16>(count & INVALID_U16);
+        hitDst[t] = static_cast<u16>(count & INVALID_U16);
     }
 
     const float release    = params.release > 0.0f ? params.release : 180.0f;
@@ -516,47 +520,52 @@ u32 audio_analyze_pcm_and_bake(
     for (u32 t = 0; t < numFrames; ++t) {
         pulse = s_isHit[t] ? 1.0f : (pulse * decayCoeff);
         const float continuous = s_superflux[t] / (maxFlux > 0.0f ? maxFlux : 1.0f);
-        script->levels[t] = min(1.0f, pulse * 0.85f + continuous * 0.15f);
+        lvlDst[t] = min(1.0f, pulse * 0.85f + continuous * 0.15f);
     }
 
     const double finalDurationMs = params.durationMs > 0.0 ? params.durationMs : (numFrames * hopSec * 1000.0);
-    script->bake(script->levels.data(), script->hitIndices.data(), numFrames, hopSec, finalDurationMs);
+    script.bake(lvlDst, hitDst, numFrames, hopSec, finalDurationMs);
     return numFrames;
 }
 
 template <MediaType Type, bool HasKeyframes>
 void timeline_build_audio_volume_envelope(
-    const AudioTrackSlot& track,
-    AudioVolumeEnvelope& envelope
+    const AudioSlot& track,
+    VolEnv& envelope
 ) {
     static_assert(Type == MediaType::Audio || Type == MediaType::Video);
     const u32 count = HasKeyframes
         ? (track.volKfCount < MAX_AUDIO_VOL_KF ? track.volKfCount : MAX_AUDIO_VOL_KF)
         : 0u;
     envelope.initialVolume = track.baseVolume;
-    envelope.count = count;
+    envelope.count = 0u;
     if constexpr (HasKeyframes) {
-        if (count > 0u && track.volKfOffsetMs[0] == 0) {
-            envelope.initialVolume = track.volKfVal[0] * track.baseVolume;
-        }
-        const i32* offPtr = track.volKfOffsetMs.data();
-        const float* valPtr = track.volKfVal.data();
-        AudioVolumePoint* dstPt = envelope.points.data();
-        for (const i32* const offEnd = offPtr + count; offPtr < offEnd; ++offPtr, ++valPtr, ++dstPt) {
-            dstPt->offsetMs = *offPtr;
-            dstPt->volume = *valPtr * track.baseVolume;
+        // Match preview's sentinel evaluation at t=0. Holding the first point
+        // before its timestamp avoids an export-only ramp from baseVolume.
+        const u32 cursor = track.bakedOffsetMs.walk_cursor(0u, 0, [](i32 t) noexcept { return t; });
+        const float alpha = -static_cast<float>(track.bakedOffsetMs.sentinel_at(cursor)) *
+                            track.bakedInvSpan.sentinel_at(cursor);
+        envelope.initialVolume = track.bakedVal.sentinel_at(cursor) +
+            (track.bakedVal.sentinel_at(cursor + 1u) - track.bakedVal.sentinel_at(cursor)) * alpha;
+        for (u32 i = 0; i < count; ++i) {
+            // Past points are already represented by initialVolume, so WebAudio
+            // never receives automation events before the clip starts.
+            if (track.volKfOffsetMs[i] < 0) continue;
+            VolPt& point = envelope.points[envelope.count++];
+            point.offsetMs = track.volKfOffsetMs[i];
+            point.volume = track.volKfVal[i] * track.baseVolume;
         }
     }
 }
 
 template void timeline_build_audio_volume_envelope<MediaType::Audio, false>(
-    const AudioTrackSlot&, AudioVolumeEnvelope&);
+    const AudioSlot&, VolEnv&);
 template void timeline_build_audio_volume_envelope<MediaType::Audio, true>(
-    const AudioTrackSlot&, AudioVolumeEnvelope&);
+    const AudioSlot&, VolEnv&);
 template void timeline_build_audio_volume_envelope<MediaType::Video, false>(
-    const AudioTrackSlot&, AudioVolumeEnvelope&);
+    const AudioSlot&, VolEnv&);
 template void timeline_build_audio_volume_envelope<MediaType::Video, true>(
-    const AudioTrackSlot&, AudioVolumeEnvelope&);
+    const AudioSlot&, VolEnv&);
 
 } // namespace stockcut
 

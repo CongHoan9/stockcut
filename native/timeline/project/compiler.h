@@ -26,9 +26,9 @@ enum ProjectCompileStatus : u32 {
     PROJECT_COMPILE_INVALID_TIMELINE_TIME = 8,
     PROJECT_COMPILE_INPUT_CAPACITY_EXCEEDED = 9
 };
-constexpr u32 PROJECT_COMPILE_MAX_SCENE_LEAVES = 256;
+constexpr u32 PROJECT_COMPILE_MAX_SCENE_LEAVES = 8192;
 constexpr u32 PROJECT_COMPILE_MAX_TEMPLATES = 128;
-constexpr u32 PROJECT_COMPILE_OUTPUT_CAPACITY = 4u * 1024u * 1024u;
+constexpr u32 PROJECT_COMPILE_OUTPUT_CAPACITY = 12u * 1024u * 1024u;
 struct CompileResult {
     DurationResult duration;
     u32 status;
@@ -40,37 +40,35 @@ struct CompileOptions {
     double stageWidth;
     double stageHeight;
 };
-struct CompiledSceneNode {
+struct CompNode {
     u32 sourceStart;
     u32 sourceEnd;
     u32 topLevelIndex;
     u32 sequence;
     u16 depth;
-    u16 reserved;
 };
 static_assert(sizeof(CompileResult) == 32);
-static_assert(sizeof(CompiledSceneNode) == 20);
+static_assert(sizeof(CompNode) == 20);
 // Compiles project input metadata through the native project entry point.
 CompileResult compileProject(
     const char* json,
     u32 length,
     const CompileOptions& options = {DEFAULT_STAGE_WIDTH, DEFAULT_STAGE_HEIGHT}
 );
-const CompiledSceneNode* compiledSceneNodes();
+const CompNode* compiledSceneNodes();
 const char* compiledItemsJson();
 u32 compiledItemsJsonLength();
 void configureCompiledAudioTracks(double projectDurationMs);
-struct IncrementalPatchReport {
-    u64 changedSlotsBB   = 0ULL;
-    u64 removedSlotsBB   = 0ULL;
-    u64 textShapeDirtyBB = 0ULL;
+struct PatchInfo {
+    DefaultSlotMask changedSlotsBB{};
+    DefaultSlotMask removedSlotsBB{};
+    DefaultSlotMask textShapeDirtyBB{};
     u32 skippedSlotCount = 0u;
     u32 updatedSlotCount = 0u;
     u8  fullRebuild      = 0u;
-    u8  pad[3]           = {};
 };
 
-void resetCompiledMerkleTable() noexcept;
-void configureCompiledTimelinePosition(double stageWidth, double stageHeight);
-IncrementalPatchReport configureCompiledTimelinePositionIncremental(double stageWidth, double stageHeight);
+void resetMerkle() noexcept;
+void applyTimeline(double stageWidth, double stageHeight);
+PatchInfo patchTimeline(double stageWidth, double stageHeight);
 } // namespace stockcut::timeline::project

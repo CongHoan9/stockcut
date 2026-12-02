@@ -16,15 +16,6 @@ const UI = window.UI = {
     viewport: document.getElementById('render-viewport'),
     fullscreenStage: document.getElementById('fullscreen-stage'),
     engineCanvas: document.getElementById('engine-canvas'),
-    // Fallbacks an toàn cho các module cũ (không gắn vào DOM, tránh lỗi null access)
-    overlayLayer: document.getElementById('render-viewport') || (typeof document !== 'undefined' ? document.createElement('div') : null),
-    lyricContainer: (typeof document !== 'undefined' ? document.createElement('div') : null),
-    watermark: (typeof document !== 'undefined' ? document.createElement('div') : null),
-    previewEffectsCanvas: (typeof document !== 'undefined' ? document.createElement('canvas') : null),
-    contentBox: (typeof document !== 'undefined' ? document.createElement('div') : null),
-    videoLayer: (typeof document !== 'undefined' ? document.createElement('div') : null),
-    videoDimLayer: (typeof document !== 'undefined' ? document.createElement('div') : null),
-    fadeLayer: (typeof document !== 'undefined' ? document.createElement('div') : null),
     // Trình phát (đồng hồ ảo) + waveform
     playerWrapper: document.querySelector('.player-wrapper'),
     playerControls: document.getElementById('player-controls'),
@@ -50,7 +41,6 @@ const UI = window.UI = {
     aiLyricsBtn: document.getElementById('ai-lyrics-btn'),
     aiLyricsDrawer: document.getElementById('ai-lyrics-drawer'),
     exportDrawer: document.getElementById('export-drawer'),
-    exportModal: document.getElementById('export-drawer'), // alias tương thích ngược
     mediaDrawer: document.getElementById('media-drawer'),
     styleDrawer: document.getElementById('style-drawer'),
     cancelExportBtn: document.getElementById('cancel-export-btn'),
@@ -149,7 +139,7 @@ if (typeof window !== 'undefined') {
             setTimeout(() => elItem.classList.remove('added-flash'), 400);
         }
         if (window.UI && UI.statusText) {
-            UI.statusText.innerText = `✓ Đã thêm nhạc "${trackTitle}" vào timeline`;
+            UI.statusText.innerText = `Đã thêm nhạc "${trackTitle}" vào timeline`;
             UI.statusText.classList.add('is-success');
             setTimeout(() => UI.statusText.classList.remove('is-success'), 2000);
         }
@@ -243,74 +233,185 @@ if (typeof window !== 'undefined') {
         return audioCatalogData;
     }
 
-    function createAudioTrackRow(track) {
+    function releaseAudioProbeElement(audioEl) {
+        if (!audioEl) return;
+        audioEl.onloadedmetadata = null;
+        audioEl.onerror = null;
+        audioEl.removeAttribute('src');
+        audioEl.load();
+    }
+
+    function isAudioPaneVisible() {
+        const pane = document.getElementById('pane-audio');
+        const sub = document.getElementById('audio-sub-music');
+        return Boolean(pane && pane.offsetParent !== null && (!sub || sub.style.display !== 'none'));
+    }
+
+    let audioProbeQueue = null;
+    function ensureAudioProbeQueue() {
+        if (audioProbeQueue) return audioProbeQueue;
+        audioProbeQueue = (typeof window.createVisibleTaskQueue === 'function')
+            ? window.createVisibleTaskQueue({
+                concurrency: 2,
+                rootMargin: '120px 0px',
+                isVisible: () => isAudioPaneVisible(),
+                isDone: (meta, row) => Boolean(!row || !row.isConnected || !meta || !meta.track || (meta.track.duration && meta.track.duration !== '00:00')),
+                runTask: (meta, row) => new Promise((resolve) => {
+                    const { track, artistStr } = meta;
+                    const streamUrl = (window.ResourceSystem
+                        ? window.ResourceSystem.resolveUrl(track.path)
+                        : (window.resolveFileUrl ? window.resolveFileUrl(track.path) : track.path)) || track.path;
+                    const probe = new Audio();
+                    probe.preload = 'metadata';
+                    let done = false;
+                    const finish = (durSec) => {
+                        if (done) return;
+                        done = true;
+                        clearTimeout(timer);
+                        releaseAudioProbeElement(probe);
+                        if (Number.isFinite(durSec) && durSec > 0) {
+                            const sec = Math.round(durSec);
+                            track.duration = formatTimeSec(sec);
+                            const subEl = row.querySelector('.audio-track-sub');
+                            if (subEl) {
+                                const metaParts = [track.duration, artistStr].filter(Boolean);
+                                subEl.textContent = metaParts.join(' · ');
+                                subEl.style.display = metaParts.length ? '' : 'none';
+                            }
+                        }
+                        resolve();
+                    };
+                    const timer = setTimeout(() => finish(0), 3000);
+                    probe.onloadedmetadata = () => finish(probe.duration);
+                    probe.onerror = () => finish(0);
+                    probe.src = streamUrl;
+                })
+            })
+            : null;
+        return audioProbeQueue;
+    }
+
+    function flushVisibleAudioProbes() {
+        if (!isAudioPaneVisible()) return;
+        const q = ensureAudioProbeQueue();
+        const listEl = document.getElementById('media-audio-list');
+        if (!q || !listEl) return;
+        listEl.querySelectorAll('.audio-track-item').forEach((row) => {
+            if (row._audioProbeMeta) q.observe(row, row._audioProbeMeta);
+        });
+        q.flushDeferred();
+    }
+
+    const AUDIO_CARD_GRADIENTS = [
+        'linear-gradient(135deg, #1e3a8a, #06b6d4)',
+        'linear-gradient(135deg, #7c2d12, #f59e0b)',
+        'linear-gradient(135deg, #4c1d95, #ec4899)',
+        'linear-gradient(135deg, #064e3b, #10b981)',
+        'linear-gradient(135deg, #831843, #f43f5e)'
+    ];
+
+    function buildAudioTrackRow(track, opts = {}) {
+        const displayName = opts.displayName || track.title || (track.name ? track.name.replace(/\.[^/.]+$/, '') : 'audio');
         const row = document.createElement('div');
         row.className = 'audio-track-item';
         const genreStr = (track.type || track.genre || 'all').toLowerCase();
         row.dataset.genre = genreStr;
         row.dataset.title = (track.name || track.title || '').toLowerCase();
         row.dataset.artist = (track.artist || track.type || '').toLowerCase();
-        const trackKey = track.path || track.src || track.name;
+        const trackKey = track.path || track.src || track.name || '';
         row.dataset.trackPath = trackKey;
-        row.title = `Click để thêm "${track.name}" vào video`;
+        row.dataset.path = trackKey;
+        row.title = `Click để thêm "${displayName}" vào timeline`;
 
-        const durStr = track.duration || '00:00';
-        const artistStr = track.artist || track.type || 'Audio';
+        let durStr = '';
+        if (typeof opts.formatDuration === 'function') {
+            durStr = (track.duration && track.duration > 0) ? opts.formatDuration(track.duration) : '';
+        } else if (typeof track.duration === 'number' && track.duration > 0) {
+            durStr = formatTimeSec(Math.round(track.duration));
+        } else if (track.duration && track.duration !== '00:00' && track.duration !== '--:--') {
+            durStr = String(track.duration);
+        }
 
+        const rawArtist = track.artist || track.type || '';
+        const artistStr = (rawArtist && rawArtist !== 'Audio' && rawArtist !== 'Unknown Artist' && rawArtist !== 'BUNE Music') ? rawArtist : '';
+        const metaParts = [durStr, artistStr].filter(Boolean);
+        const subText = metaParts.join(' · ');
+
+        let coverHtml = '';
+        if (track.thumb) {
+            coverHtml = `<img src="${track.thumb}" alt="" class="audio-track-img" onerror="this.style.display='none'">`;
+        } else if (opts.useGradientBadge) {
+            let hash = 0;
+            for (let i = 0; i < displayName.length; i++) hash += displayName.charCodeAt(i);
+            const bgGrad = AUDIO_CARD_GRADIENTS[Math.abs(hash) % AUDIO_CARD_GRADIENTS.length];
+            coverHtml = `<div class="audio-track-cover-badge" style="background: ${bgGrad};"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"></path><circle cx="6" cy="18" r="3"></circle><circle cx="18" cy="16" r="3"></circle></svg></div>`;
+        } else {
+            coverHtml = `<svg class="audio-note-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#828294" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"></path><circle cx="6" cy="18" r="3"></circle><circle cx="18" cy="16" r="3"></circle></svg>`;
+        }
+
+        const showPlayBtn = Boolean(opts.showPlayButton);
         row.innerHTML = `
-            <div class="audio-track-cover" title="Click để nghe thử">
-                <svg class="audio-note-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#828294" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <path d="M9 18V5l12-2v13"></path>
-                    <circle cx="6" cy="18" r="3"></circle>
-                    <circle cx="18" cy="16" r="3"></circle>
-                </svg>
-            </div>
+            <div class="audio-track-cover" title="Click để nghe thử">${coverHtml}</div>
             <div class="audio-track-meta">
-                <span class="audio-track-title">${track.name}</span>
-                <span class="audio-track-sub">${durStr} · ${artistStr}</span>
+                <span class="audio-track-title">${displayName}</span>
+                <span class="audio-track-sub" style="${subText ? '' : 'display:none;'}">${subText}</span>
             </div>
             <div class="audio-track-actions">
-                <button type="button" class="audio-track-btn add-btn" title="Thêm vào timeline">
+                ${showPlayBtn ? '<button type="button" class="audio-track-btn audio-play-btn" title="Nghe thử"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg></button>' : ''}
+                <button type="button" class="audio-track-btn add-btn audio-add-btn" title="Thêm vào timeline">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
                 </button>
             </div>
         `;
 
-        if (!track.duration || track.duration === '00:00') {
-            const streamUrl = (window.ResourceSystem ? window.ResourceSystem.resolveUrl(track.path) : (window.resolveFileUrl ? window.resolveFileUrl(track.path) : track.path)) || track.path;
-            const probe = new Audio(streamUrl);
-            probe.addEventListener('loadedmetadata', () => {
-                if (probe.duration && isFinite(probe.duration)) {
-                    const sec = Math.round(probe.duration);
-                    track.duration = formatTimeSec(sec);
-                    const subEl = row.querySelector('.audio-track-sub');
-                    if (subEl) subEl.textContent = `${track.duration} · ${artistStr}`;
-                }
-            });
+        if (opts.onObserveMeta) {
+            opts.onObserveMeta(row, track);
+        } else if (!durStr) {
+            row._audioProbeMeta = { track, artistStr };
+            const q = ensureAudioProbeQueue();
+            if (q) {
+                q.observe(row, row._audioProbeMeta);
+                row.addEventListener('mouseenter', () => {
+                    q.enqueue(row._audioProbeMeta, row, true);
+                }, { once: true });
+            }
         }
 
         const cover = row.querySelector('.audio-track-cover');
-        if (cover) {
+        const playBtn = row.querySelector('.audio-play-btn');
+        const onPreview = opts.onPreview || ((t, r) => playAudioPreview(t, r));
+        if (playBtn) {
+            playBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                onPreview(track, row, playBtn);
+            });
+        } else if (cover) {
             cover.addEventListener('click', (e) => {
                 e.stopPropagation();
-                playAudioPreview(track, row);
+                onPreview(track, row, cover);
             });
         }
 
+        const onAdd = opts.onAdd || ((t, r) => addAudioTrackToTimeline(t, r));
         const addBtn = row.querySelector('.add-btn');
         if (addBtn) {
             addBtn.addEventListener('click', (e) => {
                 e.stopPropagation();
-                addAudioTrackToTimeline(track, row);
+                onAdd(track, row);
             });
         }
 
         row.addEventListener('click', () => {
-            addAudioTrackToTimeline(track, row);
+            onAdd(track, row);
         });
 
         return row;
     }
+
+    function createAudioTrackRow(track) {
+        return buildAudioTrackRow(track, {});
+    }
+    window.buildAudioTrackRow = buildAudioTrackRow;
 
     async function renderRecommendedMusic() {
         const listEl = document.getElementById('media-audio-list');
@@ -373,93 +474,47 @@ if (typeof window !== 'undefined') {
             });
         }
 
-        // 3. Incremental DOM Reconciliation (NO full re-render / NO listEl.innerHTML = '')
-        const existingRows = new Map();
-        listEl.querySelectorAll('.audio-track-item').forEach(row => {
-            const key = row.dataset.trackPath || row.dataset.title;
-            if (key) existingRows.set(key, row);
-        });
-
-        const activeTrackKeys = new Set();
-        recommended.forEach(track => {
-            const trackKey = track.path || track.src || track.name;
-            activeTrackKeys.add(trackKey);
-
-            if (existingRows.has(trackKey)) {
-                return; // Giữ nguyên node DOM hiện có
-            }
-
-            const row = createAudioTrackRow(track);
-            listEl.appendChild(row);
-        });
-
-        // Xóa các track không còn trong danh sách
-        for (const [key, row] of existingRows.entries()) {
-            if (!activeTrackKeys.has(key)) {
-                row.remove();
-            }
+        // 3. Delegate audio list virtualization to MediaDrawer (O(viewport) VirtualGrid for 10,000+ tracks!)
+        const activeChip = document.querySelector('#audio-sub-music .audio-quick-chips .audio-chip.active');
+        const activeGenre = activeChip ? activeChip.dataset.genre : 'all';
+        const searchInput = document.getElementById('audio-search-input');
+        const query = searchInput ? searchInput.value.trim().toLowerCase() : '';
+        if (window.MediaDrawer && typeof window.MediaDrawer.setAudioFilter === 'function') {
+            window.MediaDrawer.setAudioFilter(activeGenre, query);
         }
 
         // 4. Lắng nghe tìm kiếm nhạc (Search input)
-        const searchInput = document.getElementById('audio-search-input');
         if (searchInput && !searchInput._bound) {
             searchInput._bound = true;
             searchInput.addEventListener('input', () => {
-                const activeChip = document.querySelector('#audio-sub-music .audio-quick-chips .audio-chip.active');
-                const genre = activeChip ? activeChip.dataset.genre : 'all';
+                const chip = document.querySelector('#audio-sub-music .audio-quick-chips .audio-chip.active');
+                const genre = chip ? chip.dataset.genre : 'all';
                 filterAudioList(genre);
             });
         }
-    }
-
-    if (window.ResourceSystem) {
-        window.ResourceSystem.on('add', (desc) => {
-            if (desc && desc.type === 'audio') {
-                const listEl = document.getElementById('media-audio-list');
-                if (listEl) {
-                    const trackKey = desc.path || desc.name;
-                    const existing = listEl.querySelector(`[data-track-path="${CSS.escape(trackKey)}"]`);
-                    if (!existing) {
-                        listEl.appendChild(createAudioTrackRow(desc));
-                    }
-                }
-            }
-        });
-        window.ResourceSystem.on('remove', (desc) => {
-            if (desc && desc.type === 'audio') {
-                const listEl = document.getElementById('media-audio-list');
-                if (listEl) {
-                    const trackKey = desc.path || desc.name;
-                    const existing = listEl.querySelector(`[data-track-path="${CSS.escape(trackKey)}"]`);
-                    if (existing) existing.remove();
-                }
-            }
-        });
+        flushVisibleAudioProbes();
     }
 
     function filterAudioList(genreFilter) {
-        const listEl = document.getElementById('media-audio-list');
-        if (!listEl) return;
         const searchInput = document.getElementById('audio-search-input');
         const q = searchInput ? searchInput.value.trim().toLowerCase() : '';
         const filter = (genreFilter || 'all').toLowerCase();
-
+        if (window.MediaDrawer && typeof window.MediaDrawer.setAudioFilter === 'function') {
+            window.MediaDrawer.setAudioFilter(filter, q);
+            return;
+        }
+        const listEl = document.getElementById('media-audio-list');
+        if (!listEl) return;
         listEl.querySelectorAll('.audio-track-item').forEach(it => {
             const itemGenre = it.dataset.genre || '';
             const itemTitle = it.dataset.title || '';
             const itemArtist = it.dataset.artist || '';
-
-            const genreMatch = (filter === 'all') || 
-                (itemGenre === filter) || 
-                itemGenre.includes(filter) || 
+            const genreMatch = (filter === 'all') ||
+                (itemGenre === filter) ||
+                itemGenre.includes(filter) ||
                 itemArtist.includes(filter) ||
                 (filter === 'recommend' || filter === 'recommended');
-
-            const searchMatch = !q || 
-                itemTitle.includes(q) || 
-                itemArtist.includes(q) || 
-                itemGenre.includes(q);
-
+            const searchMatch = !q || itemTitle.includes(q) || itemArtist.includes(q) || itemGenre.includes(q);
             it.style.display = (genreMatch && searchMatch) ? 'grid' : 'none';
         });
     }
@@ -566,20 +621,26 @@ if (typeof window !== 'undefined') {
         }
         // Kích hoạt render dữ liệu tương ứng
         if (paneId === 'pane-media') {
+            const activeSubBtn = document.querySelector('.media-sub-btn.active');
+            const subTab = (activeSubBtn && activeSubBtn.dataset.sub) || 'video';
             if (window.MediaDrawer && typeof window.MediaDrawer.switchTab === 'function') {
-                window.MediaDrawer.switchTab('video', true);
+                window.MediaDrawer.switchTab(subTab, false);
             }
-            if (window.MediaDrawer && typeof window.MediaDrawer.renderVideoBatch === 'function') {
-                window.MediaDrawer.renderVideoBatch();
+            if (window.MediaDrawer && typeof window.MediaDrawer.flushVisibleMediaMeta === 'function') {
+                window.MediaDrawer.flushVisibleMediaMeta();
             }
         } else if (paneId === 'pane-audio') {
             renderRecommendedMusic();
+            flushVisibleAudioProbes();
             if (window.MediaDrawer && typeof window.MediaDrawer.renderSfxList === 'function') {
                 window.MediaDrawer.renderSfxList();
             }
         } else if (paneId === 'pane-text') {
             if (typeof window.renderFontArtGrids === 'function') {
                 window.renderFontArtGrids();
+            }
+            if (typeof window.syncTextMotionPreviewLoop === 'function') {
+                window.syncTextMotionPreviewLoop();
             }
             if (typeof window.ensureFontListLoaded === 'function') {
                 window.ensureFontListLoaded();
@@ -606,20 +667,27 @@ if (typeof window !== 'undefined') {
                 if (tabKey === 'audio-music') {
                     showCol2SubPane('audio-sub-music', 'audio-sub-pane');
                     renderRecommendedMusic();
+                    flushVisibleAudioProbes();
                 } else if (tabKey === 'audio-sfx') {
                     showCol2SubPane('audio-sub-sfx', 'audio-sub-pane');
                     if (window.MediaDrawer && typeof window.MediaDrawer.renderSfxList === 'function') {
                         window.MediaDrawer.renderSfxList();
                     }
                 }
-                // 2. Chuyển sub-tab Text (Templates | Font Family)
+                // 2. Chuyển sub-tab Text (Style | Font Family)
                 else if (tabKey === 'text-templates') {
                     showCol2SubPane('text-sub-templates', 'text-sub-pane');
                     if (typeof window.renderFontArtGrids === 'function') {
                         window.renderFontArtGrids();
                     }
+                    if (typeof window.syncTextMotionPreviewLoop === 'function') {
+                        window.syncTextMotionPreviewLoop();
+                    }
                 } else if (tabKey === 'text-fonts') {
                     showCol2SubPane('text-sub-fonts', 'text-sub-pane');
+                    if (typeof window.syncTextMotionPreviewLoop === 'function') {
+                        window.syncTextMotionPreviewLoop();
+                    }
                     if (typeof window.ensureFontListLoaded === 'function') {
                         window.ensureFontListLoaded();
                     }
@@ -833,13 +901,20 @@ if (typeof window !== 'undefined') {
                 if (window.MediaDrawer && typeof window.MediaDrawer.switchTab === 'function') {
                     window.MediaDrawer.switchTab(sub);
                 }
+                if (window.MediaDrawer && typeof window.MediaDrawer.flushVisibleMediaMeta === 'function') {
+                    window.MediaDrawer.flushVisibleMediaMeta();
+                }
             });
         });
-        // Tìm kiếm nhanh trong tab Media
+        // Tìm kiếm nhanh O(N) trực tiếp trên VirtualGrid của MediaDrawer (hỗ trợ 10,000+ media!)
         const mediaSearch = document.getElementById('media-search-input');
         if (mediaSearch) {
             mediaSearch.addEventListener('input', (e) => {
                 const q = e.target.value.trim().toLowerCase();
+                if (window.MediaDrawer && typeof window.MediaDrawer.setMediaSearch === 'function') {
+                    window.MediaDrawer.setMediaSearch(q);
+                    return;
+                }
                 const cards = document.querySelectorAll('#pane-media .media-card');
                 cards.forEach(c => {
                     const title = (c.querySelector('.media-card-name, .media-card-title')?.textContent || '').toLowerCase();

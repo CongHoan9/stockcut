@@ -232,28 +232,33 @@
             if (!Array.isArray(currentData.timeline)) {
                 currentData.timeline = [];
             }
-            // Đảm bảo mọi item lyric AI sinh ra đều chuẩn mẫu hoàn hảo: 50cqw, 50cqh, textAlign center, add, translate(-50%, -50%), revealDuration 100
-            const newLyricItems = (data.timeline_items || []).map(it => ({
-                type: 'lyric',
-                start: it.start,
-                end: it.end,
-                left: it.left || '50cqw',
-                top: it.top || '50cqh',
-                textAlign: it.textAlign || 'center',
-                revealMode: it.revealMode || 'add',
-                transform: it.transform || 'translate(-50%, -50%)',
-                revealDuration: it.revealDuration !== undefined ? it.revealDuration : 100,
-                keyframes: it.keyframes || []
-            }));
-            // XÓA MỌI TYPE 'lyric' KHI SINH LYRIC:
-            // Tuyệt đối giữ nguyên 100% type 'text' (watermark, tiêu đề, credit...),
-            // CD, Effect, Background, Video, Audio...
-            currentData.timeline = currentData.timeline.filter(it => {
-                if (it.type === 'lyric') return false; // Xóa toàn bộ type lyric
-                // Dọn sạch các câu lyric cũ của bản trước nếu còn lưu dạng text + revealMode
-                if (it.type === 'text' && it.revealMode && it.keyframes && it.keyframes.length > 0 && (it.top === '50cqh' || it.top === '68cqh')) return false;
-                return true; // text và các item khác được giữ nguyên 100%
+            // Chuyển đổi output của AI Lyrics sang chuẩn Autonomous Text-Span (spans: [Span] + onAdd)
+            // start của mỗi span tính theo mốc cha từ 0; hiệu ứng fade-in dùng keyframe opacity thuần túy
+            const newLyricItems = (data.timeline_items || []).map(it => {
+                const fadeDur = 100;
+                const spans = Array.isArray(it.spans) ? it.spans : (it.keyframes || []).map(kf => ({
+                    content: kf.content !== undefined ? String(kf.content) : '',
+                    start: Number(kf.offset) || 0,
+                    keyframes: [
+                        { offset: 0, opacity: 0 },
+                        { offset: fadeDur, opacity: 1 }
+                    ]
+                }));
+                return {
+                    type: 'text',
+                    class: 'lyric',
+                    start: it.start,
+                    end: it.end,
+                    left: it.left || '50cqw',
+                    top: it.top || '50cqh',
+                    textAlign: it.textAlign || 'center',
+                    onAdd: it.onAdd || { flowBefore: 0 },
+                    transform: it.transform || 'translate(-50%, -50%)',
+                    spans
+                };
             });
+            // XÓA CÁC TEXT SPAN LYRIC CŨ KHI SINH MỚI, GIỮ NGUYÊN TEXT TĨNH (watermark, tiêu đề...)
+            currentData.timeline = currentData.timeline.filter(it => !(it.type === 'text' && Array.isArray(it.spans)));
             currentData.timeline.push(...newLyricItems);
             // Đồng bộ lại vào RAM và editor với dữ liệu gốc đã được chèn thêm lyric
             const updatedJsonStr = JSON.stringify(currentData, null, " ");
@@ -263,7 +268,7 @@
             UI.jsonEditor.dispatchEvent(new Event('input'));
             // Không tự động ghi đè file đĩa: dữ liệu được lưu tạm trong RAM,
             // chỉ khi người dùng ấn Save (Ctrl+S) mới ghi ra file thật trên đĩa
-            UI.statusText.innerText = `✓ Đã sinh ${data.total_items} câu lyric AI vào RAM! (Nhấn Ctrl+S để lưu ra file)`;
+            UI.statusText.innerText = `Đã sinh ${data.total_items} câu lyric AI vào RAM! (Nhấn Ctrl+S để lưu ra file)`;
             UI.statusText.classList.add('is-success');
             setTimeout(() => {
                 closeDrawer();

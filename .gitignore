@@ -13,6 +13,8 @@
 /specialization_edits.txt
 /toiuu.txt
 /font_family.txt
+/STRUCT_USING_STATIC_ASSESSMENT.txt
+/.stockcut/
 /mermaid-diagram.svg
 /LLM/*.md
 /LLM/Role.txt
@@ -95,6 +97,7 @@ Thumbs.db
 /Reverse Engineering/
 /ExtractedEffects/
 /app_input/
+/Concat-main/
 
 # =============================================================================
 # 6. Personal Local Video Projects (Keep only lightweight Hotel Room demo JSON)

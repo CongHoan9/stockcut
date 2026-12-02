@@ -2,25 +2,30 @@
 // CoreEngine - Text Layout & Typography Implementation
 // ============================================================================
 #include "layout.h"
-#include "math_utils.h"
-#include "core/hash_primitives.h"
-#include "core/string_parse.h"
+#include "calc.h"
+#include "core/hash.h"
+#include "core/parse.h"
 
 namespace stockcut {
 
-constexpr u32   MAX_TEXT_INPUT_CHARS      = 4096u;
-constexpr u32   MAX_LAYOUT_GLYPHS         = 2048u;
+constexpr u32   MAX_TEXT_INPUT_CHARS      = limits::Text::MAX_SHAPED_GLYPHS;
+constexpr u32   MAX_LAYOUT_GLYPHS         = limits::Text::MAX_LAYOUT_GLYPHS;
 constexpr u32   MAX_LINES                 = 256u;
 constexpr u32   MAX_WORD_GLYPHS           = 128u;
 constexpr u32   MAX_CUSTOM_METRICS        = 512u;
 constexpr u32   CUSTOM_METRIC_PROBES      = 4u;
 constexpr u32   LAYOUT_HASH_SAMPLE_CHARS  = 128u;
-constexpr float FALLBACK_LAYOUT_LINE_MUL  = 1.2f;
+constexpr float DEFAULT_LAYOUT_LINE_MUL   = 1.2f;
 constexpr float FIRST_BASELINE_FONT_RATIO = 0.8f;
 
-alignas(64) static MultiArray<u32, MAX_TEXT_INPUT_CHARS>     g_textInputBuf{};
-alignas(64) static MultiArray<LayoutGlyph, MAX_LAYOUT_GLYPHS> g_layoutGlyphs{};
-alignas(64) static TextLayoutResult                          g_layoutResult{};
+static MultiArray<u32[], 0>         g_textInputBuf;
+static MultiArray<LayoutGlyph[], 0> g_layoutGlyphs;
+alignas(64) static TextBox          g_layoutResult;
+
+inline void ensure_layout_buffers() noexcept {
+    if (!g_textInputBuf.data()) [[unlikely]] g_textInputBuf.ensure_zeroed(MAX_TEXT_INPUT_CHARS);
+    if (!g_layoutGlyphs.data()) [[unlikely]] g_layoutGlyphs.ensure_zeroed(MAX_LAYOUT_GLYPHS);
+}
 
 struct LineInfo {
     u32   startGlyph;
@@ -28,7 +33,7 @@ struct LineInfo {
     float width;
     u32   spaceCount;
 };
-alignas(64) static MultiArray<LineInfo, MAX_LINES> g_lines{};
+alignas(64) static MultiArray<LineInfo, MAX_LINES> g_lines;
 
 struct CustomGlyphEntry {
     u32   fontCat;
@@ -36,7 +41,7 @@ struct CustomGlyphEntry {
     float advance;
     u32   occupied;
 };
-static MultiArray<CustomGlyphEntry, MAX_CUSTOM_METRICS> g_customMetrics{};
+static MultiArray<CustomGlyphEntry, MAX_CUSTOM_METRICS> g_customMetrics;
 
 template <FontCategory Category>
 static float get_default_ascii_advance(u32 unicode) noexcept {
@@ -88,9 +93,15 @@ static float get_glyph_advance(u32 unicode) noexcept {
     return get_default_ascii_advance<Category>(unicode);
 }
 
-u32* text_get_input_buf() { return g_textInputBuf.data(); }
-LayoutGlyph* text_get_glyphs_ptr() { return g_layoutGlyphs.data(); }
-TextLayoutResult* text_get_result_ptr() { return &g_layoutResult; }
+u32* text_get_input_buf() {
+    ensure_layout_buffers();
+    return g_textInputBuf.data();
+}
+LayoutGlyph* text_get_glyphs_ptr() {
+    ensure_layout_buffers();
+    return g_layoutGlyphs.data();
+}
+TextBox* text_get_result_ptr() { return &g_layoutResult; }
 
 void text_register_glyph_metric(u32 fontCategory, u32 unicode, float advance) {
     const u32 hash = ((unicode * 31u) ^ (fontCategory * 17u)) & (MAX_CUSTOM_METRICS - 1u);
@@ -115,8 +126,9 @@ static void text_layout_T(
     float letterSpacing,
     float lineHeight
 ) {
+    ensure_layout_buffers();
     const u32 totalChars = min(charCount, MAX_TEXT_INPUT_CHARS);
-    const float lineH    = (lineHeight > 0.0f) ? (lineHeight * fontSize) : (fontSize * FALLBACK_LAYOUT_LINE_MUL);
+    const float lineH    = (lineHeight > 0.0f) ? (lineHeight * fontSize) : (fontSize * DEFAULT_LAYOUT_LINE_MUL);
     const float maxW     = (maxWidth > 0.0f) ? maxWidth : TEXT_UNCONSTRAINED_W;
 
     u32 glyphCount     = 0u;
@@ -321,8 +333,10 @@ u64 text_layout_hash(
     h ^= static_cast<u64>(lineHeight * 100.0f) * SPLITMIX_MUL1;
     h ^= static_cast<u64>(textAlign) * HASH_GOLDEN_64;
     const u32 n = min(charCount, LAYOUT_HASH_SAMPLE_CHARS);
-    for (u32 i = 0; i < n; ++i) {
-        h = (h ^ g_textInputBuf[i]) * HASH_GOLDEN_64;
+    if (const u32* buf = g_textInputBuf.data()) {
+        for (u32 i = 0; i < n; ++i) {
+            h = (h ^ buf[i]) * HASH_GOLDEN_64;
+        }
     }
     return h ^ (h >> 32);
 }

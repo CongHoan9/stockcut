@@ -16,6 +16,8 @@
     }
     // JS tier (0 neutral,1 static,2 finite,3 continuous) -> C++ MediaTier (0 Static,1 Finite,2 Continuous)
     const NATIVE_TIER = Uint8Array.of(0, 0, 1, 2);
+    const ABI_BUILD_VERSION = '20261202_v2';
+    let telemetryLayout, sharedLayout, audioEnvelopeLayout, audioPointLayout, audioSyncLayout;
     const effectZoomResult = new Float32Array(3);
     const effectShakeResult = new Float32Array(4);
     const STATE = {
@@ -42,10 +44,6 @@
         projectJsonCapacity: 0,
         projectJsonView: null,
         projectDurationResultPtr: 0,
-        compiledItemsJsonPtr: 0,
-        vboInputBufferPtr: 0,
-        vboInputView: null,
-        vboRenderConstants: null,
         compositeEffectOrderInputPtr: 0,
         compositeEffectOrderOutputPtr: 0,
         compositeEffectOrderInputFloatView: null,
@@ -65,9 +63,6 @@
         timelineTimeResultPtr: 0,
         timelineTimeResultView: null,
         telemetryPtr: 0,
-        displayListPtr: 0,
-        pipelineResultPtr: 0,
-        stylesPtr: 0,
         textInputBufPtr: 0,
         textGlyphsPtr: 0,
         textResultPtr: 0,
@@ -81,15 +76,6 @@
         nativeFontDirtyRectPtr: 0,
         nativeFontKey: 0,
         nativeFontViews: null,
-        textRevealBufferPtr: 0,
-        textRevealCapacity: 0,
-        textRevealSegmentCapacity: 0,
-        textRevealFlagNever: 0,
-        textRevealFlagTilde: 0,
-        textRevealViews: null,
-        geometryNodesPtr: 0,
-        geometryResultPtr: 0,
-        filterArenaPtr: 0,
         audioVolumeEnvelopesPtr: 0,
         currentBuf: null,
         mode: 'WASM_SIMD'
@@ -108,28 +94,17 @@
         }
         return length;
     }
-    // Transposition Table DisplayList Command Buffer Cache Arena (JS Fallback)
-    const _jsDlArena = new Array(64);
-    let _jsDlArenaNext = 0;
     // ========================================================================
-    // STOCKFISH WASM CORE BINARY (Standalone C++20 SIMD128 Module)
-    // Tá»± tÃºc nhá»‹ phÃ¢n (Zero external CORS dependency) â€” Cháº¡y Ä‘Æ°á»£c cáº£ trÃªn file://
     // ========================================================================
-    const EMBEDDED_WASM_B64 = "";
-    // ========================================================================
-    // KHá»žI Äá»˜NG WEBASSEMBLY (Há»— trá»£ Standalone Memory, Imported Memory & B64 Fallback)
+    // Load the matching runtime/WASM pair from one versioned asset path.
     let _initPromise = null;
-    function initWasm(wasmUrl = 'js/stockcut.wasm') {
+    function initWasm(wasmUrl = `js/stockcut.wasm?v=${ABI_BUILD_VERSION}`) {
         if (_initPromise) return _initPromise;
         _initPromise = (async () => {
             try {
                 let runtimeFactory = global.createStockcutModule;
                 if (typeof runtimeFactory !== 'function') {
-                    const runtimeUrls = [
-                        'js/stockcut_runtime.js',
-                        '../js/stockcut_runtime.js',
-                        '/js/stockcut_runtime.js'
-                    ];
+                    const runtimeUrls = [`js/stockcut_runtime.js?v=${ABI_BUILD_VERSION}`];
                     let runtimeLoadError = null;
                     for (const url of runtimeUrls) {
                         try {
@@ -152,13 +127,7 @@
                         throw new Error(`Emscripten runtime factory is unavailable.${detail}`);
                     }
                 }
-                const candidateUrls = [
-                    wasmUrl,
-                    'js/stockcut.wasm',
-                    '/js/stockcut.wasm',
-                    'native/stockcut.wasm',
-                    '/native/stockcut.wasm'
-                ];
+                const candidateUrls = [wasmUrl];
                 const module = await runtimeFactory({
                     noInitialRun: true,
                     instantiateWasm(imports, successCallback) {
@@ -173,21 +142,17 @@
                                             const streamed = await WebAssembly.instantiateStreaming(Promise.resolve(resp.clone()), imports);
                                             successCallback(streamed.instance, streamed.module);
                                             return;
-                                        } catch (_) {}
+                                        } catch (streamErr) {
+                                            console.warn('[WasmBridge] instantiateStreaming fallback to ArrayBuffer:', url, streamErr);
+                                        }
                                     }
                                     const buf = await resp.arrayBuffer();
                                     const inst = await WebAssembly.instantiate(buf, imports);
                                     successCallback(inst.instance, inst.module);
                                     return;
-                                } catch (_) {}
-                            }
-                            if (EMBEDDED_WASM_B64) {
-                                const binStr = atob(EMBEDDED_WASM_B64);
-                                const u8 = new Uint8Array(binStr.length);
-                                for (let i = 0; i < binStr.length; i++) u8[i] = binStr.charCodeAt(i);
-                                const inst = await WebAssembly.instantiate(u8, imports);
-                                successCallback(inst.instance, inst.module);
-                                return;
+                                } catch (fetchErr) {
+                                    console.error('[WasmBridge] Failed to load WASM binary from', url, fetchErr);
+                                }
                             }
                             throw new Error('[WasmBridge FATAL] Missing stockcut.wasm binary');
                         })().catch(err => console.error('[WasmBridge] instantiateWasm error:', err));
@@ -210,6 +175,13 @@
                 if (!STATE.memory) {
                     throw new Error('Module WebAssembly khÃ´ng cung cáº¥p linear memory.');
                 }
+                STATE.abi = global.StockcutAbi.bind(module);
+                STATE.limits = STATE.abi.limits;
+                telemetryLayout = STATE.abi.layouts.Telemetry.index;
+                sharedLayout = STATE.abi.layouts.SharedState.index;
+                audioEnvelopeLayout = STATE.abi.layouts.VolEnv;
+                audioPointLayout = STATE.abi.layouts.VolPt;
+                audioSyncLayout = STATE.abi.layouts.SyncInfo.index;
                 updateMemoryViews();
                 // Khá»Ÿi táº¡o Zobrist Tables & FFT Tables trong Wasm
                 const initZobrist = getExport('wasm_zobrist_init');
@@ -226,9 +198,6 @@
                 STATE.itemKeysBufPtr = callGetter('wasm_get_item_keys_buf');
                 STATE.itemKeysCapacity = callGetter('wasm_get_item_keys_capacity');
                 STATE.telemetryPtr = callGetter('wasm_get_telemetry_ptr');
-                STATE.displayListPtr = callGetter('wasm_get_display_list_ptr');
-                STATE.pipelineResultPtr = callGetter('wasm_get_pipeline_result_ptr');
-                STATE.stylesPtr = callGetter('wasm_get_styles_ptr');
                 STATE.textInputBufPtr = callGetter('wasm_text_get_input_buf');
                 STATE.textGlyphsPtr = callGetter('wasm_text_get_glyphs_ptr');
                 STATE.textResultPtr = callGetter('wasm_text_get_result_ptr');
@@ -241,24 +210,12 @@
                 STATE.nativeFontAtlasPtr = callGetter('wasm_text_font_get_atlas_ptr');
                 STATE.nativeFontDirtyRectPtr =
                     callGetter('wasm_text_font_get_atlas_dirty_rect_ptr');
-                STATE.textRevealBufferPtr = callGetter('wasm_text_reveal_get_buffer_ptr');
-                STATE.textRevealCapacity = callGetter('wasm_text_reveal_get_capacity');
-                STATE.textRevealSegmentCapacity =
-                    callGetter('wasm_text_reveal_get_segment_capacity');
-                STATE.textRevealFlagNever = callGetter('wasm_text_reveal_get_never_flag');
-                STATE.textRevealFlagTilde = callGetter('wasm_text_reveal_get_tilde_flag');
-                STATE.geometryNodesPtr = callGetter('wasm_geometry_get_nodes_ptr');
-                STATE.geometryResultPtr = callGetter('wasm_geometry_get_result_ptr');
-                STATE.filterArenaPtr = callGetter('wasm_filter_get_arena');
-                STATE.kawasePassesPtr = callGetter('wasm_filter_get_kawase_passes_buf');
                 STATE.audioSyncResultPtr = callGetter('wasm_audio_get_sync_result_ptr');
                 STATE.audioVolumeEnvelopesPtr = callGetter('wasm_audio_get_volume_envelopes_ptr');
                 STATE.sharedStatePtr = callGetter('wasm_get_shared_state_ptr');
                 STATE.projectJsonPtr = callGetter('wasm_manager_get_project_json_ptr');
                 STATE.projectJsonCapacity = callGetter('wasm_manager_get_project_json_capacity');
                 STATE.projectDurationResultPtr = callGetter('wasm_manager_get_project_duration_result_ptr');
-                STATE.compiledItemsJsonPtr =
-                    callGetter('wasm_manager_get_compiled_items_json_ptr');
                 STATE.compositeEffectOrderInputPtr =
                     callGetter('wasm_manager_get_composite_effect_order_input_buffer');
                 STATE.compositeEffectOrderOutputPtr =
@@ -289,21 +246,21 @@
                 }
                 return true;
             } catch (e) {
-                console.error('[WasmBridge FATAL] Khá»Ÿi táº¡o WebAssembly tháº¥t báº¡i:', e.message);
+                console.error('[WasmBridge FATAL] Khởi tạo WebAssembly thất bại:', e.message);
                 STATE.ready = false;
                 STATE.mode = 'CRASHED';
-                throw new Error('[WasmBridge FATAL] WebAssembly Core khÃ´ng thá»ƒ khá»Ÿi táº¡o: ' + e.message);
+                throw new Error('[WasmBridge FATAL] WebAssembly Core không thể khởi tạo: ' + e.message);
             }
         })();
         return _initPromise;
     }
     function getExport(name) {
         if (!STATE.exports) {
-            throw new Error('[WasmBridge FATAL] WebAssembly Core chÆ°a sáºµn sÃ ng. HÃ£y gá»i await WasmBridge.whenReady() trÆ°á»›c khi dÃ¹ng API!');
+            throw new Error('[WasmBridge FATAL] WebAssembly Core chưa sẵn sàng. Hãy gọi await WasmBridge.whenReady() trước khi dùng API!');
         }
         const fn = STATE.exports[name] || STATE.exports['_' + name];
         if (!fn) {
-            throw new Error('[WasmBridge FATAL] Thiáº¿u hÃ m C++ Wasm: ' + name);
+            throw new Error('[WasmBridge FATAL] Thiếu hàm C++ Wasm: ' + name);
         }
         return fn;
     }
@@ -327,22 +284,6 @@
         u8: null,
         u64: null
     };
-    let dlCount = 0;
-    const displayListViews = {
-        buffer: null,
-        ptr: 0,
-        u32: null,
-        u16: null,
-        f32: null
-    };
-    const stylesViews = {
-        buffer: null,
-        ptr: 0,
-        f32: null,
-        u32: null,
-        i32: null,
-        u8: null
-    };
     const textInputViews = { buffer: null, ptr: 0, u32: null };
     const textGlyphsViews = { buffer: null, ptr: 0, f32: null, u32: null };
     const textResultViews = { buffer: null, ptr: 0, f32: null, u32: null };
@@ -350,10 +291,6 @@
         buffer: null, input: null, utf8: null, glyphsF32: null, glyphsU32: null,
         atlas: null, dirtyRect: null
     };
-    const geometryNodesViews = { buffer: null, ptr: 0, f32: null, u32: null, u16: null };
-    const geometryResultViews = { buffer: null, ptr: 0, u32: null, f32: null };
-    const filterViews = { buffer: null, ptr: 0, f32: null, u32: null };
-    const kawasePassesViews = { buffer: null, ptr: 0, f32: null, u32: null };
     const sharedStateViews = {
         buffer: null,
         ptr: 0,
@@ -444,93 +381,12 @@
         STATE.views.f32 = new Float32Array(buf);
         STATE.views.u32 = new Uint32Array(buf);
         STATE.views.u8 = new Uint8Array(buf);
-        if (!STATE.vboRenderConstants && STATE.exports) {
-            const countFn = STATE.exports.wasm_vbo_get_render_constants_count ||
-                STATE.exports._wasm_vbo_get_render_constants_count;
-            const dataFn = STATE.exports.wasm_vbo_get_render_constants_ptr ||
-                STATE.exports._wasm_vbo_get_render_constants_ptr;
-            if (countFn && dataFn) {
-                const values = new Uint32Array(buf, dataFn(), countFn());
-                STATE.vboRenderConstants = {
-                    maxBatchQuads: values[0],
-                    floatsPerVertex: values[1],
-                    verticesPerQuad: values[2],
-                    floatsPerQuad: values[3],
-                    floatsPerQuadInput: values[4],
-                    maxTextureSlots: values[5],
-                    floatBytes: values[6],
-                    vertexPositionComponents: values[7],
-                    vertexUvComponents: values[8],
-                    vertexColorComponents: values[9],
-                    vertexTextureIdComponents: values[10],
-                    vertexModeComponents: values[11],
-                    vertexSpinComponents: values[12],
-                    vertexPositionOffset: values[13],
-                    vertexUvOffset: values[14],
-                    vertexColorOffset: values[15],
-                    vertexTextureIdOffset: values[16],
-                    vertexModeOffset: values[17],
-                    vertexSpinOffset: values[18],
-                    maxDisplayCommands: values[19],
-                    drawCommandWords: values[20],
-                    drawCommandFloats: values[21],
-                    renderCommandWords: values[22],
-                    renderCommandFloats: values[23],
-                    vboInputOffsets: Array.from(values.subarray(24, 42))
-                };
-            }
-        }
-        if (STATE.vboInputBufferPtr) {
-            STATE.vboInputView = new Float32Array(
-                buf,
-                STATE.vboInputBufferPtr,
-                STATE.vboRenderConstants.maxBatchQuads *
-                STATE.vboRenderConstants.floatsPerQuadInput
-            );
-        }
         if (STATE.projectJsonPtr && STATE.projectJsonCapacity) {
             STATE.projectJsonView = new Uint8Array(
                 buf,
                 STATE.projectJsonPtr,
                 STATE.projectJsonCapacity
             );
-        }
-        if (STATE.textRevealBufferPtr && STATE.textRevealCapacity) {
-            const count = STATE.textRevealCapacity;
-            const bytePtr = STATE.textRevealBufferPtr;
-            const doubleBytes = count * Float64Array.BYTES_PER_ELEMENT;
-            const uintBytes = count * Uint32Array.BYTES_PER_ELEMENT;
-            const segmentCount = STATE.textRevealSegmentCapacity;
-            const segmentBytes = segmentCount * Uint32Array.BYTES_PER_ELEMENT;
-            const mapOffset = bytePtr + doubleBytes * 5 + uintBytes * 2;
-            STATE.textRevealViews = {
-                t0: new Float64Array(buf, bytePtr, count),
-                fade: new Float64Array(buf, bytePtr + doubleBytes, count),
-                dieT: new Float64Array(buf, bytePtr + doubleBytes * 2, count),
-                dieFade: new Float64Array(buf, bytePtr + doubleBytes * 3, count),
-                alpha: new Float64Array(buf, bytePtr + doubleBytes * 4, count),
-                flags: new Uint32Array(buf, bytePtr + doubleBytes * 5, count),
-                visible: new Uint32Array(buf, bytePtr + doubleBytes * 5 + uintBytes, count),
-                layoutCodepoints: new Uint32Array(buf, mapOffset, count),
-                segmentCodepoints: new Uint32Array(buf, mapOffset + uintBytes, count),
-                segmentOffsets: new Uint32Array(
-                    buf, mapOffset + uintBytes * 2, segmentCount
-                ),
-                segmentLengths: new Uint32Array(
-                    buf, mapOffset + uintBytes * 2 + segmentBytes, segmentCount
-                ),
-                segmentAt: new Float64Array(
-                    buf, mapOffset + uintBytes * 2 + segmentBytes * 2, segmentCount
-                ),
-                owner: new Int32Array(
-                    buf, mapOffset + uintBytes * 2 + segmentBytes * 2 +
-                segmentCount * Float64Array.BYTES_PER_ELEMENT, count
-                ),
-                jpos: new Uint32Array(
-                    buf, mapOffset + uintBytes * 2 + segmentBytes * 2 +
-                    segmentCount * Float64Array.BYTES_PER_ELEMENT + uintBytes, count
-                )
-            };
         }
         if (STATE.compositeEffectOrderInputPtr && STATE.compositeEffectOrderOutputPtr) {
             STATE.compositeEffectOrderInputFloatView = new Float64Array(
@@ -575,7 +431,7 @@
             STATE.timelineTextStyleResultView = new Uint32Array(
                 buf,
                 STATE.timelineTextStyleResultPtr,
-                6
+                5
             );
         }
         if (STATE.timelineTimeResultPtr) {
@@ -591,28 +447,13 @@
         if (STATE.telemetryPtr) {
             telemetryViews.buffer = buf;
             telemetryViews.ptr = STATE.telemetryPtr;
-            telemetryViews.f64 = new Float64Array(buf, STATE.telemetryPtr, 32);
-            telemetryViews.f32 = new Float32Array(buf, STATE.telemetryPtr, 64);
-            telemetryViews.u32 = new Uint32Array(buf, STATE.telemetryPtr, 64);
-            telemetryViews.u8 = new Uint8Array(buf, STATE.telemetryPtr, 256);
+            telemetryViews.f64 = new Float64Array(buf, STATE.telemetryPtr, STATE.abi.layouts.Telemetry.size / 8);
+            telemetryViews.f32 = new Float32Array(buf, STATE.telemetryPtr, STATE.abi.layouts.Telemetry.size / 4);
+            telemetryViews.u32 = new Uint32Array(buf, STATE.telemetryPtr, STATE.abi.layouts.Telemetry.size / 4);
+            telemetryViews.u8 = new Uint8Array(buf, STATE.telemetryPtr, STATE.abi.layouts.Telemetry.size);
             if (typeof BigUint64Array !== 'undefined') {
-                telemetryViews.u64 = new BigUint64Array(buf, STATE.telemetryPtr, 32);
+                telemetryViews.u64 = new BigUint64Array(buf, STATE.telemetryPtr, STATE.abi.layouts.Telemetry.size / 8);
             }
-        }
-        if (STATE.displayListPtr) {
-            displayListViews.buffer = buf;
-            displayListViews.ptr = STATE.displayListPtr;
-            displayListViews.u32 = new Uint32Array(buf, STATE.displayListPtr, 2048);
-            displayListViews.u16 = new Uint16Array(buf, STATE.displayListPtr, 4096);
-            displayListViews.f32 = new Float32Array(buf, STATE.displayListPtr, 2048);
-        }
-        if (STATE.stylesPtr) {
-            stylesViews.buffer = buf;
-            stylesViews.ptr = STATE.stylesPtr;
-            stylesViews.f32 = new Float32Array(buf, STATE.stylesPtr, 8192);
-            stylesViews.u32 = new Uint32Array(buf, STATE.stylesPtr, 8192);
-            stylesViews.i32 = new Int32Array(buf, STATE.stylesPtr, 8192);
-            stylesViews.u8 = new Uint8Array(buf, STATE.stylesPtr, 32768);
         }
         if (STATE.textInputBufPtr) {
             textInputViews.buffer = buf;
@@ -631,38 +472,13 @@
             textResultViews.f32 = new Float32Array(buf, STATE.textResultPtr, 16);
             textResultViews.u32 = new Uint32Array(buf, STATE.textResultPtr, 16);
         }
-        if (STATE.geometryNodesPtr) {
-            geometryNodesViews.buffer = buf;
-            geometryNodesViews.ptr = STATE.geometryNodesPtr;
-            geometryNodesViews.f32 = new Float32Array(buf, STATE.geometryNodesPtr, 256 * 16);
-            geometryNodesViews.u32 = new Uint32Array(buf, STATE.geometryNodesPtr, 256 * 16);
-            geometryNodesViews.u16 = new Uint16Array(buf, STATE.geometryNodesPtr, 256 * 32);
-        }
-        if (STATE.geometryResultPtr) {
-            geometryResultViews.buffer = buf;
-            geometryResultViews.ptr = STATE.geometryResultPtr;
-            geometryResultViews.u32 = new Uint32Array(buf, STATE.geometryResultPtr, 16);
-            geometryResultViews.f32 = new Float32Array(buf, STATE.geometryResultPtr, 16);
-        }
-        if (STATE.filterArenaPtr) {
-            filterViews.buffer = buf;
-            filterViews.ptr = STATE.filterArenaPtr;
-            filterViews.f32 = new Float32Array(buf, STATE.filterArenaPtr, 256 * 16);
-            filterViews.u32 = new Uint32Array(buf, STATE.filterArenaPtr, 256 * 16);
-        }
-        if (STATE.kawasePassesPtr) {
-            kawasePassesViews.buffer = buf;
-            kawasePassesViews.ptr = STATE.kawasePassesPtr;
-            kawasePassesViews.f32 = new Float32Array(buf, STATE.kawasePassesPtr, 8 * 4);
-            kawasePassesViews.u32 = new Uint32Array(buf, STATE.kawasePassesPtr, 8 * 4);
-        }
         if (STATE.sharedStatePtr) {
             sharedStateViews.buffer = buf;
             sharedStateViews.ptr = STATE.sharedStatePtr;
-            sharedStateViews.dataView = new DataView(buf, STATE.sharedStatePtr, 128);
-            sharedStateViews.f64 = new Float64Array(buf, STATE.sharedStatePtr, 16);
-            sharedStateViews.u32 = new Uint32Array(buf, STATE.sharedStatePtr, 32);
-            sharedStateViews.f32 = new Float32Array(buf, STATE.sharedStatePtr, 32);
+            sharedStateViews.dataView = new DataView(buf, STATE.sharedStatePtr, STATE.abi.layouts.SharedState.size);
+            sharedStateViews.f64 = new Float64Array(buf, STATE.sharedStatePtr, STATE.abi.layouts.SharedState.size / 8);
+            sharedStateViews.u32 = new Uint32Array(buf, STATE.sharedStatePtr, STATE.abi.layouts.SharedState.size / 4);
+            sharedStateViews.f32 = new Float32Array(buf, STATE.sharedStatePtr, STATE.abi.layouts.SharedState.size / 4);
         }
         if (STATE.nativeFontInputPtr && STATE.nativeFontUtf8Ptr &&
             STATE.nativeFontGlyphsPtr && STATE.nativeFontAtlasPtr &&
@@ -693,31 +509,11 @@
         if (!STATE.sharedStatePtr) throw new Error('[WasmBridge FATAL] sharedStatePtr null');
         return sharedStateViews;
     }
-    function getFilterViews() {
-        ensureValidMemory();
-        if (!STATE.filterArenaPtr) throw new Error('[WasmBridge FATAL] filterArenaPtr null');
-        return filterViews;
-    }
-    function getKawasePassesViews() {
-        ensureValidMemory();
-        if (!STATE.kawasePassesPtr) throw new Error('[WasmBridge FATAL] kawasePassesPtr null');
-        return kawasePassesViews;
-    }
     function getTelemetryViews() {
         if (!STATE.ready || !STATE.memory) return null;
         ensureValidMemory();
         if (!STATE.telemetryPtr) return null;
         return telemetryViews;
-    }
-    function getDisplayListViews() {
-        ensureValidMemory();
-        if (!STATE.displayListPtr) throw new Error('[WasmBridge FATAL] displayListPtr null');
-        return displayListViews;
-    }
-    function getStylesViews() {
-        ensureValidMemory();
-        if (!STATE.stylesPtr) throw new Error('[WasmBridge FATAL] stylesPtr null');
-        return stylesViews;
     }
     function getTextInputView() {
         ensureValidMemory();
@@ -734,16 +530,6 @@
         if (!STATE.textResultPtr) throw new Error('[WasmBridge FATAL] textResultPtr null');
         return textResultViews;
     }
-    function getGeometryNodesViews() {
-        ensureValidMemory();
-        if (!STATE.geometryNodesPtr) throw new Error('[WasmBridge FATAL] geometryNodesPtr null');
-        return geometryNodesViews;
-    }
-    function getGeometryResultViews() {
-        ensureValidMemory();
-        if (!STATE.geometryResultPtr) throw new Error('[WasmBridge FATAL] geometryResultPtr null');
-        return geometryResultViews;
-    }
     // ========================================================================
     // STOCKFISH BRIDGE INTERFACE
     // ========================================================================
@@ -754,16 +540,6 @@
         hasPercentTimes: false,
         runtimeStatus: 0,
         hasNativeRenderRuntime: false
-    };
-    const _nativeRenderPlanView = {
-        passCount: 0,
-        targetCount: 0,
-        passesU32: null,
-        passesF32: null,
-        passesIndex: 0,
-        kernelsF32: null,
-        kernelsIndex: 0,
-        supported: false
     };
     const projectJsonEncoder = new TextEncoder();
     const projectItemsDecoder = new TextDecoder();
@@ -896,52 +672,27 @@
         },
         getLastDirtyBB() {
             ensureValidMemory();
+            const wordFn = getOptionalExport('wasm_project_get_last_dirty_bb_word');
+            const blocksFn = getOptionalExport('wasm_pos_get_mask_blocks');
+            if (wordFn && blocksFn) {
+                const blocks = blocksFn() >>> 0;
+                let mask = 0n;
+                for (let b = 0; b < blocks; b++) {
+                    mask |= BigInt.asUintN(64, wordFn(b)) << BigInt(b * 64);
+                }
+                return mask;
+            }
             const fn = getOptionalExport('wasm_project_get_last_dirty_bb');
             return fn ? fn() : 0n;
-        },
-        textReveal: {
-            flags: {
-                get never() {
-                    return STATE.textRevealFlagNever;
-                },
-                get tilde() {
-                    return STATE.textRevealFlagTilde;
-                }
-            },
-            getViews() {
-                ensureValidMemory();
-                if (!STATE.textRevealViews) {
-                    throw new Error('[WasmBridge] Native text reveal buffer is unavailable.');
-                }
-                return STATE.textRevealViews;
-            },
-            mapOwners(layoutCount, segmentCount, segmentCodepointCount) {
-                ensureValidMemory();
-                if (!Number.isInteger(layoutCount) || layoutCount < 0 ||
-                    layoutCount > STATE.textRevealCapacity ||
-                    !Number.isInteger(segmentCount) || segmentCount < 0 ||
-                    !STATE.textRevealViews ||
-                    segmentCount > STATE.textRevealViews.segmentOffsets.length ||
-                    !Number.isInteger(segmentCodepointCount) || segmentCodepointCount < 0 ||
-                    segmentCodepointCount > STATE.textRevealCapacity) {
-                    throw new RangeError('[WasmBridge] Invalid text reveal owner-map input.');
-                }
-                return getExport('wasm_text_reveal_map_owners')(
-                    layoutCount, segmentCount, segmentCodepointCount
-                ) === 1;
-            },
-            evaluate(count, now) {
-                ensureValidMemory();
-                if (!Number.isInteger(count) || count < 0 ||
-                    count > STATE.textRevealCapacity || !Number.isFinite(now)) {
-                    throw new RangeError('[WasmBridge] Invalid native text reveal input.');
-                }
-                return getExport('wasm_text_reveal_evaluate')(count, now) === 1;
-            }
         },
         fontMap: {
             loadManifest(jsonText) {
                 ensureValidMemory();
+                if (typeof window !== 'undefined' && window.CanvasCompositor &&
+                    window.CanvasCompositor.WorkerPresenter &&
+                    typeof window.CanvasCompositor.WorkerPresenter.loadFontManifest === 'function') {
+                    window.CanvasCompositor.WorkerPresenter.loadFontManifest(jsonText);
+                }
                 const fn = getExport('wasm_font_map_load_manifest');
                 if (!fn) return false;
                 const encoded = new TextEncoder().encode(jsonText);
@@ -953,6 +704,11 @@
             },
             registerFile(path, bytes) {
                 ensureValidMemory();
+                if (typeof window !== 'undefined' && window.CanvasCompositor &&
+                    window.CanvasCompositor.WorkerPresenter &&
+                    typeof window.CanvasCompositor.WorkerPresenter.registerFontFile === 'function') {
+                    window.CanvasCompositor.WorkerPresenter.registerFontFile(path, bytes);
+                }
                 const commitFn = getExport('wasm_font_map_commit_file');
                 const uploadPtrFn = getExport('wasm_font_map_get_upload_ptr');
                 const uploadCapFn = getExport('wasm_font_map_get_upload_capacity');
@@ -1177,19 +933,35 @@
                 _projectDurationResult.durationMs = durationMs;
                 _projectDurationResult.hasPercentTimes =
                     (STATE.views.u32[resultU32Index + 2] & 1) !== 0;
+                const compiledPtr =
+                    getExport('wasm_manager_get_compiled_items_json_ptr')() >>> 0;
                 const compiledLength =
-                    getExport('wasm_manager_get_compiled_items_json_length')();
-                if (!compiledLength || STATE.compiledItemsJsonPtr + compiledLength >
+                    getExport('wasm_manager_get_compiled_items_json_length')() >>> 0;
+                if (!compiledPtr || !compiledLength || compiledPtr + compiledLength >
                     STATE.views.u8.length) {
                     throw new Error('[WasmBridge] Native project compiler returned an invalid item buffer.');
                 }
                 _projectDurationResult.items = JSON.parse(
                     projectItemsDecoder.decode(STATE.views.u8.subarray(
-                        STATE.compiledItemsJsonPtr,
-                        STATE.compiledItemsJsonPtr + compiledLength
+                        compiledPtr,
+                        compiledPtr + compiledLength
                     ))
                 );
+                _projectDurationResult.compileError = this.getCompileError();
                 return _projectDurationResult;
+            },
+            getCompileError() {
+                ensureValidMemory();
+                const cntFn = getOptionalExport('wasm_manager_get_compile_error_count');
+                const ptrFn = getOptionalExport('wasm_manager_get_compile_error_ptr');
+                const lenFn = getOptionalExport('wasm_manager_get_compile_error_len');
+                if (!cntFn || !ptrFn || !lenFn) return '';
+                const cnt = cntFn() >>> 0;
+                if (cnt === 0) return '';
+                const ptr = ptrFn() >>> 0;
+                const len = lenFn() >>> 0;
+                if (!ptr || !len || ptr + len > STATE.views.u8.length) return '';
+                return projectItemsDecoder.decode(STATE.views.u8.subarray(ptr, ptr + len));
             },
             // [BYPASS 1]: Zero-Copy direct buffer mapping from FileSystem into Wasm memory
             loadProjectBuffer(buffer, stageW = 1920, stageH = 1080) {
@@ -1238,9 +1010,7 @@
                     const ptr = ptrFn() >>> 0;
                     const len = lenFn() >>> 0;
                     if (ptr && len && ptr + len <= STATE.views.u8.length) {
-                        try {
-                            report = JSON.parse(projectItemsDecoder.decode(STATE.views.u8.subarray(ptr, ptr + len)));
-                        } catch (_) {}
+                        report = JSON.parse(projectItemsDecoder.decode(STATE.views.u8.subarray(ptr, ptr + len)));
                     }
                 }
                 return {
@@ -1275,16 +1045,18 @@
                 const durationMs = STATE.views.f64[resultF64Index];
                 _projectDurationResult.durationMs = durationMs;
                 _projectDurationResult.hasPercentTimes = (STATE.views.u32[resultU32Index + 2] & 1) !== 0;
-                const compiledLength = getExport('wasm_manager_get_compiled_items_json_length')();
-                if (compiledLength && STATE.compiledItemsJsonPtr + compiledLength <= STATE.views.u8.length) {
+                const compiledPtr = getExport('wasm_manager_get_compiled_items_json_ptr')() >>> 0;
+                const compiledLength = getExport('wasm_manager_get_compiled_items_json_length')() >>> 0;
+                if (compiledPtr && compiledLength && compiledPtr + compiledLength <= STATE.views.u8.length) {
                     _projectDurationResult.items = JSON.parse(
                         projectItemsDecoder.decode(STATE.views.u8.subarray(
-                            STATE.compiledItemsJsonPtr,
-                            STATE.compiledItemsJsonPtr + compiledLength
+                            compiledPtr,
+                            compiledPtr + compiledLength
                         ))
                     );
                 }
                 _projectDurationResult.nnueCut = this.readNnueCutTelemetry();
+                _projectDurationResult.compileError = this.getCompileError();
                 return _projectDurationResult;
             },
             setNativeBassEnvelope(slot, bass) {
@@ -1320,14 +1092,14 @@
             },
             analyzeAndBakeAudio(pcmSamples, sampleRate, cutoff, sensitivity, threshold, release, durationMs) {
                 ensureValidMemory();
-                if (!pcmSamples || !pcmSamples.length || !(sampleRate > 0)) return false;
+                if (!pcmSamples || !pcmSamples.length || !(sampleRate > 0)) return 0;
                 const allocFn = getExport('wasm_audio_alloc_pcm');
                 const freeFn = getExport('wasm_audio_free_pcm');
                 const analyzeFn = getExport('wasm_audio_analyze_and_bake');
-                if (!allocFn || !freeFn || !analyzeFn) return false;
+                if (!allocFn || !freeFn || !analyzeFn) return 0;
                 const sampleCount = pcmSamples.length >>> 0;
                 const pcmPtr = allocFn(sampleCount);
-                if (!pcmPtr) return false;
+                if (!pcmPtr) return 0;
                 ensureValidMemory();
                 const wasmF32 = new Float32Array(STATE.memory.buffer, pcmPtr, sampleCount);
                 wasmF32.set(pcmSamples);
@@ -1340,10 +1112,10 @@
                     Number(threshold) || 0.2,
                     Number(release) || 180,
                     Number(durationMs) || 0
-                );
+                ) >>> 0;
                 freeFn(pcmPtr);
                 ensureValidMemory();
-                return framesBaked > 0;
+                return framesBaked;
             },
             getMusicScriptEnvelope() {
                 ensureValidMemory();
@@ -1405,35 +1177,6 @@
                     Number(durationMs) || 0
                 ) === 1;
             },
-            renderNativeRenderPlanAt(timeMs, width, height) {
-                ensureValidMemory();
-                if (!_projectDurationResult.hasNativeRenderRuntime) return null;
-                if (!getExport('wasm_timeline_runtime_render_at')(
-                    Number(timeMs), width >>> 0, height >>> 0
-                )) {
-                    throw new Error('[WasmBridge] Native timeline render-plan evaluation failed.');
-                }
-                ensureValidMemory();
-                const passCount = getExport('wasm_timeline_runtime_get_pass_count')();
-                const targetCount =
-                    getExport('wasm_timeline_runtime_get_target_count')();
-                const passesPtr = getExport('wasm_timeline_runtime_get_passes')();
-                const kernelsPtr = getExport('wasm_timeline_runtime_get_kernels')();
-                if (!passesPtr || !kernelsPtr ||
-                    (passesPtr & 3) !== 0 || (kernelsPtr & 3) !== 0) {
-                    throw new Error('[WasmBridge] Native render-plan buffers are invalid.');
-                }
-                _nativeRenderPlanView.passCount = passCount;
-                _nativeRenderPlanView.targetCount = targetCount;
-                _nativeRenderPlanView.passesU32 = STATE.views.u32;
-                _nativeRenderPlanView.passesF32 = STATE.views.f32;
-                _nativeRenderPlanView.passesIndex = passesPtr >> 2;
-                _nativeRenderPlanView.kernelsF32 = STATE.views.f32;
-                _nativeRenderPlanView.kernelsIndex = kernelsPtr >> 2;
-                _nativeRenderPlanView.supported =
-                    getExport('wasm_timeline_runtime_is_supported_render_plan')() !== 0;
-                return _nativeRenderPlanView;
-            },
             parseTimelineColor(color, fallback = 0xFFFFFFFF) {
                 ensureValidMemory();
                 const defaultColor = Number(fallback) >>> 0;
@@ -1475,9 +1218,9 @@
                 if (!values[1]) return null;
                 return values[0];
             },
-            classifyTimelineItemTier(type, flags, keyframeCount, hasReveal) {
-                const mediaType = type === 'audio' ? 7 :
-                    type === 'effect' ? 8 :
+            classifyTimelineItemTier(type, flags, keyframeCount, hasDynamicContent) {
+                const mediaType = type === 'audio' ? 6 :
+                    type === 'effect' ? 7 :
                         type === 'video' ? 2 : 0;
                 const fn = getExport('wasm_manager_classify_timeline_item_tier');
                 if (!fn) {
@@ -1487,7 +1230,7 @@
                     mediaType,
                     flags >>> 0,
                     keyframeCount >>> 0,
-                    hasReveal ? 1 : 0
+                    hasDynamicContent ? 1 : 0
                 );
             },
             selectCompositeFrameMode(sceneValid, dirtyArea, fullArea, dirtyCount) {
@@ -1659,8 +1402,6 @@
                 offset += weightLength;
                 const alignLength = writeTimelineSetupText(input.textAlign, offset);
                 offset += alignLength;
-                const revealLength = writeTimelineSetupText(input.revealMode, offset);
-                offset += revealLength;
                 const transformLength = writeTimelineSetupText(input.textTransform, offset);
                 offset += transformLength;
                 const easingLength = writeTimelineSetupText(input.easing, offset);
@@ -1668,7 +1409,6 @@
                     fontLength,
                     weightLength,
                     alignLength,
-                    revealLength,
                     transformLength,
                     easingLength
                 );
@@ -1679,39 +1419,6 @@
             },
             getProjectGeneration() {
                 return getExport('wasm_manager_get_project_generation')();
-            },
-            renderAt(
-                W, H, styleEpoch, fontsVer, styleVer, mediaVer, bgHash,
-                lastFrameHash, occludedMask, nowMs, frameIndex, isPlaying
-            ) {
-                ensureValidMemory();
-                const resPtr = getExport('wasm_manager_render_at')(
-                    W >>> 0, H >>> 0, styleEpoch >>> 0, fontsVer >>> 0,
-                    styleVer >>> 0, mediaVer >>> 0, bgHash >>> 0,
-                    BigInt(lastFrameHash || 0), BigInt(occludedMask || 0),
-                    Number(nowMs) || 0, frameIndex >>> 0, isPlaying ? 1 : 0
-                );
-                if (!resPtr) {
-                    throw new Error('[WasmBridge] Native renderAt requires a loaded project.');
-                }
-                const u32Idx = resPtr >> 2;
-                const u64Idx = resPtr >> 3;
-                const resHash = STATE.views.u64
-                    ? STATE.views.u64[u64Idx]
-                    : (BigInt(STATE.views.u32[u32Idx]) |
-                        (BigInt(STATE.views.u32[u32Idx + 1]) << 32n));
-                const activeMask = STATE.views.u64
-                    ? STATE.views.u64[u64Idx + 3]
-                    : (BigInt(STATE.views.u32[u32Idx + 6]) |
-                        (BigInt(STATE.views.u32[u32Idx + 7]) << 32n));
-                return {
-                    currentHash: resHash,
-                    decision: STATE.views.u32[u32Idx + 2],
-                    ttData: STATE.views.u32[u32Idx + 3],
-                    ttTier: STATE.views.u32[u32Idx + 4],
-                    culledCount: STATE.views.u32[u32Idx + 5],
-                    activeMask
-                };
             }
         },
         getTierEnum() {
@@ -1769,46 +1476,6 @@
         // --------------------------------------------------------------------
         // 4. Báº¢NG HOÃN Vá»Š (TRANSPOSITION TABLE - STOCKFISH CLUSTER MODEL)
         // --------------------------------------------------------------------
-        ttProbe(key) {
-            ensureValidMemory();
-            const fn = getExport('wasm_tt_probe');
-            const hit = fn(BigInt(key), STATE.areaPtr, STATE.areaPtr + 4);
-            if (hit) {
-                const u32Idx = STATE.areaPtr >> 2;
-                return {
-                    hit: true,
-                    data: STATE.views.u32[u32Idx],
-                    tier: STATE.views.u32[u32Idx + 1]
-                };
-            }
-            return { hit: false, data: 0, tier: 0 };
-        },
-        ttWrite(key, data, tier = 0) {
-            const fn = getExport('wasm_tt_write');
-            fn(BigInt(key), data >>> 0, tier >>> 0);
-            return true;
-        },
-        ttClear() {
-            const fn = getExport('wasm_tt_clear');
-            fn();
-            return true;
-        },
-        ttNextGen() {
-            const fn = getExport('wasm_tt_next_gen');
-            fn();
-            return true;
-        },
-        ttSaveDisplayList(key, tier = 0) {
-            const fn = getExport('wasm_tt_save_display_list');
-            return fn(BigInt(key), tier >>> 0);
-        },
-        ttRestoreDisplayList(slot, expectedKey = 0n) {
-            const fn = getExport('wasm_tt_restore_display_list');
-            return fn(slot >>> 0, BigInt(expectedKey || 0n)) === 1;
-        },
-        // --------------------------------------------------------------------
-        // 5. SUPERFLUX BIáº¾N THIÃŠN QUANG PHá»” (SPECTRAL DIFFERENCE)
-        // --------------------------------------------------------------------
         computeSuperflux(currBands, prevBands, numBands) {
             if (STATE.ready && STATE.sampleBufPtr && STATE.areaPtr) {
                 ensureValidMemory();
@@ -1836,46 +1503,6 @@
         // DÃ¹ng chung 1 Ä‘á»‹a chá»‰ bá»™ nhá»› linear 256 bytes giá»¯a Render Core vÃ  DOM Inspector
         // --------------------------------------------------------------------
         getTelemetryViews: getTelemetryViews,
-        writeTelemetry(data) {
-            const v = getTelemetryViews();
-            if (!v) return;
-            if (data.fps !== undefined && v.f64[0] <= 0.0) v.f64[0] = data.fps;
-            if (data.frameTimeMs !== undefined && v.f64[1] <= 0.0) v.f64[1] = data.frameTimeMs;
-            if (data.cpuTimeMs !== undefined && v.f64[2] <= 0.0) v.f64[2] = data.cpuTimeMs;
-            if (data.nowMs !== undefined) v.f64[3] = data.nowMs;
-            if (data.currentHash !== undefined) {
-                if (v.u64) {
-                    v.u64[4] = BigInt(data.currentHash);
-                } else {
-                    const h = BigInt(data.currentHash);
-                    v.u32[8] = Number(h & 0xFFFFFFFFn);
-                    v.u32[9] = Number((h >> 32n) & 0xFFFFFFFFn);
-                }
-            }
-            if (data.frameIndex !== undefined) v.u32[10] = data.frameIndex >>> 0;
-            // renderMode is exclusively managed by C++ Native Core (single source of truth)
-            if (data.dirtyN !== undefined) v.u32[12] = data.dirtyN >>> 0;
-            if (data.culledCount !== undefined) v.u32[13] = data.culledCount >>> 0;
-            if (data.activeFxCount !== undefined) v.u32[14] = data.activeFxCount >>> 0;
-            if (data.activeLayersCount !== undefined) v.u32[15] = data.activeLayersCount >>> 0;
-            if (data.styleEpoch !== undefined) v.u32[16] = data.styleEpoch >>> 0;
-            if (data.fontsVer !== undefined) v.u32[17] = data.fontsVer >>> 0;
-            if (data.mediaVer !== undefined) v.u32[18] = data.mediaVer >>> 0;
-            if (data.baseW !== undefined) v.u32[19] = data.baseW >>> 0;
-            if (data.baseH !== undefined) v.u32[20] = data.baseH >>> 0;
-            if (data.previewW !== undefined) v.u32[21] = data.previewW >>> 0;
-            if (data.previewH !== undefined) v.u32[22] = data.previewH >>> 0;
-            if (data.scale !== undefined) v.f32[23] = data.scale;
-            if (data.dpr !== undefined) v.f32[24] = data.dpr;
-            if (data.ttHits !== undefined) v.u32[25] = data.ttHits >>> 0;
-            if (data.ttMisses !== undefined) v.u32[26] = data.ttMisses >>> 0;
-            if (data.zobristBreakers !== undefined) v.u32[27] = data.zobristBreakers >>> 0;
-            if (data.dirtyAreaPx !== undefined) v.u32[28] = data.dirtyAreaPx >>> 0;
-            if (data.isPlaying !== undefined) {
-                v.u32[29] = (v.u32[29] & ~1) | (data.isPlaying ? 1 : 0);
-            }
-            v.u32[30] = (v.u32[30] + 1) >>> 0; // Heartbeat increment
-        },
         get telemetry() {
             return this.readTelemetry();
         },
@@ -1884,41 +1511,55 @@
             const v = getTelemetryViews();
             if (!v) return null;
             const t = out || {};
-            t.fps = v.f64[0];
-            t.frameTimeMs = v.f64[1];
-            t.cpuTimeMs = v.f64[2];
-            t.nowMs = v.f64[3];
+            t.fps = v.f64[telemetryLayout.fps];
+            t.frameTimeMs = v.f64[telemetryLayout.frameTimeMs];
+            t.cpuTimeMs = v.f64[telemetryLayout.cpuTimeMs];
+            t.nowMs = v.f64[telemetryLayout.nowMs];
             if (v.u64) {
-                t.currentHash = v.u64[4];
+                t.currentHash = v.u64[telemetryLayout.currentHash];
             } else {
-                t.currentHash = BigInt(v.u32[8]) | (BigInt(v.u32[9]) << 32n);
+                t.currentHash = BigInt(v.u32[telemetryLayout.currentHashLo]) | (BigInt(v.u32[telemetryLayout.currentHashHi]) << 32n);
             }
             t.currentHashHex = '0x' + t.currentHash.toString(16).padStart(16, '0');
-            t.frameIndex = v.u32[10];
-            const mCode = v.u32[11];
+            t.frameIndex = v.u32[telemetryLayout.frameIndex];
+            const mCode = v.u32[telemetryLayout.renderMode];
             t.renderMode = RENDER_MODE_NAMES[mCode] || 'DIRTY';
-            t.dirtyN = v.u32[12];
-            t.culledCount = v.u32[13];
-            t.activeFxCount = v.u32[14];
-            t.activeLayersCount = v.u32[15];
-            t.styleEpoch = v.u32[16];
-            t.fontsVer = v.u32[17];
-            t.mediaVer = v.u32[18];
-            t.baseW = v.u32[19];
-            t.baseH = v.u32[20];
-            t.previewW = v.u32[21];
-            t.previewH = v.u32[22];
-            t.scale = v.f32[23];
-            t.dpr = v.f32[24];
-            t.ttHits = v.u32[25];
-            t.ttMisses = v.u32[26];
-            t.zobristBreakers = v.u32[27];
-            t.dirtyAreaPx = v.u32[28];
-            t.isPlaying = (v.u32[29] & 1) !== 0;
-            t.heartbeat = v.u32[30];
-            t.fullCount = v.u32[31];
-            t.dirtyCount = v.u32[32];
-            t.noneCount = v.u32[33];
+            t.dirtyN = v.u32[telemetryLayout.dirtyN];
+            t.culledCount = v.u32[telemetryLayout.culledCount];
+            t.activeFxCount = v.u32[telemetryLayout.activeFxCount];
+            t.activeLayersCount = v.u32[telemetryLayout.activeLayersCount];
+            t.styleEpoch = v.u32[telemetryLayout.styleEpoch];
+            t.fontsVer = v.u32[telemetryLayout.fontsVer];
+            t.mediaVer = v.u32[telemetryLayout.mediaVer];
+            t.baseW = v.u32[telemetryLayout.baseW];
+            t.baseH = v.u32[telemetryLayout.baseH];
+            t.previewW = v.u32[telemetryLayout.previewW];
+            t.previewH = v.u32[telemetryLayout.previewH];
+            t.scale = v.f32[telemetryLayout.scale];
+            t.dpr = v.f32[telemetryLayout.dpr];
+            t.ttHits = v.u32[telemetryLayout.ttHits];
+            t.ttMisses = v.u32[telemetryLayout.ttMisses];
+            t.zobristBreakers = v.u32[telemetryLayout.zobristBreakers];
+            t.dirtyAreaPx = v.u32[telemetryLayout.dirtyAreaPx];
+            t.isPlaying = (v.u32[telemetryLayout.flags] & 1) !== 0;
+            t.heartbeat = v.u32[telemetryLayout.heartbeat];
+            t.fullCount = v.u32[telemetryLayout.fullCount];
+            t.dirtyCount = v.u32[telemetryLayout.dirtyCount];
+            t.noneCount = v.u32[telemetryLayout.noneCount];
+            t.unifiedPullCount = v.u32[telemetryLayout.unifiedPullCount];
+            t.stageFxFusedCount = v.u32[telemetryLayout.stageFxFusedCount];
+            t.bloomOpCount = v.u32[telemetryLayout.bloomOpCount];
+            t.cpuFoldedFxCount = v.u32[telemetryLayout.cpuFoldedFxCount];
+            t.directScreenCount = v.u32[telemetryLayout.directScreenCount];
+            t.regimePlanHits = v.u32[telemetryLayout.regimePlanHits];
+            t.gpuTimeMs = v.f32[telemetryLayout.gpuTimeMs];
+            t.presentFps = v.f32[telemetryLayout.presentFps];
+            t.lateLatchMs = v.f32[telemetryLayout.lateLatchMs];
+            t.vsyncPeriodMs = v.f32[telemetryLayout.vsyncPeriodMs];
+            t.jitActiveArm = v.u32[telemetryLayout.jitActiveArm];
+            t.jitTierState = v.u32[telemetryLayout.jitTierState];
+            t.jitArmSwitches = v.u32[telemetryLayout.jitArmSwitches];
+            t.gpuInFlight = v.u32[telemetryLayout.gpuInFlight];
             return t;
         },
         resetTelemetry() {
@@ -1928,68 +1569,89 @@
         getActiveLayers() {
             if (!STATE.ready || !STATE.memory) return [];
             ensureValidMemory();
-            const getSlotsPtr = getExport('wasm_pos_get_evaluated_slots_ptr');
-            if (!getSlotsPtr) return [];
-            const ptr = getSlotsPtr();
-            if (!ptr) return [];
-            const getActiveMask = getExport('wasm_pos_get_active_mask');
-            const activeMask = getActiveMask ? BigInt(getActiveMask()) : ~0n;
-            const f32 = new Float32Array(STATE.memory.buffer, ptr, 64 * 16);
-            const u32 = new Uint32Array(STATE.memory.buffer, ptr, 64 * 16);
-            const u16 = new Uint16Array(STATE.memory.buffer, ptr, 64 * 32);
+            const getAbiPtr = getOptionalExport('wasm_pos_get_eval_planes_ptr');
+            if (!getAbiPtr) return [];
+            const abiPtr = getAbiPtr() >>> 0;
+            if (!abiPtr) return [];
+            const buf = STATE.memory.buffer;
+            const dv = new DataView(buf, abiPtr, 32);
+            const box4Ptr  = dv.getUint32(0, true);
+            const metaPtr  = dv.getUint32(8, true);
+            const slotCap  = dv.getUint32(12, true);
+            const zRankPtr = dv.getUint32(24, true);
+            if (!box4Ptr || !metaPtr || !zRankPtr || slotCap === 0) return [];
+
+            const blocksFn = getOptionalExport('wasm_pos_get_mask_blocks');
+            const activeWordFn = getOptionalExport('wasm_pos_get_active_mask_word');
+            const visWordFn = getOptionalExport('wasm_pos_get_eval_visible_word');
+            const dynWordFn = getOptionalExport('wasm_pos_get_eval_dynamic_word');
+            const maskBlocks = blocksFn ? (blocksFn() >>> 0) : Math.ceil(slotCap / 64);
+            const maxSlots = Math.min(slotCap, maskBlocks * 64);
+
+            const box4F32 = new Float32Array(buf, box4Ptr, maxSlots * 4);
+            const metaU16 = new Uint16Array(buf, metaPtr, maxSlots * 8);
+            const zRankU16 = new Uint16Array(buf, zRankPtr, maxSlots);
+
             const TYPE_NAMES = { 2: 'background', 3: 'text', 4: 'image', 5: 'video', 8: 'effect', 10: 'path' };
-            const typeCounters = { bg: 0, img: 0, text: 0, lyric: 0, vid: 0, path: 0, layer: 0 };
+            const typeCounters = { bg: 0, img: 0, text: 0, vid: 0, path: 0, layer: 0 };
             const layers = [];
-            for (let i = 0; i < 64; i++) {
-                const base32 = i * 16;
-                const base16 = i * 32;
-                const isVisible = u32[base32 + 10];
-                if (!isVisible) continue;
-                const origSlot = u16[base16 + 19];
-                const slot = (origSlot !== undefined && origSlot < 64) ? origSlot : i;
-                // Chỉ ghi nhận các slot thực sự nằm trong active bitboard của khung hình hiện tại
-                if (getActiveMask && !(activeMask & (1n << BigInt(slot)))) continue;
-                const x0 = f32[base32];
-                const y0 = f32[base32 + 1];
-                const x1 = f32[base32 + 2];
-                const y1 = f32[base32 + 3];
-                const w = Math.max(0, x1 - x0);
-                const h = Math.max(0, y1 - y0);
-                const opCode = u16[base16 + 16];
-                const zRank = u16[base16 + 18];
-                const custom0 = f32[base32 + 11];
-                const tlItem = (global.state && global.state.timeline && global.state.timeline[slot]) || null;
-                const rawType = TYPE_NAMES[opCode] || 'layer';
-                const isPath = (opCode === 10) || (tlItem && tlItem.type === 'path');
-                const isLyric = (tlItem && tlItem.type === 'lyric') || (opCode === 3 && tlItem && tlItem.type === 'lyric');
-                const displayType = isPath ? 'path' : (isLyric ? 'lyric' : (rawType !== 'layer' ? rawType : (tlItem && tlItem.type ? tlItem.type : rawType)));
-                // Sinh ID thông minh, ngắn gọn, trực quan (bg_1, img_1, text_1, lyric_1, path_1...)
-                let smartId = '';
-                if (tlItem && tlItem.id && typeof tlItem.id === 'string' && tlItem.id.trim()) {
-                    smartId = tlItem.id.trim();
-                } else {
-                    const prefix = displayType === 'background' ? 'bg'
-                        : displayType === 'image' ? 'img'
-                        : displayType === 'video' ? 'vid'
-                        : displayType === 'path' ? 'path'
-                        : isLyric ? 'lyric' : (displayType === 'text' ? 'text' : 'layer');
-                    typeCounters[prefix] = (typeCounters[prefix] || 0) + 1;
-                    smartId = `${prefix}_${typeCounters[prefix]}`;
+
+            for (let b = 0; b < maskBlocks; b++) {
+                let visWord = visWordFn ? BigInt.asUintN(64, visWordFn(b)) : ~0n;
+                if (activeWordFn) {
+                    visWord &= BigInt.asUintN(64, activeWordFn(b));
                 }
-                const isDynamic = (custom0 > 0.5) ||
-                    (tlItem && (
-                        (Array.isArray(tlItem.keyframes) && tlItem.keyframes.length > 1) ||
-                        tlItem.spin || tlItem.spinSpeed ||
-                        isLyric || tlItem.type === 'video'
-                    ));
-                layers.push({
-                    id: smartId,
-                    type: displayType,
-                    z: zRank,
-                    bounds: `[${Math.round(x0)}, ${Math.round(y0)}, ${Math.round(w)}, ${Math.round(h)}]`,
-                    state: isDynamic ? 'dynamic' : 'static'
-                });
+                if (visWord === 0n) continue;
+                const dynWord = dynWordFn ? BigInt.asUintN(64, dynWordFn(b)) : 0n;
+                const baseSlot = b * 64;
+                for (let bit = 0; bit < 64; bit++) {
+                    const slot = baseSlot + bit;
+                    if (slot >= maxSlots) break;
+                    const maskBit = 1n << BigInt(bit);
+                    if ((visWord & maskBit) === 0n) continue;
+                    const b4 = slot * 4;
+                    const x0 = box4F32[b4];
+                    const y0 = box4F32[b4 + 1];
+                    const x1 = box4F32[b4 + 2];
+                    const y1 = box4F32[b4 + 3];
+                    const w = Math.max(0, x1 - x0);
+                    const h = Math.max(0, y1 - y0);
+                    const opCode = metaU16[slot * 8 + 4];
+                    const zRank = zRankU16[slot];
+                    const tlItem = (global.state && global.state.timeline && global.state.timeline[slot]) || null;
+                    const rawType = TYPE_NAMES[opCode] || 'layer';
+                    const isPath = (opCode === 10) || (tlItem && tlItem.type === 'path');
+                    const displayType = isPath ? 'path' : (rawType !== 'layer' ? rawType : (tlItem && tlItem.type ? tlItem.type : rawType));
+                    let smartId = '';
+                    if (tlItem && tlItem.id && typeof tlItem.id === 'string' && tlItem.id.trim()) {
+                        smartId = tlItem.id.trim();
+                    } else {
+                        const prefix = displayType === 'background' ? 'bg'
+                            : displayType === 'image' ? 'img'
+                            : displayType === 'video' ? 'vid'
+                            : displayType === 'path' ? 'path'
+                            : (displayType === 'text' ? 'text' : 'layer');
+                        typeCounters[prefix] = (typeCounters[prefix] || 0) + 1;
+                        smartId = `${prefix}_${typeCounters[prefix]}`;
+                    }
+                    const isDynamic = ((dynWord & maskBit) !== 0n) ||
+                        (tlItem && (
+                            (Array.isArray(tlItem.keyframes) && tlItem.keyframes.length > 1) ||
+                            Array.isArray(tlItem.spans) || Array.isArray(tlItem.inlines) ||
+                            tlItem.onInit !== undefined || tlItem.onAdd !== undefined ||
+                            tlItem.spin || tlItem.spinSpeed ||
+                            tlItem.type === 'video'
+                        ));
+                    layers.push({
+                        id: smartId,
+                        type: displayType,
+                        z: zRank,
+                        bounds: `[${Math.round(x0)}, ${Math.round(y0)}, ${Math.round(w)}, ${Math.round(h)}]`,
+                        state: isDynamic ? 'dynamic' : 'static'
+                    });
+                }
             }
+            layers.sort((a, b) => a.z - b.z);
             const hasExplicitBg = layers.some(l => l.type === 'background');
             if (!hasExplicitBg) {
                 const stageW = (global.state && global.state.renderConfig && global.state.renderConfig.baseW) || 1920;
@@ -2004,21 +1666,6 @@
             }
             return layers;
         },
-        getSlotBounds(slot) {
-            if (!STATE.ready || !STATE.memory || slot < 0 || slot >= 64) return null;
-            ensureValidMemory();
-            const getSlotsPtr = getExport('wasm_pos_get_evaluated_slots_ptr');
-            if (!getSlotsPtr) return null;
-            const ptr = getSlotsPtr();
-            if (!ptr) return null;
-            const f32 = new Float32Array(STATE.memory.buffer, ptr, 64 * 16);
-            const base = (slot >>> 0) * 16;
-            const x0 = f32[base];
-            const y0 = f32[base + 1];
-            const x1 = f32[base + 2];
-            const y1 = f32[base + 3];
-            return { x: x0, y: y0, w: Math.max(0, x1 - x0), h: Math.max(0, y1 - y0) };
-        },
         getActiveEffects() {
             if (!STATE.ready || !STATE.memory) return [];
             ensureValidMemory();
@@ -2029,6 +1676,7 @@
             if (!count || count <= 0 || count > 2048) return [];
             const ptr = getPasses();
             if (!ptr || (ptr + count * 40) > STATE.memory.buffer.byteLength) return [];
+            // Exact 1:1 match with C++ RuntimePassKind (native/timeline/runtime/runtime.h)
             const PASS_NAMES = {
                 0: 'clear-scene',
                 1: 'draw-layer',
@@ -2038,64 +1686,23 @@
                 5: 'composite-blur',
                 6: 'composite-glow',
                 7: 'composite-scene-blur',
-                8: 'brightness',
-                9: 'copy-scene',
-                10: 'zoom',
-                11: 'shake',
-                12: 'bloom-extract',
-                13: 'bloom-down',
-                14: 'bloom-up',
-                15: 'bloom-composite',
-                16: 'shader-effect'
-            };
-            const SHADER_EFFECT_NAMES = {
-                0: 'none',
-                1: 'gaussian-blur',
-                2: 'glow',
-                3: 'flicker',
-                4: 'zoom',
-                5: 'shake',
-                6: 'bloom',
-                7: 'intro',
-                8: 'outro',
-                9: 'glitch',
-                10: 'matrix',
-                11: 'rain-drop',
-                17: 'turbulent',
-                18: 'twirl',
-                19: 'pinch',
-                20: 'lens',
-                21: 'chromatic',
-                22: 'zoom-blur',
-                23: 'motion-blur',
-                24: 'glitch-rgb',
-                25: 'cyber-scan',
-                26: 'fire',
-                27: 'rain-bokeh',
-                28: 'film-burn',
-                29: 'fxaa'
+                8: 'copy-scene',
+                9: 'fuse-fx-chain',
+                10: 'bloom-pyramid'
             };
             const u8 = new Uint8Array(STATE.memory.buffer, ptr, count * 40);
             const u32 = new Uint32Array(STATE.memory.buffer, ptr, count * 10);
-            const f32 = new Float32Array(STATE.memory.buffer, ptr, count * 10);
             const getStart = getExport('wasm_pos_get_item_start_ms');
             const getEnd = getExport('wasm_pos_get_item_end_ms');
+            const getStageFxSlot = getOptionalExport('wasm_timeline_runtime_get_stage_fx_slot');
             const seenSlots = new Set();
             const effects = [];
-            for (let i = 0; i < count; i++) {
-                const kind = u8[i * 40];
-                if (kind <= 1 || kind === 9) continue;
-                const slot = u32[i * 10 + 1];
-                if (seenSlots.has(slot)) continue;
+
+            const pushEffectSlot = (slot, fallbackName, pipelineName) => {
+                if (slot === 0xFFFF || seenSlots.has(slot)) return;
                 seenSlots.add(slot);
-                const kernelIndex = u8[i * 40 + 3];
-                let effectName = (kind === 16)
-                    ? (SHADER_EFFECT_NAMES[kernelIndex] || 'shader-effect')
-                    : (PASS_NAMES[kind] || `effect-${kind}`);
                 const item = (global.state && global.state.timeline && global.state.timeline[slot]) || null;
-                if (item && item.effect) {
-                    effectName = item.effect;
-                }
+                const effectName = (item && item.effect) ? item.effect : fallbackName;
                 let startMs = 0;
                 let endMs = 0;
                 if (item && item.start !== undefined && item.end !== undefined) {
@@ -2105,11 +1712,6 @@
                     startMs = Number(getStart(slot >>> 0));
                     endMs = Number(getEnd(slot >>> 0));
                 }
-                // Phân nhóm hiệu ứng theo chức năng kỹ thuật:
-                // - transition: hiệu ứng chuyển tiếp (intro, outro, transition-*)
-                // - element: hiệu ứng nội bộ của 1 phần tử (gắn trực tiếp vào text, image, div...)
-                // - full-layer: hiệu ứng toàn layer / chèn theo layer (có z-index cụ thể < 9999 hoặc layer)
-                // - full-screen: hiệu ứng toàn màn hình (phủ trọn viewport không giới hạn layer)
                 const hasExplicitLayer = Boolean(
                     item && (item.layer !== undefined || (item['z-index'] !== undefined && item['z-index'] < 9999))
                 );
@@ -2120,16 +1722,8 @@
                     groupName = 'element';
                 } else if (hasExplicitLayer) {
                     groupName = 'full-layer';
-                } else {
-                    groupName = 'full-screen';
                 }
                 const zVal = hasExplicitLayer ? item['z-index'] : slot;
-                let pipelineName = 'Ping-Pong';
-                if ((kind >= 12 && kind <= 15) || effectName === 'bloom') {
-                    pipelineName = 'MIP-Pyramid';
-                } else if (kind === 3 || kind === 4 || kind === 5 || kind === 7) {
-                    pipelineName = 'Dual-Pass';
-                }
                 effects.push({
                     name: effectName,
                     kind: `${pipelineName} (WebGL)`,
@@ -2140,6 +1734,30 @@
                     params: groupName,
                     group: groupName
                 });
+            };
+
+            for (let i = 0; i < count; i++) {
+                const kind = u8[i * 40];
+                if (kind <= 1 || kind === 8) continue; // skip ClearScene, DrawLayer, CopyScene
+                if (kind === 9) {
+                    // FuseFxChain: slot = fxBegin, kernelIndex = fxLen
+                    const fxBegin = u32[i * 10 + 1];
+                    const fxLen = u8[i * 40 + 3];
+                    if (getStageFxSlot && fxLen > 0) {
+                        for (let k = 0; k < fxLen; k++) {
+                            pushEffectSlot(getStageFxSlot((fxBegin + k) >>> 0) >>> 0, 'fuse-fx-chain', 'UFE-Fused');
+                        }
+                    } else {
+                        pushEffectSlot(fxBegin, 'fuse-fx-chain', 'UFE-Fused');
+                    }
+                    continue;
+                }
+                const slot = u32[i * 10 + 1];
+                const fallbackName = PASS_NAMES[kind] || `effect-${kind}`;
+                const pipelineName = (kind === 10)
+                    ? 'MIP-Pyramid'
+                    : ((kind >= 2 && kind <= 7) ? 'Dual-Pass' : 'Ping-Pong');
+                pushEffectSlot(slot, fallbackName, pipelineName);
             }
             return effects;
         },
@@ -2147,335 +1765,6 @@
             const fn = getExport('wasm_telemetry_record_frame_time');
             if (!fn) throw new Error('[WasmBridge] Native frame-time telemetry is unavailable.');
             return fn(deltaMs);
-        },
-        // --------------------------------------------------------------------
-        // 8. BINARY DISPLAY LIST COMMAND BUFFER (INVERTED WASM PIPELINE)
-        // --------------------------------------------------------------------
-        getDisplayListViews: getDisplayListViews,
-        displayList: {
-            OPCODES: {
-                NOP: 0,
-                CLEAR_RECT: 1,
-                DRAW_RECT: 2,
-                DRAW_TEXT: 3,
-                DRAW_IMAGE: 4,
-                DRAW_VIDEO: 5,
-                PUSH_CLIP: 6,
-                POP_CLIP: 7,
-                PUSH_FILTER: 8,
-                POP_FILTER: 9
-            },
-            reset() {
-                dlCount = 0;
-                const fn = getExport('wasm_display_list_reset') || getExport('wasm_set_display_list_count');
-                if (fn) fn(0);
-            },
-            getCount() {
-                const getFn = getExport('wasm_get_display_list_count');
-                if (getFn) return getFn();
-                return dlCount;
-            },
-            setCount(n) {
-                dlCount = Math.min(256, Math.max(0, n));
-                const setFn = getExport('wasm_set_display_list_count');
-                if (setFn) setFn(dlCount);
-            },
-            push(opCode, uid, x0, y0, x1, y1, opacity = 1.0, aux = 0, flags = 0) {
-                const fnPush = getExport('wasm_display_list_push');
-                const styleSlot = aux & 0xFFFF;
-                const filterSlot = (aux >>> 16) & 0xFFFF;
-                fnPush(opCode >>> 0, flags >>> 0, uid >>> 0, x0, y0, x1, y1, opacity, styleSlot, filterSlot);
-                dlCount = this.getCount();
-                return dlCount - 1;
-            },
-            generateFromScene(nodeCount, viewportW = 0, viewportH = 0) {
-                ensureValidMemory();
-                const fn = getExport('wasm_display_list_generate_from_scene');
-                dlCount = fn(nodeCount >>> 0, viewportW, viewportH);
-                return dlCount;
-            },
-            cull(occludedMask, W, H) {
-                const cullFn = getExport('wasm_display_list_cull');
-                return cullFn(BigInt(occludedMask), W, H);
-            },
-            getCommand(idx, outCmd) {
-                ensureValidMemory();
-                const v = getDisplayListViews();
-                const u16 = v.u16;
-                const u32 = v.u32;
-                const f32 = v.f32;
-                const base16 = idx << 4;
-                const base32 = idx << 3;
-                const out = outCmd || {};
-                out.opCode = u16[base16 + 0];
-                out.flags = u16[base16 + 1];
-                out.resourceId = u32[base32 + 1];
-                out.x0 = f32[base32 + 2];
-                out.y0 = f32[base32 + 3];
-                out.x1 = f32[base32 + 4];
-                out.y1 = f32[base32 + 5];
-                out.opacity = f32[base32 + 6];
-                out.styleSlot = u16[base16 + 14];
-                out.filterSlot = u16[base16 + 15];
-                return out;
-            }
-        },
-        // --------------------------------------------------------------------
-        // 9. INVERTED PIPELINE MASTER EVALUATION (SINGLE BOUNDARY CROSSING)
-        // --------------------------------------------------------------------
-        evaluatePositionPipeline(W, H, styleEpoch, fontsVer, styleVer, mediaVer, bgHash, lastFrameHash, occludedMask, nowMs, frameIndex, isPlaying) {
-            return WasmBridge.manager.renderAt(
-                W, H, styleEpoch, fontsVer, styleVer, mediaVer, bgHash,
-                lastFrameHash, occludedMask, nowMs, frameIndex, isPlaying
-            );
-        },
-        evaluateFramePipeline(W, H, styleEpoch, fontsVer, styleVer, mediaVer, bgHash, itemKeysBuf, count, lastFrameHash, occludedMask, nowMs, frameIndex, isPlaying) {
-            ensureValidMemory();
-            const u64Offset = STATE.itemKeysBufPtr >> 3;
-            const n = Math.min(count, STATE.itemKeysCapacity);
-            if (itemKeysBuf && n > 0 && STATE.views.u64) {
-                STATE.views.u64.set(itemKeysBuf.subarray(0, n), u64Offset);
-            }
-            const fn = getExport('wasm_render_pipeline_evaluate');
-            const resPtr = fn(
-                W, H, styleEpoch, fontsVer, styleVer, mediaVer, bgHash,
-                n, BigInt(lastFrameHash || 0), BigInt(occludedMask || 0),
-                nowMs, frameIndex >>> 0, isPlaying ? 1 : 0
-            );
-            if (!resPtr) throw new Error('[WasmBridge FATAL] render_pipeline_evaluate returned null!');
-            const u32Idx = resPtr >> 2;
-            const u64Idx = resPtr >> 3;
-            const resHash = STATE.views.u64 ? STATE.views.u64[u64Idx] : (BigInt(STATE.views.u32[u32Idx]) | (BigInt(STATE.views.u32[u32Idx + 1]) << 32n));
-            return {
-                currentHash: resHash,
-                decision: STATE.views.u32[u32Idx + 2], // 0=DIRTY, 1=FULL, 2=ZOBRIST_SKIP, 3=TT_HIT
-                ttData: STATE.views.u32[u32Idx + 3],
-                ttTier: STATE.views.u32[u32Idx + 4],
-                culledCount: STATE.views.u32[u32Idx + 5]
-            };
-        },
-        // --------------------------------------------------------------------
-        // 10. CSS-COMPLIANT NATIVE STYLE ENGINE (PACKEDSTYLE 128 BYTES & ZERO-GC COMPILER)
-        // --------------------------------------------------------------------
-        getStylesViews: getStylesViews,
-        styleEngine: {
-            BITS: {
-                TRANSFORM: 1 << 0,
-                OPACITY: 1 << 1,
-                FILTER: 1 << 2,
-                BORDER: 1 << 3,
-                RADIUS: 1 << 4,
-                TYPOGRAPHY: 1 << 5,
-                ANIMATION: 1 << 6,
-                SHADOW: 1 << 7,
-                CLIP: 1 << 8,
-                BACKGROUND: 1 << 9,
-                VISIBLE: 1 << 10
-            },
-            reset(slotIdx) {
-                if (slotIdx < 0 || slotIdx >= 256) return;
-                const fn = getExport('wasm_style_reset');
-                if (fn) {
-                    fn(slotIdx);
-                    return;
-                }
-                const v = getStylesViews();
-                const base = slotIdx << 5;
-                v.u32.fill(0, base, base + 32);
-                v.f32[base + 6] = 1.0;
-                v.f32[base + 7] = 1.0;
-                v.f32[base + 13] = 1.0;
-                v.u32[base + 15] = 1 << 10;
-                v.u32[base + 16] = 0xFFFFFFFF;
-                v.f32[base + 24] = 32.0;
-                v.f32[base + 26] = 1.2;
-                v.f32[base + 29] = 1.0;
-                v.f32[base + 30] = 1.0;
-            },
-            compile(css, slotIdx = 0) {
-                if (slotIdx < 0 || slotIdx >= 256) return -1;
-                this.reset(slotIdx);
-                if (!css || typeof css !== 'object') return slotIdx;
-                const v = getStylesViews();
-                const base = slotIdx << 5;
-                let flags = 1 << 10; // VISIBLE
-                // 1. Geometry (x, y, w, h)
-                if (css.x !== undefined || css.left !== undefined) {
-                    v.f32[base + 0] = parseFloat(css.x !== undefined ? css.x : css.left) || 0;
-                }
-                if (css.y !== undefined || css.top !== undefined) {
-                    v.f32[base + 1] = parseFloat(css.y !== undefined ? css.y : css.top) || 0;
-                }
-                if (css.width !== undefined || css.w !== undefined) {
-                    v.f32[base + 2] = parseFloat(css.width !== undefined ? css.width : css.w) || 0;
-                }
-                if (css.height !== undefined || css.h !== undefined) {
-                    v.f32[base + 3] = parseFloat(css.height !== undefined ? css.height : css.h) || 0;
-                }
-                // 2. Transforms (translate, scale, rotate, skew, origin)
-                let hasTransform = false;
-                if (css.transform) {
-                    hasTransform = true;
-                    if (typeof css.transform === 'string') {
-                        const tObj = { translateX: 0, translateY: 0, scaleX: 1, scaleY: 1, rotateDeg: 0, skewX: 0, skewY: 0 };
-                        parseCssTransform(css.transform, tObj);
-                        v.f32[base + 4] = tObj.translateX;
-                        v.f32[base + 5] = tObj.translateY;
-                        v.f32[base + 6] = tObj.scaleX;
-                        v.f32[base + 7] = tObj.scaleY;
-                        v.f32[base + 8] = tObj.rotateDeg;
-                        v.f32[base + 9] = tObj.skewX;
-                        v.f32[base + 10] = tObj.skewY;
-                    } else if (typeof css.transform === 'object') {
-                        if (css.transform.translate) {
-                            v.f32[base + 4] = parseFloat(css.transform.translate[0]) || 0;
-                            v.f32[base + 5] = parseFloat(css.transform.translate[1]) || 0;
-                        }
-                        if (css.transform.scale !== undefined) {
-                            const s = css.transform.scale;
-                            v.f32[base + 6] = Array.isArray(s) ? (parseFloat(s[0]) || 1) : (parseFloat(s) || 1);
-                            v.f32[base + 7] = Array.isArray(s) ? (parseFloat(s[1]) || 1) : (parseFloat(s) || 1);
-                        }
-                        if (css.transform.rotate !== undefined) {
-                            v.f32[base + 8] = parseFloat(css.transform.rotate) || 0;
-                        }
-                    }
-                }
-                if (css.translateX !== undefined) { v.f32[base + 4] = parseFloat(css.translateX) || 0; hasTransform = true; }
-                if (css.translateY !== undefined) { v.f32[base + 5] = parseFloat(css.translateY) || 0; hasTransform = true; }
-                if (css.scaleX !== undefined) { v.f32[base + 6] = parseFloat(css.scaleX) || 1; hasTransform = true; }
-                if (css.scaleY !== undefined) { v.f32[base + 7] = parseFloat(css.scaleY) || 1; hasTransform = true; }
-                if (css.rotate !== undefined || css.rotateDeg !== undefined) {
-                    v.f32[base + 8] = parseFloat(css.rotate !== undefined ? css.rotate : css.rotateDeg) || 0;
-                    hasTransform = true;
-                }
-                if (hasTransform) flags |= (1 << 0); // STYLE_BIT_TRANSFORM
-                // Transform Origin
-                if (css.transformOrigin) {
-                    if (Array.isArray(css.transformOrigin)) {
-                        v.f32[base + 11] = parseFloat(css.transformOrigin[0]) || 0;
-                        v.f32[base + 12] = parseFloat(css.transformOrigin[1]) || 0;
-                    } else if (typeof css.transformOrigin === 'string') {
-                        const parts = css.transformOrigin.split(' ');
-                        v.f32[base + 11] = parseFloat(parts[0]) || 0;
-                        v.f32[base + 12] = parseFloat(parts[1]) || 0;
-                    }
-                }
-                // 3. Opacity & Z-Index
-                if (css.opacity !== undefined) {
-                    v.f32[base + 13] = Math.min(1.0, Math.max(0.0, parseFloat(css.opacity) || 0));
-                    flags |= (1 << 1); // STYLE_BIT_OPACITY
-                }
-                if (css.zIndex !== undefined) {
-                    v.i32[base + 14] = parseInt(css.zIndex, 10) || 0;
-                }
-                // 4. Colors
-                if (css.color !== undefined) {
-                    v.u32[base + 16] = WasmBridge.manager.parseTimelineColor(css.color, 0xFFFFFFFF);
-                }
-                if (css.backgroundColor !== undefined || css['background-color'] !== undefined || css.bg !== undefined) {
-                    const bg = css.backgroundColor || css['background-color'] || css.bg;
-                    v.u32[base + 17] = WasmBridge.manager.parseTimelineColor(bg, 0);
-                    flags |= (1 << 9); // STYLE_BIT_BACKGROUND
-                }
-                if (css.borderColor !== undefined || css['border-color'] !== undefined) {
-                    v.u32[base + 18] = WasmBridge.manager.parseTimelineColor(css.borderColor || css['border-color'], 0);
-                    flags |= (1 << 3); // STYLE_BIT_BORDER
-                }
-                if (css.borderWidth !== undefined || css['border-width'] !== undefined) {
-                    v.f32[base + 19] = parseFloat(css.borderWidth || css['border-width']) || 0;
-                    flags |= (1 << 3);
-                }
-                // 5. Border Radius
-                const r = css.borderRadius !== undefined ? css.borderRadius : css['border-radius'];
-                if (r !== undefined) {
-                    flags |= (1 << 4); // STYLE_BIT_RADIUS
-                    if (typeof r === 'number') {
-                        v.f32[base + 20] = r; v.f32[base + 21] = r;
-                        v.f32[base + 22] = r; v.f32[base + 23] = r;
-                    } else if (Array.isArray(r)) {
-                        v.f32[base + 20] = parseFloat(r[0]) || 0;
-                        v.f32[base + 21] = parseFloat(r[1]) || v.f32[base + 20];
-                        v.f32[base + 22] = parseFloat(r[2]) || v.f32[base + 20];
-                        v.f32[base + 23] = parseFloat(r[3]) || v.f32[base + 21];
-                    }
-                }
-                // 6. Typography
-                if (css.fontSize !== undefined || css['font-size'] !== undefined) {
-                    v.f32[base + 24] = parseFloat(css.fontSize || css['font-size']) || 32;
-                    flags |= (1 << 5); // STYLE_BIT_TYPOGRAPHY
-                }
-                if (css.letterSpacing !== undefined || css['letter-spacing'] !== undefined) {
-                    v.f32[base + 25] = parseFloat(css.letterSpacing || css['letter-spacing']) || 0;
-                    flags |= (1 << 5);
-                }
-                if (css.lineHeight !== undefined || css['line-height'] !== undefined) {
-                    v.f32[base + 26] = parseFloat(css.lineHeight || css['line-height']) || 1.2;
-                    flags |= (1 << 5);
-                }
-                let weight = 400, fStyle = 0, align = 0;
-                if (css.fontWeight || css['font-weight']) {
-                    const fw = String(css.fontWeight || css['font-weight']).toLowerCase();
-                    if (fw === 'bold' || fw === '700') weight = 700;
-                    else if (fw === '600') weight = 600;
-                    else if (fw === '300' || fw === 'light') weight = 300;
-                    else weight = parseInt(fw, 10) || 400;
-                }
-                if (css.textAlign || css['text-align']) {
-                    const ta = String(css.textAlign || css['text-align']).toLowerCase();
-                    if (ta === 'center') align = 1;
-                    else if (ta === 'right') align = 2;
-                    else if (ta === 'justify') align = 3;
-                }
-                v.u32[base + 27] = ((weight & 0xFFFF) << 16) | ((fStyle & 0xFF) << 8) | (align & 0xFF);
-                // 7. Filters & Blend Modes
-                if (css.filter) {
-                    flags |= (1 << 2); // STYLE_BIT_FILTER
-                    const fObj = { filterBlur: 0, filterBright: 1, filterContrast: 1 };
-                    parseCssFilter(css.filter, fObj);
-                    v.f32[base + 28] = fObj.filterBlur;
-                    v.f32[base + 29] = fObj.filterBright;
-                    v.f32[base + 30] = fObj.filterContrast;
-                }
-                let blend = 0;
-                const bm = css.mixBlendMode || css['mix-blend-mode'];
-                if (bm) {
-                    if (bm === 'screen') blend = 1;
-                    else if (bm === 'multiply') blend = 2;
-                    else if (bm === 'overlay') blend = 3;
-                    else if (bm === 'add') blend = 4;
-                }
-                v.u32[base + 31] = (blend & 0xFF);
-                v.u32[base + 15] = flags >>> 0;
-                return slotIdx;
-            },
-            computeAffine2D(slotIdx, out6Floats) {
-                const out = out6Floats || new Float32Array(6);
-                const fn = getExport('wasm_style_compute_affine_2d');
-                fn(slotIdx, STATE.areaPtr);
-                out.set(STATE.views.f32.subarray(STATE.areaPtr >> 2, (STATE.areaPtr >> 2) + 6));
-                return out;
-            },
-            interpolate(fromSlot, toSlot, t, outSlot) {
-                const fn = getExport('wasm_style_interpolate');
-                fn(fromSlot, toSlot, t, outSlot);
-                return outSlot;
-            },
-            hash(slotIdx) {
-                const fn = getExport('wasm_style_hash');
-                if (fn) {
-                    return BigInt.asUintN(64, fn(slotIdx));
-                }
-                const v = getStylesViews();
-                const b = slotIdx << 5;
-                let h = 0x9e3779b97f4a7c15n;
-                for (let i = 0; i < 32; i += 2) {
-                    const w = BigInt(v.u32[b + i]) | (BigInt(v.u32[b + i + 1]) << 32n);
-                    h ^= w * 0x517cc1b727220a95n;
-                    h = BigInt.asUintN(64, (h << 31n) | (h >> 33n));
-                }
-                return h === 0n ? 1n : h;
-            }
         },
         // --------------------------------------------------------------------
         // 11. DOM-INDEPENDENT VECTOR/MSDF TYPOGRAPHY & WORD-WRAPPING ENGINE
@@ -2609,345 +1898,56 @@
                 };
             }
         },
-        // --------------------------------------------------------------------
-        // 12. HIERARCHICAL 2D SCENE GRAPH & SIMD128 VECTORIZED AABB ENGINE
-        // TÃ­nh toÃ¡n ma tráº­n phÃ¢n cáº¥p cÃ¢y vÃ  AABB 4 Ä‘á»‰nh song song báº±ng SIMD128
-        // Cáº¯t tá»‰a viewport vÃ  scissor clip box 0-allocation branchless
-        // --------------------------------------------------------------------
-        geometryEngine: {
-            FLAGS: {
-                VISIBLE: 1 << 0,
-                DIRTY: 1 << 1,
-                CULLED: 1 << 2,
-                HAS_CLIP: 1 << 3,
-                OPAQUE: 1 << 4
-            },
-            resetNode(idx) {
-                if (idx < 0 || idx >= 256) return;
-                const fn = getExport('wasm_geometry_reset_node');
-                if (fn) {
-                    fn(idx);
-                    return;
-                }
-                const v = getGeometryNodesViews();
-                const baseF = idx << 4;
-                const base16 = idx << 5;
-                v.f32[baseF + 0] = 1; v.f32[baseF + 1] = 0;
-                v.f32[baseF + 2] = 0; v.f32[baseF + 3] = 1;
-                v.f32[baseF + 4] = 0; v.f32[baseF + 5] = 0;
-                v.f32[baseF + 6] = 0; v.f32[baseF + 7] = 0;
-                v.f32[baseF + 8] = 0; v.f32[baseF + 9] = 0;
-                v.f32[baseF + 10] = 0; v.f32[baseF + 11] = 0;
-                v.f32[baseF + 12] = 0; v.f32[baseF + 13] = 0;
-                v.u16[base16 + 28] = 0xFFFF;
-                v.u16[base16 + 29] = idx;
-                v.u16[base16 + 30] = 0xFFFF;
-                v.u16[base16 + 31] = 1 | 2;
-            },
-            setNodeLocal(idx, x, y, w, h, parentIdx = 0xFFFF, styleSlot = idx, clipNode = 0xFFFF, flags = 1) {
-                if (idx < 0 || idx >= 256) return;
-                const fn = getExport('wasm_geometry_set_node_local');
-                if (fn) {
-                    fn(idx, x, y, w, h, parentIdx, styleSlot, clipNode, flags);
-                    return;
-                }
-                const v = getGeometryNodesViews();
-                const baseF = idx << 4;
-                const base16 = idx << 5;
-                v.f32[baseF + 10] = x;
-                v.f32[baseF + 11] = y;
-                v.f32[baseF + 12] = w;
-                v.f32[baseF + 13] = h;
-                v.u16[base16 + 28] = parentIdx;
-                v.u16[base16 + 29] = styleSlot;
-                v.u16[base16 + 30] = clipNode;
-                v.u16[base16 + 31] = flags | 2;
-            },
-            evaluateScene(nodeCount, viewportW = 0, viewportH = 0) {
+        textPresets: {
+            _cache: null,
+            _shaderCache: new Map(),
+            getCatalog() {
+                if (this._cache) return this._cache;
+                const ptrFn = getOptionalExport('wasm_text_preset_catalog_ptr');
+                const lenFn = getOptionalExport('wasm_text_preset_catalog_len');
+                if (!ptrFn || !lenFn) return null;
+                const ptr = ptrFn() >>> 0;
+                const len = lenFn() >>> 0;
+                if (!ptr || !len) return null;
                 ensureValidMemory();
-                const n = Math.min(256, Math.max(0, nodeCount));
-                const fn = getExport('wasm_geometry_evaluate_scene');
-                fn(n, viewportW, viewportH);
-                const res = getGeometryResultViews();
-                return {
-                    totalNodes: res.u32[0],
-                    visibleNodes: res.u32[1],
-                    culledNodes: res.u32[2],
-                    clippedNodes: res.u32[3],
-                    sceneMinX: res.f32[4],
-                    sceneMinY: res.f32[5],
-                    sceneMaxX: res.f32[6],
-                    sceneMaxY: res.f32[7]
-                };
+                if (ptr + len > STATE.views.u8.length) return null;
+                const text = projectItemsDecoder.decode(STATE.views.u8.subarray(ptr, ptr + len));
+                this._cache = JSON.parse(text);
+                return this._cache;
             },
-            getNode(idx, out) {
-                if (idx < 0 || idx >= 256) return null;
-                const v = getGeometryNodesViews();
-                const baseF = idx << 4;
-                const base16 = idx << 5;
-                const obj = out || {};
-                obj.worldMat = obj.worldMat || new Float32Array(6);
-                obj.worldMat[0] = v.f32[baseF + 0];
-                obj.worldMat[1] = v.f32[baseF + 1];
-                obj.worldMat[2] = v.f32[baseF + 2];
-                obj.worldMat[3] = v.f32[baseF + 3];
-                obj.worldMat[4] = v.f32[baseF + 4];
-                obj.worldMat[5] = v.f32[baseF + 5];
-                obj.aabb = obj.aabb || new Float32Array(4);
-                obj.aabb[0] = v.f32[baseF + 6];
-                obj.aabb[1] = v.f32[baseF + 7];
-                obj.aabb[2] = v.f32[baseF + 8];
-                obj.aabb[3] = v.f32[baseF + 9];
-                obj.local = obj.local || new Float32Array(4);
-                obj.local[0] = v.f32[baseF + 10];
-                obj.local[1] = v.f32[baseF + 11];
-                obj.local[2] = v.f32[baseF + 12];
-                obj.local[3] = v.f32[baseF + 13];
-                obj.parentIndex = v.u16[base16 + 28];
-                obj.styleSlot = v.u16[base16 + 29];
-                obj.clipNode = v.u16[base16 + 30];
-                obj.flags = v.u16[base16 + 31];
-                return obj;
-            },
-            computeAABB(a, b, c, d, tx, ty, lx, ly, lw, lh, outAABB) {
-                const out = outAABB || new Float32Array(4);
-                const fn = getExport('wasm_geometry_compute_aabb_simd');
-                if (fn && STATE.areaPtr) {
-                    fn(a, b, c, d, tx, ty, lx, ly, lw, lh, STATE.areaPtr);
-                    out.set(STATE.views.f32.subarray(STATE.areaPtr >> 2, (STATE.areaPtr >> 2) + 4));
-                    return out;
-                }
-                const x0 = a * lx + c * ly + tx;
-                const y0 = b * lx + d * ly + ty;
-                const x1 = a * (lx + lw) + c * ly + tx;
-                const y1 = b * (lx + lw) + d * ly + ty;
-                const x2 = a * (lx + lw) + c * (ly + lh) + tx;
-                const y2 = b * (lx + lw) + d * (ly + lh) + ty;
-                const x3 = a * lx + c * (ly + lh) + tx;
-                const y3 = b * lx + d * (ly + lh) + ty;
-                out[0] = Math.min(x0, x1, x2, x3);
-                out[1] = Math.min(y0, y1, y2, y3);
-                out[2] = Math.max(x0, x1, x2, x3);
-                out[3] = Math.max(y0, y1, y2, y3);
-                return out;
-            },
-            getViews() {
-                return {
-                    nodesViews: getGeometryNodesViews(),
-                    resultViews: getGeometryResultViews()
-                };
-            }
-        },
-        // --------------------------------------------------------------------
-        // 7. SHADER PIPELINE & CSS FILTER / BLEND MODE (PHA 4)
-        // --------------------------------------------------------------------
-        filterPipeline: {
-            BLEND_MODES: {
-                NORMAL: 0,
-                MULTIPLY: 1,
-                SCREEN: 2,
-                OVERLAY: 3,
-                DARKEN: 4,
-                LIGHTEN: 5,
-                COLOR_DODGE: 6,
-                COLOR_BURN: 7,
-                HARD_LIGHT: 8,
-                SOFT_LIGHT: 9,
-                DIFFERENCE: 10,
-                EXCLUSION: 11
-            },
-            FILTER_BITS: {
-                BLUR: 1 << 0,
-                SHADOW: 1 << 1,
-                BRIGHTNESS: 1 << 2,
-                CONTRAST: 1 << 3,
-                SATURATE: 1 << 4,
-                HUE_ROTATE: 1 << 5,
-                INVERT: 1 << 6,
-                SEPIA: 1 << 7,
-                BLEND_MODE: 1 << 8
-            },
-            reset(idx) {
-                if (idx < 0 || idx >= 256) return;
-                const fn = getExport('wasm_filter_reset');
-                if (fn) { fn(idx); return; }
-                const v = getFilterViews();
-                const baseF = idx << 4;
-                v.f32.fill(0, baseF, baseF + 16);
-                v.f32[baseF + 6] = 1.0; // bright
-                v.f32[baseF + 7] = 1.0; // contrast
-                v.f32[baseF + 8] = 1.0; // sat
-                v.f32[baseF + 12] = 1.0; // opacity
-            },
-            setBlur(idx, radius) {
-                if (idx < 0 || idx >= 256) return;
-                const fn = getExport('wasm_filter_set_blur');
-                if (fn) { fn(idx, radius); return; }
-                const v = getFilterViews();
-                const baseF = idx << 4;
-                v.f32[baseF + 0] = Math.max(0, radius);
-                if (v.f32[baseF + 0] > 0.01) v.u32[baseF + 14] |= (1 << 0);
-                else v.u32[baseF + 14] &= ~(1 << 0);
-            },
-            setShadow(idx, ox, oy, blur, spread = 0, colorRgba = 0x80000000) {
-                if (idx < 0 || idx >= 256) return;
-                const fn = getExport('wasm_filter_set_shadow');
-                if (fn) { fn(idx, ox, oy, blur, spread, colorRgba >>> 0); return; }
-                const v = getFilterViews();
-                const baseF = idx << 4;
-                v.f32[baseF + 1] = ox;
-                v.f32[baseF + 2] = oy;
-                v.f32[baseF + 3] = Math.max(0, blur);
-                v.u32[baseF + 4] = colorRgba >>> 0;
-                v.f32[baseF + 13] = spread;
-                if (blur > 0.01 || spread > 0.01 || ox !== 0 || oy !== 0) v.u32[baseF + 14] |= (1 << 1);
-                else v.u32[baseF + 14] &= ~(1 << 1);
-            },
-            setBlendMode(idx, blendMode) {
-                if (idx < 0 || idx >= 256) return;
-                const m = (blendMode >= 0 && blendMode <= 11) ? blendMode : 0;
-                const fn = getExport('wasm_filter_set_blend_mode');
-                if (fn) { fn(idx, m); return; }
-                const v = getFilterViews();
-                const base = idx << 4;
-                v.u32[base + 5] = m;
-                if (m > 0) v.u32[base + 14] |= (1 << 8);
-                else v.u32[base + 14] &= ~(1 << 8);
-            },
-            setColorAdjustments(idx, bright = 1.0, contrast = 1.0, sat = 1.0, hueDeg = 0.0, inv = 0.0, sep = 0.0) {
-                if (idx < 0 || idx >= 256) return;
-                const fn = getExport('wasm_filter_set_color_adjustments');
-                if (fn) { fn(idx, bright, contrast, sat, hueDeg, inv, sep); return; }
-                const v = getFilterViews();
-                const baseF = idx << 4;
-                v.f32[baseF + 6] = bright;
-                v.f32[baseF + 7] = contrast;
-                v.f32[baseF + 8] = sat;
-                v.f32[baseF + 9] = hueDeg;
-                v.f32[baseF + 10] = inv;
-                v.f32[baseF + 11] = sep;
-                let bits = v.u32[baseF + 14] & ((1 << 0) | (1 << 1) | (1 << 8));
-                if (bright !== 1.0) bits |= (1 << 2);
-                if (contrast !== 1.0) bits |= (1 << 3);
-                if (sat !== 1.0) bits |= (1 << 4);
-                if (hueDeg !== 0.0) bits |= (1 << 5);
-                if (inv > 0.0) bits |= (1 << 6);
-                if (sep > 0.0) bits |= (1 << 7);
-                v.u32[baseF + 14] = bits;
-            },
-            computeColorMatrix(idx, out16Floats) {
-                const out = out16Floats || new Float32Array(16);
-                const fn = getExport('wasm_filter_compute_color_matrix');
+            evalMotionPreviews(nowMs) {
+                const evalFn = getOptionalExport('wasm_text_motion_preview_eval_all');
+                const strideFn = getOptionalExport('wasm_text_motion_preview_stride');
+                if (!evalFn) return null;
+                const stride = strideFn ? (strideFn() >>> 0) : 24;
+                const ptr = evalFn(Number(nowMs) || 0) >>> 0;
+                if (!ptr) return null;
                 ensureValidMemory();
-                fn(idx, STATE.areaPtr);
-                out.set(STATE.views.f32.subarray(STATE.areaPtr >> 2, (STATE.areaPtr >> 2) + 16));
-                return out;
+                const base = ptr >> 2;
+                const needed = 32 * stride;
+                if (base + needed > STATE.views.f32.length) return null;
+                return { stride, data: STATE.views.f32.subarray(base, base + needed) };
             },
-            computeColorMatrixDirect(bright = 1.0, contrast = 1.0, sat = 1.0, hueDeg = 0.0, inv = 0.0, sep = 0.0, opacity = 1.0, out16Floats) {
-                const out = out16Floats || new Float32Array(16);
-                const fn = getExport('wasm_color_matrix_compute');
+            getVisualPreviewShader(visualIdx) {
+                const idx = visualIdx >>> 0;
+                if (this._shaderCache.has(idx)) return this._shaderCache.get(idx);
+                const glslPtrFn = getOptionalExport('wasm_text_visual_preview_glsl_ptr');
+                const glslLenFn = getOptionalExport('wasm_text_visual_preview_glsl_len');
+                const tapePtrFn = getOptionalExport('wasm_text_visual_preview_tape_ptr');
+                if (!glslPtrFn || !glslLenFn || !tapePtrFn) return null;
+                const gPtr = glslPtrFn(idx) >>> 0;
+                const gLen = glslLenFn(idx) >>> 0;
+                if (!gPtr || !gLen) {
+                    this._shaderCache.set(idx, null);
+                    return null;
+                }
+                const tPtr = tapePtrFn(idx) >>> 0;
                 ensureValidMemory();
-                fn(bright, contrast, sat, hueDeg, inv, sep, opacity, STATE.areaPtr);
-                out.set(STATE.views.f32.subarray(STATE.areaPtr >> 2, (STATE.areaPtr >> 2) + 16));
-                return out;
-            },
-            computeKawasePasses(blurRadius, srcW, srcH, maxPasses = 8) {
-                if (blurRadius <= 0.5 || srcW <= 0 || srcH <= 0) {
-                    _reusableKawasePassesResult.length = 0;
-                    return _reusableKawasePassesResult;
-                }
-                const fnStatic = getExport('wasm_filter_compute_kawase_passes_static');
-                ensureValidMemory();
-                const count = fnStatic(blurRadius, srcW >>> 0, srcH >>> 0);
-                const v = getKawasePassesViews();
-                const n = Math.min(count, maxPasses);
-                _reusableKawasePassesResult.length = n;
-                for (let i = 0; i < n; i++) {
-                    const p = i * 4;
-                    const item = _cachedKawasePassesPool[i];
-                    item.offset = v.f32[p + 0];
-                    item.targetWidth = v.u32[p + 1];
-                    item.targetHeight = v.u32[p + 2];
-                    item.isDownsample = v.u32[p + 3] === 1;
-                    _reusableKawasePassesResult[i] = item;
-                }
-                return _reusableKawasePassesResult;
-            },
-            hash(idx) {
-                if (idx < 0 || idx >= 256) return 0n;
-                const fn = getExport('wasm_filter_hash');
-                if (fn) {
-                    return BigInt.asUintN(64, fn(idx));
-                }
-                const v = getFilterViews();
-                const baseF = idx << 4;
-                let h = 0x9e3779b97f4a7c15n;
-                for (let i = 0; i < 16; i++) {
-                    h = (h ^ BigInt(v.u32[baseF + i])) * 0x517cc1b727220a95n;
-                    h = BigInt.asUintN(64, (h << 31n) | (h >> 33n));
-                }
-                return h === 0n ? 1n : h;
-            },
-            parseCssMixBlendMode(modeStr) {
-                if (!modeStr || typeof modeStr !== 'string') return 0;
-                const s = modeStr.trim().toLowerCase().replace(/-/g, '_');
-                const modes = {
-                    'normal': 0, 'multiply': 1, 'screen': 2, 'overlay': 3,
-                    'darken': 4, 'lighten': 5, 'color_dodge': 6, 'color_burn': 7,
-                    'hard_light': 8, 'soft_light': 9, 'difference': 10, 'exclusion': 11
-                };
-                return modes[s] !== undefined ? modes[s] : 0;
-            },
-            parseCssFilter(filterStr, slotIdx) {
-                if (slotIdx < 0 || slotIdx >= 256) return;
-                this.reset(slotIdx);
-                if (!filterStr || typeof filterStr !== 'string' || filterStr === 'none') return;
-                let blur = 0, bright = 1.0, contrast = 1.0, sat = 1.0, hueDeg = 0.0, inv = 0.0, sep = 0.0;
-                let ox = 0, oy = 0, sBlur = 0, sSpread = 0, sColor = 0x80000000;
-                let hasShadow = false;
-                const reg = /([a-z\-]+)\(([^)]+)\)/gi;
-                let m;
-                while ((m = reg.exec(filterStr)) !== null) {
-                    const fn = m[1].toLowerCase();
-                    const rawArgs = m[2].trim();
-                    if (fn === 'blur') {
-                        blur = parseFloat(rawArgs) || 0;
-                    } else if (fn === 'brightness') {
-                        bright = parseFloat(rawArgs);
-                        if (rawArgs.includes('%')) bright /= 100.0;
-                    } else if (fn === 'contrast') {
-                        contrast = parseFloat(rawArgs);
-                        if (rawArgs.includes('%')) contrast /= 100.0;
-                    } else if (fn === 'saturate') {
-                        sat = parseFloat(rawArgs);
-                        if (rawArgs.includes('%')) sat /= 100.0;
-                    } else if (fn === 'hue-rotate') {
-                        hueDeg = parseFloat(rawArgs) || 0;
-                        if (rawArgs.includes('rad')) hueDeg *= (180.0 / Math.PI);
-                    } else if (fn === 'invert') {
-                        inv = parseFloat(rawArgs);
-                        if (rawArgs.includes('%')) inv /= 100.0;
-                    } else if (fn === 'sepia') {
-                        sep = parseFloat(rawArgs);
-                        if (rawArgs.includes('%')) sep /= 100.0;
-                    } else if (fn === 'drop-shadow') {
-                        hasShadow = true;
-                        const parts = rawArgs.split(/\s+/);
-                        const nums = parts.map(p => parseFloat(p)).filter(n => Number.isFinite(n));
-                        ox = nums[0] || 0;
-                        oy = nums[1] || 0;
-                        sBlur = nums[2] || 0;
-                        sSpread = nums[3] || 0;
-                        const colorPart = parts.find(p => p.startsWith('#') || p.startsWith('rgb'));
-                        if (colorPart) sColor = WasmBridge.manager.parseTimelineColor(colorPart, 0x80000000);
-                    }
-                }
-                if (blur > 0) this.setBlur(slotIdx, blur);
-                if (hasShadow) this.setShadow(slotIdx, ox, oy, sBlur, sSpread, sColor);
-                this.setColorAdjustments(slotIdx, bright, contrast, sat, hueDeg, inv, sep);
-            },
-            getViews() {
-                return getFilterViews();
+                const glsl = projectItemsDecoder.decode(STATE.views.u8.subarray(gPtr, gPtr + gLen));
+                const tape = tPtr ? new Float32Array(STATE.views.f32.subarray(tPtr >> 2, (tPtr >> 2) + 32)) : new Float32Array(32);
+                const spec = { glsl, tape };
+                this._shaderCache.set(idx, spec);
+                return spec;
             }
         },
         // --------------------------------------------------------------------
@@ -2997,43 +1997,14 @@
                 const fn = getOptionalExport('wasm_renderer_invalidate_text_caches');
                 if (fn) fn();
             },
-            readItemPresentation(slot, out) {
-                ensureValidMemory();
-                if (!out || typeof out !== 'object') {
-                    throw new TypeError('[WasmBridge] Item presentation output must be an object.');
-                }
-                const ptr = getExport('wasm_pos_get_item_presentation_ptr')(slot >>> 0);
-                const word = ptr >>> 2;
-                out.tier = STATE.views.u32[word];
-                out.maskCircle = (STATE.views.u32[word + 1] & 2) !== 0;
-                out.maskHole = STATE.views.f32[word + 2];
-                out.rotate = STATE.views.f32[word + 3];
-                out.spin = STATE.views.f32[word + 4];
-                out.volume = STATE.views.f32[word + 5];
-                const revealMode = STATE.views.u32[word + 6];
-                if (revealMode > 2) {
-                    throw new RangeError('[WasmBridge] Native text reveal mode is invalid.');
-                }
-                out.revealMode = revealMode === 1 ? 'add' : revealMode === 2 ? 'display' : 'none';
-                const float64Word = ptr >>> 3;
-                out.revealDuration = STATE.views.f64[float64Word + 4];
-                out.revealStagger = STATE.views.f64[float64Word + 5];
-                if (!Number.isFinite(out.revealDuration) || out.revealDuration < 0 ||
-                    !Number.isFinite(out.revealStagger) || out.revealStagger < 0) {
-                    throw new RangeError('[WasmBridge] Native text reveal timing is invalid.');
-                }
-                return out;
-            },
             putItem(slot, it, baseX = 0, baseY = 0) {
                 const fn = getExport('wasm_pos_put_item');
                 const typeMap = {
-                    background: 1, video: 2, image: 3,
-                    lyric: 5, text: 6, audio: 7, effect: 8
+                    background: 1, video: 2, image: 3, path: 4,
+                    text: 5, audio: 6, effect: 7
                 };
                 const t = typeMap[it.type] || 0;
-                let flags = (it.spin ? 4 : 0);
-                if (it.type === 'image' && it.maskHole > 0) flags |= 1;
-                if (it.type === 'image' && it.maskCircle) flags |= 2;
+                const flags = (it.spin ? 4 : 0);
                 const spinSpeed = Number(it.spin) || 0;
                 const vol = it.volume !== undefined ? Number(it.volume) : (it.volunm !== undefined ? Number(it.volunm) : (it.vol !== undefined ? Number(it.vol) : 1));
                 const z = it.z || 0;
@@ -3057,7 +2028,7 @@
                     Number(it.width || it.baseW || ((global.state && global.state.renderConfig && global.state.renderConfig.baseW) || 1920)),
                     Number(it.height || it.baseH || ((global.state && global.state.renderConfig && global.state.renderConfig.baseH) || 1080)),
                     spinSpeed,
-                    Number(it.maskHole) || 0,
+                    0,
                     vol,
                     z | 0,
                     resId >>> 0,
@@ -3087,8 +2058,8 @@
                     (Number(params.fontWeight) || 400) >>> 0,
                     (Number(params.textAlign) || 0) >>> 0,
                     (Number(params.fontCategory) || 0) >>> 0,
-                    (Number(params.revealDurationMs) || 0) >>> 0,
-                    (Number(params.revealMode) || 0) >>> 0,
+                    (Number(params.wordGap) || 0),
+                    (Number(params.flowFlags) || 0) >>> 0,
                     (Number(params.textTransform) || 0) >>> 0,
                     (Number(params.fontHash) || 0) >>> 0,
                     (Number(params.lineCount) || 1) >>> 0,
@@ -3135,6 +2106,8 @@
                     fillRule, lineCap, lineJoin, hasFill, hasStroke, inheritFill,
                     fillCss: hasFill ? toCss(fillColor) : 'none',
                     strokeCss: hasStroke ? toCss(strokeColor) : 'none',
+                    width: Math.max(0, regF32[2] - regF32[0]),
+                    height: Math.max(0, regF32[3] - regF32[1]),
                     viewBox: [regF32[19], regF32[20], regF32[21], regF32[22]]
                 };
             },
@@ -3162,10 +2135,30 @@
                 return fn ? fn(slot >>> 0) : -1;
             },
             getByModeBB(mode) {
+                const wordFn = getOptionalExport('wasm_pos_get_by_mode_bb_word');
+                const blocksFn = getOptionalExport('wasm_pos_get_mask_blocks');
+                if (wordFn && blocksFn) {
+                    const blocks = blocksFn() >>> 0;
+                    let mask = 0n;
+                    for (let b = 0; b < blocks; b++) {
+                        mask |= BigInt.asUintN(64, wordFn(mode >>> 0, b)) << BigInt(b * 64);
+                    }
+                    return mask;
+                }
                 const fn = getOptionalExport('wasm_pos_get_by_mode_bb');
                 return fn ? BigInt(fn(mode >>> 0)) : 0n;
             },
             getStateDirtyBB() {
+                const wordFn = getOptionalExport('wasm_pos_get_state_dirty_bb_word');
+                const blocksFn = getOptionalExport('wasm_pos_get_mask_blocks');
+                if (wordFn && blocksFn) {
+                    const blocks = blocksFn() >>> 0;
+                    let mask = 0n;
+                    for (let b = 0; b < blocks; b++) {
+                        mask |= BigInt.asUintN(64, wordFn(b)) << BigInt(b * 64);
+                    }
+                    return mask;
+                }
                 const fn = getOptionalExport('wasm_pos_get_state_dirty_bb');
                 return fn ? BigInt(fn()) : 0n;
             },
@@ -3204,14 +2197,34 @@
                 return c;
             },
             getActiveMask() {
+                const wordFn = getOptionalExport('wasm_pos_get_active_mask_word');
+                const blocksFn = getOptionalExport('wasm_pos_get_mask_blocks');
+                if (wordFn && blocksFn) {
+                    const blocks = blocksFn() >>> 0;
+                    let mask = 0n;
+                    for (let b = 0; b < blocks; b++) {
+                        mask |= BigInt.asUintN(64, wordFn(b)) << BigInt(b * 64);
+                    }
+                    return mask;
+                }
                 return BigInt.asUintN(64, getExport('wasm_pos_get_active_mask')());
             },
             getActiveAudioMask() {
-                return BigInt.asUintN(64, getExport('wasm_pos_get_active_audio_mask')());
+                return this.getActiveMediaMask();
             },
             getActiveMediaMask() {
+                const wordFn = getOptionalExport('wasm_pos_get_active_media_mask_word');
+                const blocksFn = getOptionalExport('wasm_pos_get_mask_blocks');
+                if (wordFn && blocksFn) {
+                    const blocks = blocksFn() >>> 0;
+                    let mask = 0n;
+                    for (let b = 0; b < blocks; b++) {
+                        mask |= BigInt.asUintN(64, wordFn(b)) << BigInt(b * 64);
+                    }
+                    return mask;
+                }
                 const fn = getExport('wasm_pos_get_active_media_mask');
-                return fn ? BigInt.asUintN(64, fn()) : this.getActiveAudioMask();
+                return fn ? BigInt.asUintN(64, fn()) : BigInt.asUintN(64, getExport('wasm_pos_get_active_audio_mask')());
             },
             setStageDimensions(w, h) {
                 const rc = (global.state && global.state.renderConfig) || null;
@@ -3290,23 +2303,25 @@
         // 15. C++ NATIVE AUDIO CLOCK & ENVELOPE ENGINE (ZERO-GC / ZERO-CRACKLE)
         // --------------------------------------------------------------------
         audioEngine: {
+            get masterSlot() { return STATE.abi.constants.masterAudioSlot; },
+            get maxTracks() { return STATE.abi.constants.maxAudioTracks; },
             _syncResult: { actionMask: 0, targetSec: 0, targetVolume: 1, driftEma: 0 },
             scheduleVolumeEnvelope(param, slot, at) {
                 ensureValidMemory();
                 if (!STATE.audioVolumeEnvelopesPtr) {
                     throw new Error('[WasmBridge FATAL] Audio volume-envelope engine is unavailable.');
                 }
-                if (!Number.isInteger(slot) || slot < 0 || slot >= 64) {
+                if (!Number.isInteger(slot) || slot < 0 || slot >= STATE.abi.constants.maxAudioTracks) {
                     throw new Error('[WasmBridge FATAL] Invalid native audio track slot: ' + slot);
                 }
-                const base = (STATE.audioVolumeEnvelopesPtr + slot * 144) >> 2;
-                const initialVolume = STATE.views.f32[base];
-                const count = STATE.views.u32[base + 1];
+                const base = (STATE.audioVolumeEnvelopesPtr + slot * audioEnvelopeLayout.size) >> 2;
+                const initialVolume = STATE.views.f32[base + audioEnvelopeLayout.index.initialVolume];
+                const count = STATE.views.u32[base + audioEnvelopeLayout.index.count];
                 param.setValueAtTime(initialVolume, at);
                 for (let i = 0; i < count; i++) {
-                    const point = base + 2 + i * 2;
-                    const offsetMs = STATE.views.u32[point];
-                    const volume = STATE.views.f32[point + 1];
+                    const point = base + (audioEnvelopeLayout.byte.points + i * audioPointLayout.size) / 4;
+                    const offsetMs = STATE.views.u32[point + audioPointLayout.index.offsetMs] | 0;
+                    const volume = STATE.views.f32[point + audioPointLayout.index.volume];
                     param.linearRampToValueAtTime(volume, at + offsetMs / 1000);
                 }
             },
@@ -3327,9 +2342,9 @@
                         const baseIdx = STATE.audioSyncResultPtr >> 2;
                         const r = this._syncResult;
                         r.actionMask = mask;
-                        r.targetSec = STATE.views.f32[baseIdx + 1];
-                        r.targetVolume = STATE.views.f32[baseIdx + 2];
-                        r.driftEma = STATE.views.f32[baseIdx + 3];
+                        r.targetSec = STATE.views.f32[baseIdx + audioSyncLayout.targetSec];
+                        r.targetVolume = STATE.views.f32[baseIdx + audioSyncLayout.targetVolume];
+                        r.driftEma = STATE.views.f32[baseIdx + audioSyncLayout.driftEma];
                         return r;
                     }
                 }
@@ -3343,82 +2358,58 @@
             getViews: getSharedStateViews,
             getTime() {
                 const v = getSharedStateViews();
-                return v.f64[0];
+                return v.f64[sharedLayout.currentTimeMs];
             },
             getDuration() {
                 const v = getSharedStateViews();
-                return v.f64[1];
+                return v.f64[sharedLayout.projectDurationMs];
             },
             getState() {
                 const v = getSharedStateViews();
-                return v.u32[4]; // 0=Stopped, 1=Playing, 2=Paused
+                return v.u32[sharedLayout.playbackState]; // 0=Stopped, 1=Playing, 2=Paused
             },
             getActiveCount() {
                 const v = getSharedStateViews();
-                return v.u32[5];
+                return v.u32[sharedLayout.activeItemsCount];
             },
             getActiveMask() {
                 const v = getSharedStateViews();
-                return v.dataView.getBigUint64(24, true);
+                return v.dataView.getBigUint64(STATE.abi.layouts.SharedState.byte.activeMask, true);
             },
             getFrameIndex() {
                 const v = getSharedStateViews();
-                return v.u32[8];
+                return v.u32[sharedLayout.frameIndex];
             },
             getCommandCount() {
                 const v = getSharedStateViews();
-                return v.u32[10];
+                return v.u32[sharedLayout.commandCount];
             },
             getActiveBgColor() {
                 const v = getSharedStateViews();
-                return v.u32[15];
+                return v.u32[sharedLayout.activeBgColorRgba];
             },
             getActiveTextColor() {
                 const v = getSharedStateViews();
-                return v.u32[16];
+                return v.u32[sharedLayout.activeTextColorRgba];
             },
             getActiveBassHitIdx() {
                 const v = getSharedStateViews();
-                return v.u32[17];
+                return v.u32[sharedLayout.activeBassHitIdx];
             },
             play() {
-                if (!STATE.ready) return;
-                getExport('wasm_clock_play')();
-                const v = getSharedStateViews();
-                if (v) v.u32[4] = 1;
+                if (STATE.ready) getExport('wasm_clock_play')();
             },
             pause() {
-                if (!STATE.ready) return;
-                getExport('wasm_clock_pause')();
-                const v = getSharedStateViews();
-                if (v) {
-                    v.u32[4] = 2;
-                    v.u32[29] &= ~1;
-                }
+                if (STATE.ready) getExport('wasm_clock_pause')();
             },
             stop() {
-                if (!STATE.ready) return;
-                getExport('wasm_clock_stop')();
-                const v = getSharedStateViews();
-                if (v) {
-                    v.u32[4] = 0;
-                    v.f64[0] = 0.0;
-                    v.u32[29] &= ~1;
-                }
+                if (STATE.ready) getExport('wasm_clock_stop')();
             },
             setRate(rate) {
-                if (!STATE.ready) return;
-                const r = Number(rate) || 1.0;
-                getExport('wasm_clock_set_rate')(r);
-                const v = getSharedStateViews();
-                if (v) v.f32[9] = r;
+                if (STATE.ready) getExport('wasm_clock_set_rate')(Number(rate));
             },
             setDuration(durMs) {
-                if (!STATE.ready) return;
-                const d = Number(durMs) || 0.0;
-                getExport('wasm_clock_set_duration')(d);
-                const v = getSharedStateViews();
-                if (v) v.f64[1] = d;
+                if (STATE.ready) getExport('wasm_clock_set_duration')(Number(durMs));
             },
             seek(timeMs) {
                 if (!STATE.ready) return 0;
@@ -3464,95 +2455,6 @@
                     out.set(STATE.views.f32.subarray(STATE.areaPtr >> 2, (STATE.areaPtr >> 2) + 4));
                 }
                 return out;
-            }
-        },
-        // --------------------------------------------------------------------
-        // 18. DIRECT VBO BATCH GENERATOR (PIXIJS v8 / OLIVE NLE VBO BUILDER)
-        // --------------------------------------------------------------------
-        vboBatcher: {
-            getConstants() {
-                if (!STATE.vboRenderConstants) {
-                    ensureValidMemory();
-                    const count = getExport('wasm_vbo_get_render_constants_count')();
-                    const ptr = getExport('wasm_vbo_get_render_constants_ptr')();
-                    const values = new Uint32Array(
-                        STATE.currentBuf, ptr, count
-                    );
-                    STATE.vboRenderConstants = {
-                        maxBatchQuads: values[0],
-                        floatsPerVertex: values[1],
-                        verticesPerQuad: values[2],
-                        floatsPerQuad: values[3],
-                        floatsPerQuadInput: values[4],
-                        maxTextureSlots: values[5],
-                        floatBytes: values[6],
-                        vertexPositionComponents: values[7],
-                        vertexUvComponents: values[8],
-                        vertexColorComponents: values[9],
-                        vertexTextureIdComponents: values[10],
-                        vertexModeComponents: values[11],
-                        vertexSpinComponents: values[12],
-                        vertexPositionOffset: values[13],
-                        vertexUvOffset: values[14],
-                        vertexColorOffset: values[15],
-                        vertexTextureIdOffset: values[16],
-                        vertexModeOffset: values[17],
-                        vertexSpinOffset: values[18],
-                        maxDisplayCommands: values[19],
-                        drawCommandWords: values[20],
-                        drawCommandFloats: values[21],
-                        renderCommandWords: values[22],
-                        renderCommandFloats: values[23],
-                        vboInputOffsets: Array.from(values.subarray(24, 42))
-                    };
-                }
-                return STATE.vboRenderConstants;
-            },
-            reset() {
-                const fn = getExport('wasm_vbo_reset');
-                if (fn) fn();
-            },
-            getInputView() {
-                ensureValidMemory();
-                if (!STATE.vboInputBufferPtr) {
-                    const fn = getExport('wasm_vbo_get_input_buffer_ptr');
-                    if (!fn) {
-                        throw new Error('[WasmBridge] Native VBO input buffer is unavailable.');
-                    }
-                    STATE.vboInputBufferPtr = fn();
-                    STATE.vboInputView = new Float32Array(
-                        STATE.currentBuf,
-                        STATE.vboInputBufferPtr,
-                        this.getConstants().maxBatchQuads *
-                        this.getConstants().floatsPerQuadInput
-                    );
-                }
-                return STATE.vboInputView;
-            },
-            pushBatch(count) {
-                if (!Number.isInteger(count) || count < 0 ||
-                    count > this.getConstants().maxBatchQuads) {
-                    throw new RangeError('[WasmBridge] Invalid VBO batch size.');
-                }
-                const fn = getExport('wasm_vbo_push_batch');
-                if (!fn) {
-                    throw new Error('[WasmBridge] Native VBO batch builder is unavailable.');
-                }
-                return fn(count);
-            },
-            getBufferPtr() {
-                const fn = getExport('wasm_vbo_get_buffer_ptr');
-                return fn ? fn() : 0;
-            },
-            getQuadCount() {
-                const fn = getExport('wasm_vbo_get_quad_count');
-                return fn ? fn() : 0;
-            },
-            getView() {
-                ensureValidMemory();
-                const ptr = this.getBufferPtr();
-                const count = this.getQuadCount();
-                return STATE.views.f32.subarray(ptr >> 2, (ptr >> 2) + count * 66);
             }
         },
         // --------------------------------------------------------------------
@@ -3686,7 +2588,7 @@
                 if (fn && outPixelsU32) {
                     ensureValidMemory();
                     // ÄÆ°a bá»™ Ä‘á»‡m ImageData vÃ o tháº³ng Linear Memory hoáº·c render qua static scratch
-                    const scratchPtr = STATE.displayListPtr || STATE.areaPtr;
+                    const scratchPtr = STATE.areaPtr;
                     const rendered = fn(
                         tau, m, flip ? 1 : 0,
                         ringR,
@@ -3703,6 +2605,79 @@
                     return rendered;
                 }
                 return 0;
+            },
+            getDefaultsCatalog() {
+                if (this._defaultsCache) return this._defaultsCache;
+                const ptrFn = getExport('wasm_effect_get_defaults_json_ptr');
+                const lenFn = getExport('wasm_effect_get_defaults_json_len');
+                if (!ptrFn || !lenFn) return null;
+                const ptr = ptrFn();
+                const len = lenFn();
+                if (!ptr || !len) return null;
+                ensureValidMemory();
+                const bytes = STATE.views.u8.subarray(ptr, ptr + len);
+                const text = new TextDecoder('utf-8').decode(bytes);
+                this._defaultsCache = JSON.parse(text);
+                return this._defaultsCache;
+            },
+            createDefault(presetId, start, end) {
+                const catalog = this.getDefaultsCatalog();
+                const idx = WasmBridge.fxRegistry && WasmBridge.fxRegistry.getCachedIndex ? WasmBridge.fxRegistry.getCachedIndex() : null;
+                const canonId = (WasmBridge.fxRegistry && WasmBridge.fxRegistry.canonKey) ? WasmBridge.fxRegistry.canonKey(presetId) : String(presetId || '').toLowerCase().replace(/[- ]/g, '_');
+                const aliasId = (idx && idx.aliases && idx.aliases[canonId]) || (canonId === 'rain_drop' ? 'rain_drop_pro' : '');
+                const spec = catalog && (catalog[presetId] || catalog[canonId] || (aliasId && catalog[aliasId]));
+                let item = null;
+                if (spec) {
+                    const raw = JSON.parse(JSON.stringify(spec));
+                    const RESERVED_ITEM_KEYS = new Set(['type', 'effect', 'start', 'end', 'id', 'src', 'layer', 'z-index', 'inlines', 'spans', 'onInit', 'onAdd', 'params', 'keyframes', 'style', 'css', 'class', 'source']);
+                    item = {};
+                    for (const [k, v] of Object.entries(raw)) {
+                        const stripped = (k.startsWith('_') && k.length > 1) ? k.slice(1) : k;
+                        const targetKey = (k.startsWith('_') && RESERVED_ITEM_KEYS.has(stripped)) ? k : stripped;
+                        item[targetKey] = v;
+                    }
+                    if (typeof item.type !== 'string' || !item.type) item.type = 'effect';
+                    item.start = start;
+                    item.end = (presetId === 'bg-bass') ? (start + 15000) : end;
+                } else {
+                    item = { type: 'effect', effect: presetId, start, end };
+                    if (idx && idx.effects) {
+                        const rk = idx.effects[canonId] ? canonId : (aliasId && idx.effects[aliasId] ? aliasId : '');
+                        const meta = rk ? idx.effects[rk] : null;
+                        if (meta && Array.isArray(meta.defaults)) {
+                            for (const entry of meta.defaults) {
+                                if (Array.isArray(entry) && entry.length >= 2 && typeof entry[0] === 'string' && !entry[0].startsWith('_')) {
+                                    item[entry[0]] = Array.isArray(entry[1]) ? (entry[1].length === 1 ? entry[1][0] : entry[1]) : entry[1];
+                                }
+                            }
+                        }
+                    }
+                }
+                if (canonId === 'rain_drop' || canonId === 'rain_drop_pro' || aliasId === 'rain_drop_pro') {
+                    if (Array.isArray(item.inlines) && item.inlines.length > 0) {
+                        const anyOn = item.inlines.some(l => l && l.enabled);
+                        if (!anyOn) {
+                            for (const l of item.inlines) {
+                                if (l && (l.layer === 'static1' || l.layer === 'dynamic' || l.layer === 'trail')) {
+                                    l.enabled = true;
+                                }
+                            }
+                        }
+                    } else {
+                        item.effect = 'rain_drop_pro';
+                        item.strength = item.strength !== undefined ? item.strength : 1.0;
+                        item.blur_type = item.blur_type !== undefined ? item.blur_type : 'glass';
+                        item.blur = item.blur !== undefined ? item.blur : 0.0;
+                        item.inlines = [
+                            { layer: 'static1', enabled: true, amount: 0.5, intensity: 1.0, scale: 4.0, noise: 1.2, speed: 0.2 },
+                            { layer: 'static2', enabled: false, amount: 0.5, intensity: 1.0, scale: 1.5, noise: 1.2, speed: 0.1 },
+                            { layer: 'dynamic', enabled: true, amount: 0.6, intensity: 1.0, scale: 2.0, speed: 0.2 },
+                            { layer: 'trail', enabled: true, amount: 30.0, intensity: 0.8, scale: 1.0, speed: 1.0 },
+                            { layer: 'trail2', enabled: false, strength: 0.3, amount: 25.0 }
+                        ];
+                    }
+                }
+                return item;
             }
         },
         // --------------------------------------------------------------------
@@ -3841,6 +2816,10 @@
                 const fn = getExport('wasm_render_free_texture');
                 if (fn) fn(texId >>> 0);
             },
+            setTextureOpaque(texId, isOpaque) {
+                const fn = getExport('wasm_render_set_texture_opaque');
+                if (fn) fn(texId >>> 0, isOpaque ? 1 : 0);
+            },
             registerStaticTexture(slot, texId, width, height) {
                 const fn = getExport('wasm_fx_register_static_texture');
                 if (fn) fn(slot >>> 0, texId >>> 0, width >>> 0, height >>> 0);
@@ -3932,7 +2911,8 @@
                     if (!ptr) return null;
                     const buf = (STATE.memory && STATE.memory.buffer) || (STATE.instance && STATE.instance.HEAPU32 && STATE.instance.HEAPU32.buffer);
                     if (!buf) return null;
-                    return new Uint32Array(buf, ptr, 64);
+                    const slotsLen = (STATE.limits && STATE.limits.maxTimelineSlots) ? STATE.limits.maxTimelineSlots : 256;
+                    return new Uint32Array(buf, ptr, slotsLen);
                 } catch (e) {
                     return null;
                 }
@@ -3941,11 +2921,16 @@
                 const fn = getExport('wasm_render_set_resource_texture');
                 if (fn) fn(resourceId >>> 0, texId >>> 0);
             },
+            registerTextureDims(texId, width, height) {
+                const fn = getOptionalExport('wasm_render_register_texture_dims');
+                if (fn) fn(texId >>> 0, width >>> 0, height >>> 0);
+            },
             computeResourceId(str) {
                 if (typeof str !== 'string' || !str.length) return 0;
+                const bytes = projectJsonEncoder.encode(str);
                 let hash = 0;
-                for (let i = 0; i < str.length; i++) {
-                    hash = (((hash << 5) - hash) + (str.charCodeAt(i) & 0xFF)) >>> 0;
+                for (let i = 0; i < bytes.length; i++) {
+                    hash = (((hash << 5) - hash) + bytes[i]) >>> 0;
                 }
                 return hash;
             },
@@ -3988,9 +2973,10 @@
             const _inFlight = new Set();
             function _calcResId(str) {
                 if (typeof str !== 'string' || !str.length) return 0;
+                const bytes = projectJsonEncoder.encode(str);
                 let hash = 0;
-                for (let i = 0; i < str.length; i++) {
-                    hash = (((hash << 5) - hash) + (str.charCodeAt(i) & 0xFF)) >>> 0;
+                for (let i = 0; i < bytes.length; i++) {
+                    hash = (((hash << 5) - hash) + bytes[i]) >>> 0;
                 }
                 return hash;
             }
@@ -4098,7 +3084,8 @@
                                         commitFn(cmd.resourceId, cmd.ringPageIdx, cmd.byteStart, validLen);
                                     }
                                 }
-                            } catch (_) {
+                            } catch (streamErr) {
+                                console.warn('[WasmBridge] Stream chunk fetch failed:', cmd.resourceId, cmd.byteStart, streamErr);
                             } finally {
                                 _inFlight.delete(key);
                             }
@@ -4365,11 +3352,391 @@
         get pos() {
             return this.position;
         },
+        fxRegistry: (() => {
+            let _indexPromise = null;
+            let _indexData = null;
+            const _loadedSchemas = new Map(); // canonKey -> { canonicalName, aliasName, glslText, defaults }
+            const _inFlight = new Map();
+
+            function canonKey(raw) {
+                if (!raw) return '';
+                let s = String(raw).replace(/\\/g, '/');
+                const slash = s.lastIndexOf('/');
+                if (slash >= 0) s = s.slice(slash + 1);
+                s = s.replace(/^_+/, '');
+                if (/\.shader\.glsl$/i.test(s)) s = s.slice(0, -12);
+                else if (/\.glsl$/i.test(s)) s = s.slice(0, -5);
+                return s.toLowerCase().replace(/[- ]/g, '_');
+            }
+
+            function fnv1aCanon(raw) {
+                const s = canonKey(raw);
+                let h = 2166136261 >>> 0;
+                for (let i = 0; i < s.length; i++) {
+                    h ^= s.charCodeAt(i) & 0xFF;
+                    h = Math.imul(h, 16777619) >>> 0;
+                }
+                return h >>> 0;
+            }
+
+            function fetchEffectIndex(forceRefresh = false) {
+                if (!forceRefresh && _indexData && _indexData.ok) return Promise.resolve(_indexData);
+                if (!forceRefresh && _indexPromise) return _indexPromise;
+                _indexData = null;
+                const tryUrl = (url, cacheMode = 'default') => fetch(url, { cache: cacheMode })
+                    .then(r => (r && r.ok) ? r.json() : null)
+                    .then(d => (d && d.ok && (d.effects || Array.isArray(d.shards))) ? d : null)
+                    .catch(() => null);
+                _indexPromise = (async () => {
+                    // Static-Web-First: only hit live serve.py endpoint if DiskBridge is confirmed active;
+                    // static hosts (GitHub Pages / Cloudflare / Live Server) go straight to effects/index.json (0 404s!).
+                    const diskLive = Boolean(global.StockCutDiskBridge && typeof global.StockCutDiskBridge.isAvailable === 'function' && global.StockCutDiskBridge.isAvailable());
+                    let data = null;
+                    if (diskLive) {
+                        data = await tryUrl('/@stockcut/effect-index', 'no-store');
+                    }
+                    if (!data) {
+                        data = await tryUrl('effects/index.json', forceRefresh ? 'no-cache' : 'default') ||
+                               await tryUrl('/effects/index.json', forceRefresh ? 'no-cache' : 'default');
+                    }
+                    if (data) {
+                        // Support optional static sharded catalogs for 10,000+ effects on static CDN
+                        if (!data.effects) data.effects = {};
+                        if (!data.aliases) data.aliases = {};
+                        if (Array.isArray(data.shards) && data.shards.length > 0) {
+                            const shardDocs = await Promise.all(
+                                data.shards.map((sh) => {
+                                    const shardUrl = (typeof sh === 'string') ? sh : (sh && sh.url);
+                                    return shardUrl ? tryUrl(shardUrl, forceRefresh ? 'no-cache' : 'default') : Promise.resolve(null);
+                                })
+                            );
+                            for (const sd of shardDocs) {
+                                if (sd && sd.effects && typeof sd.effects === 'object') {
+                                    Object.assign(data.effects, sd.effects);
+                                }
+                                if (sd && sd.aliases && typeof sd.aliases === 'object') {
+                                    Object.assign(data.aliases, sd.aliases);
+                                }
+                            }
+                            data.count = Object.keys(data.effects).length;
+                        }
+                        _indexData = data;
+                        return _indexData;
+                    }
+                    _indexData = { ok: false, effects: {}, aliases: {} };
+                    return _indexData;
+                })();
+                return _indexPromise;
+            }
+
+            function registerGlsl(canonicalName, aliasName, glslText, defaultsList = []) {
+                if (!STATE.ready || !glslText) return 0;
+                ensureValidMemory();
+                const getScratchPtr = getOptionalExport('wasm_fx_get_shader_scratch_ptr');
+                const getScratchCap = getOptionalExport('wasm_fx_get_shader_scratch_cap');
+                const getDefPtr     = getOptionalExport('wasm_fx_get_defaults_scratch_ptr');
+                const getDefCap     = getOptionalExport('wasm_fx_get_defaults_scratch_cap');
+                const regFn         = getOptionalExport('wasm_fx_register_glsl');
+                if (!getScratchPtr || !regFn) return 0;
+
+                const enc = new TextEncoder();
+                const srcBytes = enc.encode(glslText);
+                const nameBytes = enc.encode(canonicalName);
+                const cap = getScratchCap ? getScratchCap() : 262144;
+                if (srcBytes.length + 1 + nameBytes.length + 1 > cap) return 0;
+
+                const scratchPtr = getScratchPtr();
+                STATE.views.u8.set(srcBytes, scratchPtr);
+                STATE.views.u8[scratchPtr + srcBytes.length] = 0;
+                const namePtr = scratchPtr + srcBytes.length + 1;
+                STATE.views.u8.set(nameBytes, namePtr);
+                STATE.views.u8[namePtr + nameBytes.length] = 0;
+
+                let defCount = 0;
+                if (Array.isArray(defaultsList) && defaultsList.length > 0 && getDefPtr) {
+                    const maxDefs = getDefCap ? getDefCap() : 128;
+                    const defPtr = getDefPtr();
+                    const dv = new DataView(STATE.memory.buffer);
+                    for (let i = 0; i < defaultsList.length && defCount < maxDefs; i++) {
+                        const entry = defaultsList[i];
+                        if (!Array.isArray(entry) || entry.length < 2) continue;
+                        const pName = entry[0];
+                        const vals = Array.isArray(entry[1]) ? entry[1] : [Number(entry[1]) || 0];
+                        const comps = Math.min(4, Math.max(1, vals.length));
+                        const base = defPtr + defCount * 24;
+                        dv.setUint32(base, fnv1aCanon(pName), true);
+                        dv.setUint8(base + 4, comps);
+                        dv.setUint8(base + 5, 0);
+                        dv.setUint8(base + 6, 0);
+                        dv.setUint8(base + 7, 0);
+                        for (let c = 0; c < 4; c++) {
+                            dv.setFloat32(base + 8 + c * 4, c < comps ? (Number(vals[c]) || 0) : 0, true);
+                        }
+                        defCount++;
+                    }
+                }
+
+                const aliasHash = aliasName ? fnv1aCanon(aliasName) : 0;
+                const schemaId = regFn(namePtr, aliasHash >>> 0, srcBytes.length >>> 0, defCount >>> 0) >>> 0;
+
+                if (schemaId > 0) {
+                    if (WasmBridge.effectMath) WasmBridge.effectMath._defaultsCache = null;
+                    if (global.CanvasCompositor && typeof global.CanvasCompositor.registerExternalEffect === 'function') {
+                        global.CanvasCompositor.registerExternalEffect(canonicalName, aliasName || '', glslText, defaultsList || []);
+                    }
+                }
+                return schemaId;
+            }
+
+            function registerZip(canonicalName, aliasName, zipBytes) {
+                if (!STATE.ready || !zipBytes) return 0;
+                const u8 = (zipBytes instanceof Uint8Array) ? zipBytes : new Uint8Array(zipBytes);
+                if (u8.length < 22) return 0;
+                ensureValidMemory();
+                const allocFn = getOptionalExport('wasm_fx_alloc_zip_buf');
+                const regFn   = getOptionalExport('wasm_fx_register_zip');
+                if (!allocFn || !regFn) return 0;
+
+                const ptr = allocFn(u8.length >>> 0) >>> 0;
+                if (!ptr) return 0;
+                ensureValidMemory(); // Re-bind views in case WASM memory grew during alloc!
+                STATE.views.u8.set(u8, ptr);
+
+                const aliasHash = aliasName ? fnv1aCanon(aliasName) : 0;
+                const schemaId = regFn(u8.length >>> 0, aliasHash >>> 0) >>> 0;
+
+                if (schemaId > 0) {
+                    if (WasmBridge.effectMath) WasmBridge.effectMath._defaultsCache = null;
+                    if (global.CanvasCompositor && typeof global.CanvasCompositor.registerExternalEffectZip === 'function') {
+                        global.CanvasCompositor.registerExternalEffectZip(canonicalName, aliasName || '', u8);
+                    }
+                }
+                return schemaId;
+            }
+
+            function readNullTermUtf8(ptr) {
+                if (!ptr) return '';
+                ensureValidMemory();
+                const u8 = STATE.views.u8;
+                let end = ptr;
+                while (end < u8.length && u8[end] !== 0) end++;
+                return new TextDecoder().decode(u8.subarray(ptr, end));
+            }
+
+            function getMissingCount() {
+                if (!STATE.ready) return 0;
+                const fn = getOptionalExport('wasm_fx_get_missing_count');
+                return fn ? (fn() >>> 0) : 0;
+            }
+
+            function getMissingEffects() {
+                const count = getMissingCount();
+                if (count === 0) return [];
+                const getNamePtr = getOptionalExport('wasm_fx_get_missing_name_ptr');
+                const getHash = getOptionalExport('wasm_fx_get_missing_hash');
+                const out = [];
+                for (let i = 0; i < count; i++) {
+                    const p = getNamePtr ? getNamePtr(i) : 0;
+                    const name = p ? readNullTermUtf8(p) : '';
+                    const hash = getHash ? (getHash(i) >>> 0) : 0;
+                    if (name) out.push({ name, hash });
+                }
+                return out;
+            }
+
+            async function ensureEffectNamesLoaded(namesList, onAnyLoaded, onEachLoaded) {
+                if (!Array.isArray(namesList) || namesList.length === 0) return 0;
+                let idx = await fetchEffectIndex(false);
+                let effectsMap = (idx && idx.effects) || {};
+                let aliasesMap = (idx && idx.aliases) || {};
+                // If any requested effect is absent from the cached index (e.g. newly added .zip), refresh once!
+                const hasUnresolved = namesList.some(rawName => {
+                    const rk = canonKey(rawName);
+                    return rk && !effectsMap[rk] && !aliasesMap[rk];
+                });
+                if (hasUnresolved) {
+                    idx = await fetchEffectIndex(true);
+                    effectsMap = (idx && idx.effects) || {};
+                    aliasesMap = (idx && idx.aliases) || {};
+                }
+                let newlyRegistered = 0;
+
+                await Promise.all(namesList.map(async (rawName) => {
+                    const reqKey = canonKey(rawName);
+                    if (!reqKey) return;
+                    let resolvedKey = effectsMap[reqKey] ? reqKey : (aliasesMap[reqKey] || '');
+                    let meta = resolvedKey ? effectsMap[resolvedKey] : null;
+                    // Tier 3 direct disk probe if both dynamic & static indexes were unavailable
+                    if (!meta || !meta.url) {
+                        const zipUrl = `effects/${reqKey}.zip`;
+                        const glslUrl = `shaders/effects/${reqKey}.glsl`;
+                        try {
+                            const rZip = await fetch(zipUrl, { method: 'HEAD', cache: 'no-store' });
+                            if (rZip && rZip.ok) {
+                                resolvedKey = reqKey;
+                                meta = { name: reqKey, format: 'zip', url: zipUrl, defaults: [] };
+                            } else {
+                                const rGlsl = await fetch(glslUrl, { method: 'HEAD', cache: 'no-store' });
+                                if (rGlsl && rGlsl.ok) {
+                                    resolvedKey = reqKey;
+                                    meta = { name: reqKey, url: glslUrl, defaults: [] };
+                                }
+                            }
+                        } catch (probeErr) {
+                            console.warn('[WasmBridge] Effect schema HEAD probe failed:', reqKey, probeErr);
+                        }
+                    }
+                    if (!meta || !meta.url) return;
+                    const aliasName = (resolvedKey !== reqKey) ? reqKey : '';
+                    const isZip = (meta.format === 'zip') || meta.url.toLowerCase().endsWith('.zip');
+
+                    if (_loadedSchemas.has(resolvedKey)) {
+                        const cached = _loadedSchemas.get(resolvedKey);
+                        const sid = cached.zipBytes
+                            ? registerZip(cached.canonicalName, aliasName, cached.zipBytes)
+                            : registerGlsl(cached.canonicalName, aliasName, cached.glslText, cached.defaults);
+                        if (sid > 0) {
+                            newlyRegistered++;
+                            if (typeof onEachLoaded === 'function') onEachLoaded(rawName, resolvedKey, sid);
+                        }
+                        return;
+                    }
+                    if (!_inFlight.has(resolvedKey)) {
+                        _inFlight.set(resolvedKey, fetch(meta.url, { cache: 'default' })
+                            .then(r => {
+                                if (!r.ok) {
+                                    if (global.ResourceSystem && typeof global.ResourceSystem.reportMissingResource === 'function') {
+                                        global.ResourceSystem.reportMissingResource(meta.url, meta.url, `HTTP ${r.status}`, false, 'effect');
+                                    }
+                                    return null;
+                                }
+                                return isZip ? r.arrayBuffer().then(b => new Uint8Array(b)) : r.text();
+                            })
+                            .catch((err) => {
+                                if (global.ResourceSystem && typeof global.ResourceSystem.reportMissingResource === 'function') {
+                                    global.ResourceSystem.reportMissingResource(meta.url, meta.url, err && err.message ? err.message : 'effect_fetch_error', false, 'effect');
+                                }
+                                return null;
+                            })
+                            .finally(() => _inFlight.delete(resolvedKey)));
+                    }
+                    const payload = await _inFlight.get(resolvedKey);
+                    if (!payload) return;
+                    let sid = 0;
+                    if (isZip) {
+                        const rec = { canonicalName: resolvedKey, aliasName, zipBytes: payload };
+                        _loadedSchemas.set(resolvedKey, rec);
+                        sid = registerZip(rec.canonicalName, aliasName, rec.zipBytes);
+                    } else {
+                        const rec = {
+                            canonicalName: resolvedKey,
+                            aliasName,
+                            glslText: payload,
+                            defaults: meta.defaults || []
+                        };
+                        _loadedSchemas.set(resolvedKey, rec);
+                        sid = registerGlsl(rec.canonicalName, aliasName, rec.glslText, rec.defaults);
+                    }
+                    if (sid > 0) {
+                        newlyRegistered++;
+                        if (typeof onEachLoaded === 'function') onEachLoaded(rawName, resolvedKey, sid);
+                    }
+                }));
+
+                if (newlyRegistered > 0 && typeof onAnyLoaded === 'function') {
+                    onAnyLoaded(newlyRegistered);
+                }
+                return newlyRegistered;
+            }
+
+            async function ensureMissingEffectsLoaded(onAnyLoaded, onEachLoaded) {
+                const missing = getMissingEffects();
+                if (missing.length === 0) return 0;
+                const names = missing.map(m => m.name).filter(Boolean);
+                const newlyRegistered = await ensureEffectNamesLoaded(names, onAnyLoaded, onEachLoaded);
+                const clr = getOptionalExport('wasm_fx_clear_missing');
+                if (clr) clr();
+                return newlyRegistered;
+            }
+
+            async function ensureEffectIdsLoaded(effectIds, onAnyLoaded, onEachLoaded) {
+                if (!STATE.ready || !Array.isArray(effectIds) || effectIds.length === 0) return 0;
+                ensureValidMemory();
+                const idx = await fetchEffectIndex(false);
+                const effectsMap = (idx && idx.effects) || {};
+                const aliasesMap = (idx && idx.aliases) || {};
+                const findFn = getOptionalExport('wasm_fx_find_schema');
+                const getScratchPtr = getOptionalExport('wasm_fx_get_shader_scratch_ptr');
+                const enc = new TextEncoder();
+                const unloaded = [];
+                for (let i = 0; i < effectIds.length; i++) {
+                    const id = String(effectIds[i] || '').trim();
+                    const rk = canonKey(id);
+                    if (!id || (!effectsMap[rk] && !aliasesMap[rk])) {
+                        if (typeof onEachLoaded === 'function') onEachLoaded(id, rk, 0);
+                        continue;
+                    }
+                    let sid = 0;
+                    if (findFn && getScratchPtr) {
+                        const bytes = enc.encode(id);
+                        const ptr = getScratchPtr();
+                        if (ptr && bytes.length < 256) {
+                            STATE.views.u8.set(bytes, ptr);
+                            STATE.views.u8[ptr + bytes.length] = 0;
+                            sid = findFn(ptr) >>> 0;
+                        }
+                    }
+                    if (sid === 0) unloaded.push(id);
+                    else if (typeof onEachLoaded === 'function') onEachLoaded(id, rk, sid);
+                }
+                if (unloaded.length === 0) return 0;
+                return ensureEffectNamesLoaded(unloaded, onAnyLoaded, onEachLoaded);
+            }
+
+            function getStats() {
+                if (!STATE.ready) return null;
+                const fn = getOptionalExport('wasm_fx_get_registry_stats');
+                if (!fn) return null;
+                const scratch = getOptionalExport('wasm_fx_get_shader_scratch_ptr');
+                if (!scratch) return null;
+                ensureValidMemory();
+                const ptr = scratch();
+                fn(ptr);
+                const w = ptr >>> 2;
+                return {
+                    schemas: STATE.views.u32[w],
+                    instances: STATE.views.u32[w + 1],
+                    regSlabBytes: STATE.views.u32[w + 2],
+                    glslPoolBytes: STATE.views.u32[w + 3]
+                };
+            }
+
+            return {
+                canonKey,
+                fnv1aCanon,
+                fetchEffectIndex,
+                registerGlsl,
+                registerZip,
+                getMissingCount,
+                getMissingEffects,
+                ensureMissingEffectsLoaded,
+                ensureEffectIdsLoaded,
+                getStats,
+                getCachedIndex() { return _indexData; },
+                getCachedShaders() { return Array.from(_loadedSchemas.values()); }
+            };
+        })(),
+        get effects() {
+            return this.effectMath;
+        },
         getPathParams(slot) {
             return this.position ? this.position.getPathParams(slot) : null;
         },
         getOptionalExport(name) {
             return getOptionalExport(name);
+        },
+        get LIMITS() {
+            return STATE.limits || null;
         },
         getExports() { return STATE.exports; },
         RENDER_MODE_CODES: RENDER_MODE_CODES,

@@ -2,8 +2,8 @@
 // CoreEngine - Zobrist 64-bit Hashing Implementation
 // ============================================================================
 #include "zobrist.h"
-#include "math_utils.h"
-#include "data_structures.h"
+#include "calc.h"
+#include "ds.h"
 
 namespace stockcut {
     template <usize ItemCapacity = 1024, usize SpinAngles = 3600>
@@ -13,8 +13,10 @@ namespace stockcut {
         alignas(64) MultiArray<Key, ItemCapacity> itemsTable;
         alignas(64) MultiArray<Key, 4> tiersTable;
         alignas(64) MultiArray<Key, SpinAngles> spinTable;
-        alignas(64) MultiArray<Key, MAX_TIMELINE_SLOTS> fxTable;
+        alignas(64) MultiArray<Key, ItemCapacity> fxTable;
         alignas(64) MultiArray<Key, 256> colorTable;
+
+        ZobristEngineInternal() noexcept { init(HASH_GOLDEN_64); }
 
         void init(u64 seed = HASH_GOLDEN_64)
         {
@@ -65,9 +67,15 @@ Key zobrist_compute(u32 W, u32 H, u32 styleEpoch, u32 fontsVer, u32 styleVer, u3
     count = min(count, ZOBRIST_ITEM_KEY_CAPACITY);
     return g_zobrist.computeFrameHash(W, H, styleEpoch, fontsVer, styleVer, mediaVer, bgHash, g_itemKeys.data(), count);
 }
-Key zobrist_item_key(u32 idx) { return g_zobrist.itemsTable[idx & 1023u]; }
+Key zobrist_item_key(u32 idx) {
+    const Key base = g_zobrist.itemsTable[idx & 1023u];
+    return (idx < 1024u) ? base : splitmix64_mix(base ^ (static_cast<u64>(idx >> 10) * HASH_GOLDEN_64));
+}
 Key zobrist_tier_key(u32 tier) { return g_zobrist.tiersTable[tier & 3u]; }
 Key zobrist_spin_key(u32 ang10) { return g_zobrist.spinTable[ang10 % 3600u]; }
-Key zobrist_fx_key(u32 idx) { return g_zobrist.fxTable[idx & (MAX_TIMELINE_SLOTS - 1u)]; }
+Key zobrist_fx_key(u32 idx) {
+    const Key base = g_zobrist.fxTable[idx & 1023u];
+    return (idx < 1024u) ? base : splitmix64_mix(base ^ (static_cast<u64>(idx >> 10) * ZOBRIST_MUL_A));
+}
 Key zobrist_color_key(u32 idx) { return g_zobrist.colorTable[idx & 255u]; }
 } // namespace stockcut

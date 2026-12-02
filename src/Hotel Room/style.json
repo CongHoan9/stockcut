@@ -9,10 +9,6 @@
     "background-color": "#000"
    },
    {
-    "type": "lyric",
-    "color": "#fff"
-   },
-   {
     "type": "text",
     "color": "#fff"
    }
@@ -26,10 +22,6 @@
    {
     "type": "background",
     "background-color": "#fff"
-   },
-   {
-    "type": "lyric",
-    "color": "#000"
    },
    {
     "type": "text",
@@ -47,10 +39,6 @@
     "background-color": "#000"
    },
    {
-    "type": "lyric",
-    "color": "#fff"
-   },
-   {
     "type": "text",
     "color": "#fff"
    }
@@ -66,10 +54,6 @@
     "background-color": "#fff"
    },
    {
-    "type": "lyric",
-    "color": "#000"
-   },
-   {
     "type": "text",
     "color": "#000"
    }
@@ -83,10 +67,6 @@
    {
     "type": "background",
     "background-color": "#000"
-   },
-   {
-    "type": "lyric",
-    "color": "#fff"
    },
    {
     "type": "text",

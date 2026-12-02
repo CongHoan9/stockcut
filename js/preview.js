@@ -6,9 +6,9 @@
 let _lastTimeDisplaySlot = -1;
 let _lastProgressStr = '';
 // 4. Cập nhật 1 khung hình preview tại thời điểm currentTimeMs
-function updateFrame(forceTimeMs = null) {
+function updateFrame(forceTimeMs = null, opts = null) {
     const currentTimeMs = forceTimeMs !== null ? forceTimeMs : getAccurateTimeMs();
-    // Zero-Reflow DOM: dùng textContent thay vì innerText, cập nhật mượt mà theo native refresh rate
+    const isUiOnly = !!(opts && opts.uiOnly);
     const curMsFloor = Math.floor(currentTimeMs);
     if (forceTimeMs !== null || curMsFloor !== _lastTimeDisplaySlot) {
         _lastTimeDisplaySlot = curMsFloor;
@@ -23,9 +23,16 @@ function updateFrame(forceTimeMs = null) {
             UI.waveformProgress.style.setProperty('--progress', progStr);
         }
     }
+    if (isUiOnly) {
+        // Unified Single-Surface VSync: video frame + UI commit atomically in clock.js window.rAF!
+        if (window.TimelineEngine && typeof window.TimelineEngine.syncMedia === 'function') {
+            window.TimelineEngine.syncMedia(currentTimeMs, !!state.isPlaying);
+        }
+        return;
+    }
     if (window.renderTimelineFrame) {
         try {
-            renderTimelineFrame(currentTimeMs, UI.engineCanvas || UI.viewport);
+            renderTimelineFrame(currentTimeMs, UI.engineCanvas || UI.viewport, opts || undefined);
         } catch (err) {
             console.warn('[Preview] renderTimelineFrame error:', err);
         }

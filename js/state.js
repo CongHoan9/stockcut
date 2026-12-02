@@ -15,7 +15,7 @@ let state = {
     sessionProjectName: '',
     projectContext: { name: '', sourceType: 'demo', baseUrl: '' },
     configFileHandle: null,
-    templateFileHandle: null,
+    controlsFileHandle: null,
     timelineFileHandle: null,
     styleFileHandle: null,
     lyricsFileHandle: null,
@@ -24,7 +24,7 @@ let state = {
     // Bộ đệm lưu trữ trong RAM (In-Memory Buffer) cho các file đang edit
     ram: {
         configJson: "",
-        templateJson: "",
+        controlsJson: "",
         timelineJson: "",
         styleJson: "",
         projectJson: "",

@@ -11,25 +11,79 @@
 let localFontCatalogLoaded = false;
 const NativeFontAssets = (() => {
     let entries = [];
+    const byExact = new Map();
+    const byNorm = new Map();
+    const byVariantFile = new Map();
+    const byVariantBase = new Map();
     const cssFontRequests = new Map();
     const binaryFontRequests = new Map();
     const MANIFEST_PATH = 'Asset/font/fonts.json';
+    const normalizeFontKey = (s) => String(s || '')
+        .replace(/^\/?(Asset\/)?font\//i, '')
+        .split(/[\/\\]/)[0]
+        .replace(/\.(ttf|otf|woff2|woff)$/i, '')
+        .replace(/[-_\s]/g, '')
+        .replace(/variablefont(wght|wdth)$/i, '')
+        .toLowerCase();
+
+    const rebuildFontIndexes = (list) => {
+        byExact.clear();
+        byNorm.clear();
+        byVariantFile.clear();
+        byVariantBase.clear();
+        for (let i = 0; i < list.length; i++) {
+            const f = list[i];
+            if (!f) continue;
+            if (f.fontPath && !byExact.has(f.fontPath)) byExact.set(f.fontPath, f);
+            if (f.family && !byExact.has(f.family)) byExact.set(f.family, f);
+            if (f.dir && !byExact.has(f.dir)) byExact.set(f.dir, f);
+            if (f.src && !byExact.has(f.src)) byExact.set(f.src, f);
+            const nf = normalizeFontKey(f.family);
+            const nd = normalizeFontKey(f.dir);
+            if (nf && !byNorm.has(nf)) byNorm.set(nf, f);
+            if (nd && !byNorm.has(nd)) byNorm.set(nd, f);
+            if (Array.isArray(f.variantFiles)) {
+                for (let j = 0; j < f.variantFiles.length; j++) {
+                    const vf = f.variantFiles[j];
+                    if (!vf) continue;
+                    if (!byVariantFile.has(vf)) byVariantFile.set(vf, f);
+                    const base = vf.split('/').pop();
+                    if (base && !byVariantBase.has(base)) byVariantBase.set(base, f);
+                }
+            }
+        }
+    };
+
     const ensureSingleBinaryFile = (filePath) => {
         if (!filePath) return Promise.resolve(false);
         if (binaryFontRequests.has(filePath)) return binaryFontRequests.get(filePath);
         const req = (async () => {
+            const targetUrl = (window.resolveFileUrl ? window.resolveFileUrl(filePath) : '') ||
+                new URL(filePath, document.baseURI).href;
             try {
                 if (window.WasmBridge && window.WasmBridge.whenReady) {
                     await window.WasmBridge.whenReady();
                 }
-                const fileResp = await fetch(new URL(filePath, document.baseURI).href);
-                if (fileResp.ok && window.WasmBridge && window.WasmBridge.fontMap) {
+                const fileResp = await fetch(targetUrl);
+                if (!fileResp.ok) {
+                    if (window.ResourceSystem && typeof window.ResourceSystem.reportMissingResource === 'function') {
+                        window.ResourceSystem.reportMissingResource(filePath, targetUrl, `HTTP ${fileResp.status}`, false, 'font');
+                    } else {
+                        console.warn(`[NativeFontAssets] Không tải được file font nhị phân "${filePath}": HTTP ${fileResp.status}`);
+                    }
+                    return false;
+                }
+                if (window.WasmBridge && window.WasmBridge.fontMap) {
                     const buf = await fileResp.arrayBuffer();
                     window.WasmBridge.fontMap.registerFile(filePath, new Uint8Array(buf));
                     return true;
                 }
             } catch (err) {
-                console.warn(`[NativeFontAssets] Lỗi khi nạp file font nhị phân "${filePath}":`, err);
+                if (window.ResourceSystem && typeof window.ResourceSystem.reportMissingResource === 'function') {
+                    window.ResourceSystem.reportMissingResource(filePath, targetUrl, err && err.message ? err.message : 'font_fetch_error', false, 'font');
+                } else {
+                    console.warn(`[NativeFontAssets] Lỗi khi nạp file font nhị phân "${filePath}":`, err);
+                }
             }
             return false;
         })();
@@ -109,12 +163,8 @@ const NativeFontAssets = (() => {
     const ready = initFromManifest()
         .then(fonts => {
             entries = fonts;
+            rebuildFontIndexes(entries);
             localFontCatalogLoaded = true;
-            // Preload only the primary regular font file (1 file, not all variants)
-            const defaultFont = entries.length > 0 ? entries[0] : null;
-            if (defaultFont && defaultFont.src) {
-                ensureSingleBinaryFile(defaultFont.src);
-            }
             if (window.state && window.state.timeline && window.TimelineEngine && typeof window.TimelineEngine.preloadProjectFonts === 'function') {
                 window.TimelineEngine.preloadProjectFonts(window.state.timeline, window.state.templates || []);
             }
@@ -123,6 +173,7 @@ const NativeFontAssets = (() => {
         .catch(err => {
             console.error('[NativeFontAssets] Thất bại khi load danh mục font:', err);
             entries = [];
+            rebuildFontIndexes(entries);
             localFontCatalogLoaded = true;
             return entries;
         });
@@ -134,6 +185,9 @@ const NativeFontAssets = (() => {
         getDefaultFamily() {
             return (entries.length > 0 && entries[0].family) ? entries[0].family : '';
         },
+        ensureSingleBinaryFile(filePath) {
+            return ensureSingleBinaryFile(filePath);
+        },
         getEntries() {
             return [...entries];
         },
@@ -142,30 +196,58 @@ const NativeFontAssets = (() => {
             if (!path || path === 'sans-serif' || path === 'default' || path === 'system-ui') {
                 return (entries.length > 0 ? entries[0] : null);
             }
-            let found = entries.find(f => f.fontPath === path || f.family === path || f.dir === path || f.src === path);
-            if (found) return found;
-            const normalize = (s) => String(s || '')
-                .replace(/^\/?(Asset\/)?font\//i, '')
-                .split(/[\/\\]/)[0]
-                .replace(/\.(ttf|otf|woff2|woff)$/i, '')
-                .replace(/[-_\s]/g, '')
-                .replace(/variablefont(wght|wdth)$/i, '')
-                .toLowerCase();
-            const normTarget = normalize(path);
-            found = entries.find(f => normalize(f.family) === normTarget || normalize(f.dir) === normTarget);
-            if (found) return found;
-            found = entries.find(f => Array.isArray(f.variantFiles) && f.variantFiles.some(file => file === path || file.endsWith('/' + path)));
-            if (found) return found;
+            const exact = byExact.get(path);
+            if (exact) return exact;
+            const normTarget = normalizeFontKey(path);
+            const normHit = normTarget ? byNorm.get(normTarget) : null;
+            if (normHit) return normHit;
+            const varExact = byVariantFile.get(path);
+            if (varExact) return varExact;
+            const base = path.split(/[\/\\]/).pop();
+            const varBase = base ? byVariantBase.get(base) : null;
+            if (varBase) return varBase;
             return (entries.length > 0 ? entries[0] : null);
         },
-        async ensureNativeBinary(fontOrFamily) {
+        pickVariantFile(font, weight = 400, isItalic = false) {
+            if (!font || !Array.isArray(font.variants) || font.variants.length === 0) {
+                return (font && font.src) || '';
+            }
+            const targetW = Number(weight) || 400;
+            const targetIt = Boolean(isItalic);
+            let best = font.variants[0];
+            let bestScore = Infinity;
+            for (const v of font.variants) {
+                const itPenalty = (Boolean(v.italic) === targetIt) ? 0 : 10000;
+                const wDiff = Math.abs((Number(v.weight) || 400) - targetW);
+                const score = itPenalty + wDiff;
+                if (score < bestScore) {
+                    bestScore = score;
+                    best = v;
+                }
+            }
+            return (best && best.file) || font.src || '';
+        },
+        async ensureNativeBinary(fontOrFamily, weight = 400, isItalic = false, allVariants = false) {
             await ready;
             const font = (typeof fontOrFamily === 'string')
                 ? this.findByFontPath(fontOrFamily)
                 : fontOrFamily;
             if (!font || !Array.isArray(font.variantFiles)) return false;
-            await Promise.all(font.variantFiles.map(fp => ensureSingleBinaryFile(fp)));
-            return true;
+            if (allVariants) {
+                await Promise.all(font.variantFiles.map(fp => ensureSingleBinaryFile(fp)));
+                return true;
+            }
+            let filePath = '';
+            if (window.WasmBridge && window.WasmBridge.isReady() && window.WasmBridge.fontMap && typeof window.WasmBridge.fontMap.lookup === 'function') {
+                const famName = typeof fontOrFamily === 'string' ? fontOrFamily : (font.family || '');
+                const match = window.WasmBridge.fontMap.lookup(famName, weight, isItalic);
+                if (match && match.path) filePath = match.path;
+            }
+            if (!filePath) {
+                filePath = this.pickVariantFile(font, weight, isItalic) || font.variantFiles[0];
+            }
+            if (!filePath) return false;
+            return ensureSingleBinaryFile(filePath);
         },
         // Tải CSS Font on-demand cho riêng chữ preview "ART" trong thẻ mà không ảnh hưởng UI Lexend
         async loadCssFont(font, familyName = (font && font.family) || 'CustomFont', descriptors = {}) {
@@ -197,103 +279,107 @@ async function loadGoogleFont(fontFamily) {
 }
 let allFonts = [];
 let filteredFonts = [];
-let renderedFontCount = 0;
-const FONT_PAGE_SIZE = 15;
-let isFontLoading = false;
-let fontStreamGeneration = 0;
-function appendSingleFontItem(container, font) {
-    const primaryFont = font.family;
-    NativeFontAssets.loadCssFont(font, primaryFont).catch(() => {});
-
+let activeFontFamily = '';
+let fontVirtualGrid = null;
+let fontTaskQueue = null;
+function isFontListPaneVisible() {
+    const pane = document.getElementById('pane-text');
+    const sub = document.getElementById('text-sub-fonts');
+    return Boolean(pane && pane.classList.contains('active') && pane.style.display !== 'none' &&
+        sub && sub.classList.contains('active') && sub.style.display !== 'none');
+}
+function ensureFontTaskQueue() {
+    if (fontTaskQueue) return fontTaskQueue;
+    if (typeof window.createVisibleTaskQueue === 'function') {
+        fontTaskQueue = window.createVisibleTaskQueue({
+            concurrency: 3,
+            rootMargin: '120px 0px',
+            isVisible: () => isFontListPaneVisible(),
+            isDone: (font) => Boolean(!font || font._cssLoaded),
+            runTask: (font) => NativeFontAssets.loadCssFont(font, font.family).then(() => { font._cssLoaded = true; })
+        });
+    }
+    return fontTaskQueue;
+}
+function createPooledFontCard() {
     const el = document.createElement('div');
-    el.className = 'font-card effect-card';
-    el.dataset.family = primaryFont;
-    el.title = `Click để áp dụng font ${primaryFont}`;
+    el.className = 'effect-card font-card';
     el.innerHTML = `
-        <div class="font-card-preview-wrap effect-card-preview-wrap">
-            <div class="font-card-preview" style="font-family: '${primaryFont}', sans-serif;">ART</div>
+        <div class="effect-card-preview-wrap">
+            <span class="font-card-preview">ART</span>
         </div>
-        <div class="font-card-title effect-card-title" title="${primaryFont}">${primaryFont}</div>
+        <span class="effect-card-title"></span>
     `;
-
+    el._previewSpan = el.querySelector('.font-card-preview');
+    el._titleSpan = el.querySelector('.effect-card-title');
+    el._fontAsset = null;
     el.addEventListener('click', (e) => {
         if (e) e.stopPropagation();
-        container.querySelectorAll('.font-card').forEach(c => c.classList.remove('active'));
-        el.classList.add('active');
+        const font = el._fontAsset;
+        if (!font) return;
+        activeFontFamily = font.family;
+        if (fontVirtualGrid) {
+            fontVirtualGrid.forEachActive((node, item) => {
+                node.classList.toggle('active', Boolean(item && item.family === activeFontFamily));
+            });
+        }
         el.classList.add('added-flash');
         setTimeout(() => el.classList.remove('added-flash'), 400);
         applyFontToConfig(font);
     });
-
-    container.appendChild(el);
+    return el;
 }
-function getActiveFontList() {
-    const searchInput = document.getElementById('font-search-input');
-    if (searchInput && searchInput.value.trim().length > 0) {
-        return filteredFonts;
+function bindFontCard(el, font) {
+    if (!el || !font) return;
+    el._fontAsset = font;
+    el.dataset.family = font.family;
+    el.title = font.family;
+    el.classList.toggle('active', font.family === activeFontFamily);
+    el._previewSpan.style.fontFamily = `'${font.family}', sans-serif`;
+    el._titleSpan.textContent = font.family;
+    el._titleSpan.title = font.family;
+    if (isFontListPaneVisible() && !font._cssLoaded) {
+        const q = ensureFontTaskQueue();
+        if (q) q.enqueue(font, el, false);
+        else NativeFontAssets.loadCssFont(font, font.family).then(() => { font._cssLoaded = true; });
     }
-    return allFonts;
 }
-// Tải lười từng chunk 15 items; trong mỗi chunk, tạo xong item nào appendChild ngay vào cha
-function loadMoreFonts() {
-    if (isFontLoading) return;
-    const currentList = getActiveFontList();
-    if (renderedFontCount >= currentList.length) return;
-    const container = UI.fontListContainer || document.getElementById('font-list-container');
-    if (!container) return;
-    isFontLoading = true;
-    const myGen = fontStreamGeneration;
-    const startIdx = renderedFontCount;
-    const endIdx = Math.min(currentList.length, startIdx + FONT_PAGE_SIZE);
-    let idx = startIdx;
-    function streamNextFontItem() {
-        if (myGen !== fontStreamGeneration) {
-            isFontLoading = false;
-            return;
+function unbindFontCard(el) {
+    if (el) el._fontAsset = null;
+}
+function ensureFontEmptyEl(container, show) {
+    if (!container || !container.parentElement) return;
+    let emptyEl = document.getElementById('font-search-empty');
+    if (show) {
+        if (!emptyEl) {
+            emptyEl = document.createElement('div');
+            emptyEl.id = 'font-search-empty';
+            emptyEl.className = 'tab-search-empty';
+            emptyEl.textContent = 'Không tìm thấy font chữ phù hợp';
+            container.parentElement.appendChild(emptyEl);
         }
-        if (idx < endIdx) {
-            appendSingleFontItem(container, currentList[idx]);
-            idx++;
-            renderedFontCount = idx;
-            requestAnimationFrame(streamNextFontItem);
-        } else {
-            isFontLoading = false;
-            // CHỈ tải thêm nếu panel đang mở (clientHeight > 40) và danh sách chưa đủ tạo thanh cuộn
-            const scrollParent = container.closest('.pane-scroll-area') || container.closest('.tab-content') || container.parentElement;
-            if (scrollParent &&
-                scrollParent.clientHeight > 40 &&
-                scrollParent.scrollHeight <= scrollParent.clientHeight + 40 &&
-                renderedFontCount < currentList.length) {
-                loadMoreFonts();
-            }
-        }
+        emptyEl.style.display = '';
+    } else if (emptyEl) {
+        emptyEl.style.display = 'none';
     }
-    streamNextFontItem();
 }
 function initFontSearch() {
     const searchInput = document.getElementById('font-search-input');
     if (!searchInput || searchInput._hasListener) return;
     searchInput._hasListener = true;
     searchInput.addEventListener('input', (e) => {
-        fontStreamGeneration++;
-        isFontLoading = false;
         const query = e.target.value.trim().toLowerCase();
         if (!query) {
             filteredFonts = allFonts;
         } else {
             filteredFonts = allFonts.filter(font =>
-                font.family.toLowerCase().includes(query) || font.src.toLowerCase().includes(query));
+                (font._search || `${font.family} ${font.src}`.toLowerCase()).includes(query));
         }
         const container = UI.fontListContainer || document.getElementById('font-list-container');
-        if (!container) return;
-        container.innerHTML = '';
-        renderedFontCount = 0;
-        
-        if (filteredFonts.length === 0) {
-            container.innerHTML = '<div class="tab-search-empty">Không tìm thấy font chữ phù hợp</div>';
-            return;
+        ensureFontEmptyEl(container, filteredFonts.length === 0);
+        if (fontVirtualGrid) {
+            fontVirtualGrid.setItems(filteredFonts, true);
         }
-        loadMoreFonts();
     });
 }
 async function loadFontList() {
@@ -301,26 +387,35 @@ async function loadFontList() {
     if (!container) return;
     try {
         allFonts = await NativeFontAssets.ready;
+        for (let i = 0; i < allFonts.length; i++) {
+            allFonts[i]._search = `${allFonts[i].family} ${allFonts[i].src}`.toLowerCase();
+        }
         filteredFonts = allFonts;
-        fontStreamGeneration++;
-        isFontLoading = false;
-        container.innerHTML = '';
-        renderedFontCount = 0;
-        
         initFontSearch();
         if (allFonts.length === 0) {
             container.textContent = 'Không tìm thấy font trong Asset/font/fonts.json.';
             return;
         }
-        loadMoreFonts();
-        const scrollParent = container.closest('.pane-scroll-area') || container.closest('.tab-content') || container.parentElement;
-        if (scrollParent && !scrollParent._hasFontScrollListener) {
-            scrollParent._hasFontScrollListener = true;
-            scrollParent.addEventListener('scroll', () => {
-                if (scrollParent.scrollHeight - (scrollParent.scrollTop + scrollParent.clientHeight) <= 180) {
-                    loadMoreFonts();
-                }
-            }, { passive: true });
+        if (!fontVirtualGrid && window.StockCutUI && window.StockCutUI.VirtualGrid) {
+            const scrollParent = container.closest('.pane-scroll-area') || container.closest('.tab-content') || container.parentElement;
+            container.innerHTML = '';
+            fontVirtualGrid = new window.StockCutUI.VirtualGrid({
+                scrollEl: scrollParent,
+                contentEl: container,
+                cols: 3,
+                gapX: 8,
+                gapY: 10,
+                rowHeight: 98,
+                getRowHeight: (cellW) => Math.ceil(cellW) + 23,
+                overscanRows: 2,
+                createNode: createPooledFontCard,
+                bindNode: bindFontCard,
+                unbindNode: unbindFontCard
+            });
+        }
+        ensureFontEmptyEl(container, false);
+        if (fontVirtualGrid) {
+            fontVirtualGrid.setItems(filteredFonts, false);
         }
     } catch (e) {
         const err = document.createElement('p');
@@ -332,25 +427,45 @@ async function loadFontList() {
 window.ensureFontListLoaded = function () {
     const container = UI.fontListContainer || document.getElementById('font-list-container');
     if (!container) return;
-    if (allFonts.length === 0 || container.children.length === 0) {
+    if (allFonts.length === 0 || !fontVirtualGrid) {
         loadFontList();
     } else {
-        loadMoreFonts();
+        fontVirtualGrid.updateLayout();
+        if (isFontListPaneVisible()) {
+            const q = ensureFontTaskQueue();
+            fontVirtualGrid.forEachActive((el, font) => {
+                if (font && !font._cssLoaded) {
+                    if (q) q.enqueue(font, el, false);
+                    else NativeFontAssets.loadCssFont(font, font.family).then(() => { font._cssLoaded = true; });
+                }
+            });
+            if (q) q.flushDeferred();
+        }
     }
 };
 async function applyFontToConfig(font, variantStyle = null) {
     try {
         const targetFamilyName = (typeof font === 'string') ? font : (font && font.family ? font.family : '');
         if (!targetFamilyName) return;
+        const targetW = (variantStyle && variantStyle.weight) ? (Number(variantStyle.weight) || 400) : 400;
+        const targetIt = Boolean(variantStyle && variantStyle.style === 'italic');
         if (typeof font === 'object' && font) {
             NativeFontAssets.loadCssFont(font, targetFamilyName).catch(error => {
                 console.error(`[Fonts] Lỗi khi nạp preview "${font.src}":`, error);
             });
         }
-        await NativeFontAssets.ensureNativeBinary(font);
+        // Fire-and-forget font binary load: JSON update & render proceed immediately without waiting!
+        NativeFontAssets.ensureNativeBinary(font, targetW, targetIt).then(() => {
+            if (window.WasmBridge && window.WasmBridge.renderer && typeof window.WasmBridge.renderer.invalidateTextCaches === 'function') {
+                window.WasmBridge.renderer.invalidateTextCaches();
+            }
+            if (typeof window.updateFrame === 'function') {
+                window.updateFrame();
+            }
+        }).catch(() => {});
 
         const rawTemplate = (typeof window.getProjectTabData === 'function')
-            ? window.getProjectTabData('template')
+            ? window.getProjectTabData('controls')
             : (window.state && Array.isArray(window.state.templates) ? window.state.templates : []);
         const tmplList = Array.isArray(rawTemplate) ? [...rawTemplate] : [];
 
@@ -383,17 +498,18 @@ async function applyFontToConfig(font, variantStyle = null) {
             }
         };
 
-        let lyricStyle = tmplList.find(it => it && String(it.type).toLowerCase() === 'lyric' && !it.class && !it.name && !it.id);
-        if (lyricStyle) {
-            updateItem(lyricStyle);
+        let textStyle = tmplList.find(it => it && String(it.type).toLowerCase() === 'text' && String(it.class || '').split(/\s+/).includes('lyric'))
+            || tmplList.find(it => it && String(it.type).toLowerCase() === 'text' && !it.class && !it.name && !it.id);
+        if (textStyle) {
+            updateItem(textStyle);
         } else {
-            const newLyric = { type: "lyric" };
-            updateItem(newLyric);
-            tmplList.push(newLyric);
+            const newText = { type: "text", class: "lyric" };
+            updateItem(newText);
+            tmplList.push(newText);
         }
 
         if (typeof window.updateProjectTabData === 'function') {
-            window.updateProjectTabData('template', tmplList, {
+            window.updateProjectTabData('controls', tmplList, {
                 highlightSnippet: `"font-family": "${targetFamilyName}"`,
                 focusEditor: false,
                 debounceMs: 0
@@ -407,7 +523,7 @@ async function applyFontToConfig(font, variantStyle = null) {
             window.updateFrame();
         }
         if (window.UI && UI.statusText) {
-            UI.statusText.innerText = `✓ Đã áp dụng font "${targetFamilyName}" vào template.json`;
+            UI.statusText.innerText = `Da ap dung font "${targetFamilyName}" vao controls.json`;
             UI.statusText.classList.add('is-success');
             setTimeout(() => UI.statusText.classList.remove('is-success'), 2500);
         }
@@ -419,37 +535,92 @@ window.applyFontToLyricTemplate = applyFontToConfig;
 // Khởi chạy độc lập (không chặn bất kỳ danh sách nào khác)
 loadFontList();
 // ============================================================================
-// BUNE STUDIO - TEXT TEMPLATES & BASIC TEXT ADD BUTTONS
+// BUNE STUDIO - SSOT 2-AXIS TEXT PRESETS (READ 100% FROM C++ WASM CATALOG!)
+//   - Axis 1 (Visual Templates): WasmBridge.textPresets.getCatalog().visuals
+//   - Axis 2 (Motion In / Loop / Out): WasmBridge.textPresets.getCatalog().motions
+//   - Shared .effect-card style; zero JS duplication; zero icons/emoji (GEMINI.md Rule 1 & Rule 9).
 // ============================================================================
-const TEXT_TEMPLATES = [
-    { text: "PERFECTO", style: "color: #fff; font-family: 'Anton', sans-serif; text-shadow: 2px 2px #ff4757;" },
-    { text: "SUPER", style: "color: #ffd32a; font-family: 'Righteous', sans-serif; text-shadow: 0 0 8px #ff3f34;" },
-    { text: "VIBES", style: "color: #ff3f34; font-family: 'Pacifico', cursive;" },
-    { text: "CINEMA", style: "color: #00d8d6; font-family: 'Orbitron', sans-serif; letter-spacing: 2px;" },
-    { text: "GLOW", style: "color: #ff5e57; font-family: 'Bebas Neue', sans-serif; text-shadow: 0 0 12px #ff5e57;" },
-    { text: "GOLDEN", style: "color: #ffa801; font-family: 'Cinzel', serif;" }
-];
-function addTextLayerToTimeline(isHeading = true, customFont = null) {
+function toCardTitleLabel(raw) {
+    return String(raw || '')
+        .trim()
+        .toLowerCase()
+        .replace(/\b[a-z]/g, c => c.toUpperCase());
+}
+
+async function getNativeTextPresetCatalog() {
+    if (window.WasmBridge && window.WasmBridge.whenReady) {
+        try {
+            await window.WasmBridge.whenReady();
+        } catch (_) {}
+    }
+    if (window.WasmBridge && window.WasmBridge.textPresets && typeof window.WasmBridge.textPresets.getCatalog === 'function') {
+        return window.WasmBridge.textPresets.getCatalog();
+    }
+    return null;
+}
+
+function isControlsEditorTabActive() {
+    const activeTab = document.querySelector('.editor-tab-btn.active, .json-tab-btn.active');
+    if (activeTab) {
+        const key = String(activeTab.dataset.tab || activeTab.dataset.file || activeTab.textContent || '').trim().toLowerCase();
+        if (key === 'controls') return true;
+    }
+    return Boolean(window.state && String(window.state.activeEditorTab || '').toLowerCase() === 'controls');
+}
+
+function findOrCreateLyricControl(tmplList) {
+    let ctrl = tmplList.find(it => it && String(it.type).toLowerCase() === 'text' && String(it.class || '').split(/\s+/).includes('lyric'))
+        || tmplList.find(it => it && String(it.type).toLowerCase() === 'text' && !it.class && !it.name && !it.id)
+        || tmplList.find(it => it && String(it.type).toLowerCase() === 'text');
+    if (!ctrl) {
+        ctrl = { type: 'text', class: 'lyric' };
+        tmplList.push(ctrl);
+    }
+    return ctrl;
+}
+
+async function applyVisualPreset(vp) {
+    if (!vp || !vp.id) return;
+    if (vp.fontFamily) {
+        NativeFontAssets.ensureNativeBinary(vp.fontFamily, Number(vp.fontWeight) || 400, Boolean(vp.italic)).catch(() => false);
+    }
     const curMs = Math.max(0, Math.round(typeof getAccurateTimeMs === 'function' ? getAccurateTimeMs() : (window.state?.currentTimeMs || 0)));
+
+    if (isControlsEditorTabActive()) {
+        const rawCtrl = (typeof window.getProjectTabData === 'function')
+            ? window.getProjectTabData('controls')
+            : (window.state && Array.isArray(window.state.templates) ? window.state.templates : []);
+        const ctrlList = Array.isArray(rawCtrl) ? [...rawCtrl] : [];
+        const targetCtrl = findOrCreateLyricControl(ctrlList);
+        targetCtrl.preset = vp.id;
+        if (typeof window.updateProjectTabData === 'function') {
+            window.updateProjectTabData('controls', ctrlList, {
+                highlightSnippet: `"preset": "${vp.id}"`,
+                focusEditor: false,
+                debounceMs: 0
+            });
+        }
+        if (window.UI && UI.statusText) {
+            UI.statusText.innerText = `Da ap dung preset "${vp.id}" vao controls.json`;
+        }
+        return;
+    }
+
     const start = curMs;
-    const end = start + 5000;
+    const end = start + 4000;
     const rawTimeline = (typeof window.getProjectTabData === 'function')
         ? window.getProjectTabData('timeline')
         : (window.state && Array.isArray(window.state.timeline) ? window.state.timeline : []);
     const timelineList = Array.isArray(rawTimeline) ? [...rawTimeline] : [];
     const newTextItem = {
-        type: "text",
-        text: isHeading ? "Add heading" : "Add body text",
-        start: start,
-        end: end,
-        left: "50%",
-        top: "50%",
-        transform: "translate(-50%, -50%)",
-        fontSize: isHeading ? 64 : 32,
-        fontWeight: isHeading ? "700" : "400",
-        fontFamily: customFont || "Montserrat",
-        color: "#ffffff",
-        zIndex: 10
+        type: 'text',
+        content: vp.label,
+        preset: vp.id,
+        start,
+        end,
+        left: '50cqw',
+        top: '50cqh',
+        'z-index': 10
     };
     let insertIdx = timelineList.length;
     for (let i = 0; i < timelineList.length; i++) {
@@ -463,34 +634,576 @@ function addTextLayerToTimeline(isHeading = true, customFont = null) {
     timelineList.splice(insertIdx, 0, newTextItem);
     if (typeof window.updateProjectTabData === 'function') {
         window.updateProjectTabData('timeline', timelineList, {
-            highlightSnippet: `"text": "${newTextItem.text}"`,
+            highlightSnippet: `"preset": "${vp.id}"`,
             startMs: start,
-            focusEditor: false
+            focusEditor: false,
+            debounceMs: 0
+        });
+    }
+    if (window.UI && UI.statusText) {
+        UI.statusText.innerText = `Da them text preset "${vp.id}" (${vp.fontFamily})`;
+    }
+}
+
+async function applyMotionPreset(mp) {
+    if (!mp || !mp.id || !mp.phase) return;
+    const phaseKey = String(mp.phase).toLowerCase(); // 'in' | 'loop' | 'out'
+
+    if (isControlsEditorTabActive()) {
+        const rawCtrl = (typeof window.getProjectTabData === 'function')
+            ? window.getProjectTabData('controls')
+            : (window.state && Array.isArray(window.state.templates) ? window.state.templates : []);
+        const ctrlList = Array.isArray(rawCtrl) ? [...rawCtrl] : [];
+        const targetCtrl = findOrCreateLyricControl(ctrlList);
+        if (targetCtrl[phaseKey] === mp.id) {
+            delete targetCtrl[phaseKey];
+        } else {
+            targetCtrl[phaseKey] = mp.id;
+        }
+        if (typeof window.updateProjectTabData === 'function') {
+            window.updateProjectTabData('controls', ctrlList, {
+                highlightSnippet: `"${phaseKey}": "${mp.id}"`,
+                focusEditor: false,
+                debounceMs: 0
+            });
+        }
+        if (window.UI && UI.statusText) {
+            UI.statusText.innerText = `Da cap nhat "${phaseKey}": "${mp.id}" trong controls.json`;
+        }
+        return;
+    }
+
+    const curMs = Math.max(0, Math.round(typeof getAccurateTimeMs === 'function' ? getAccurateTimeMs() : (window.state?.currentTimeMs || 0)));
+    const rawTimeline = (typeof window.getProjectTabData === 'function')
+        ? window.getProjectTabData('timeline')
+        : (window.state && Array.isArray(window.state.timeline) ? window.state.timeline : []);
+    const timelineList = Array.isArray(rawTimeline) ? [...rawTimeline] : [];
+
+    // Prefer a text item active at playhead, else last text item; if none exists, insert a new text item.
+    let targetItem = null;
+    for (let i = timelineList.length - 1; i >= 0; i--) {
+        const it = timelineList[i];
+        if (it && String(it.type).toLowerCase() === 'text') {
+            const s = Number(it.start || 0);
+            const e = Number(it.end || 0);
+            if (curMs >= s && curMs <= e) {
+                targetItem = it;
+                break;
+            }
+            if (!targetItem) targetItem = it;
+        }
+    }
+    if (targetItem) {
+        if (targetItem[phaseKey] === mp.id) {
+            delete targetItem[phaseKey];
+        } else {
+            targetItem[phaseKey] = mp.id;
+        }
+    } else {
+        const defFam = NativeFontAssets.getDefaultFamily() || 'Roboto Condensed';
+        targetItem = {
+            type: 'text',
+            content: mp.label,
+            start: curMs,
+            end: curMs + 4000,
+            left: '50cqw',
+            top: '50cqh',
+            'font-size': 120,
+            'font-family': defFam,
+            color: '#ffffff',
+            'z-index': 10,
+            [phaseKey]: mp.id
+        };
+        timelineList.push(targetItem);
+    }
+    if (typeof window.updateProjectTabData === 'function') {
+        window.updateProjectTabData('timeline', timelineList, {
+            highlightSnippet: `"${phaseKey}": "${mp.id}"`,
+            startMs: Number(targetItem.start || curMs),
+            focusEditor: false,
+            debounceMs: 0
+        });
+    }
+    if (window.UI && UI.statusText) {
+        UI.statusText.innerText = `Da ap dung ${phaseKey.toUpperCase()} "${mp.id}"`;
+    }
+}
+
+function addTextLayerToTimeline(isHeading = true, customFont = null) {
+    const curMs = Math.max(0, Math.round(typeof getAccurateTimeMs === 'function' ? getAccurateTimeMs() : (window.state?.currentTimeMs || 0)));
+    const start = curMs;
+    const end = start + 5000;
+    const rawTimeline = (typeof window.getProjectTabData === 'function')
+        ? window.getProjectTabData('timeline')
+        : (window.state && Array.isArray(window.state.timeline) ? window.state.timeline : []);
+    const timelineList = Array.isArray(rawTimeline) ? [...rawTimeline] : [];
+    const family = customFont || NativeFontAssets.getDefaultFamily() || 'Roboto Condensed';
+    const newTextItem = {
+        type: 'text',
+        content: isHeading ? 'ADD HEADING' : 'Add body text',
+        start,
+        end,
+        left: '50cqw',
+        top: '50cqh',
+        'font-size': isHeading ? 120 : 64,
+        'font-weight': isHeading ? '700' : '400',
+        'font-family': family,
+        color: '#ffffff',
+        'z-index': 10
+    };
+    let insertIdx = timelineList.length;
+    for (let i = 0; i < timelineList.length; i++) {
+        const it = timelineList[i];
+        const s = (it && typeof it.start === 'number') ? it.start : 0;
+        if (s > start) {
+            insertIdx = i;
+            break;
+        }
+    }
+    timelineList.splice(insertIdx, 0, newTextItem);
+    if (typeof window.updateProjectTabData === 'function') {
+        window.updateProjectTabData('timeline', timelineList, {
+            highlightSnippet: `"content": "${newTextItem.content}"`,
+            startMs: start,
+            focusEditor: false,
+            debounceMs: 0
         });
     }
 }
+
 function applyFontFamilyToActiveText(fontFamily) {
     applyFontToConfig(fontFamily);
 }
-function renderFontArtGrids() {
-    const templatesGrid = document.getElementById('text-templates-grid');
-    if (templatesGrid && templatesGrid.children.length === 0) {
-        TEXT_TEMPLATES.forEach(t => {
-            const card = document.createElement('div');
-            card.className = 'text-template-card';
-            card.title = `Click để thêm mẫu chữ "${t.text}"`;
-            card.innerHTML = `<div class="text-tmpl-preview" style="${t.style}">${t.text}</div>`;
-            card.addEventListener('click', () => {
-                addTextLayerToTimeline(true, t.text);
-            });
-            templatesGrid.appendChild(card);
-        });
+
+const UNIT_MOTION_IDS = new Set(['typewriter', 'wave-in', 'wave']);
+const MOTION_PREVIEW_TARGETS = []; // [{ motionIdx, isUnits, el, chars }]
+let motionPreviewRafId = 0;
+
+function isMotionPreviewActive() {
+    if (activeTextStyleView !== 'effect') return false;
+    const paneText = document.getElementById('pane-text');
+    const subTpl = document.getElementById('text-sub-templates');
+    if (!paneText || !subTpl) return false;
+    return paneText.classList.contains('active') &&
+           paneText.style.display !== 'none' &&
+           subTpl.classList.contains('active');
+}
+
+function stepMotionPreviewFromCpp(nowMs) {
+    if (!window.WasmBridge || !window.WasmBridge.textPresets || typeof window.WasmBridge.textPresets.evalMotionPreviews !== 'function') {
+        return;
     }
-    if (typeof window.ensureFontListLoaded === 'function') {
-        window.ensureFontListLoaded();
+    const res = window.WasmBridge.textPresets.evalMotionPreviews(nowMs);
+    if (!res || !res.data) return;
+    const { data, stride } = res;
+    for (let k = 0; k < MOTION_PREVIEW_TARGETS.length; k++) {
+        const tgt = MOTION_PREVIEW_TARGETS[k];
+        const base = tgt.motionIdx * stride;
+        if (tgt.isUnits && tgt.chars) {
+            for (let u = 0; u < tgt.chars.length && u < 4; u++) {
+                const off = base + u * 6;
+                const dx = data[off];
+                const dy = data[off + 1];
+                const sx = data[off + 2];
+                const sy = data[off + 3];
+                const rot = data[off + 4];
+                const alpha = data[off + 5];
+                const ch = tgt.chars[u];
+                ch.style.transform = `translate3d(${dx.toFixed(2)}px, ${dy.toFixed(2)}px, 0) scale(${sx.toFixed(3)}, ${sy.toFixed(3)}) rotate(${rot.toFixed(4)}rad)`;
+                ch.style.opacity = alpha.toFixed(3);
+            }
+        } else if (tgt.el) {
+            const dx = data[base];
+            const dy = data[base + 1];
+            const sx = data[base + 2];
+            const sy = data[base + 3];
+            const rot = data[base + 4];
+            const alpha = data[base + 5];
+            tgt.el.style.transform = `translate3d(${dx.toFixed(2)}px, ${dy.toFixed(2)}px, 0) scale(${sx.toFixed(3)}, ${sy.toFixed(3)}) rotate(${rot.toFixed(4)}rad)`;
+            tgt.el.style.opacity = alpha.toFixed(3);
+        }
     }
 }
-// Khởi tạo các nút Basic Text (Add heading & Add body text)
+
+function syncTextMotionPreviewLoop() {
+    if (!isMotionPreviewActive() || MOTION_PREVIEW_TARGETS.length === 0) {
+        if (motionPreviewRafId) {
+            cancelAnimationFrame(motionPreviewRafId);
+            motionPreviewRafId = 0;
+        }
+        return;
+    }
+    if (motionPreviewRafId) return;
+    function tick(now) {
+        if (!isMotionPreviewActive() || MOTION_PREVIEW_TARGETS.length === 0) {
+            motionPreviewRafId = 0;
+            return;
+        }
+        stepMotionPreviewFromCpp(now);
+        motionPreviewRafId = requestAnimationFrame(tick);
+    }
+    motionPreviewRafId = requestAnimationFrame(tick);
+}
+window.syncTextMotionPreviewLoop = syncTextMotionPreviewLoop;
+
+// Shared WebGL2 runner for REAL C++ EffectRegistry GLSL ES 3.00 VisualPreset thumbnails
+const VisualPreviewGlRenderer = (() => {
+    const W = 160, H = 160;
+    let glCanvas = null;
+    let gl = null;
+    let srcCanvas = null;
+    let srcCtx = null;
+    let srcTex = null;
+    let noiseTex = null;
+    let quadVao = null;
+    const progCache = new Map();
+
+    const VS_SRC = `#version 300 es
+    in vec2 a_pos;
+    out vec2 v_uv;
+    void main() {
+        v_uv = a_pos * 0.5 + 0.5;
+        gl_Position = vec4(a_pos, 0.0, 1.0);
+    }`;
+
+    function ensureGl() {
+        if (gl) return gl;
+        glCanvas = document.createElement('canvas');
+        glCanvas.width = W;
+        glCanvas.height = H;
+        gl = glCanvas.getContext('webgl2', { alpha: true, premultipliedAlpha: true, antialias: true });
+        if (!gl) return null;
+
+        srcCanvas = document.createElement('canvas');
+        srcCanvas.width = W;
+        srcCanvas.height = H;
+        srcCtx = srcCanvas.getContext('2d');
+
+        const buf = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+        quadVao = gl.createVertexArray();
+        gl.bindVertexArray(quadVao);
+        gl.enableVertexAttribArray(0);
+        gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+        gl.bindVertexArray(null);
+
+        srcTex = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, srcTex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+        noiseTex = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, noiseTex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([128, 128, 128, 255]));
+        return gl;
+    }
+
+    function compileProgram(fsSrc) {
+        if (progCache.has(fsSrc)) return progCache.get(fsSrc);
+        const ctx = ensureGl();
+        if (!ctx) return null;
+        const vs = ctx.createShader(ctx.VERTEX_SHADER);
+        ctx.shaderSource(vs, VS_SRC);
+        ctx.compileShader(vs);
+        const fs = ctx.createShader(ctx.FRAGMENT_SHADER);
+        ctx.shaderSource(fs, fsSrc);
+        ctx.compileShader(fs);
+        if (!ctx.getShaderParameter(fs, ctx.COMPILE_STATUS)) {
+            console.warn('[TextPreset GLSL Preview Compile Error]', ctx.getShaderInfoLog(fs));
+            ctx.deleteShader(vs);
+            ctx.deleteShader(fs);
+            progCache.set(fsSrc, null);
+            return null;
+        }
+        const prog = ctx.createProgram();
+        ctx.bindAttribLocation(prog, 0, 'a_pos');
+        ctx.attachShader(prog, vs);
+        ctx.attachShader(prog, fs);
+        ctx.linkProgram(prog);
+        ctx.deleteShader(vs);
+        ctx.deleteShader(fs);
+        if (!ctx.getProgramParameter(prog, ctx.LINK_STATUS)) {
+            console.warn('[TextPreset GLSL Preview Link Error]', ctx.getProgramInfoLog(prog));
+            ctx.deleteProgram(prog);
+            progCache.set(fsSrc, null);
+            return null;
+        }
+        const info = {
+            prog,
+            uSrc: ctx.getUniformLocation(prog, 'u_srcTex'),
+            uNoise: ctx.getUniformLocation(prog, 'u_noiseAtlas'),
+            uRes: ctx.getUniformLocation(prog, 'u_res'),
+            uTape: ctx.getUniformLocation(prog, 'u_tape'),
+        };
+        progCache.set(fsSrc, info);
+        return info;
+    }
+
+    function drawBaseText(targetCtx, vp) {
+        targetCtx.clearRect(0, 0, W, H);
+        const text = vp.uppercase ? String(vp.label || '').toUpperCase() : String(vp.label || '');
+        const weight = String(vp.fontWeight || 400);
+        const style = vp.italic ? 'italic ' : '';
+        let pxSize = 28;
+        if (text.length >= 10) pxSize = 21;
+        else if (text.length >= 8) pxSize = 24;
+
+        targetCtx.save();
+        targetCtx.font = `${style}${weight} ${pxSize}px "${vp.fontFamily}", sans-serif`;
+        targetCtx.textAlign = 'center';
+        targetCtx.textBaseline = 'middle';
+        const metrics = targetCtx.measureText(text);
+        if (metrics.width > W - 18) {
+            const fit = (W - 18) / Math.max(1, metrics.width);
+            pxSize = Math.max(13, Math.floor(pxSize * fit));
+            targetCtx.font = `${style}${weight} ${pxSize}px "${vp.fontFamily}", sans-serif`;
+        }
+        targetCtx.fillStyle = vp.color || '#ffffff';
+        targetCtx.fillText(text, W * 0.5, H * 0.5);
+        targetCtx.restore();
+    }
+
+    function renderToCanvas(outCanvas, vp, visualIdx) {
+        const outCtx = outCanvas.getContext('2d');
+        if (!outCtx) return;
+        outCtx.clearRect(0, 0, W, H);
+
+        if (vp.bg) {
+            outCtx.fillStyle = vp.bg;
+            outCtx.fillRect(10, Math.floor(H * 0.28), W - 20, Math.floor(H * 0.44));
+        }
+
+        const shaderSpec = (vp.hasFx && window.WasmBridge && window.WasmBridge.textPresets &&
+                            typeof window.WasmBridge.textPresets.getVisualPreviewShader === 'function')
+            ? window.WasmBridge.textPresets.getVisualPreviewShader(visualIdx)
+            : null;
+
+        if (!shaderSpec || !shaderSpec.glsl) {
+            drawBaseText(outCtx, vp);
+            return;
+        }
+
+        const ctx = ensureGl();
+        const progInfo = ctx ? compileProgram(shaderSpec.glsl) : null;
+        if (!ctx || !progInfo) {
+            drawBaseText(outCtx, vp);
+            return;
+        }
+
+        drawBaseText(srcCtx, vp);
+        ctx.viewport(0, 0, W, H);
+        ctx.clearColor(0, 0, 0, 0);
+        ctx.clear(ctx.COLOR_BUFFER_BIT);
+        ctx.useProgram(progInfo.prog);
+
+        ctx.activeTexture(ctx.TEXTURE0);
+        ctx.bindTexture(ctx.TEXTURE_2D, srcTex);
+        ctx.pixelStorei(ctx.UNPACK_FLIP_Y_WEBGL, true);
+        ctx.pixelStorei(ctx.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+        ctx.texImage2D(ctx.TEXTURE_2D, 0, ctx.RGBA, ctx.RGBA, ctx.UNSIGNED_BYTE, srcCanvas);
+        if (progInfo.uSrc) ctx.uniform1i(progInfo.uSrc, 0);
+
+        if (progInfo.uNoise) {
+            ctx.activeTexture(ctx.TEXTURE1);
+            ctx.bindTexture(ctx.TEXTURE_2D, noiseTex);
+            ctx.uniform1i(progInfo.uNoise, 1);
+        }
+        if (progInfo.uRes) ctx.uniform2f(progInfo.uRes, 360.0, 360.0);
+        if (progInfo.uTape) ctx.uniform4fv(progInfo.uTape, shaderSpec.tape);
+
+        ctx.bindVertexArray(quadVao);
+        ctx.drawArrays(ctx.TRIANGLE_STRIP, 0, 4);
+        ctx.bindVertexArray(null);
+
+        outCtx.drawImage(glCanvas, 0, 0, W, H);
+    }
+
+    return { renderToCanvas };
+})();
+
+function buildMotionPreviewElement(motionId, motionIdx) {
+    if (UNIT_MOTION_IDS.has(motionId)) {
+        const wrap = document.createElement('span');
+        wrap.className = 'text-motion-preview text-motion-units';
+        wrap.dataset.motionAnim = motionId;
+        const word = 'Text';
+        const chars = [];
+        for (let i = 0; i < word.length; i++) {
+            const ch = document.createElement('span');
+            ch.className = 'text-motion-char';
+            ch.textContent = word[i];
+            wrap.appendChild(ch);
+            chars.push(ch);
+        }
+        MOTION_PREVIEW_TARGETS.push({ motionIdx, isUnits: true, el: wrap, chars });
+        return wrap;
+    }
+    const span = document.createElement('span');
+    span.className = 'text-motion-preview';
+    span.dataset.motionAnim = motionId;
+    span.textContent = 'Text';
+    MOTION_PREVIEW_TARGETS.push({ motionIdx, isUnits: false, el: span, chars: null });
+    return span;
+}
+
+function createMotionCard(mp, motionIdx, phaseGrid) {
+    const labelText = toCardTitleLabel(mp.label);
+    const card = document.createElement('div');
+    card.className = 'effect-card text-motion-card';
+    card.dataset.motionKey = mp.id;
+    card.dataset.motionPhase = mp.phase;
+    card.title = `${labelText} ("${mp.phase}": "${mp.id}")`;
+
+    const previewWrap = document.createElement('div');
+    previewWrap.className = 'effect-card-preview-wrap';
+    previewWrap.appendChild(buildMotionPreviewElement(mp.id, motionIdx));
+
+    const title = document.createElement('span');
+    title.className = 'effect-card-title';
+    title.textContent = labelText;
+
+    card.appendChild(previewWrap);
+    card.appendChild(title);
+    card.addEventListener('click', () => {
+        const wasActive = card.classList.contains('active');
+        phaseGrid.querySelectorAll('.text-motion-card').forEach(c => c.classList.remove('active'));
+        if (!wasActive) card.classList.add('active');
+        card.classList.add('added-flash');
+        setTimeout(() => card.classList.remove('added-flash'), 350);
+        applyMotionPreset(mp);
+    });
+    return card;
+}
+
+function isTextStylePaneVisible() {
+    const paneText = document.getElementById('pane-text');
+    return Boolean(paneText && paneText.classList.contains('active') && paneText.style.display !== 'none');
+}
+
+function hydrateVisualTemplatePreviews(templatesGrid) {
+    if (!templatesGrid) return;
+    const jobs = Array.from(templatesGrid.querySelectorAll('.text-template-card'));
+    jobs.forEach((card) => {
+        const vp = card._visualPreset;
+        const canvas = card._previewCanvas;
+        const vIdx = card._visualIdx;
+        if (!vp || !canvas || canvas.dataset.glPreviewed === '1') return;
+        canvas.dataset.glPreviewed = '1';
+        VisualPreviewGlRenderer.renderToCanvas(canvas, vp, vIdx);
+        const fontAsset = NativeFontAssets.findByFontPath(vp.fontFamily);
+        if (fontAsset) {
+            NativeFontAssets.loadCssFont(fontAsset, vp.fontFamily).then(() => {
+                VisualPreviewGlRenderer.renderToCanvas(canvas, vp, vIdx);
+            }).catch(() => {});
+        }
+    });
+}
+
+async function renderFontArtGrids(opts = null) {
+    const templatesGrid = document.getElementById('text-templates-grid');
+    const inGrid = document.getElementById('text-in-grid');
+    const loopGrid = document.getElementById('text-loop-grid');
+    const outGrid = document.getElementById('text-out-grid');
+    const wantPreviews = (opts && typeof opts.previews === 'boolean') ? opts.previews : isTextStylePaneVisible();
+
+    const catalog = await getNativeTextPresetCatalog();
+    if (catalog) {
+        if (templatesGrid) {
+            const visuals = Array.isArray(catalog.visuals) ? catalog.visuals : [];
+            if (templatesGrid.children.length === 0) {
+                visuals.forEach((vp, vIdx) => {
+                    const labelText = toCardTitleLabel(vp.label);
+                    const card = document.createElement('div');
+                    card.className = 'effect-card text-template-card';
+                    card.dataset.presetKey = vp.id;
+                    card.title = `${labelText} (${vp.fontFamily}) — preset: "${vp.id}"`;
+
+                    const previewWrap = document.createElement('div');
+                    previewWrap.className = 'effect-card-preview-wrap';
+
+                    const canvas = document.createElement('canvas');
+                    canvas.className = 'effect-card-canvas';
+                    canvas.width = 160;
+                    canvas.height = 160;
+                    previewWrap.appendChild(canvas);
+
+                    const title = document.createElement('span');
+                    title.className = 'effect-card-title';
+                    title.textContent = labelText;
+
+                    card._visualPreset = vp;
+                    card._previewCanvas = canvas;
+                    card._visualIdx = vIdx;
+                    card.appendChild(previewWrap);
+                    card.appendChild(title);
+                    card.addEventListener('click', () => {
+                        templatesGrid.querySelectorAll('.text-template-card').forEach(c => c.classList.remove('active'));
+                        card.classList.add('active');
+                        card.classList.add('added-flash');
+                        setTimeout(() => card.classList.remove('added-flash'), 350);
+                        applyVisualPreset(vp);
+                    });
+                    templatesGrid.appendChild(card);
+                });
+            }
+            if (wantPreviews) {
+                hydrateVisualTemplatePreviews(templatesGrid);
+            }
+        }
+
+        const motions = Array.isArray(catalog.motions) ? catalog.motions : [];
+        if (MOTION_PREVIEW_TARGETS.length === 0) {
+            const phaseGrids = { in: inGrid, loop: loopGrid, out: outGrid };
+            Object.values(phaseGrids).forEach(g => { if (g) g.replaceChildren(); });
+            motions.forEach((mp, mIdx) => {
+                const ph = String(mp.phase || '').toLowerCase();
+                const targetGrid = phaseGrids[ph];
+                if (targetGrid) {
+                    targetGrid.appendChild(createMotionCard(mp, mIdx, targetGrid));
+                }
+            });
+        }
+        if (wantPreviews) {
+            stepMotionPreviewFromCpp(performance.now());
+            syncTextMotionPreviewLoop();
+        }
+    }
+}
+
+let activeTextStyleView = 'effect'; // 'effect' | 'template'
+
+function applyTextStyleSectionVisibility() {
+    const tplSec = document.getElementById('text-templates-section');
+    const inSec = document.getElementById('text-in-section');
+    const loopSec = document.getElementById('text-loop-section');
+    const outSec = document.getElementById('text-out-section');
+    const isTemplate = (activeTextStyleView === 'template');
+    if (tplSec) tplSec.style.display = isTemplate ? '' : 'none';
+    if (inSec) inSec.style.display = isTemplate ? 'none' : '';
+    if (loopSec) loopSec.style.display = isTemplate ? 'none' : '';
+    if (outSec) outSec.style.display = isTemplate ? 'none' : '';
+    syncTextMotionPreviewLoop();
+}
+
+function initTextStyleFilterBar() {
+    const bar = document.getElementById('text-style-filter-bar');
+    if (!bar || bar._bound) return;
+    bar._bound = true;
+    bar.querySelectorAll('.text-style-sub-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+            bar.querySelectorAll('.text-style-sub-btn').forEach(b => b.classList.remove('active'));
+            btn.classList.add('active');
+            activeTextStyleView = String(btn.dataset.textView || 'effect').toLowerCase();
+            applyTextStyleSectionVisibility();
+        });
+    });
+    applyTextStyleSectionVisibility();
+}
+
+// Khởi tạo các nút Basic Text (Add heading & Add body text) + C++ Preset Catalog Grids
 function initTextAddButtons() {
     const btnHeading = document.getElementById('btn-add-heading');
     if (btnHeading && !btnHeading._hasAddListener) {
@@ -506,7 +1219,8 @@ function initTextAddButtons() {
             addTextLayerToTimeline(false);
         });
     }
-    renderFontArtGrids();
+    initTextStyleFilterBar();
+    renderFontArtGrids({ previews: isTextStylePaneVisible() });
 }
 if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', initTextAddButtons);

@@ -1,7 +1,7 @@
 // ============================================================================
-// TABS — chuyển tab Font / Effect ở panel trái & quản lý danh sách Effect
-//   Phụ thuộc : ui.js, state.js, clock.js, timeline-engine.js
-//   Cung cấp  : addEffectToTimeline, AVAILABLE_EFFECTS
+// TABS — Virtualized Effect Catalog (10,000+ Effects, Lazy Boot, Bounded LRU)
+//   Phụ thuộc : resource-system.js (StockCutUI), ui.js, state.js, clock.js, wasm-bridge.js
+//   Cung cấp  : addEffectToTimeline, AVAILABLE_EFFECTS, renderAllCardThumbnails, window.EffectsCatalog
 // ============================================================================
 const tabBtns = document.querySelectorAll('.tab-btn[data-target]');
 const tabContents = document.querySelectorAll('.tab-content');
@@ -27,555 +27,341 @@ tabBtns.forEach(btn => {
         }
     });
 });
-// Danh sách toàn bộ các hiệu ứng engine hỗ trợ
-const AVAILABLE_EFFECTS = [
-    {
-        id: 'zoom',
-        name: 'Zoom',
-        tag: 'Frame',
-        desc: 'Phóng to thu nhỏ tuần hoàn theo nhịp',
-        create: (start, end) => ({
-            type: 'effect',
-            effect: 'zoom',
-            start,
-            end,
-            amplitude: 0.08,
-            speed: 1
-        })
-    },
-    {
-        id: 'zoom-bass',
-        name: 'Zoom',
-        tag: 'Sound',
-        desc: 'Phóng khung hình đập theo nhịp bass',
-        create: (start, end) => ({
-            type: 'effect',
-            effect: 'zoom',
-            source: 'bass',
-            start,
-            end,
-            amplitude: 0.06
-        })
-    },
-    {
-        id: 'shake',
-        name: 'Shake',
-        tag: 'Frame',
-        desc: 'Rung lắc toàn màn hình, không lộ viền',
-        create: (start, end) => ({
-            type: 'effect',
-            effect: 'shake',
-            start,
-            end,
-            speed: 12,
-            amplitude: 0.008,
-            tilt: 0.5,
-            fade: 200
-        })
-    },
-    {
-        id: 'glitch',
-        name: 'Glitch',
-        tag: 'Particle',
-        desc: 'Cắt sọc ngang dịch trái & khối copy-paste',
-        create: (start, end) => ({
-            type: 'effect',
-            effect: 'glitch',
-            start,
-            end,
-            speed: 2
-        })
-    },
-    {
-        id: 'matrix',
-        name: 'Matrix',
-        tag: 'Frame',
-        desc: 'Số nhòe, chuỗi ký tự pixel & vạch quét',
-        create: (start, end) => ({
-            type: 'effect',
-            effect: 'matrix',
-            start,
-            end,
-            color: '#f0e14a',
-            speed: 1,
-            density: 1,
-            dim: 0,
-            fade: 150
-        })
-    },
-    {
-        id: 'rain-drop',
-        name: 'Rain Drop',
-        tag: 'Water',
-        desc: 'Hiệu ứng giọt nước mưa trên kính toàn phần 5 tầng (NodeVideo _RaindropPro: static1, static2, dynamic, rain-trail, trail2)',
-        create: (start, end) => ({
-            type: 'effect',
-            effect: 'rain drop',
-            start,
-            end,
-            strength: 1,
-            blur_type: 'glass',
-            blur: 0,
-            childs: [
-                {
-                    'rain-static-1': false,
-                    amount: 0.5,
-                    intensity: 1.0,
-                    scale: 4.0,
-                    noise: 1.2,
-                    speed: 0.2
-                },
-                {
-                    'rain-static-2': false,
-                    amount: 0.5,
-                    intensity: 1.0,
-                    scale: 1.5,
-                    noise: 1.2,
-                    speed: 0.1
-                },
-                {
-                    'rain-dynamic': false,
-                    amount: 0.6,
-                    intensity: 1.0,
-                    scale: 2.0,
-                    speed: 0.2
-                },
-                {
-                    'rain-trail': false,
-                    seed: 0,
-                    speed: 1,
-                    amount: 30,
-                    intensity: 0.8,
-                    scale: 1,
-                    start_size: [0.3, 0.5],
-                    _spread: 0.45,
-                    _start_lifetime: [1, 10],
-                    _start_speed: [0, 5],
-                    _direction: 0,
-                    _radial: 0.2,
-                    _offset: 0,
-                    _noise: 0.2,
-                    _prewarm: true
-                },
-                {
-                    'rain-trail-2': false,
-                    _strength2: 0.3,
-                    _amount4: 25.0,
-                    _speed4: [5.0, 15.0],
-                    _scale4: [2.0, 5.0],
-                    _intensity4: [0.6, 1.0],
-                    _rotation: 0.0,
-                    _random_rotation: 0.1,
-                    _random_pos: 1.0,
-                    _tint: '#000000',
-                    _seed2: 0
-                }
-            ],
-            fade: 200
-        })
-    },
-    {
-        id: 'turbulent',
-        name: 'Turbulent',
-        tag: 'Distort',
-        desc: 'Dòng chảy hỗn loạn bẻ cong bề mặt hữu cơ',
-        create: (start, end) => ({
-            type: 'effect',
-            effect: 'turbulent',
-            start,
-            end,
-            strength: 1,
-            speed: 1,
-            frequency: 1,
-            octaves: 3,
-            fade: 300
-        })
-    },
-    {
-        id: 'lens',
-        name: 'Lens Distort',
-        tag: 'Distort',
-        desc: 'Thấu kính quang học mắt cá Fisheye & viền tán sắc',
-        create: (start, end) => ({
-            type: 'effect',
-            effect: 'lens',
-            start,
-            end,
-            curvature: 0.5,
-            scale: 1,
-            dispersion: 0.02,
-            fade: 300
-        })
-    },
-    {
-        id: 'twirl',
-        name: 'Twirl',
-        tag: 'Distort',
-        desc: 'Xoáy vặn lốc xoáy quanh tâm màn hình',
-        create: (start, end) => ({
-            type: 'effect',
-            effect: 'twirl',
-            start,
-            end,
-            angle: 3.14,
-            radius: 0.5,
-            speed: 0.5,
-            fade: 300
-        })
-    },
-    {
-        id: 'chromatic',
-        name: 'Chromatic',
-        tag: 'Color',
-        desc: 'Phân tách 3 kênh màu RGB tán sắc lăng kính',
-        create: (start, end) => ({
-            type: 'effect',
-            effect: 'chromatic',
-            start,
-            end,
-            distance: 1,
-            angle: 0,
-            radial: 0,
-            fade: 300
-        })
-    },
-    {
-        id: 'pinch',
-        name: 'Pinch/Bulge',
-        tag: 'Distort',
-        desc: 'Phình to kính lúp hoặc hút lõm hố đen',
-        create: (start, end) => ({
-            type: 'effect',
-            effect: 'pinch',
-            start,
-            end,
-            amount: 0.5,
-            radius: 0.45,
-            fade: 300
-        })
-    },
-    {
-        id: 'zoom-blur',
-        name: 'Zoom Blur',
-        tag: 'Frame',
-        desc: 'Phóng mờ hướng tâm đa mẫu lượn sóng',
-        create: (start, end) => ({
-            type: 'effect',
-            effect: 'zoom-blur',
-            start,
-            end,
-            strength: 0.4,
-            centerX: 0.5,
-            centerY: 0.5,
-            fade: 250
-        })
-    },
-    {
-        id: 'motion-blur',
-        name: 'Motion Blur',
-        tag: 'Frame',
-        desc: 'Làm nhòe vệt chuyển động hướng tốc',
-        create: (start, end) => ({
-            type: 'effect',
-            effect: 'motion-blur',
-            start,
-            end,
-            strength: 1,
-            angle: 0,
-            fade: 200
-        })
-    },
-    {
-        id: 'glitch-rgb',
-        name: 'RGB Prism',
-        tag: 'Particle',
-        desc: 'Glitch tán sắc lăng kính quang phổ đa tầng',
-        create: (start, end) => ({
-            type: 'effect',
-            effect: 'glitch-rgb',
-            start,
-            end,
-            amount: 0.5,
-            speed: 1,
-            dispersion: 1,
-            fade: 100
-        })
-    },
-    {
-        id: 'cyber-scan',
-        name: 'Cyber Scan',
-        tag: 'Frame',
-        desc: 'Quét vệt sóng biến dạng & bóng đổ nếp gấp',
-        create: (start, end) => ({
-            type: 'effect',
-            effect: 'cyber-scan',
-            start,
-            end,
-            intensity: 1,
-            speed: 1,
-            scanStrength: 1,
-            fade: 200
-        })
-    },
-    {
-        id: 'fire',
-        name: 'Fire Flame',
-        tag: 'Light',
-        desc: 'Lửa bốc cháy hữu cơ FBM hoặc viền lửa 4 cạnh',
-        create: (start, end) => ({
-            type: 'effect',
-            effect: 'fire',
-            start,
-            end,
-            mode: 'full',
-            intensity: 1,
-            speed: 1,
-            scale: 1,
-            fade: 300
-        })
-    },
-    {
-        id: 'rain-bokeh',
-        name: 'Drive Home',
-        tag: 'Light',
-        desc: 'Mưa đêm kính xe & đèn bokeh giao thông 3D',
-        create: (start, end) => ({
-            type: 'effect',
-            effect: 'rain-bokeh',
-            start,
-            end,
-            intensity: 1,
-            speed: 1,
-            rainStrength: 1,
-            camShake: 0.8,
-            blend: 'screen',
-            fade: 400
-        })
-    },
-    {
-        id: 'bloom',
-        name: 'Bloom HDR',
-        tag: 'Light',
-        desc: 'Glow tỏa sáng siêu mịn 6-LOD Bilinear ReinhardExtLuma theo màu hoặc độ sáng',
-        create: (start, end) => ({
-            type: 'effect',
-            effect: 'bloom',
-            start,
-            end,
-            color: '#ffffff',
-            tolerance: 0.4,
-            intensity: 1.0,
-            threshold: 0.2,
-            radius: 1.5,
-            bloomFactor: 0.8,
-            fade: 200
-        })
-    },
-    {
-        id: 'film-burn',
-        name: 'Film Burn',
-        tag: 'Frame',
-        desc: 'Cháy màng phim than hồng tan chảy chuyển cảnh',
-        create: (start, end) => ({
-            type: 'effect',
-            effect: 'film-burn',
-            start,
-            end,
-            speed: 1,
-            emberGlow: 1.5,
-            distortion: 1,
-            fade: 200
-        })
-    },
-    {
-        id: 'fxaa',
-        name: 'FXAA',
-        tag: 'Frame',
-        desc: 'Khử răng cưa toàn diện NVIDIA FXAA 3.11 mịn mượt chữ và hình',
-        create: (start, end) => ({
-            type: 'effect',
-            effect: 'fxaa',
-            start,
-            end,
-            subpix: 0.75,
-            edgeThreshold: 0.166,
-            edgeThresholdMin: 0.0833,
-            fade: 150
-        })
-    },
-    {
-        id: 'flicker',
-        name: 'Flicker',
-        tag: 'Light',
-        desc: 'Nhấp nháy sáng tối đều đặn tuần hoàn',
-        create: (start, end) => ({
-            type: 'effect',
-            effect: 'flicker',
-            start,
-            end,
-            speed: 2,
-            brightness: 0.5,
-            shape: 'sine'
-        })
-    },
-    {
-        id: 'flicker-bass',
-        name: 'Flicker',
-        tag: 'Sound',
-        desc: 'Nhấp nháy sáng bùng theo nhịp bass',
-        create: (start, end) => ({
-            type: 'effect',
-            effect: 'flicker',
-            source: 'bass',
-            start,
-            end,
-            brightness: 0.6,
-            cutoff: 150
-        })
-    },
-    {
-        id: 'bg-bass',
-        name: 'Background',
-        tag: 'Sound',
-        desc: 'Đảo màu nền & chữ theo từng nhịp bass tuần hoàn',
-        create: (start, end) => ({
-            type: 'background',
-            source: 'bass',
-            start,
-            end: start + 15000,
-            colors: [
-                { "background-color": "#000", "color": "#fff" },
-                { "background-color": "#fff", "color": "#000" },
-            ]
-        })
-    },
-    {
-        id: 'intro',
-        name: 'Intro',
-        tag: 'Switch',
-        desc: 'Hố đen, dải ngang răng lược & vòng sáng',
-        create: (start, end) => ({
-            type: 'effect',
-            effect: 'intro',
-            start,
-            end
-        })
-    },
-    {
-        id: 'outro',
-        name: 'Outro',
-        tag: 'Switch',
-        desc: 'Thu hẹp hố đen, dải ngang & chấm sáng',
-        create: (start, end) => ({
-            type: 'effect',
-            effect: 'outro',
-            start,
-            end
-        })
+
+// Tạo object hiệu ứng từ thông số mặc định C++ Core (Zero JS hardcode)
+function createEffectFromNativeDefaults(id, start, end) {
+    if (window.WasmBridge &&
+        typeof window.WasmBridge.isReady === 'function' &&
+        window.WasmBridge.isReady() &&
+        window.WasmBridge.effects &&
+        typeof window.WasmBridge.effects.createDefault === 'function') {
+        return window.WasmBridge.effects.createDefault(id, start, end);
     }
+    return { type: 'effect', effect: id, start, end };
+}
+
+function canonEffectId(raw) {
+    if (window.WasmBridge && window.WasmBridge.fxRegistry && typeof window.WasmBridge.fxRegistry.canonKey === 'function') {
+        return window.WasmBridge.fxRegistry.canonKey(raw);
+    }
+    return String(raw || '').trim().toLowerCase().replace(/[- ]/g, '_');
+}
+
+function formatEffectDisplayName(key) {
+    return String(key || '')
+        .replace(/[_-]+/g, ' ')
+        .replace(/\b\w/g, (ch) => ch.toUpperCase())
+        .trim() || 'Effect';
+}
+
+function makeEffectRecord(raw) {
+    const id = String(raw.id || raw.name || '').trim();
+    const name = String(raw.displayName || raw.name || formatEffectDisplayName(id));
+    const tag = String(raw.tag || raw.category || 'FX');
+    const desc = String(raw.desc || '');
+    return {
+        id,
+        name,
+        tag,
+        desc,
+        _canon: canonEffectId(id),
+        _search: `${name} ${tag} ${id} ${desc}`.toLowerCase(),
+        create: (start, end) => createEffectFromNativeDefaults(id, start, end)
+    };
+}
+
+const BUILTIN_EFFECT_SEEDS = [
+    { id: 'zoom',         name: 'Zoom',         tag: 'Frame',    desc: 'Phóng to thu nhỏ tuần hoàn theo nhịp' },
+    { id: 'zoom-bass',    name: 'Zoom',         tag: 'Sound',    desc: 'Phóng khung hình đập theo nhịp bass' },
+    { id: 'shake',        name: 'Shake',        tag: 'Frame',    desc: 'Rung lắc toàn màn hình, không lộ viền' },
+    { id: 'camera',       name: 'Camera',       tag: 'Frame',    desc: 'Chuyển động máy quay cầm tay 4-DOF lặp mượt ABI_UV zero-FBO' },
+    { id: 'glitch',       name: 'Glitch',       tag: 'Particle', desc: 'Cắt sọc ngang dịch trái & khối copy-paste' },
+    { id: 'matrix',       name: 'Matrix',       tag: 'Frame',    desc: 'Số nhòe, chuỗi ký tự pixel & vạch quét' },
+    { id: 'rain-drop',    name: 'Rain Drop',    tag: 'Water',    desc: 'Hiệu ứng giọt nước mưa trên kính toàn phần 5 tầng' },
+    { id: 'water',        name: 'Water',        tag: 'Water',    desc: 'Gợn sóng mặt nước FBM ABI_UV zero-FBO' },
+    { id: 'heat_wave',    name: 'Heat Wave',    tag: 'Water',    desc: 'Sóng nhiệt khúc xạ không khí ABI_UV zero-FBO' },
+    { id: 'glow',         name: 'Glow',         tag: 'Light',    desc: 'Tỏa sáng kim tự tháp 4-pass HDR Separable 5+5' },
+    { id: 'soft_glow',    name: 'Soft Glow',    tag: 'Light',    desc: 'Ánh sáng dịu mềm Gaussian Screen Blend' },
+    { id: 'turbulent',    name: 'Turbulent',    tag: 'Distort',  desc: 'Dòng chảy hỗn loạn bẻ cong bề mặt hữu cơ' },
+    { id: 'lens',         name: 'Lens Distort', tag: 'Distort',  desc: 'Thấu kính quang học mắt cá Fisheye & viền tán sắc' },
+    { id: 'twirl',        name: 'Twirl',        tag: 'Distort',  desc: 'Xoáy vặn lốc xoáy quanh tâm màn hình' },
+    { id: 'chromatic',    name: 'Chromatic',    tag: 'Color',    desc: 'Phân tách 3 kênh màu RGB tán sắc lăng kính' },
+    { id: 'pinch',        name: 'Pinch/Bulge',  tag: 'Distort',  desc: 'Phình to kính lúp hoặc hút lõm hố đen' },
+    { id: 'zoom-blur',    name: 'Zoom Blur',    tag: 'Frame',    desc: 'Phóng mờ hướng tâm đa mẫu lượn sóng' },
+    { id: 'motion-blur',  name: 'Motion Blur',  tag: 'Frame',    desc: 'Làm nhòe vệt chuyển động hướng tốc' },
+    { id: 'glitch-rgb',   name: 'RGB Prism',    tag: 'Particle', desc: 'Glitch tán sắc lăng kính quang phổ đa tầng' },
+    { id: 'cyber-scan',   name: 'Cyber Scan',   tag: 'Frame',    desc: 'Quét vệt sóng biến dạng & bóng đổ nếp gấp' },
+    { id: 'fire',         name: 'Fire Flame',   tag: 'Light',    desc: 'Lửa bốc cháy hữu cơ FBM hoặc viền lửa 4 cạnh' },
+    { id: 'rain-bokeh',   name: 'Drive Home',   tag: 'Light',    desc: 'Mưa đêm kính xe & đèn bokeh giao thông 3D' },
+    { id: 'bloom',        name: 'Bloom HDR',    tag: 'Light',    desc: 'Glow tỏa sáng siêu mịn 6-LOD Bilinear ReinhardExtLuma' },
+    { id: 'film-burn',    name: 'Film Burn',    tag: 'Frame',    desc: 'Cháy màng phim than hồng tan chảy chuyển cảnh' },
+    { id: 'fxaa',         name: 'FXAA',         tag: 'Frame',    desc: 'Khử răng cưa toàn diện NVIDIA FXAA 3.11' },
+    { id: 'flicker',      name: 'Flicker',      tag: 'Light',    desc: 'Nhấp nháy sáng tối đều đặn tuần hoàn' },
+    { id: 'flicker-bass', name: 'Flicker',      tag: 'Sound',    desc: 'Nhấp nháy sáng bùng theo nhịp bass' },
+    { id: 'bg-bass',      name: 'Background',   tag: 'Sound',    desc: 'Đảo màu nền & chữ theo từng nhịp bass tuần hoàn' },
+    { id: 'intro',        name: 'Intro',        tag: 'Switch',   desc: 'Hố đen, dải ngang răng lược & vòng sáng' },
+    { id: 'outro',        name: 'Outro',        tag: 'Switch',   desc: 'Thu hẹp hố đen, dải ngang & chấm sáng' }
 ];
-// Preload hoannaoh.png cho ảnh nền preview 1s của thẻ hiệu ứng
-const previewBg = new Image();
-let isPreviewBgLoaded = false;
-previewBg.onload = () => {
-    isPreviewBgLoaded = true;
-    renderAllCardThumbnails();
-};
-previewBg.src = 'Asset/image/hoannaoh.png';
+
+const AVAILABLE_EFFECTS = BUILTIN_EFFECT_SEEDS.map(makeEffectRecord);
+const effectById = new Map();
+const effectByCanon = new Map();
+
+function indexEffectRecord(rec) {
+    if (!rec || !rec.id) return;
+    effectById.set(rec.id, rec);
+    if (rec._canon) effectByCanon.set(rec._canon, rec);
+}
+for (let i = 0; i < AVAILABLE_EFFECTS.length; i++) {
+    indexEffectRecord(AVAILABLE_EFFECTS[i]);
+}
+
+// Bounded GPU/RAM ImageBitmap LRU Cache (evicted bitmaps immediately close()!)
+const PREVIEW_SRC_URL = 'Asset/image/hoannaoh.png';
 const PREVIEW_W = 160;
 const PREVIEW_H = 160;
-// Vẽ một frame xem trước 1s của hiệu ứng lên canvas thẻ
-function renderCardFrame(canvas, eff, tMs) {
-    if (!canvas) return;
+const PREVIEW_LRU_CAP = (window.ResourceSystem && window.ResourceSystem.settings)
+    ? Number(window.ResourceSystem.settings.get('effectPreviewLruLimit', 96)) || 96
+    : 96;
+
+const staticPreviewCache = (window.StockCutUI && window.StockCutUI.BoundedLruCache)
+    ? new window.StockCutUI.BoundedLruCache(PREVIEW_LRU_CAP, (bmp) => {
+        if (bmp && typeof bmp.close === 'function') {
+            try { bmp.close(); } catch (_) {}
+        }
+    })
+    : new Map();
+
+let previewIndexPromise = null;
+let catalogHydratedFromIndex = false;
+let effectsListInitialized = false;
+let effectVirtualGrid = null;
+let filteredEffects = AVAILABLE_EFFECTS;
+let currentSearchQuery = '';
+let activePreviewWorkers = 0;
+const MAX_PREVIEW_CONCURRENCY = 4;
+const queuedPreviewCards = new Set();
+const previewQueue = [];
+
+function isEffectPaneVisible() {
+    const pane = document.getElementById('pane-effect');
+    const subVideo = document.getElementById('effect-sub-video');
+    return Boolean(
+        pane &&
+        pane.classList.contains('active') &&
+        pane.style.display !== 'none' &&
+        (!subVideo || (subVideo.classList.contains('active') && subVideo.style.display !== 'none'))
+    );
+}
+
+function mergeEffectsFromIndex(idx) {
+    if (!idx || !idx.effects || typeof idx.effects !== 'object') return 0;
+    const aliases = (idx.aliases && typeof idx.aliases === 'object') ? idx.aliases : {};
+    // Map existing curated entries to their canonical target keys too so we never duplicate aliases
+    const coveredTargets = new Set();
+    for (let i = 0; i < AVAILABLE_EFFECTS.length; i++) {
+        const c = AVAILABLE_EFFECTS[i]._canon;
+        coveredTargets.add(c);
+        if (aliases[c]) coveredTargets.add(aliases[c]);
+    }
+    let added = 0;
+    const keys = Object.keys(idx.effects);
+    for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
+        const canon = canonEffectId(key);
+        if (!canon || coveredTargets.has(canon) || effectById.has(key) || effectByCanon.has(canon)) continue;
+        const meta = idx.effects[key] || {};
+        const rec = makeEffectRecord({
+            id: key,
+            displayName: meta.displayName || formatEffectDisplayName(key),
+            category: meta.category || (meta.shader && meta.shader.includes('/') ? meta.shader.split('/').slice(-2, -1)[0] : 'FX'),
+            desc: meta.desc || ''
+        });
+        AVAILABLE_EFFECTS.push(rec);
+        indexEffectRecord(rec);
+        coveredTargets.add(canon);
+        added++;
+    }
+    return added;
+}
+
+function ensureEffectIndexReady() {
+    if (previewIndexPromise) return previewIndexPromise;
+    const bridge = window.WasmBridge;
+    if (!bridge || !bridge.fxRegistry || typeof bridge.fxRegistry.fetchEffectIndex !== 'function') {
+        return Promise.resolve(null);
+    }
+    previewIndexPromise = bridge.fxRegistry.fetchEffectIndex(false)
+        .then((idx) => {
+            if (idx && idx.ok && !catalogHydratedFromIndex) {
+                catalogHydratedFromIndex = true;
+                const added = mergeEffectsFromIndex(idx);
+                if (added > 0 && effectsListInitialized) {
+                    applyEffectFilter(currentSearchQuery, false);
+                }
+            }
+            return idx;
+        })
+        .catch(() => null)
+        .finally(() => {
+            if (!bridge.isReady || !bridge.isReady()) previewIndexPromise = null;
+        });
+    return previewIndexPromise;
+}
+
+function ensureSingleEffectSchema(effId) {
+    const bridge = window.WasmBridge;
+    if (!bridge || !bridge.isReady || !bridge.isReady() || !bridge.fxRegistry || typeof bridge.fxRegistry.ensureEffectIdsLoaded !== 'function') {
+        return Promise.resolve(0);
+    }
+    return bridge.fxRegistry.ensureEffectIdsLoaded([effId]).catch(() => 0);
+}
+
+function paintBitmapOnCard(canvas, bmp) {
+    if (!canvas || !bmp) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
     const w = canvas.width || PREVIEW_W;
     const h = canvas.height || PREVIEW_H;
-    // 1. Vẽ ảnh nền gốc hoannaoh.png
-    if (isPreviewBgLoaded && previewBg.naturalWidth > 0) {
-        ctx.drawImage(previewBg, 0, 0, w, h);
-    } else {
-        ctx.fillStyle = '#18181b';
-        ctx.fillRect(0, 0, w, h);
+    ctx.clearRect(0, 0, w, h);
+    ctx.drawImage(bmp, 0, 0, w, h);
+    canvas.dataset.previewRendered = '1';
+}
+
+function clearCardCanvas(canvas) {
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (ctx) ctx.clearRect(0, 0, canvas.width || PREVIEW_W, canvas.height || PREVIEW_H);
+    delete canvas.dataset.previewRendered;
+}
+
+function getReadyWorkerPresenter() {
+    const cc = window.CanvasCompositor;
+    const wp = (cc && cc.WorkerPresenter) || window.WorkerPresenter;
+    return (wp && wp.ready && typeof wp.renderEffectPreview === 'function') ? wp : null;
+}
+
+// Render 1 frame xem trước của hiệu ứng trực tiếp từ C++ Render Engine lên canvas thẻ
+async function renderCardFrame(card, canvas, eff, tMs, expectedBindGen) {
+    if (!canvas || !eff) return false;
+    const w = canvas.width || PREVIEW_W;
+    const h = canvas.height || PREVIEW_H;
+    const isStatic = (tMs === 400);
+    const sampleMs = (eff.id === 'intro' && isStatic) ? 700 : tMs;
+
+    if (isStatic && staticPreviewCache.has(eff.id)) {
+        const cached = staticPreviewCache.get(eff.id);
+        if (!card || card._bindGen === expectedBindGen) {
+            paintBitmapOnCard(canvas, cached);
+        }
+        return true;
     }
-    // 2. Hiệu ứng đổi màu nền Background theo Bass
-    if (eff.id === 'bg-bass') {
-        const cycleProgress = (tMs % 1000) / 1000;
-        const phase = cycleProgress < 0.5;
-        ctx.fillStyle = phase ? 'rgba(255, 255, 255, 0.85)' : 'rgba(0, 0, 0, 0.85)';
-        ctx.fillRect(0, 0, w, h);
-        ctx.fillStyle = phase ? '#000' : '#fff';
-        ctx.font = 'bold 13px Lexend, sans-serif';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText('BASS', w / 2, h / 2);
+
+    const wp = getReadyWorkerPresenter();
+    if (!wp) return false;
+
+    const reqGen = (canvas._previewGen = (canvas._previewGen || 0) + 1);
+    const bmp = await wp.renderEffectPreview(eff.id, PREVIEW_SRC_URL, sampleMs, 1000, w, h, isStatic ? 15000 : 2000);
+    if (!bmp) return false;
+
+    if (isStatic) {
+        staticPreviewCache.set(eff.id, bmp);
+        if ((canvas._previewGen || 0) === reqGen && (!card || card._bindGen === expectedBindGen)) {
+            paintBitmapOnCard(canvas, bmp);
+        }
+    } else {
+        if ((canvas._previewGen || 0) === reqGen && currentHoverCard === card && card._boundEffect === eff) {
+            paintBitmapOnCard(canvas, bmp);
+        }
+        if (typeof bmp.close === 'function') bmp.close();
+    }
+    return true;
+}
+
+function pumpPreviewQueue() {
+    if (!isEffectPaneVisible() || !getReadyWorkerPresenter()) return;
+    while (activePreviewWorkers < MAX_PREVIEW_CONCURRENCY && previewQueue.length > 0) {
+        const job = previewQueue.shift();
+        if (!job || !job.card || !job.eff) continue;
+        queuedPreviewCards.delete(job.card);
+        if (job.card._bindGen !== job.bindGen || job.card._boundEffect !== job.eff) continue;
+        if (staticPreviewCache.has(job.eff.id)) {
+            paintBitmapOnCard(job.canvas, staticPreviewCache.get(job.eff.id));
+            continue;
+        }
+        activePreviewWorkers++;
+        (async () => {
+            try {
+                await ensureEffectIndexReady();
+                if (job.card._bindGen !== job.bindGen || job.card._boundEffect !== job.eff) return;
+                await ensureSingleEffectSchema(job.eff.id);
+                if (job.card._bindGen !== job.bindGen || job.card._boundEffect !== job.eff) return;
+                await renderCardFrame(job.card, job.canvas, job.eff, 400, job.bindGen);
+            } catch (err) {
+                if (job.card._bindGen === job.bindGen) {
+                    console.warn(`[EffectsTab] Preview render failed for '${job.eff.id}':`, err);
+                }
+            } finally {
+                activePreviewWorkers = Math.max(0, activePreviewWorkers - 1);
+                pumpPreviewQueue();
+            }
+        })();
+    }
+}
+
+function enqueueCardThumbnail(card, eff) {
+    if (!card || !eff || !card._canvas) return;
+    if (staticPreviewCache.has(eff.id)) {
+        paintBitmapOnCard(card._canvas, staticPreviewCache.get(eff.id));
         return;
     }
-    // 3. Tạo cấu hình effect giả lập 1s
-    const durMs = 1000;
-    const item = eff.create(0, durMs);
-    item.params = { ...item };
-    // Nhịp bass giả lập để preview các hiệu ứng phản hồi âm thanh (Sound)
-    if (item.source === 'bass') {
-        const cycleProgress = (tMs % 1000) / 1000;
-        const beatVal = Math.pow(Math.max(0, Math.sin(cycleProgress * Math.PI * 2)), 3);
-        item.params.bass = {
-            hop: 0.05,
-            level: [beatVal, beatVal],
-            hit: [1, 1]
-        };
-    }
-    // 4. Áp dụng hiệu ứng qua TimelineEngine
-    if (window.TimelineEngine && typeof window.TimelineEngine.applyEffect === 'function') {
-        try {
-            const sampleMs = (eff.id === 'intro' && tMs === 400) ? 700 : tMs;
-            window.TimelineEngine.applyEffect(ctx, w, h, sampleMs, item, w, h);
-        } catch (e) {
-            // Không làm gián đoạn preview nếu shader chưa sẵn sàng
-        }
-    }
+    if (!isEffectPaneVisible() || !getReadyWorkerPresenter()) return;
+    if (queuedPreviewCards.has(card)) return;
+    queuedPreviewCards.add(card);
+    previewQueue.push({ card, canvas: card._canvas, eff, bindGen: card._bindGen });
+    pumpPreviewQueue();
 }
-// Vẽ frame đại diện tĩnh ban đầu cho toàn bộ thẻ khi load
-function renderAllCardThumbnails() {
-    const container = document.getElementById('effect-list-container');
-    if (!container) return;
-    const cards = container.querySelectorAll('.effect-card');
-    cards.forEach(card => {
-        const id = card.dataset.effectId;
-        const eff = AVAILABLE_EFFECTS.find(e => e.id === id);
-        const canvas = card.querySelector('.effect-card-canvas');
-        if (eff && canvas) {
-            renderCardFrame(canvas, eff, 400);
-        }
-    });
-}
+
 let currentHoverCard = null;
 let hoverRafId = null;
 let hoverDebounceTimer = null;
-// Chạy vòng lặp hoạt ảnh preview 1s khi hover chuột vào thẻ
-function startHoverPreview(card, eff, canvas) {
-    if (currentHoverCard === card) return;
+
+function startHoverPreview(card) {
+    if (!card || !card._boundEffect || !card._canvas || currentHoverCard === card) return;
+    const eff = card._boundEffect;
+    const canvas = card._canvas;
+    const bindGen = card._bindGen;
     if (hoverDebounceTimer) {
         clearTimeout(hoverDebounceTimer);
         hoverDebounceTimer = null;
     }
     stopHoverPreview();
-    // Micro-delay 50ms: nếu người dùng đang cuộn chuột lướt nhanh qua các thẻ,
-    // không khởi động RAF preview để giữ tốc độ cuộn 60fps mượt mà, không giật lag.
     hoverDebounceTimer = setTimeout(() => {
         hoverDebounceTimer = null;
+        if (card._bindGen !== bindGen || card._boundEffect !== eff) return;
         currentHoverCard = card;
         const startT = performance.now();
-        function loop(now) {
-            if (currentHoverCard !== card) return;
-            const tMs = (now - startT) % 1000;
-            renderCardFrame(canvas, eff, tMs);
-            hoverRafId = requestAnimationFrame(loop);
+        let inFlight = false;
+        async function stepHoverFrame(now) {
+            if (currentHoverCard !== card || card._bindGen !== bindGen) return;
+            if (!inFlight) {
+                inFlight = true;
+                const tMs = (now - startT) % 1000;
+                try {
+                    await ensureSingleEffectSchema(eff.id);
+                    await renderCardFrame(card, canvas, eff, tMs, bindGen);
+                } finally {
+                    inFlight = false;
+                }
+            }
+            if (currentHoverCard === card && card._bindGen === bindGen) {
+                hoverRafId = requestAnimationFrame(stepHoverFrame);
+            }
         }
-        hoverRafId = requestAnimationFrame(loop);
+        hoverRafId = requestAnimationFrame(stepHoverFrame);
     }, 50);
 }
-// Dừng hoạt ảnh preview và trả lại frame tĩnh
+
 function stopHoverPreview() {
     if (hoverDebounceTimer) {
         clearTimeout(hoverDebounceTimer);
@@ -588,23 +374,17 @@ function stopHoverPreview() {
     if (currentHoverCard) {
         const prevCard = currentHoverCard;
         currentHoverCard = null;
-        const id = prevCard.dataset.effectId;
-        const eff = AVAILABLE_EFFECTS.find(e => e.id === id);
-        const canvas = prevCard.querySelector('.effect-card-canvas');
+        const eff = prevCard._boundEffect;
+        const canvas = prevCard._canvas;
         if (eff && canvas) {
-            renderCardFrame(canvas, eff, 400);
+            void renderCardFrame(prevCard, canvas, eff, 400, prevCard._bindGen);
         }
     }
 }
-let filteredEffects = AVAILABLE_EFFECTS;
-let renderedEffectCount = 0;
-const EFFECT_CHUNK_SIZE = 10;
-let isEffectLoading = false;
-let effectStreamGen = 0;
-function createSingleEffectCard(eff) {
+
+function createPooledEffectCard() {
     const card = document.createElement('div');
     card.className = 'effect-card';
-    card.dataset.effectId = eff.id;
     const previewWrap = document.createElement('div');
     previewWrap.className = 'effect-card-preview-wrap';
     const canvas = document.createElement('canvas');
@@ -614,118 +394,156 @@ function createSingleEffectCard(eff) {
     previewWrap.appendChild(canvas);
     const title = document.createElement('span');
     title.className = 'effect-card-title';
-    title.textContent = eff.name;
-    title.title = eff.name;
     card.appendChild(previewWrap);
     card.appendChild(title);
-    card.addEventListener('mouseenter', () => startHoverPreview(card, eff, canvas));
+
+    card._canvas = canvas;
+    card._titleEl = title;
+    card._boundEffect = null;
+    card._bindGen = 0;
+
+    card.addEventListener('mouseenter', () => startHoverPreview(card));
     card.addEventListener('mouseleave', () => stopHoverPreview());
     card.addEventListener('click', () => {
-        addEffectToTimeline(eff, card);
+        if (card._boundEffect) addEffectToTimeline(card._boundEffect, card);
     });
-    if (isPreviewBgLoaded) {
-        renderCardFrame(canvas, eff, 400);
-    }
     return card;
 }
-function loadMoreEffects() {
-    if (isEffectLoading) return;
-    if (renderedEffectCount >= filteredEffects.length) return;
-    const container = document.getElementById('effect-list-container');
-    if (!container) return;
-    isEffectLoading = true;
-    const myGen = effectStreamGen;
-    const startIdx = renderedEffectCount;
-    const endIdx = Math.min(filteredEffects.length, startIdx + EFFECT_CHUNK_SIZE);
-    let idx = startIdx;
-    function streamNextEffectItem() {
-        if (myGen !== effectStreamGen) {
-            isEffectLoading = false;
-            return;
-        }
-        if (idx < endIdx) {
-            const card = createSingleEffectCard(filteredEffects[idx]);
-            container.appendChild(card);
-            idx++;
-            renderedEffectCount = idx;
-            requestAnimationFrame(streamNextEffectItem);
-        } else {
-            isEffectLoading = false;
-            const scrollParent = container.closest('.tab-content') || container.parentElement;
-            if (scrollParent &&
-                scrollParent.clientHeight > 40 &&
-                scrollParent.scrollHeight <= scrollParent.clientHeight + 40 &&
-                renderedEffectCount < filteredEffects.length) {
-                loadMoreEffects();
-            }
-        }
+
+function bindEffectCard(card, eff) {
+    if (!card || !eff) return;
+    card._bindGen = (card._bindGen || 0) + 1;
+    card._boundEffect = eff;
+    card.dataset.effectId = eff.id;
+    card._titleEl.textContent = eff.name;
+    card._titleEl.title = eff.desc ? `${eff.name} (${eff.tag}) — ${eff.desc}` : `${eff.name} (${eff.tag})`;
+
+    if (staticPreviewCache.has(eff.id)) {
+        paintBitmapOnCard(card._canvas, staticPreviewCache.get(eff.id));
+    } else {
+        clearCardCanvas(card._canvas);
+        enqueueCardThumbnail(card, eff);
     }
-    streamNextEffectItem();
 }
+
+function unbindEffectCard(card) {
+    if (!card) return;
+    if (currentHoverCard === card) stopHoverPreview();
+    card._bindGen = (card._bindGen || 0) + 1;
+    card._boundEffect = null;
+    queuedPreviewCards.delete(card);
+}
+
+function ensureEffectEmptyState(container, show) {
+    if (!container) return;
+    let emptyEl = document.getElementById('effect-search-empty');
+    if (show) {
+        if (!emptyEl) {
+            emptyEl = document.createElement('div');
+            emptyEl.id = 'effect-search-empty';
+            emptyEl.className = 'tab-search-empty';
+            emptyEl.textContent = 'Không tìm thấy hiệu ứng phù hợp';
+            container.parentElement.appendChild(emptyEl);
+        }
+        emptyEl.style.display = '';
+    } else if (emptyEl) {
+        emptyEl.style.display = 'none';
+    }
+}
+
+function applyEffectFilter(query, resetScroll = true) {
+    currentSearchQuery = String(query || '').trim().toLowerCase();
+    if (!currentSearchQuery) {
+        filteredEffects = AVAILABLE_EFFECTS;
+    } else {
+        const out = [];
+        for (let i = 0; i < AVAILABLE_EFFECTS.length; i++) {
+            const eff = AVAILABLE_EFFECTS[i];
+            if (eff._search.includes(currentSearchQuery)) out.push(eff);
+        }
+        filteredEffects = out;
+    }
+    const container = document.getElementById('effect-list-container');
+    ensureEffectEmptyState(container, filteredEffects.length === 0);
+    previewQueue.length = 0;
+    queuedPreviewCards.clear();
+    if (effectVirtualGrid) {
+        effectVirtualGrid.setItems(filteredEffects, resetScroll);
+    }
+}
+
 function initEffectSearch() {
     const searchInput = document.getElementById('effect-search-input');
     if (!searchInput || searchInput._hasListener) return;
     searchInput._hasListener = true;
     searchInput.addEventListener('input', (e) => {
-        effectStreamGen++;
-        isEffectLoading = false;
-        const query = e.target.value.trim().toLowerCase();
-        const container = document.getElementById('effect-list-container');
-        if (!container) return;
-        if (!query) {
-            filteredEffects = AVAILABLE_EFFECTS;
-        } else {
-            filteredEffects = AVAILABLE_EFFECTS.filter(eff =>
-                eff.name.toLowerCase().includes(query) ||
-                eff.tag.toLowerCase().includes(query) ||
-                eff.id.toLowerCase().includes(query)
-            );
-        }
-        container.innerHTML = '';
-        renderedEffectCount = 0;
-        if (filteredEffects.length === 0) {
-            const emptyEl = document.createElement('div');
-            emptyEl.id = 'effect-search-empty';
-            emptyEl.className = 'tab-search-empty';
-            emptyEl.textContent = 'Không tìm thấy hiệu ứng phù hợp';
-            container.appendChild(emptyEl);
-            return;
-        }
-        loadMoreEffects();
+        ensureEffectsListInitialized();
+        applyEffectFilter(e.target.value, true);
     });
 }
-function initEffectsList() {
+
+function ensureEffectsListInitialized() {
+    if (effectsListInitialized) return true;
     const container = document.getElementById('effect-list-container');
-    if (!container) return;
-    effectStreamGen++;
-    isEffectLoading = false;
-    filteredEffects = AVAILABLE_EFFECTS;
-    renderedEffectCount = 0;
+    if (!container) return false;
+    const scrollParent = container.closest('.pane-scroll-area') || container.closest('.tab-content') || container.parentElement;
+    if (!scrollParent) return false;
+
+    effectsListInitialized = true;
     container.innerHTML = '';
     initEffectSearch();
-    loadMoreEffects();
-    const scrollParent = container.closest('.tab-content') || container.parentElement;
-    if (scrollParent && !scrollParent._hasEffectScrollListener) {
-        scrollParent._hasEffectScrollListener = true;
-        scrollParent.addEventListener('scroll', () => {
-            if (scrollParent.scrollHeight - (scrollParent.scrollTop + scrollParent.clientHeight) <= 180) {
-                loadMoreEffects();
-            }
-        }, { passive: true });
+
+    if (window.StockCutUI && window.StockCutUI.VirtualGrid) {
+        effectVirtualGrid = new window.StockCutUI.VirtualGrid({
+            scrollEl: scrollParent,
+            contentEl: container,
+            cols: 4,
+            gapX: 10,
+            gapY: 10,
+            rowHeight: 96,
+            getRowHeight: (cellW) => Math.ceil(cellW) + 23,
+            overscanRows: 2,
+            createNode: createPooledEffectCard,
+            bindNode: (node, item) => bindEffectCard(node, item),
+            unbindNode: (node) => unbindEffectCard(node)
+        });
+        effectVirtualGrid.setItems(filteredEffects, false);
     }
-    if (!isPreviewBgLoaded) {
-        let retries = 0;
-        const checkReady = () => {
-            if (isPreviewBgLoaded && window.TimelineEngine) {
-                renderAllCardThumbnails();
-            } else if (retries < 30) {
-                retries++;
-                setTimeout(checkReady, 100);
-            }
-        };
-        checkReady();
+    return true;
+}
+
+function initEffectsList() {
+    ensureEffectsListInitialized();
+    applyEffectFilter(currentSearchQuery, false);
+    tryStartAllCardThumbnails();
+}
+
+// Khởi chạy lười: chỉ nạp index + render thumbnail cho đúng các thẻ đang nằm trong viewport khi mở tab Effect
+async function renderAllCardThumbnails() {
+    if (!ensureEffectsListInitialized()) return;
+    await ensureEffectIndexReady();
+    if (effectVirtualGrid) {
+        effectVirtualGrid.updateLayout();
+        if (isEffectPaneVisible() && getReadyWorkerPresenter()) {
+            effectVirtualGrid.forEachActive((node, eff) => {
+                enqueueCardThumbnail(node, eff);
+            });
+            pumpPreviewQueue();
+        }
     }
 }
+
+function tryStartAllCardThumbnails() {
+    if (!isEffectPaneVisible()) return;
+    const bridge = window.WasmBridge;
+    if (!bridge || !bridge.isReady || !bridge.isReady()) return;
+    if (!getReadyWorkerPresenter()) return;
+    renderAllCardThumbnails();
+}
+
+window.addEventListener('wasm-ready', tryStartAllCardThumbnails);
+window.addEventListener('render-worker-ready', tryStartAllCardThumbnails);
+
 function addEffectToTimeline(eff, elItem) {
     const curMs = Math.max(0, Math.round(getAccurateTimeMs()));
     const start = curMs;
@@ -735,7 +553,6 @@ function addEffectToTimeline(eff, elItem) {
         ? window.getProjectTabData('timeline')
         : (state && Array.isArray(state.timeline) ? state.timeline : []);
     const timelineList = Array.isArray(rawTimeline) ? [...rawTimeline] : [];
-    // Chèn vào vị trí phù hợp theo thứ tự start
     let insertIdx = timelineList.length;
     for (let i = 0; i < timelineList.length; i++) {
         const it = timelineList[i];
@@ -760,19 +577,56 @@ function addEffectToTimeline(eff, elItem) {
         elItem.classList.add('added-flash');
         setTimeout(() => elItem.classList.remove('added-flash'), 400);
     }
-    // Cập nhật thông báo thanh trạng thái
     if (UI.statusText) {
         const prevText = UI.statusText.innerText;
         const durSec = Math.round((newEffect.end - newEffect.start) / 1000);
-        UI.statusText.innerText = `✓ Đã thêm ${eff.name} (+${durSec}s tại ${start}ms)`;
+        const msg = `Đã thêm ${eff.name} (+${durSec}s tại ${start}ms)`;
+        UI.statusText.innerText = msg;
         UI.statusText.classList.add('is-success');
         setTimeout(() => {
-            if (UI.statusText.innerText.startsWith('✓ Đã thêm hiệu ứng')) {
+            if (UI.statusText.innerText === msg) {
                 UI.statusText.innerText = prevText;
                 UI.statusText.classList.remove('is-success');
             }
         }, 2500);
     }
 }
-// Khởi chạy danh sách effect
-initEffectsList();
+
+// Chỉ gắn sự kiện tìm kiếm cực nhẹ lúc tải trang — KHÔNG tạo DOM hay fetch effects/index.json trước khi người dùng mở tab Effect!
+if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initEffectSearch, { once: true });
+} else {
+    initEffectSearch();
+}
+
+window.EffectsCatalog = {
+    ensureInitialized: () => ensureEffectsListInitialized(),
+    hydrateIndex: () => ensureEffectIndexReady(),
+    search: (q) => {
+        ensureEffectsListInitialized();
+        applyEffectFilter(q, true);
+        return filteredEffects.length;
+    },
+    getCount: () => AVAILABLE_EFFECTS.length,
+    getFilteredCount: () => filteredEffects.length,
+    getMountedCount: () => (effectVirtualGrid ? effectVirtualGrid.mountedCount : 0),
+    getPreviewCacheSize: () => staticPreviewCache.size,
+    getEffectById: (id) => effectById.get(id) || effectByCanon.get(canonEffectId(id)) || null,
+    appendEffects(list) {
+        if (!Array.isArray(list) || list.length === 0) return 0;
+        let added = 0;
+        for (let i = 0; i < list.length; i++) {
+            const raw = list[i];
+            if (!raw || !raw.id) continue;
+            if (effectById.has(raw.id)) continue;
+            const rec = makeEffectRecord(raw);
+            AVAILABLE_EFFECTS.push(rec);
+            indexEffectRecord(rec);
+            added++;
+        }
+        if (added > 0 && effectsListInitialized) {
+            applyEffectFilter(currentSearchQuery, false);
+        }
+        return added;
+    }
+};

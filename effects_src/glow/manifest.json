@@ -1,0 +1,94 @@
+{
+  "id": "glow",
+  "name": "Glow",
+  "category": "Stylize",
+  "aliases": ["_glow", "nodevideo_glow"],
+  "domains": ["D2", "D3", "D4"],
+  "options": [
+    { "key": "scattering",     "uniform": "_BloomScattering", "type": "float", "default": 7.0,                "range": [1.0, 10.0], "keyframable": true },
+    { "key": "threshold",      "uniform": "_BloomThreshold",  "type": "vec2",  "default": [0.3, 1.0],         "range": [0.0, 4.0],  "keyframable": true },
+    { "key": "intensity",      "uniform": "_BloomIntensity",  "type": "float", "default": 1.0,                "range": [0.0, 10.0], "keyframable": true, "gate": true },
+    { "key": "color",          "uniform": "_glow_color",      "type": "color", "default": [1.0, 1.0, 1.0, 1.0] },
+    { "key": "preserve_alpha", "uniform": "_preserve_alpha",  "type": "int",   "default": 1,                  "range": [0, 1] }
+  ],
+  "prepass": [
+    {
+      "out": ["loopCnt", "spread", "effInten"],
+      "expr": "let sc = clamp(@opt.scattering, 1.0, 10.0); let mdim = max(w * 0.5, h * 0.5); let logs = log2(max(mdim, 1.0)) + sc - 10.0; let logs_i = floor(logs); let iters = clamp(logs_i, 1.0, 8.0); @out.loopCnt = max(iters - 1.0, 0.0); @out.spread = clamp(0.5 + logs - logs_i, 0.0, 1.5); @out.effInten = max(@opt.intensity, 0.0) * env;"
+    }
+  ],
+  "rts": [
+    { "id": "mip",  "size": "mip_chain", "format": "rgba16f", "filter": "linear", "wrap": "clamp", "max_levels": 8 },
+    { "id": "tmpH", "size": "mixed_wh",  "format": "rgba16f", "filter": "linear", "wrap": "clamp" }
+  ],
+  "passes": [
+    {
+      "fs": "shaders/prefilter.glsl",
+      "in": { "_SourceTex": "scene" },
+      "out": "rt:mip[0]",
+      "clear": "discard",
+      "uniforms": {
+        "_SourceTex_TexelSize": "builtin:inv_res",
+        "_BloomThreshold": "opt:threshold",
+        "_glow_color": "opt:color"
+      }
+    },
+    {
+      "loop": { "dir": "up", "count": "loopCnt" },
+      "fs": "shaders/downsample.glsl",
+      "in": { "_BloomTex": "rt:mip[i]" },
+      "out": "rt:mip[i+1]",
+      "clear": "discard",
+      "uniforms": {
+        "_BloomTex_TexelSize": "builtin:in0_texel"
+      }
+    },
+    {
+      "loop": { "dir": "down", "count": "loopCnt" },
+      "steps": [
+        {
+          "fs": "shaders/upsample_h.glsl",
+          "in": { "_BloomTex": "rt:mip[i]" },
+          "out": "rt:tmpH",
+          "out_ref_w": "mip_prev",
+          "out_ref_h": "mip_cur",
+          "clear": "discard",
+          "uniforms": {
+            "_StepX": "builtin:step_x:spread"
+          }
+        },
+        {
+          "fs": "shaders/upsample_v.glsl",
+          "in": { "_BloomTexH": "rt:tmpH" },
+          "out": "rt:mip[i-1]",
+          "clear": "preserve",
+          "blend": "additive",
+          "uniforms": {
+            "_StepY": "builtin:loop_step_y:spread"
+          }
+        }
+      ]
+    },
+    {
+      "fs": "shaders/upsample_h.glsl",
+      "in": { "_BloomTex": "rt:mip[0]" },
+      "out": "rt:tmpH",
+      "out_ref_w": "full",
+      "out_ref_h": "mip_0",
+      "clear": "discard",
+      "uniforms": {
+        "_StepX": "builtin:step_x:spread"
+      }
+    },
+    {
+      "fs": "shaders/composite.glsl",
+      "in": { "_BloomTexH": "rt:tmpH", "_SourceTex": "scene" },
+      "out": "final",
+      "uniforms": {
+        "_StepY": "builtin:mip0_step_y:spread",
+        "_BloomIntensity": "scr:effInten",
+        "_preserve_alpha": "opt_int:preserve_alpha"
+      }
+    }
+  ]
+}

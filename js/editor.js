@@ -4,35 +4,35 @@
 //   Cung cấp  : saveJsonDirectly, jumpToJsonMatch, searchKeyword
 // ============================================================================
 // ============================================================================
-// CHUYÊN BIỆT HÓA 4 TAB ĐỘC LẬP TUYỆT ĐỐI: CONFIG | TEMPLATE | TIMELINE | STYLE
+// CHUYÊN BIỆT HÓA 4 TAB ĐỘC LẬP TUYỆT ĐỐI: CONFIG | CONTROLS | TIMELINE | STYLE
 //   - Sự kiện chuyển tab (switchJsonTab) CHỈ đổi buffer văn bản hiển thị trên UI,
 //     TUYỆT ĐỐI KHÔNG gọi WasmBridge.doEdit, KHÔNG reset hay can thiệp luồng Render.
 //   - Mọi thao tác thêm Media/Audio/Effect luôn ghi đích danh vào tab 'timeline'.
-//   - Mọi thao tác chọn Font Family luôn ghi đích danh vào tab 'template'.
+//   - Mọi thao tác chọn Font Family luôn ghi đích danh vào tab 'controls'.
 //   - Mọi thao tác kịch bản giao diện/rule luôn ghi đích danh vào tab 'style'.
 // ============================================================================
 let currentJsonTab = 'timeline'; // Mặc định hiển thị timeline theo luồng dựng video
 let fullProjectData = {
     config: { aspectRatio: "original" },
-    template: [],
+    controls: [],
     timeline: [],
     style: []
 };
 let tabTextBuffers = {
     config: '',
-    template: '',
+    controls: '',
     timeline: '',
     style: ''
 };
 let tabHasError = {
     config: false,
-    template: false,
+    controls: false,
     timeline: false,
     style: false
 };
 let tabFoldedStarts = {
     config: new Set(),
-    template: new Set(),
+    controls: new Set(),
     timeline: new Set(),
     style: new Set()
 };
@@ -45,23 +45,21 @@ function syncFullProjectFromRam(rawJsonOverride = null) {
             const parsed = JSON.parse(rawSource);
             if (parsed && typeof parsed === 'object') {
                 fullProjectData.config = parsed.config || state.config || { aspectRatio: "original" };
-                fullProjectData.template = Array.isArray(parsed.template)
-                    ? parsed.template
-                    : (Array.isArray(parsed.templates) ? parsed.templates : (state.templates || []));
+                fullProjectData.controls = Array.isArray(parsed.controls)
+                    ? parsed.controls
+                    : (state.templates || []);
                 fullProjectData.timeline = Array.isArray(parsed.timeline) ? parsed.timeline : (state.timeline || []);
-                fullProjectData.style = Array.isArray(parsed.style)
-                    ? parsed.style
-                    : (Array.isArray(parsed.roles) ? parsed.roles : (Array.isArray(parsed.styles) ? parsed.styles : []));
+                fullProjectData.style = Array.isArray(parsed.style) ? parsed.style : [];
             }
         } else {
             fullProjectData.config = state.config || { aspectRatio: "original" };
-            fullProjectData.template = Array.isArray(state.templates) ? state.templates : [];
+            fullProjectData.controls = Array.isArray(state.templates) ? state.templates : [];
             fullProjectData.timeline = Array.isArray(state.timeline) ? state.timeline : [];
             fullProjectData.style = [];
         }
     } catch (_) {
         fullProjectData.config = state.config || {};
-        fullProjectData.template = Array.isArray(state.templates) ? state.templates : [];
+        fullProjectData.controls = Array.isArray(state.templates) ? state.templates : [];
         fullProjectData.timeline = Array.isArray(state.timeline) ? state.timeline : [];
         fullProjectData.style = [];
     }
@@ -72,15 +70,15 @@ function syncFullProjectFromRam(rawJsonOverride = null) {
         delete state.config.lyricSize;
     }
     tabTextBuffers.config = JSON.stringify(fullProjectData.config || {}, null, " ");
-    tabTextBuffers.template = JSON.stringify(fullProjectData.template || [], null, " ");
+    tabTextBuffers.controls = JSON.stringify(fullProjectData.controls || [], null, " ");
     tabTextBuffers.timeline = JSON.stringify(fullProjectData.timeline || [], null, " ");
     tabTextBuffers.style = JSON.stringify(fullProjectData.style || [], null, " ");
     tabHasError.config = false;
-    tabHasError.template = false;
+    tabHasError.controls = false;
     tabHasError.timeline = false;
     tabHasError.style = false;
     tabFoldedStarts.config.clear();
-    tabFoldedStarts.template.clear();
+    tabFoldedStarts.controls.clear();
     tabFoldedStarts.timeline.clear();
     tabFoldedStarts.style.clear();
     isTabsInitializedFromRam = true;
@@ -101,8 +99,8 @@ function getTabSlice(tab) {
     }
     if (tab === 'config') {
         return fullProjectData.config || {};
-    } else if (tab === 'template') {
-        return Array.isArray(fullProjectData.template) ? fullProjectData.template : [];
+    } else if (tab === 'controls') {
+        return Array.isArray(fullProjectData.controls) ? fullProjectData.controls : [];
     } else if (tab === 'style') {
         return Array.isArray(fullProjectData.style) ? fullProjectData.style : [];
     } else {
@@ -128,7 +126,7 @@ function recordTabHistoryStep(tab, sliceData) {
     if (!window.WasmBridge || !window.WasmBridge.isReady() || !window.WasmBridge.doEdit) return;
     if (tab === 'config') {
         window.WasmBridge.doEdit(2, JSON.stringify(sliceData));
-    } else if (tab === 'template') {
+    } else if (tab === 'controls') {
         window.WasmBridge.doEdit(1, JSON.stringify(sliceData));
     } else if (tab === 'style') {
         window.WasmBridge.doEdit(0, JSON.stringify(fullProjectData));
@@ -148,8 +146,8 @@ function tryFlushCurrentEditorToRam() {
         if (currentJsonTab === 'config' && parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
             fullProjectData.config = parsed;
             state.config = parsed;
-        } else if (currentJsonTab === 'template' && Array.isArray(parsed)) {
-            fullProjectData.template = parsed;
+        } else if (currentJsonTab === 'controls' && Array.isArray(parsed)) {
+            fullProjectData.controls = parsed;
             state.templates = parsed;
         } else if (currentJsonTab === 'style' && Array.isArray(parsed)) {
             fullProjectData.style = parsed;
@@ -235,7 +233,7 @@ function scheduleEngineSync(delayMs = 50) {
     jsonParseTimeout = setTimeout(async () => {
         try {
             state.config = fullProjectData.config || {};
-            state.templates = Array.isArray(fullProjectData.template) ? fullProjectData.template : [];
+            state.templates = Array.isArray(fullProjectData.controls) ? fullProjectData.controls : [];
 
             const curRatio = state.config.aspectRatio || 'original';
             if (typeof window.updateAspectRatioBtn === 'function') {
@@ -260,9 +258,24 @@ function scheduleEngineSync(delayMs = 50) {
 
             const fullJsonStr = JSON.stringify(fullProjectData, null, " ");
             state.ram.projectJson = fullJsonStr;
-            state.timeline = (TimelineEngine.applyJsonMove
+            const moveResult = (TimelineEngine.applyJsonMove
                 ? TimelineEngine.applyJsonMove(fullProjectData, fullJsonStr)
-                : TimelineEngine.parseProject(fullProjectData, fullJsonStr)).timeline;
+                : TimelineEngine.parseProject(fullProjectData, fullJsonStr));
+            state.timeline = moveResult.timeline;
+            const compileErr = (moveResult && moveResult.compileError)
+                || (window.WasmBridge && window.WasmBridge.manager && window.WasmBridge.manager.getCompileError
+                    ? window.WasmBridge.manager.getCompileError()
+                    : '');
+            if (UI.jsonEditor) {
+                UI.jsonEditor.classList.toggle('error', Boolean(compileErr));
+            }
+            if (UI.statusText) {
+                if (compileErr) {
+                    UI.statusText.textContent = compileErr;
+                } else if (state.sessionProjectName) {
+                    UI.statusText.textContent = state.sessionProjectName;
+                }
+            }
             updateFrame(getAccurateTimeMs());
             if (typeof initVirtualPlayerUI === 'function') initVirtualPlayerUI();
             if (state.projectContext && state.projectContext.baseUrl && typeof window.registerProjectBaseUrlAssets === 'function') {
@@ -287,10 +300,9 @@ function updateProjectTabData(tabName, newSliceData, options = {}) {
         if (fullProjectData.config.lyricSize !== undefined) delete fullProjectData.config.lyricSize;
         if (state.config && state.config.lyricSize !== undefined) delete state.config.lyricSize;
         state.config = fullProjectData.config;
-    } else if (tabName === 'template') {
-        fullProjectData.template = Array.isArray(newSliceData) ? newSliceData : [];
-        if (fullProjectData.templates) fullProjectData.templates = fullProjectData.template;
-        state.templates = fullProjectData.template;
+    } else if (tabName === 'controls') {
+        fullProjectData.controls = Array.isArray(newSliceData) ? newSliceData : [];
+        state.templates = fullProjectData.controls;
     } else if (tabName === 'style') {
         fullProjectData.style = Array.isArray(newSliceData) ? newSliceData : [];
     } else if (tabName === 'timeline') {
@@ -380,13 +392,13 @@ UI.jsonEditor.addEventListener('input', () => {
         UI.jsonEditor.classList.add('error');
     }
     if (isValidJson) {
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && (parsed.timeline !== undefined || parsed.config !== undefined || parsed.style !== undefined)) {
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && (parsed.timeline !== undefined || parsed.config !== undefined || parsed.style !== undefined || parsed.controls !== undefined)) {
             fullProjectData.config = parsed.config || {};
-            fullProjectData.template = parsed.template || parsed.templates || [];
+            fullProjectData.controls = Array.isArray(parsed.controls) ? parsed.controls : [];
             fullProjectData.timeline = Array.isArray(parsed.timeline) ? parsed.timeline : [];
-            fullProjectData.style = Array.isArray(parsed.style) ? parsed.style : (Array.isArray(parsed.roles) ? parsed.roles : (Array.isArray(parsed.styles) ? parsed.styles : []));
+            fullProjectData.style = Array.isArray(parsed.style) ? parsed.style : [];
             tabTextBuffers.config = JSON.stringify(fullProjectData.config, null, " ");
-            tabTextBuffers.template = JSON.stringify(fullProjectData.template, null, " ");
+            tabTextBuffers.controls = JSON.stringify(fullProjectData.controls, null, " ");
             tabTextBuffers.timeline = JSON.stringify(fullProjectData.timeline, null, " ");
             tabTextBuffers.style = JSON.stringify(fullProjectData.style, null, " ");
         } else {
@@ -394,11 +406,10 @@ UI.jsonEditor.addEventListener('input', () => {
                 fullProjectData.config = parsed;
                 state.config = parsed;
                 recordTabHistoryStep('config', parsed);
-            } else if (currentJsonTab === 'template') {
-                fullProjectData.template = Array.isArray(parsed) ? parsed : [];
-                if (fullProjectData.templates) fullProjectData.templates = fullProjectData.template;
-                state.templates = fullProjectData.template;
-                recordTabHistoryStep('template', fullProjectData.template);
+            } else if (currentJsonTab === 'controls') {
+                fullProjectData.controls = Array.isArray(parsed) ? parsed : [];
+                state.templates = fullProjectData.controls;
+                recordTabHistoryStep('controls', fullProjectData.controls);
             } else if (currentJsonTab === 'style') {
                 fullProjectData.style = Array.isArray(parsed) ? parsed : [];
                 recordTabHistoryStep('style', fullProjectData.style);
@@ -476,7 +487,7 @@ UI.jsonEditor.addEventListener('keydown', (e) => {
 });
 // 6. Lưu file trực tiếp bằng File System Access API (Chỉ khi ấn Save mới ghi vô RAM chuẩn và file thật)
 async function ensureWritableProjectHandles() {
-    if (state.configFileHandle && state.templateFileHandle && state.timelineFileHandle && state.styleFileHandle && state.lyricsFileHandle) return true;
+    if (state.configFileHandle && state.controlsFileHandle && state.timelineFileHandle && state.styleFileHandle && state.lyricsFileHandle) return true;
     if (!state.dirHandle) return false;
     try {
         if (typeof state.dirHandle.queryPermission === 'function') {
@@ -489,8 +500,8 @@ async function ensureWritableProjectHandles() {
         if (!state.configFileHandle) {
             state.configFileHandle = await state.dirHandle.getFileHandle('config.json', { create: true });
         }
-        if (!state.templateFileHandle) {
-            state.templateFileHandle = await state.dirHandle.getFileHandle('template.json', { create: true });
+        if (!state.controlsFileHandle) {
+            state.controlsFileHandle = await state.dirHandle.getFileHandle('controls.json', { create: true });
         }
         if (!state.timelineFileHandle) {
             state.timelineFileHandle = await state.dirHandle.getFileHandle('timeline.json', { create: true });
@@ -525,10 +536,10 @@ const saveJsonDirectly = async (showNotification = true) => {
             await wConfig.write(JSON.stringify(fullProjectData.config || {}, null, " "));
             await wConfig.close();
         }
-        if (state.templateFileHandle) {
-            const wTemplate = await state.templateFileHandle.createWritable();
-            await wTemplate.write(JSON.stringify(fullProjectData.template || [], null, " "));
-            await wTemplate.close();
+        if (state.controlsFileHandle) {
+            const wControls = await state.controlsFileHandle.createWritable();
+            await wControls.write(JSON.stringify(fullProjectData.controls || [], null, " "));
+            await wControls.close();
         }
         if (state.timelineFileHandle) {
             const wTimeline = await state.timelineFileHandle.createWritable();
@@ -849,6 +860,21 @@ window.addEventListener('keydown', (e) => {
         codeCol.id = 'json-code-col';
         foldsCol.after(codeCol);
     }
+    let minimapCol = wrapper.querySelector('.json-minimap-col');
+    if (!minimapCol) {
+        minimapCol = document.createElement('div');
+        minimapCol.className = 'json-minimap-col';
+        minimapCol.id = 'json-minimap-col';
+        minimapCol.setAttribute('aria-hidden', 'true');
+        minimapCol.innerHTML = `
+            <canvas class="json-minimap-canvas" id="json-minimap-canvas"></canvas>
+            <div class="json-minimap-slider" id="json-minimap-slider"></div>
+        `;
+        codeCol.after(minimapCol);
+    }
+    const minimapCanvas = minimapCol.querySelector('.json-minimap-canvas');
+    const minimapSlider = minimapCol.querySelector('.json-minimap-slider');
+    const minimapCtx = minimapCanvas ? minimapCanvas.getContext('2d', { alpha: false }) : null;
     if (!backdrop) {
         backdrop = document.createElement('pre');
         backdrop.className = 'json-hl-backdrop';
@@ -1104,54 +1130,51 @@ window.addEventListener('keydown', (e) => {
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;');
-    const tokenPattern = /"(?:\\.|[^"\\])*"(?=\s*:)?|\b(?:true|false|null)\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g;
+    const tokenPattern = /"(?:\\.|[^"\\])*"(?=\s*:)?|\b(?:true|false|null)\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|[{}\[\]]/g;
     const colorPattern = /^(?:#[0-9a-f]{3,8}|0x[0-9a-f]{6,8}|rgba?\([^)]*\)|hsla?\([^)]*\))$/i;
 
     function tokenClass(token, isKey, before) {
         if (isKey) {
             if (token === '"config"') return 'hl-root-config';
-            if (token === '"template"' || token === '"Template"') return 'hl-root-template';
+            if (token === '"controls"') return 'hl-root-controls';
             if (token === '"timeline"') return 'hl-root-timeline';
             return 'hl-key';
         }
-        if (token.startsWith('"')) {
-            const isTypeValue = /"type"\s*:\s*$/.test(before);
-            if (isTypeValue) {
-                let type = '';
-                try {
-                    type = JSON.parse(token).toLowerCase();
-                } catch (error) {
-                    return 'hl-string';
-                }
-                if (type === 'div') return 'hl-type-div hl-type-badge';
-                if (type === 'effect') return 'hl-type-effect hl-type-badge';
-                if (type === 'lyric' || type === 'text') return 'hl-type-lyric hl-type-badge';
-                if (type === 'video' || type === 'image' || type === 'path') return 'hl-type-visual hl-type-badge';
-                if (type === 'audio') return 'hl-type-audio hl-type-badge';
-                if (type === 'background') return 'hl-type-bg hl-type-badge';
-            }
-            let value = '';
-            try {
-                value = JSON.parse(token);
-            } catch (error) {
-                return 'hl-string';
-            }
-            if (colorPattern.test(value)) return 'hl-color';
-            return 'hl-string';
+
+        // Booleans & Null
+        if (token === 'true') return 'hl-bool hl-bool-true';
+        if (token === 'false') return 'hl-bool hl-bool-false';
+        if (token === 'null') return 'hl-null';
+
+        // Numbers (numeric tokens without quotes: 0, 1, 700, -50, 12.5)
+        if (!token.startsWith('"')) {
+            return 'hl-number';
         }
-        if (token === 'true' || token === 'false' || token === 'null') return 'hl-bool';
-        return 'hl-number';
+
+        // Color values
+        try {
+            const parsed = JSON.parse(token);
+            if (colorPattern.test(parsed)) return 'hl-color';
+        } catch (_) {}
+
+        return 'hl-string';
     }
 
+    // O(log n): tìm kiếm nhị phân trên mảng visibleRows (viewCharStart tăng dần),
+    // thay vì duyệt từng ký tự từ đầu file để đếm '\n' (O(n), chậm dần theo độ dài file).
     function computeActiveVisibleLine() {
         const pos = editor.selectionStart || 0;
-        const raw = lastProjectedViewText || '';
-        let line = 0;
-        const limit = Math.min(pos, raw.length);
-        for (let i = 0; i < limit; i++) {
-            if (raw.charCodeAt(i) === 10) line++;
+        const rows = visibleRows;
+        const n = rows.length;
+        if (n === 0) return 0;
+        let lo = 0;
+        let hi = n - 1;
+        while (lo < hi) {
+            const mid = (lo + hi + 1) >> 1;
+            if (rows[mid].viewCharStart <= pos) lo = mid;
+            else hi = mid - 1;
         }
-        return line;
+        return lo;
     }
 
     function updateActiveLineHighlight() {
@@ -1164,12 +1187,23 @@ window.addEventListener('keydown', (e) => {
         activeVisibleLine = nextActive;
     }
 
+    // Gộp mọi tín hiệu đổi caret vào đúng 1 lần cập nhật / frame (không chạy dồn nhiều lần)
+    let activeLineRafId = 0;
+    function scheduleActiveLineHighlight() {
+        if (activeLineRafId) return;
+        activeLineRafId = requestAnimationFrame(() => {
+            activeLineRafId = 0;
+            updateActiveLineHighlight();
+        });
+    }
+
     function syncScrollAll() {
         const st = editor.scrollTop;
         const sl = editor.scrollLeft;
         backdrop.style.transform = `translate(${-sl}px, ${-st}px)`;
         linesTrack.style.transform = `translateY(${-st}px)`;
         foldsTrack.style.transform = `translateY(${-st}px)`;
+        requestMinimapRender();
     }
 
     function renderHighlightedJson() {
@@ -1252,8 +1286,18 @@ window.addEventListener('keydown', (e) => {
                     );
                 }
                 const token = match[0];
-                const isKey = /^\s*:/.test(lineText.slice(match.index + token.length));
-                const cls = tokenClass(token, isKey, lineText.slice(Math.max(0, match.index - 32), match.index));
+                let cls = '';
+                if (token === '{' || token === '[') {
+                    const d = bracketDepth++;
+                    cls = `hl-bracket hl-bracket-${d % 3}`;
+                } else if (token === '}' || token === ']') {
+                    bracketDepth = Math.max(0, bracketDepth - 1);
+                    cls = `hl-bracket hl-bracket-${bracketDepth % 3}`;
+                } else {
+                    const isKey = /^\s*:/.test(lineText.slice(match.index + token.length));
+                    cls = tokenClass(token, isKey, lineText.slice(0, match.index));
+                }
+
                 let color = null;
                 if (cls === 'hl-color') {
                     try {
@@ -1288,6 +1332,7 @@ window.addEventListener('keydown', (e) => {
         let linesHtmlParts = new Array(visibleRows.length);
         let foldsHtmlParts = new Array(visibleRows.length);
 
+        let bracketDepth = 0;
         for (let vIdx = 0; vIdx < visibleRows.length; vIdx++) {
             const row = visibleRows[vIdx];
             const activeCls = vIdx === curActive ? ' is-active' : '';
@@ -1312,6 +1357,7 @@ window.addEventListener('keydown', (e) => {
         foldsTrack.innerHTML = foldsHtmlParts.join('');
         backdrop.innerHTML = `${codeHtmlParts.join('\n')}\n`;
         syncScrollAll();
+        requestMinimapRender();
     }
     window.renderHighlightedJson = renderHighlightedJson;
 
@@ -1328,6 +1374,222 @@ window.addEventListener('keydown', (e) => {
         }
         syncScrollAll();
     }
+
+    // --- VS Code Style Interactive Minimap (Scrolling & True Viewport Sync) ---
+    const MINIMAP_LINE_H = 2.0;
+    const MINIMAP_CHAR_W = 1.0;
+    const EDITOR_LINE_H = 20;      // khớp line-height: 20px của .json-hl-textarea
+    const EDITOR_PAD_TOP = 15;     // khớp padding-top: 15px
+
+    // Ánh xạ tuyến tính: 1px editor = k px minimap. Slider luôn = viewport * k,
+    // và khi editor cuộn tới đáy (ratio = 1) thì slider chạm đúng đáy nội dung minimap.
+    function getMinimapGeometry(h) {
+        const k = MINIMAP_LINE_H / EDITOR_LINE_H;
+        const scrollH = Math.max(1, editor.scrollHeight);
+        const clientH = Math.max(1, editor.clientHeight);
+        const maxScroll = Math.max(1, scrollH - clientH);
+        const ratio = Math.max(0, Math.min(1, editor.scrollTop / maxScroll));
+        const contentH = scrollH * k;
+        const visibleH = Math.min(contentH, h);
+        const sliderH = Math.min(visibleH, Math.max(8, clientH * k));
+        const sliderTravel = Math.max(0, visibleH - sliderH);
+        const minimapScrollY = contentH > h ? ratio * (contentH - h) : 0;
+        return {
+            k,
+            topPad: EDITOR_PAD_TOP * k,
+            maxScroll,
+            sliderH,
+            sliderTravel,
+            sliderVisualTop: ratio * sliderTravel,
+            minimapScrollY
+        };
+    }
+
+    let minimapRafId = null;
+    function requestMinimapRender() {
+        if (minimapRafId) cancelAnimationFrame(minimapRafId);
+        minimapRafId = requestAnimationFrame(renderMinimap);
+    }
+
+    function renderMinimap() {
+        minimapRafId = null;
+        if (!minimapCanvas || !minimapCol || !minimapCtx) return;
+        const rect = minimapCol.getBoundingClientRect();
+        const w = rect.width;
+        const h = rect.height;
+        if (w <= 0 || h <= 0) return;
+
+        const dpr = window.devicePixelRatio || 1;
+        const targetW = Math.round(w * dpr);
+        const targetH = Math.round(h * dpr);
+        if (minimapCanvas.width !== targetW || minimapCanvas.height !== targetH) {
+            minimapCanvas.width = targetW;
+            minimapCanvas.height = targetH;
+        }
+
+        minimapCtx.save();
+        minimapCtx.scale(dpr, dpr);
+
+        // Nền minimap đồng bộ đúng màu nền editor (đọc từ wrapper thay vì hard-code)
+        minimapCtx.fillStyle = getComputedStyle(wrapper).backgroundColor || '#141418';
+        minimapCtx.fillRect(0, 0, w, h);
+
+        const rows = visibleRows;
+        const numRows = rows.length;
+        if (numRows === 0) {
+            minimapCtx.restore();
+            if (minimapSlider) minimapSlider.style.display = 'none';
+            return;
+        }
+
+        // Hình học minimap: ánh xạ TUYẾN TÍNH toàn bộ không gian cuộn của editor sang minimap
+        const geo = getMinimapGeometry(h);
+        const { k, topPad, minimapScrollY } = geo;
+
+        if (editor.scrollHeight <= editor.clientHeight) {
+            minimapSlider.style.display = 'none';
+        } else {
+            minimapSlider.style.display = 'block';
+            minimapSlider.style.height = `${geo.sliderH}px`;
+            minimapSlider.style.top = `${geo.sliderVisualTop}px`;
+        }
+
+        const lineStep = MINIMAP_LINE_H;
+
+        // Find visible line slice for minimap
+        const startLineIdx = Math.max(0, Math.floor((minimapScrollY - topPad) / lineStep));
+        const endLineIdx = Math.min(numRows, Math.ceil((minimapScrollY + h) / lineStep) + 1);
+
+        // Pre-scan bracket depth up to startLineIdx for 100% accurate rainbow coloring
+        let depth = 0;
+        for (let i = 0; i < startLineIdx; i++) {
+            const t = rows[i].text;
+            for (let j = 0; j < t.length; j++) {
+                const code = t.charCodeAt(j);
+                if (code === 123 || code === 91) depth++;
+                else if (code === 125 || code === 93) depth = Math.max(0, depth - 1);
+            }
+        }
+
+        // Draw visible lines with accurate code reflection
+        for (let i = startLineIdx; i < endLineIdx; i++) {
+            const text = rows[i].text;
+            const y = (topPad + i * lineStep) - minimapScrollY;
+            if (y + MINIMAP_LINE_H < 0 || y > h) continue;
+
+            let indent = 0;
+            while (indent < text.length && (text.charCodeAt(indent) === 32 || text.charCodeAt(indent) === 9)) {
+                indent += (text.charCodeAt(indent) === 9 ? 4 : 1);
+            }
+
+            let x = 4 + indent * MINIMAP_CHAR_W;
+            tokenPattern.lastIndex = 0;
+            let m;
+            while ((m = tokenPattern.exec(text)) !== null) {
+                const tok = m[0];
+                if (tok === '{' || tok === '[' || tok === '}' || tok === ']') {
+                    const bracketColor = (depth % 3 === 0) ? '#ffd700' : (depth % 3 === 1 ? '#ff79c6' : '#79c0ff');
+                    if (tok === '{' || tok === '[') depth++;
+                    else depth = Math.max(0, depth - 1);
+                    minimapCtx.fillStyle = bracketColor;
+                    minimapCtx.fillRect(x, y, 2.0, 1.4);
+                    x += 3.0;
+                } else {
+                    const isKey = /^\s*:/.test(text.slice(m.index + tok.length));
+                    let color = '#7ee787';
+                    if (!isKey) {
+                        if (tok.startsWith('"')) color = '#a5d6ff';
+                        else if (tok === 'true' || tok === 'false' || tok === 'null') color = '#569cd6';
+                        else color = '#79c0ff';
+                    }
+                    minimapCtx.fillStyle = color;
+                    const tokW = Math.max(2, Math.min(w - x - 4, tok.length * MINIMAP_CHAR_W));
+                    if (tokW > 0) {
+                        minimapCtx.fillRect(x, y, tokW, 1.4);
+                        x += tokW + 1.5;
+                    }
+                }
+                if (x >= w - 4) break;
+            }
+        }
+
+        // Draw search highlights on minimap right edge (like VS Code)
+        if (currentMatches && currentMatches.length > 0) {
+            minimapCtx.fillStyle = '#f2cc60';
+            for (let m = 0; m < currentMatches.length; m++) {
+                const mPos = currentMatches[m].start;
+                let rIdx = 0;
+                for (let r = 0; r < numRows; r++) {
+                    if (rows[r].logicalCharStart <= mPos) rIdx = r;
+                    else break;
+                }
+                const my = (topPad + rIdx * lineStep) - minimapScrollY;
+                if (my >= 0 && my <= h) {
+                    minimapCtx.fillRect(w - 5, my, 4, Math.max(2, MINIMAP_LINE_H));
+                }
+            }
+        }
+
+        minimapCtx.restore();
+    }
+
+    let isDraggingMinimap = false;
+    let dragStartY = 0;
+    let dragStartScrollTop = 0;
+
+    minimapCol.addEventListener('mousedown', (e) => {
+        const rect = minimapCol.getBoundingClientRect();
+        const clickY = e.clientY - rect.top;
+
+        if (e.target === minimapSlider) {
+            isDraggingMinimap = true;
+            dragStartY = e.clientY;
+            dragStartScrollTop = editor.scrollTop;
+            minimapCol.classList.add('is-dragging');
+            minimapSlider.classList.add('is-dragging');
+            e.preventDefault();
+            return;
+        }
+
+        // Clicking on canvas jumps to position, centering the clicked point in the viewport
+        const geo = getMinimapGeometry(rect.height);
+        const editorY = (clickY + geo.minimapScrollY) / geo.k;
+        editor.scrollTop = Math.max(0, Math.min(geo.maxScroll, editorY - editor.clientHeight / 2));
+
+        // Start drag immediately from clicked position
+        isDraggingMinimap = true;
+        dragStartY = e.clientY;
+        dragStartScrollTop = editor.scrollTop;
+        minimapCol.classList.add('is-dragging');
+        minimapSlider.classList.add('is-dragging');
+        e.preventDefault();
+    });
+
+    window.addEventListener('mousemove', (e) => {
+        if (!isDraggingMinimap || !minimapCol) return;
+        const geo = getMinimapGeometry(minimapCol.getBoundingClientRect().height);
+        if (geo.sliderTravel <= 0) return;
+        const deltaY = e.clientY - dragStartY;
+        const scrollDelta = (deltaY / geo.sliderTravel) * geo.maxScroll;
+        editor.scrollTop = Math.max(0, Math.min(geo.maxScroll, dragStartScrollTop + scrollDelta));
+    });
+
+    window.addEventListener('mouseup', () => {
+        if (isDraggingMinimap) {
+            isDraggingMinimap = false;
+            minimapCol.classList.remove('is-dragging');
+            if (minimapSlider) minimapSlider.classList.remove('is-dragging');
+        }
+    });
+
+    minimapCol.addEventListener('wheel', (e) => {
+        editor.scrollTop += e.deltaY;
+        e.preventDefault();
+    }, { passive: false });
+
+    window.addEventListener('resize', () => {
+        requestMinimapRender();
+    });
 
     function toggleFold(logicalLine) {
         reconcileViewEditToModel();
@@ -1463,10 +1725,17 @@ window.addEventListener('keydown', (e) => {
     }, true);
     editor.addEventListener('input', renderHighlightedJson);
     editor.addEventListener('scroll', syncScrollAll, { passive: true });
-    editor.addEventListener('keyup', updateActiveLineHighlight);
-    editor.addEventListener('click', updateActiveLineHighlight);
-    editor.addEventListener('mouseup', updateActiveLineHighlight);
-    editor.addEventListener('focus', updateActiveLineHighlight);
+    // Sáng số dòng TỨC THỜI: cập nhật ngay khi nhấn chuột (không đợi nhả), khi kéo chọn,
+    // khi giữ phím mũi tên (keydown lặp) và mọi thay đổi caret qua 'selectionchange'.
+    editor.addEventListener('mousedown', scheduleActiveLineHighlight);
+    editor.addEventListener('keydown', scheduleActiveLineHighlight);
+    editor.addEventListener('keyup', scheduleActiveLineHighlight);
+    editor.addEventListener('mouseup', scheduleActiveLineHighlight);
+    editor.addEventListener('focus', scheduleActiveLineHighlight);
+    editor.addEventListener('selectionchange', scheduleActiveLineHighlight);
+    document.addEventListener('selectionchange', () => {
+        if (document.activeElement === editor) scheduleActiveLineHighlight();
+    });
 
     if (valueDescriptor && valueDescriptor.get && valueDescriptor.set) {
         Object.defineProperty(editor, 'value', {

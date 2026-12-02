@@ -1,0 +1,19 @@
+{
+  "id": "projection",
+  "name": "Central Projection",
+  "category": "Geometry",
+  "aliases": ["central_projection", "chieu_xuyen_tam"],
+  "projective": true,
+  "domains": ["D0"],
+  "shader": "shaders/projection.glsl",
+  "options": [
+    { "key": "center",     "uniform": "_center",     "type": "vec2",  "default": [0.5, 0.5],          "aliases": ["origin", "tam_chieu"], "keyframable": true },
+    { "key": "a",          "uniform": "_a",          "type": "float", "default": 500.0,               "range": [1.0, 10000.0], "aliases": ["distance_a", "dist_a"], "keyframable": true },
+    { "key": "b",          "uniform": "_b",          "type": "float", "default": 250.0,               "range": [-9999.0, 10000.0], "aliases": ["distance_b", "dist_b"], "keyframable": true },
+    { "key": "offset",     "uniform": "_offset",     "type": "vec2",  "default": [0.0, 0.0],          "aliases": ["off", "shift"], "keyframable": true },
+    { "key": "opacity",    "uniform": "_opacity",    "type": "float", "default": 1.0,                 "range": [0.0, 1.0], "keyframable": true },
+    { "key": "silhouette", "uniform": "_silhouette", "type": "float", "default": 0.0,                 "range": [0.0, 1.0], "keyframable": true },
+    { "key": "layer_mode", "uniform": "_layer_mode", "type": "float", "default": 0.0,                 "range": [0.0, 2.0], "aliases": ["mode"] },
+    { "key": "color",      "uniform": "_color",      "type": "color", "default": [1.0, 1.0, 1.0, 1.0],"aliases": ["tint"], "keyframable": true }
+  ]
+}

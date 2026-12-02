@@ -15,6 +15,25 @@
 //   5. Vòng lặp async tuần tự (không dùng requestAnimationFrame) -> không bị đứng khi chuyển tab.
 //   6. `id` trong JSON không còn quan trọng: engine tự gán uid nội bộ cho mọi item.
 // ============================================================================
+let _mediabunnyPromise = null;
+async function ensureMediabunnyLoaded() {
+    if (window.Mediabunny) return window.Mediabunny;
+    if (!_mediabunnyPromise) {
+        _mediabunnyPromise = import('https://esm.sh/mediabunny')
+            .then((mod) => {
+                window.Mediabunny = mod;
+                window.mediabunny = mod;
+                return mod;
+            })
+            .catch((err) => {
+                _mediabunnyPromise = null;
+                throw err;
+            });
+    }
+    return _mediabunnyPromise;
+}
+window.ensureMediabunnyLoaded = ensureMediabunnyLoaded;
+
 function toggleExportDrawer() {
     if (state.isExporting) return;
     const drawer = document.getElementById('export-drawer');
@@ -22,6 +41,9 @@ function toggleExportDrawer() {
     const aiBtn = document.getElementById('ai-lyrics-btn');
     if (!drawer) return;
     const willOpen = !drawer.classList.contains('is-open');
+    if (willOpen) {
+        ensureMediabunnyLoaded().catch(() => {});
+    }
     // Đóng drawer AI và Media nếu đang mở (đảm bảo gọn gàng, không tràn màn hình)
     const mediaDrawer = document.getElementById('media-drawer');
     const mediaBtn = document.getElementById('media-btn');
@@ -499,10 +521,10 @@ async function encodeVideoOnce({ withAudio, audioBuffer, canvas, ctx, fps, bps, 
         const startTime = performance.now();
         const previewCanvas = document.getElementById('export-preview-canvas');
         const pctx = previewCanvas ? previewCanvas.getContext('2d') : null;
-        const lastValidCanvas = document.createElement('canvas');
-        lastValidCanvas.width = canvas.width;
-        lastValidCanvas.height = canvas.height;
-        const lastValidCtx = lastValidCanvas.getContext('2d', { alpha: false });
+        // Zero-Redundant 4K Blit: only lazily allocate lastValidCanvas if a frame actually reports notReady > 0
+        // (eliminates 66.36 MB/frame 4K synchronous 2D copy on every valid frame!).
+        let lastValidCanvas = null;
+        let lastValidCtx = null;
         let hasValidFrame = false;
         for (let f = 0; f < totalFrames; f++) {
             checkExportAbort();
@@ -521,21 +543,25 @@ async function encodeVideoOnce({ withAudio, audioBuffer, canvas, ctx, fps, bps, 
             const timeMs = (f * 1000) / fps;
             // Vẽ frame hiện tại
             const notReady = await drawCanvasFrameAsync(ctx, canvas.width, canvas.height, timeMs, exportConfig);
-            if (notReady > 0 && hasValidFrame) {
-                // [NỘI SUY / GHI ĐÈ]: Khung này bị thiếu media -> đè lại bằng frame hợp lệ trước đó
+            if (notReady > 0 && hasValidFrame && lastValidCanvas) {
                 ctx.drawImage(lastValidCanvas, 0, 0);
-            } else {
-                // Khung này hợp lệ -> lưu lại làm frame mẫu cho các khung sau
+            } else if (notReady > 0 && !hasValidFrame) {
+                if (!lastValidCanvas) {
+                    lastValidCanvas = document.createElement('canvas');
+                    lastValidCanvas.width = canvas.width;
+                    lastValidCanvas.height = canvas.height;
+                    lastValidCtx = lastValidCanvas.getContext('2d', { alpha: false });
+                }
                 lastValidCtx.drawImage(canvas, 0, 0);
                 hasValidFrame = true;
             }
-            // [LIVE PREVIEW]: Cập nhật frame hiện tại lên khung preview trên overlay
-            if (pctx) {
+            const isLast = f === totalFrames - 1;
+            // [LIVE PREVIEW]: Cập nhật preview 1/4 số frame (giảm 75% lượng 4K->preview blit thừa)
+            if (pctx && (f === 0 || isLast || (f & 3) === 0)) {
                 pctx.drawImage(canvas, 0, 0, previewCanvas.width, previewCanvas.height);
             }
             // [TIẾN TRÌNH & THÔNG SỐ]: Cập nhật viền tiến trình, số frame, ETA, time badge
-            const isLast = f === totalFrames - 1;
-            if (f === 0 || isLast || (f % 2 === 0)) {
+            if (f === 0 || isLast || (f & 3) === 0) {
                 updateExportProgressUI({
                     currentFrame: f + 1,
                     totalFrames,
@@ -563,7 +589,8 @@ async function encodeVideoOnce({ withAudio, audioBuffer, canvas, ctx, fps, bps, 
    XUẤT VIDEO (dựng canvas, âm thanh, thử lại, kiểm tra)
 ================================================================= */
 async function exportVideo(opts = {}) {
-    if (!window.Mediabunny) throw new Error('Thiếu thư viện Mediabunny (thêm thẻ <script> trước export.js).');
+    await ensureMediabunnyLoaded();
+    if (!window.Mediabunny) throw new Error('Thiếu thư viện Mediabunny.');
     if (typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') {
         throw new Error('Trình duyệt không hỗ trợ WebCodecs. Hãy dùng Chrome hoặc Edge bản mới.');
     }

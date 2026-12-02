@@ -5,7 +5,7 @@ Architecture:
    - Anchors persistent metadata at `C:/Users/<User>/.stockcut/` (and `C:/.stockcut/anchor.json` pointer):
      * `anchor.json`      : Root anchor paths and environment metadata
      * `workspace.json`   : Active project path, playhead position, aspect ratio
-     * `projects.json`    : Absolute paths to all projects (`config.json`, `template.json`, `timeline.json`, `style.json`, `lyrics.txt`)
+     * `projects.json`    : Absolute paths to all projects (`config.json`, `controls.json`, `timeline.json`, `style.json`, `lyrics.txt`)
      * `media_links.json` : Absolute paths to all user-added video & image files
      * `audio_links.json` : Absolute paths to all user-added music & audio files
      * `text_links.json`  : Absolute paths to all user text & lyrics files (`lyrics.txt`, `.lrc`, `.srt`)
@@ -18,19 +18,47 @@ import json
 import os
 import socketserver
 import sys
+import threading
 import time
 import urllib.parse
+import zipfile
 from functools import partial
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8080
 STOCKCUT_DIR = Path.home() / ".stockcut"
+_JSON_IO_LOCK = threading.RLock()
 
-VIDEO_EXTS = {'.mp4', '.webm', '.mov', '.mkv', '.avi', '.m4v'}
-IMAGE_EXTS = {'.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg', '.bmp'}
-AUDIO_EXTS = {'.mp3', '.wav', '.m4a', '.ogg', '.flac', '.aac', '.wma'}
-TEXT_EXTS  = {'.txt', '.lrc', '.srt', '.vtt'}
+VIDEO_EXTS  = {'.mp4', '.webm', '.mov', '.mkv', '.avi', '.m4v'}
+IMAGE_EXTS  = {'.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg', '.bmp'}
+AUDIO_EXTS  = {'.mp3', '.wav', '.m4a', '.ogg', '.flac', '.aac', '.wma'}
+TEXT_EXTS   = {'.txt', '.lrc', '.srt', '.vtt'}
+FONT_EXTS   = {'.ttf', '.otf', '.woff', '.woff2'}
+EFFECT_EXTS = {'.zip', '.glsl'}
+
+
+def infer_resource_kind(path_str: str, explicit_kind: str = "") -> str:
+    if explicit_kind:
+        k = str(explicit_kind).strip().lower()
+        if k in ("video", "image", "audio", "font", "effect", "text", "mask", "project", "file"):
+            return k
+        if k in ("lyric", "lyrics"):
+            return "text"
+    ext = Path(str(path_str or "")).suffix.lower()
+    if ext in VIDEO_EXTS:
+        return "video"
+    if ext in IMAGE_EXTS:
+        return "image"
+    if ext in AUDIO_EXTS:
+        return "audio"
+    if ext in FONT_EXTS:
+        return "font"
+    if ext in EFFECT_EXTS:
+        return "effect"
+    if ext in TEXT_EXTS:
+        return "text"
+    return "file"
 
 
 def norm_abs(p) -> str:
@@ -38,21 +66,23 @@ def norm_abs(p) -> str:
 
 
 def read_json_safe(path: Path, default):
-    try:
-        if path.exists():
-            with open(path, 'r', encoding='utf-8') as f:
-                return json.load(f)
-    except Exception:
-        pass
-    return default
+    with _JSON_IO_LOCK:
+        try:
+            if path.exists():
+                with open(path, 'r', encoding='utf-8') as f:
+                    return json.load(f)
+        except Exception:
+            pass
+        return default
 
 
 def write_json_atomic(path: Path, data):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + '.tmp')
-    with open(tmp, 'w', encoding='utf-8') as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    with _JSON_IO_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = Path(f"{path}.{os.getpid()}.{threading.get_ident()}.tmp")
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
 
 
 class StockCutDiskRegistry:
@@ -96,6 +126,7 @@ class StockCutDiskRegistry:
         self.text_file = self.registry_dir / "text_links.json"
         self.fonts_file = self.registry_dir / "font_links.json"
         self.cloud_assets_file = self.registry_dir / "cloud_assets.json"
+        self.link_map_file = self.registry_dir / "link_map.json"
         self.log_file = self.logs_dir / "engine.log"
 
         # Clean up any legacy flat files in root of .stockcut/ after migrating
@@ -103,7 +134,242 @@ class StockCutDiskRegistry:
 
         self._file_index_cache = {}
         self._index_built = False
+        self._effect_index_cache = None
         self.ensure_initialized()
+
+    def get_effect_index(self) -> dict:
+        """Scan real disk .zip bundles + .shader.glsl library; auto-invalidates when effects/*.zip changes."""
+        zip_effects_dir = self.root_dir / "effects"
+        opt_effects_dir = self.root_dir / "shaders" / "effects"
+        sig_items = []
+        if zip_effects_dir.exists():
+            for fp in sorted(zip_effects_dir.glob("*.zip")):
+                try:
+                    st = fp.stat()
+                    sig_items.append((fp.name, st.st_mtime_ns, st.st_size))
+                except OSError:
+                    pass
+        if opt_effects_dir.exists():
+            for fp in sorted(opt_effects_dir.rglob("*.glsl")):
+                try:
+                    st = fp.stat()
+                    sig_items.append((fp.name, st.st_mtime_ns, st.st_size))
+                except OSError:
+                    pass
+        cur_sig = tuple(sig_items)
+        if self._effect_index_cache is not None and getattr(self, "_effect_index_sig", None) == cur_sig:
+            return self._effect_index_cache
+
+        def canon_key(raw: str) -> str:
+            s = raw.replace('\\', '/').rsplit('/', 1)[-1]
+            s = s.lstrip('_')
+            if s.lower().endswith('.shader.glsl'):
+                s = s[:-12]
+            elif s.lower().endswith('.glsl'):
+                s = s[:-5]
+            return s.lower().replace('-', '_').replace(' ', '_')
+
+        # 1. Index catalog defaults from ExtractedEffects/effects_catalog.json (if present on disk)
+        catalog_defaults_by_shader = {}
+        catalog_defaults_by_name = {}
+        cat_path = self.root_dir / "ExtractedEffects" / "effects_catalog.json"
+        if cat_path.exists():
+            try:
+                entries = json.loads(cat_path.read_text(encoding='utf-8'))
+                if isinstance(entries, list):
+                    for ent in entries:
+                        if not isinstance(ent, dict):
+                            continue
+                        defs = []
+                        for prm in ent.get("params") or []:
+                            if not isinstance(prm, dict) or "name" not in prm or "default" not in prm:
+                                continue
+                            dv = prm["default"]
+                            vals = None
+                            if isinstance(dv, bool):
+                                vals = [1.0 if dv else 0.0]
+                            elif isinstance(dv, (int, float)):
+                                vals = [float(dv)]
+                            elif isinstance(dv, list) and 1 <= len(dv) <= 4:
+                                try:
+                                    vals = [float(x) for x in dv]
+                                except Exception:
+                                    vals = None
+                            if vals:
+                                defs.append([prm["name"], vals])
+                        if defs:
+                            sh = str(ent.get("shader") or "").strip().lower().replace('\\', '/')
+                            nm = canon_key(str(ent.get("name") or ent.get("m_Name") or ""))
+                            if sh:
+                                catalog_defaults_by_shader[sh] = defs
+                            if nm:
+                                catalog_defaults_by_name[nm] = defs
+            except Exception:
+                pass
+
+        # 2. Scan effects from disk in strict priority order:
+        #    Priority 0: effects/*.zip (Anonymous self-contained bundles — C++ EffectCenter native!)
+        #    Priority 1: shaders/effects/*.glsl (StockCut standalone exact-parity GLSL fallback)
+        #    Priority 2: ExtractedEffects/shaders/NodeVideo/{AssetStore,Effect,Fill}/*.shader.glsl
+        effects = {}
+        auto_aliases = {}
+
+        zip_effects_dir = self.root_dir / "effects"
+        if zip_effects_dir.exists():
+            for fp in sorted(zip_effects_dir.glob("*.zip")):
+                try:
+                    with zipfile.ZipFile(fp, 'r') as zf:
+                        manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+                except Exception:
+                    continue
+                key = canon_key(str(manifest.get("id") or fp.stem))
+                if not key or key in effects:
+                    continue
+                rel_from_root = "/" + fp.relative_to(self.root_dir).as_posix()
+                for al in (manifest.get("aliases") or []):
+                    ak = canon_key(str(al))
+                    if ak and ak != key:
+                        auto_aliases[ak] = key
+                zip_defs = []
+                for opt in (manifest.get("options") or []):
+                    if not isinstance(opt, dict) or opt.get("type") == "group":
+                        continue
+                    okey = opt.get("key")
+                    if not okey or "default" not in opt:
+                        continue
+                    dv = opt["default"]
+                    if isinstance(dv, (bool, int, float, str)):
+                        zip_defs.append([str(okey), dv])
+                effects[key] = {
+                    "name": key,
+                    "displayName": str(manifest.get("name") or key),
+                    "category": str(manifest.get("category") or "FX"),
+                    "format": "zip",
+                    "url": rel_from_root,
+                    "shader": f"StockCut/bundles/{key}",
+                    "defaults": zip_defs,
+                }
+
+        opt_effects_dir = self.root_dir / "shaders" / "effects"
+        if opt_effects_dir.exists():
+            for fp in sorted(opt_effects_dir.rglob("*.glsl")):
+                key = canon_key(fp.name)
+                if not key or key in effects:
+                    continue
+                rel_from_root = "/" + fp.relative_to(self.root_dir).as_posix()
+                parsed_defs = []
+                try:
+                    txt = fp.read_text(encoding='utf-8', errors='replace')
+                    for raw_line in txt.splitlines():
+                        ls = raw_line.strip()
+                        if ls.startswith("//@fx"):
+                            for tok in ls.split():
+                                if tok.startswith("alias="):
+                                    for al in tok[6:].split(","):
+                                        ak = canon_key(al)
+                                        if ak and ak != key:
+                                            auto_aliases[ak] = key
+                        elif ls.startswith("//@param"):
+                            toks = ls.split()
+                            if len(toks) >= 3:
+                                pname = toks[1]
+                                if "." not in pname:
+                                    for tok in toks[3:]:
+                                        if tok.startswith("default="):
+                                            dstr = tok[8:]
+                                            try:
+                                                vals = [float(x) for x in dstr.split(",")]
+                                                if 1 <= len(vals) <= 4:
+                                                    parsed_defs.append([pname, vals])
+                                            except Exception:
+                                                pass
+                        elif ls.startswith("//@pass") or ls.startswith("#ifdef FRAGMENT"):
+                            break
+                except Exception:
+                    pass
+                defs = parsed_defs or catalog_defaults_by_name.get(key) or []
+                effects[key] = {
+                    "name": key,
+                    "url": rel_from_root,
+                    "shader": f"StockCut/effects/{key}",
+                    "defaults": defs,
+                }
+
+        shaders_root = self.root_dir / "ExtractedEffects" / "shaders" / "NodeVideo"
+        scan_dirs = [
+            shaders_root / "AssetStore",
+            shaders_root / "Effect",
+            shaders_root / "Fill",
+        ]
+        for sdir in scan_dirs:
+            if not sdir.exists():
+                continue
+            for fp in sorted(sdir.rglob("*.shader.glsl")):
+                rel_from_root = "/" + fp.relative_to(self.root_dir).as_posix()
+                rel_shader = fp.relative_to(self.root_dir / "ExtractedEffects" / "shaders").as_posix()
+                if rel_shader.lower().endswith(".shader.glsl"):
+                    rel_shader = rel_shader[:-12]
+                key = canon_key(fp.name)
+                if not key or key in effects:
+                    continue
+                defs = (
+                    catalog_defaults_by_shader.get(rel_shader.lower())
+                    or catalog_defaults_by_name.get(key)
+                    or []
+                )
+                effects[key] = {
+                    "name": key,
+                    "url": rel_from_root,
+                    "shader": rel_shader,
+                    "defaults": defs,
+                }
+
+        # 3. Short canonical aliases purely on disk index (ZERO hardcoded in C++!)
+        alias_candidates = {
+            **auto_aliases,
+            "heat_water": "heat_wave",
+            "rain_drop": "rain_drop_pro",
+            "raindroppro": "rain_drop_pro",
+            "glitch": "glitch1",
+            "turbulent": "turbulent_distortion",
+            "lens": "lens_distortion",
+            "chromatic": "chromatic_aberration",
+            "pinch": "pinch_bulge",
+            "matrix": "code",
+            "rain_bokeh": "rainy",
+            "film_burn": "old_film",
+            "water_trail": "water",
+            "glitch_rgb": "glitch_prism",
+            "zoom_blur": "ray_blur",
+            "motion_blur": "directional_blur",
+        }
+        aliases = {k: v for k, v in alias_candidates.items() if v in effects}
+
+        self._effect_index_sig = cur_sig
+        self._effect_index_cache = {
+            "ok": True,
+            "count": len(effects),
+            "effects": effects,
+            "aliases": aliases,
+        }
+        try:
+            static_effects = {}
+            for k, v in effects.items():
+                item = dict(v)
+                u = str(item.get("url") or "")
+                if u.startswith("/"):
+                    u = u[1:]
+                item["url"] = u
+                static_effects[k] = item
+            static_out = self.root_dir / "effects" / "index.json"
+            static_out.parent.mkdir(parents=True, exist_ok=True)
+            static_out.write_text(
+                json.dumps({"ok": True, "count": len(static_effects), "effects": static_effects, "aliases": aliases}, ensure_ascii=False, separators=(",", ":")),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+        return self._effect_index_cache
 
     def _migrate_legacy_flat_files(self):
         migrations = [
@@ -189,6 +455,7 @@ class StockCutDiskRegistry:
                 "text": norm_abs(self.text_file),
                 "fonts": norm_abs(self.fonts_file),
                 "cloudAssets": norm_abs(self.cloud_assets_file),
+                "linkMap": norm_abs(self.link_map_file),
                 "engineLog": norm_abs(self.log_file),
             },
             "updatedAt": now_ms,
@@ -407,6 +674,7 @@ class StockCutDiskRegistry:
                 "updatedAt": now_ms,
             })
 
+        self._rebuild_link_map()
         self._append_log("INIT_COMPLETE", f"projects={len(projects['items'])} media={len(media_links['items'])} audio={len(audio_links['items'])} text={len(text_links['items'])}")
 
     def _build_project_entry(self, folder: Path) -> dict:
@@ -417,7 +685,7 @@ class StockCutDiskRegistry:
             "rootPath": norm_abs(folder),
             "manifestPath": norm_abs(manifest_path),
             "configPath": norm_abs(folder / "config.json"),
-            "templatePath": norm_abs(folder / "template.json"),
+            "controlsPath": norm_abs(folder / "controls.json"),
             "timelinePath": norm_abs(folder / "timeline.json"),
             "stylePath": norm_abs(folder / "style.json"),
             "lyricsPath": norm_abs(folder / "lyrics.txt"),
@@ -460,8 +728,8 @@ class StockCutDiskRegistry:
                         ff = style_obj.get("fontFamily") or style_obj.get("font-family")
                         if isinstance(ff, str) and ff:
                             fonts_used.add(ff)
-                walk_items(it.get("children"))
-                walk_items(it.get("childrent"))
+                walk_items(it.get("spans"))
+                walk_items(it.get("inlines"))
 
         walk_items(tl)
         manifest_payload = {
@@ -505,7 +773,7 @@ class StockCutDiskRegistry:
         cfg = read_json_safe(folder / "config.json", {"aspectRatio": "original"})
         if isinstance(cfg, dict) and "lyricSize" in cfg:
             del cfg["lyricSize"]
-        tmpl = read_json_safe(folder / "template.json", [])
+        ctrls = read_json_safe(folder / "controls.json", [])
         tl = read_json_safe(folder / "timeline.json", [])
         st = read_json_safe(folder / "style.json", [])
         lyrics_txt = ""
@@ -520,7 +788,7 @@ class StockCutDiskRegistry:
         self.register_project(entry)
         proj_data = {
             "config": cfg if isinstance(cfg, dict) else {"aspectRatio": "original"},
-            "template": tmpl if isinstance(tmpl, list) else [],
+            "controls": ctrls if isinstance(ctrls, list) else [],
             "timeline": tl if isinstance(tl, list) else [],
             "style": st if isinstance(st, list) else [],
         }
@@ -530,7 +798,7 @@ class StockCutDiskRegistry:
             "baseUrl": f"/@fs/{norm_abs(folder)}",
             "files": entry,
             "config": proj_data["config"],
-            "template": proj_data["template"],
+            "controls": proj_data["controls"],
             "timeline": proj_data["timeline"],
             "style": proj_data["style"],
             "projectData": proj_data,
@@ -564,9 +832,9 @@ class StockCutDiskRegistry:
             if "config" in proj_data:
                 write_json_atomic(folder / "config.json", proj_data["config"])
                 saved_files.append(norm_abs(folder / "config.json"))
-            if "template" in proj_data:
-                write_json_atomic(folder / "template.json", proj_data["template"])
-                saved_files.append(norm_abs(folder / "template.json"))
+            if "controls" in proj_data:
+                write_json_atomic(folder / "controls.json", proj_data["controls"])
+                saved_files.append(norm_abs(folder / "controls.json"))
             if "timeline" in proj_data:
                 write_json_atomic(folder / "timeline.json", proj_data["timeline"])
                 saved_files.append(norm_abs(folder / "timeline.json"))
@@ -590,33 +858,202 @@ class StockCutDiskRegistry:
         self._append_log("PROJECT_SAVE", f"name={folder.name} root={norm_abs(folder)} files={len(saved_files)}")
         return {"ok": True, "rootPath": norm_abs(folder), "savedFiles": saved_files}
 
-    def register_project(self, entry: dict):
-        now_ms = int(time.time() * 1000)
-        projects = read_json_safe(self.projects_file, {"items": []})
-        items = [it for it in projects.get("items", []) if it.get("rootPath") != entry.get("rootPath")]
-        items.insert(0, entry)
-        projects["items"] = items
-        write_json_atomic(self.projects_file, projects)
-        write_json_atomic(self.recent_file, {
-            "recentProjects": [
-                {
-                    "name": it.get("name"),
-                    "rootPath": it.get("rootPath"),
-                    "manifestPath": it.get("manifestPath"),
-                    "lastOpenedAt": now_ms,
+    def _is_builtin_asset(self, raw_path: str) -> bool:
+        if not raw_path:
+            return False
+        p = str(raw_path).strip().replace("\\", "/")
+        if p.startswith("file:///"):
+            p = p[8:]
+        if len(p) >= 3 and p[0] == "/" and p[2] == ":":
+            p = p[1:]
+        low = p.lower()
+        if low.startswith("/asset/") or low.startswith("asset/"):
+            return True
+        ws_asset = (norm_abs(self.root_dir) + "/asset/").lower()
+        return low.startswith(ws_asset)
+
+    def _to_target_url(self, clean_path: str, is_builtin: bool) -> str:
+        if not clean_path:
+            return ""
+        if clean_path.startswith(("http://", "https://", "data:", "blob:", "/@fs/")):
+            return clean_path
+        if is_builtin:
+            low = clean_path.lower()
+            ws_asset = (norm_abs(self.root_dir) + "/asset/").lower()
+            if low.startswith("/asset/"):
+                return "/Asset/" + clean_path[7:]
+            if low.startswith("asset/"):
+                return "/Asset/" + clean_path[6:]
+            if low.startswith(ws_asset):
+                return "/Asset/" + clean_path[len(ws_asset):]
+        if len(clean_path) >= 2 and clean_path[1] == ":":
+            return f"/@fs/{clean_path}"
+        return clean_path
+
+    def _check_disk_missing(self, path_str: str, is_builtin: bool) -> bool:
+        if not path_str or is_builtin:
+            return False
+        p = str(path_str).replace("\\", "/")
+        if p.startswith(("http://", "https://", "data:", "blob:")):
+            return False
+        disk_p = p[5:] if p.startswith("/@fs/") else p
+        if len(disk_p) >= 3 and disk_p[0] == "/" and disk_p[2] == ":":
+            disk_p = disk_p[1:]
+        if not disk_p:
+            return False
+        return not os.path.exists(disk_p)
+
+    def _rebuild_link_map(self) -> dict:
+        with _JSON_IO_LOCK:
+            now_ms = int(time.time() * 1000)
+            existing = read_json_safe(self.link_map_file, {"version": 1, "entries": {}})
+            prev_entries = existing.get("entries", {}) if isinstance(existing, dict) else {}
+            entries = {}
+            # Keep user/custom entries (including font/effect/mask/url/custom disk entries)
+            for k, v in prev_entries.items():
+                if isinstance(v, dict) and k:
+                    ent = dict(v)
+                    is_builtin = ent.get("origin") == "builtin" or self._is_builtin_asset(ent.get("absPath") or k)
+                    ent["missing"] = self._check_disk_missing(ent.get("absPath") or k, is_builtin)
+                    entries[k] = ent
+
+            def merge_list(raw_items, default_kind=""):
+                for it in raw_items:
+                    if not isinstance(it, dict):
+                        continue
+                    raw_p = it.get("absPath") or it.get("path") or it.get("src") or it.get("rootPath") or ""
+                    if not raw_p:
+                        continue
+                    clean_p = str(raw_p).replace("\\", "/")
+                    is_builtin = bool(it.get("isAsset")) or self._is_builtin_asset(clean_p)
+                    kind = infer_resource_kind(clean_p, it.get("kind") or it.get("type") or default_kind)
+                    origin = "url" if clean_p.startswith(("http://", "https://")) else ("builtin" if is_builtin else "disk")
+                    entries[clean_p] = {
+                        "key": clean_p,
+                        "kind": kind,
+                        "origin": origin,
+                        "target": self._to_target_url(clean_p, is_builtin),
+                        "absPath": clean_p,
+                        "name": it.get("name") or clean_p.split("/")[-1],
+                        "size": int(it.get("size", 0) or 0),
+                        "missing": self._check_disk_missing(clean_p, is_builtin),
+                        "updatedAt": int(it.get("updatedAt") or it.get("addedAt") or now_ms),
+                    }
+
+            merge_list(read_json_safe(self.media_file, {"items": []}).get("items", []))
+            merge_list(read_json_safe(self.audio_file, {"items": []}).get("items", []), "audio")
+            merge_list(read_json_safe(self.text_file, {"items": []}).get("items", []), "text")
+            merge_list(read_json_safe(self.projects_file, {"items": []}).get("items", []), "project")
+
+            # Also index built-in fonts in unified link map
+            fonts_data = read_json_safe(self.fonts_file, {"items": []}).get("items", [])
+            for f_item in fonts_data:
+                if not isinstance(f_item, dict):
+                    continue
+                for v in f_item.get("variants") or []:
+                    if not isinstance(v, dict):
+                        continue
+                    key_p = v.get("cloudUrl") or v.get("absPath") or ""
+                    if not key_p:
+                        continue
+                    entries[key_p] = {
+                        "key": key_p,
+                        "kind": "font",
+                        "origin": "builtin",
+                        "target": v.get("cloudUrl") or key_p,
+                        "absPath": v.get("absPath") or key_p,
+                        "name": f_item.get("family") or key_p.split("/")[-1],
+                        "size": 0,
+                        "missing": False,
+                        "updatedAt": now_ms,
+                    }
+
+            payload = {
+                "version": 1,
+                "updatedAt": now_ms,
+                "count": len(entries),
+                "entries": entries,
+            }
+            write_json_atomic(self.link_map_file, payload)
+            return payload
+
+    def upsert_link_map(self, items) -> dict:
+        if not isinstance(items, list):
+            items = [items]
+        with _JSON_IO_LOCK:
+            now_ms = int(time.time() * 1000)
+            data = read_json_safe(self.link_map_file, {"version": 1, "entries": {}})
+            entries = data.get("entries", {}) if isinstance(data, dict) else {}
+            upserted = []
+            for raw in items:
+                if not isinstance(raw, dict):
+                    continue
+                raw_key = raw.get("key") or raw.get("absPath") or raw.get("path") or raw.get("src") or ""
+                if not raw_key:
+                    continue
+                clean_k = str(raw_key).replace("\\", "/")
+                if raw.get("remove"):
+                    entries.pop(clean_k, None)
+                    continue
+                is_builtin = raw.get("origin") == "builtin" or self._is_builtin_asset(clean_k)
+                kind = infer_resource_kind(clean_k, raw.get("kind") or raw.get("type") or "")
+                origin = raw.get("origin") or ("url" if clean_k.startswith(("http://", "https://")) else ("builtin" if is_builtin else "disk"))
+                rec = {
+                    "key": clean_k,
+                    "kind": kind,
+                    "origin": origin,
+                    "target": raw.get("target") or self._to_target_url(clean_k, is_builtin),
+                    "absPath": str(raw.get("absPath") or clean_k).replace("\\", "/"),
+                    "name": raw.get("name") or clean_k.split("/")[-1],
+                    "size": int(raw.get("size", 0) or 0),
+                    "missing": bool(raw.get("missing")) if "missing" in raw else self._check_disk_missing(clean_k, is_builtin),
+                    "updatedAt": now_ms,
                 }
-                for it in items[:10]
-            ],
-            "activeProjectName": entry.get("name", ""),
-            "updatedAt": now_ms,
-        })
+                entries[clean_k] = rec
+                upserted.append(rec)
+            payload = {"version": 1, "updatedAt": now_ms, "count": len(entries), "entries": entries}
+            write_json_atomic(self.link_map_file, payload)
+            return {"ok": True, "count": len(entries), "items": upserted}
+
+    def update_settings(self, updates: dict) -> dict:
+        with _JSON_IO_LOCK:
+            cur = read_json_safe(self.settings_file, {})
+            if isinstance(updates, dict):
+                cur.update(updates)
+            cur["updatedAt"] = int(time.time() * 1000)
+            write_json_atomic(self.settings_file, cur)
+            return cur
+
+    def register_project(self, entry: dict):
+        with _JSON_IO_LOCK:
+            now_ms = int(time.time() * 1000)
+            projects = read_json_safe(self.projects_file, {"items": []})
+            items = [it for it in projects.get("items", []) if it.get("rootPath") != entry.get("rootPath")]
+            items.insert(0, entry)
+            projects["items"] = items
+            write_json_atomic(self.projects_file, projects)
+            write_json_atomic(self.recent_file, {
+                "recentProjects": [
+                    {
+                        "name": it.get("name"),
+                        "rootPath": it.get("rootPath"),
+                        "manifestPath": it.get("manifestPath"),
+                        "lastOpenedAt": now_ms,
+                    }
+                    for it in items[:10]
+                ],
+                "activeProjectName": entry.get("name", ""),
+                "updatedAt": now_ms,
+            })
+            self._rebuild_link_map()
 
     def update_workspace(self, updates: dict) -> dict:
-        ws = read_json_safe(self.workspace_file, {})
-        ws.update(updates)
-        ws["updatedAt"] = int(time.time() * 1000)
-        write_json_atomic(self.workspace_file, ws)
-        return ws
+        with _JSON_IO_LOCK:
+            ws = read_json_safe(self.workspace_file, {})
+            ws.update(updates)
+            ws["updatedAt"] = int(time.time() * 1000)
+            write_json_atomic(self.workspace_file, ws)
+            return ws
 
     def add_link(self, item: dict) -> dict:
         if not isinstance(item, dict):
@@ -625,15 +1062,8 @@ class StockCutDiskRegistry:
         if not raw_path:
             return {"ok": False}
         clean_path = raw_path.replace('\\', '/')
-        ext = Path(clean_path).suffix.lower()
-        inferred_type = "video"
-        if ext in AUDIO_EXTS:
-            inferred_type = "audio"
-        elif ext in IMAGE_EXTS:
-            inferred_type = "image"
-        elif ext in TEXT_EXTS:
-            inferred_type = "text"
-        mtype = (item.get("type") or inferred_type).lower()
+        mtype = infer_resource_kind(clean_path, item.get("kind") or item.get("type") or "")
+        is_builtin = bool(item.get("isAsset")) or self._is_builtin_asset(clean_path)
         now_ms = int(time.time() * 1000)
 
         record = {
@@ -643,53 +1073,85 @@ class StockCutDiskRegistry:
             "path": clean_path,
             "src": clean_path,
             "type": mtype,
+            "kind": mtype,
             "size": item.get("size", 0),
             "duration": item.get("duration", 0),
             "title": item.get("title") or item.get("name") or clean_path.split('/')[-1],
             "artist": item.get("artist") or "",
             "thumb": item.get("thumb"),
-            "scope": "builtin" if clean_path.startswith("/Asset/") or clean_path.startswith("Asset/") else "local",
-            "isAsset": clean_path.startswith("/Asset/") or clean_path.startswith("Asset/"),
+            "scope": "builtin" if is_builtin else ("url" if clean_path.startswith(("http://", "https://")) else "local"),
+            "isAsset": is_builtin,
             "addedAt": item.get("addedAt") or now_ms,
         }
 
-        target_file = self.media_file
-        if mtype == "audio":
+        target_file = None
+        if mtype in ("video", "image"):
+            target_file = self.media_file
+        elif mtype == "audio":
             target_file = self.audio_file
-        elif mtype in ("text", "lyric", "lyrics"):
+        elif mtype == "text":
             target_file = self.text_file
 
-        data = read_json_safe(target_file, {"items": []})
-        items = [x for x in data.get("items", []) if x.get("path") != clean_path]
-        items.insert(0, record)
-        data["items"] = items
-        write_json_atomic(target_file, data)
+        with _JSON_IO_LOCK:
+            if target_file is not None:
+                data = read_json_safe(target_file, {"items": []})
+                items = [x for x in data.get("items", []) if x.get("path") != clean_path]
+                items.insert(0, record)
+                data["items"] = items
+                write_json_atomic(target_file, data)
+            self.upsert_link_map([{
+                "key": clean_path,
+                "kind": mtype,
+                "origin": "builtin" if is_builtin else ("url" if clean_path.startswith(("http://", "https://")) else "disk"),
+                "target": self._to_target_url(clean_path, is_builtin),
+                "absPath": clean_path,
+                "name": record["name"],
+                "size": record["size"],
+            }])
         return {"ok": True, "item": record}
 
     def remove_link(self, path_or_id: str) -> dict:
         if not path_or_id:
             return {"ok": False}
-        for target_file in (self.media_file, self.audio_file, self.text_file):
-            data = read_json_safe(target_file, {"items": []})
-            before = len(data.get("items", []))
-            data["items"] = [
-                x for x in data.get("items", [])
-                if x.get("path") != path_or_id and x.get("id") != path_or_id
-            ]
-            if len(data["items"]) != before:
-                write_json_atomic(target_file, data)
+        clean_target = str(path_or_id).replace('\\', '/')
+        with _JSON_IO_LOCK:
+            for target_file in (self.media_file, self.audio_file, self.text_file):
+                data = read_json_safe(target_file, {"items": []})
+                before = len(data.get("items", []))
+                data["items"] = [
+                    x for x in data.get("items", [])
+                    if x.get("path") != clean_target and x.get("id") != path_or_id
+                ]
+                if len(data["items"]) != before:
+                    write_json_atomic(target_file, data)
+            lm = read_json_safe(self.link_map_file, {"version": 1, "entries": {}})
+            entries = lm.get("entries", {}) if isinstance(lm, dict) else {}
+            if clean_target in entries:
+                entries.pop(clean_target, None)
+                lm["entries"] = entries
+                lm["count"] = len(entries)
+                lm["updatedAt"] = int(time.time() * 1000)
+                write_json_atomic(self.link_map_file, lm)
         return {"ok": True}
 
     def resolve_local_file(self, name: str, size: int = 0) -> str:
         """Resolves a filename + byte size to its exact absolute path on the user's disk."""
         if not name:
             return ""
+        cache_key = (name, int(size or 0))
+        if cache_key in self._file_index_cache:
+            cached = self._file_index_cache[cache_key]
+            if not cached or os.path.isfile(cached):
+                return cached
+        found = ""
         # 1. Check workspace root & src/ first
         for base in (self.root_dir / "src", self.root_dir / "Asset", self.root_dir):
             if base.is_dir():
                 for f in base.rglob(name):
                     if f.is_file() and (size <= 0 or f.stat().st_size == size):
-                        return norm_abs(f)
+                        found = norm_abs(f)
+                        self._file_index_cache[cache_key] = found
+                        return found
 
         # 2. Check common user media folders (Desktop, Downloads, Videos, Music, Pictures)
         home = Path.home()
@@ -699,9 +1161,12 @@ class StockCutDiskRegistry:
                 try:
                     for f in d.rglob(name):
                         if f.is_file() and (size <= 0 or f.stat().st_size == size):
-                            return norm_abs(f)
+                            found = norm_abs(f)
+                            self._file_index_cache[cache_key] = found
+                            return found
                 except Exception:
                     pass
+        self._file_index_cache[cache_key] = ""
         return ""
 
     def get_bootstrap_bundle(self) -> dict:
@@ -712,9 +1177,51 @@ class StockCutDiskRegistry:
             active_proj = self.read_project_payload("Hotel Room")
 
         manifest_data = read_json_safe(self.root_dir / "Asset" / "manifest.json", {})
-        media_items = read_json_safe(self.media_file, {"items": []}).get("items", [])
-        audio_items = read_json_safe(self.audio_file, {"items": []}).get("items", [])
-        text_items = read_json_safe(self.text_file, {"items": []}).get("items", [])
+        missing_links = []
+
+        def annotate_disk_links(raw_items):
+            out = []
+            for it in raw_items:
+                if not isinstance(it, dict):
+                    continue
+                entry = dict(it)
+                p = (entry.get("absPath") or entry.get("path") or entry.get("src") or "").replace("\\", "/")
+                is_builtin = bool(entry.get("isAsset")) or p.startswith("/Asset/") or p.startswith("Asset/")
+                if p and not is_builtin and not p.startswith(("http://", "https://", "data:", "blob:")):
+                    disk_p = p[5:] if p.startswith("/@fs/") else p
+                    if len(disk_p) >= 3 and disk_p[0] == "/" and disk_p[2] == ":":
+                        disk_p = disk_p[1:]
+                    exists = os.path.isfile(disk_p)
+                    entry["missingOnDisk"] = not exists
+                    if not exists:
+                        missing_links.append({"path": p, "type": entry.get("type", "media"), "name": entry.get("name", "")})
+                else:
+                    entry["missingOnDisk"] = False
+                out.append(entry)
+            return out
+
+        media_items = annotate_disk_links(read_json_safe(self.media_file, {"items": []}).get("items", []))
+        audio_items = annotate_disk_links(read_json_safe(self.audio_file, {"items": []}).get("items", []))
+        text_items = annotate_disk_links(read_json_safe(self.text_file, {"items": []}).get("items", []))
+        link_map_doc = read_json_safe(self.link_map_file, {"version": 1, "entries": {}})
+        link_map_entries = {}
+        seen_missing = {m.get("path") for m in missing_links}
+        for k, v in (link_map_doc.get("entries", {}) if isinstance(link_map_doc, dict) else {}).items():
+            if not isinstance(v, dict):
+                continue
+            ent = dict(v)
+            is_builtin = ent.get("origin") == "builtin" or self._is_builtin_asset(ent.get("absPath") or k)
+            miss = self._check_disk_missing(ent.get("absPath") or k, is_builtin)
+            ent["missing"] = miss
+            link_map_entries[k] = ent
+            if miss and k not in seen_missing:
+                seen_missing.add(k)
+                missing_links.append({
+                    "path": k,
+                    "kind": ent.get("kind", "file"),
+                    "type": ent.get("kind", "file"),
+                    "name": ent.get("name", ""),
+                })
         return {
             "anchor": read_json_safe(self.anchor_file, {}),
             "settings": read_json_safe(self.settings_file, {}),
@@ -727,6 +1234,8 @@ class StockCutDiskRegistry:
             "audioLinks": audio_items,
             "text": text_items,
             "textLinks": text_items,
+            "linkMap": link_map_entries,
+            "missingLinks": missing_links,
             "fonts": read_json_safe(self.fonts_file, {"items": []}).get("items", []),
             "builtinManifest": manifest_data,
             "activeProject": active_proj,
@@ -780,6 +1289,7 @@ class IsolatedHandler(http.server.SimpleHTTPRequestHandler):
         '.jpeg': 'image/jpeg',
         '.png': 'image/png',
         '.webp': 'image/webp',
+        '.glsl': 'text/plain; charset=utf-8',
     }
 
     def end_headers(self):
@@ -820,6 +1330,19 @@ class IsolatedHandler(http.server.SimpleHTTPRequestHandler):
             self._send_json(REGISTRY.get_bootstrap_bundle())
             return
 
+        if route == '/@stockcut/settings':
+            self._send_json({"ok": True, "settings": read_json_safe(REGISTRY.settings_file, {})})
+            return
+
+        if route == '/@stockcut/link-map':
+            lm = read_json_safe(REGISTRY.link_map_file, {"version": 1, "entries": {}})
+            self._send_json({"ok": True, "linkMap": lm.get("entries", {}), "updatedAt": lm.get("updatedAt", 0)})
+            return
+
+        if route == '/@stockcut/effect-index':
+            self._send_json(REGISTRY.get_effect_index())
+            return
+
         if route == '/@stockcut/project':
             qs = urllib.parse.parse_qs(parsed.query)
             target = (qs.get('path') or qs.get('name') or [''])[0]
@@ -855,16 +1378,27 @@ class IsolatedHandler(http.server.SimpleHTTPRequestHandler):
             self._send_json({"ok": True, "workspace": ws})
             return
 
+        if route == '/@stockcut/settings':
+            st = REGISTRY.update_settings(body if isinstance(body, dict) else {})
+            self._send_json({"ok": True, "settings": st})
+            return
+
+        if route == '/@stockcut/link-map':
+            items = body.get("items") if isinstance(body.get("items"), list) else (body.get("entries") if isinstance(body.get("entries"), list) else [body])
+            self._send_json(REGISTRY.upsert_link_map(items))
+            return
+
         if route == '/@stockcut/links/add':
             items = body.get("items") if isinstance(body.get("items"), list) else [body]
             added = []
             for it in items:
                 if isinstance(it, dict):
                     # Resolve real disk path if only filename + size is provided
-                    p = it.get("path") or ""
-                    if (not p or p.startswith("/Asset/")) and not it.get("isAsset"):
+                    p = it.get("absPath") or it.get("path") or ""
+                    if (not p or REGISTRY._is_builtin_asset(p)) and not it.get("isAsset"):
                         resolved = REGISTRY.resolve_local_file(it.get("name", ""), int(it.get("size", 0) or 0))
                         if resolved:
+                            it["absPath"] = resolved
                             it["path"] = resolved
                             it["src"] = resolved
                     r = REGISTRY.add_link(it)
@@ -940,13 +1474,15 @@ class IsolatedHandler(http.server.SimpleHTTPRequestHandler):
             fs = os.fstat(f.fileno())
             total_size = fs.st_size
             etag = f'"{fs.st_mtime_ns:x}-{total_size:x}"'
+            is_font = path.lower().endswith(('.ttf', '.otf', '.woff', '.woff2'))
+            cache_ctrl = "public, max-age=3600" if is_font else "no-cache"
 
             range_header = self.headers.get('Range')
             if not range_header and self.headers.get('If-None-Match') == etag:
                 f.close()
                 self.send_response(http.HTTPStatus.NOT_MODIFIED)
                 self.send_header("ETag", etag)
-                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Cache-Control", cache_ctrl)
                 self.end_headers()
                 return None
 
@@ -967,7 +1503,7 @@ class IsolatedHandler(http.server.SimpleHTTPRequestHandler):
                     self.send_header("Content-Length", str(length))
                     self.send_header("Accept-Ranges", "bytes")
                     self.send_header("ETag", etag)
-                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Cache-Control", cache_ctrl)
                     self.end_headers()
                     return RangeFileWrapper(f, start, length)
                 except Exception:
@@ -978,7 +1514,7 @@ class IsolatedHandler(http.server.SimpleHTTPRequestHandler):
             self.send_header("Content-Length", str(total_size))
             self.send_header("Accept-Ranges", "bytes")
             self.send_header("ETag", etag)
-            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Cache-Control", cache_ctrl)
             self.end_headers()
             return f
         except Exception:

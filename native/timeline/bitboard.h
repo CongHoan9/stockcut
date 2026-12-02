@@ -25,17 +25,21 @@
 //    - Tham chiếu Stockfish: Stockfish/src/bitboard.cpp
 // ============================================================================
 #include "types.h"
-#include "data_structures.h"
-#include "quantum/quantum_wave.h"
+#include "ds.h"
+#include "core/qwave.h"
+#include "../geom/spatial.h"
+#include <cstring>
 namespace stockcut {
 // Cấu trúc Bitboard 8-byte, memory layout tương đương 100% với u64
 struct alignas(8) Bitboard {
     u64 value;
     constexpr Bitboard() noexcept : value(0ULL) {}
     constexpr Bitboard(u64 v) noexcept : value(v) {}
-    constexpr Bitboard(const Mask<1>& m) noexcept : value(m.word(0)) {}
+    constexpr Bitboard(const Mask<u64[1]>& m) noexcept : value(m.word(0)) {}
+    constexpr Bitboard(const Mask<u64>& m) noexcept : value(m.word(0)) {}
     constexpr Bitboard& operator=(u64 v) noexcept { value = v; return *this; }
-    constexpr Bitboard& operator=(const Mask<1>& m) noexcept { value = m.word(0); return *this; }
+    constexpr Bitboard& operator=(const Mask<u64[1]>& m) noexcept { value = m.word(0); return *this; }
+    constexpr Bitboard& operator=(const Mask<u64>& m) noexcept { value = m.word(0); return *this; }
     // Chuyển đổi vô hướng không rẽ nhánh tương thích trực tiếp với u64 & builtins
     constexpr operator u64() const noexcept { return value; }
     constexpr Bitboard operator~() const noexcept { return Bitboard(~value); }
@@ -61,6 +65,7 @@ struct alignas(8) Bitboard {
     constexpr bool operator!=(u64 rhs) const noexcept { return value != rhs; }
     constexpr bool operator==(Bitboard rhs) const noexcept { return value == rhs.value; }
     constexpr bool operator!=(Bitboard rhs) const noexcept { return value != rhs.value; }
+    constexpr void clear() noexcept { value = 0ULL; }
     [[nodiscard]] constexpr bool empty() const noexcept { return value == 0ULL; }
     [[nodiscard]] constexpr bool any() const noexcept { return value != 0ULL; }
     [[nodiscard]] inline i32 popcount() const noexcept { return static_cast<i32>(BitOps<u64>::popcount64(value)); }
@@ -110,83 +115,19 @@ struct alignas(8) Bitboard {
     [[nodiscard]] constexpr bool test_bit(i32 i) const noexcept { return (value >> (i & 63)) & 1ULL; }
     constexpr void set_bit(i32 i) noexcept { value |= (1ULL << (i & 63)); }
     constexpr void clear_bit(i32 i) noexcept { value &= ~(1ULL << (i & 63)); }
-    // Hỗ trợ kẹp biên 0-7 bằng bitwise thuần túy (0 lệnh CMOV/JMP, 0 phép toán + - * /)
+    // Branchless Stockfish clamp [0..7] -> delegated to unified Spatial<8,8,bool>
     [[nodiscard]] static constexpr i32 clamp_0_7(i32 v) noexcept {
-        v &= ~(v >> 31);
-        i32 h = v >> 3;
-        h |= (h >> 16);
-        h |= (h >> 8);
-        h |= (h >> 4);
-        h |= (h >> 2);
-        h |= (h >> 1);
-        i32 m = (h << 31) >> 31;
-        return (v | m) & 7;
+        return SpatialBit64::clamp_0_7(v);
     }
-    // Factory Method: Khởi tạo Bitboard từ AABB bằng toán tử bit thuần túy không rẽ nhánh
     [[nodiscard]] static constexpr Bitboard FromAABB(
         double x0, double y0, double x1, double y1, double W, double H
     ) noexcept {
-        const bool is_valid_input = (x1 > x0) & (y1 > y0) & (W > 0.0) & (H > 0.0) &
-                                    (x1 > 0.0) & (y1 > 0.0) & (x0 < W) & (y0 < H);
-        const u64 valid_mask = static_cast<u64>((static_cast<i64>(is_valid_input) << 63) >> 63);
-        const double invW = (W > 0.0) ? (8.0 / W) : 0.0;
-        const double invH = (H > 0.0) ? (8.0 / H) : 0.0;
-        i32 c0 = static_cast<i32>(x0 * invW);
-        i32 c1 = static_cast<i32>((x1 - 0.001) * invW);
-        i32 r0 = static_cast<i32>(y0 * invH);
-        i32 r1 = static_cast<i32>((y1 - 0.001) * invH);
-        c0 = clamp_0_7(c0);
-        c1 = clamp_0_7(c1);
-        r0 = clamp_0_7(r0);
-        r1 = clamp_0_7(r1);
-        const bool is_valid_coords = (c1 >= c0) & (r1 >= r0);
-        const u64 coord_mask = static_cast<u64>((static_cast<i64>(is_valid_coords) << 63) >> 63);
-        // Sinh mask cột và hàng bằng phép XOR bitwise thay thế phép trừ (7 - c = 7 ^ c) và dịch bit (r * 8 = r << 3)
-        const u64 col_mask = (0xFFULL >> (7 ^ c1)) & (0xFFULL << c0);
-        const u64 rank_mask = (~0ULL >> ((7 ^ r1) << 3)) & (~0ULL << (r0 << 3));
-        // Nhân rộng ma trận dọc bằng toán tử bit (Shifts & OR) thay thế phép nhân số học
-        u64 col_spread = col_mask;
-        col_spread |= (col_spread << 8);
-        col_spread |= (col_spread << 16);
-        col_spread |= (col_spread << 32);
-        const u64 final_bb = col_spread & rank_mask;
-        return Bitboard(final_bb & valid_mask & coord_mask);
+        return Bitboard(SpatialBit64::from_aabb_outer(x0, y0, x1, y1, W, H).value);
     }
-    // Factory Method: Khởi tạo Bitboard các ô gạch 8x8 NẰM HOÀN TOÀN BÊN TRONG AABB (Conservative Inner Coverage)
-    // Dùng cho Early-Z Occlusion Culling: Đảm bảo 100% diện tích ô gạch được che phủ bởi quad đục
     [[nodiscard]] static constexpr Bitboard FromAABBInner(
         double x0, double y0, double x1, double y1, double W, double H
     ) noexcept {
-        const bool is_valid_input = (x1 > x0) & (y1 > y0) & (W > 0.0) & (H > 0.0);
-        const u64 valid_mask = static_cast<u64>((static_cast<i64>(is_valid_input) << 63) >> 63);
-        const double invW = (W > 0.0) ? (8.0 / W) : 0.0;
-        const double invH = (H > 0.0) ? (8.0 / H) : 0.0;
-        i32 c0 = (x0 <= 0.0) ? 0 : static_cast<i32>(x0 * invW + 0.99999);
-        i32 c1 = (x1 >= W) ? 7 : static_cast<i32>(x1 * invW + 0.00001) - 1;
-        i32 r0 = (y0 <= 0.0) ? 0 : static_cast<i32>(y0 * invH + 0.99999);
-        i32 r1 = (y1 >= H) ? 7 : static_cast<i32>(y1 * invH + 0.00001) - 1;
-
-        if (c1 < c0 || r1 < r0 || c1 < 0 || r1 < 0 || c0 > 7 || r0 > 7) {
-            return Bitboard(0ULL);
-        }
-
-        c0 = clamp_0_7(c0);
-        c1 = clamp_0_7(c1);
-        r0 = clamp_0_7(r0);
-        r1 = clamp_0_7(r1);
-
-        const bool is_valid_coords = (c1 >= c0) & (r1 >= r0);
-        const u64 coord_mask = static_cast<u64>((static_cast<i64>(is_valid_coords) << 63) >> 63);
-
-        const u64 col_mask = (0xFFULL >> (7 ^ c1)) & (0xFFULL << c0);
-        const u64 rank_mask = (~0ULL >> ((7 ^ r1) << 3)) & (~0ULL << (r0 << 3));
-
-        u64 col_spread = col_mask;
-        col_spread |= (col_spread << 8);
-        col_spread |= (col_spread << 16);
-        col_spread |= (col_spread << 32);
-        const u64 final_bb = col_spread & rank_mask;
-        return Bitboard(final_bb & valid_mask & coord_mask);
+        return Bitboard(SpatialBit64::from_aabb_inner(x0, y0, x1, y1, W, H).value);
     }
 
     // ------------------------------------------------------------------------
@@ -233,43 +174,16 @@ struct alignas(8) Bitboard {
         return maskEnd ^ maskStart;
     }
 
-    // Dãn nở bitboard bảo toàn biên 1-tile xung quanh bằng phép toán bit thuần túy (0 lệnh if/branch, 0 phép toán số học)
     [[nodiscard]] static constexpr Bitboard FromAABBConservative(
         double x0, double y0, double x1, double y1, double W, double H
     ) noexcept {
-        const Bitboard base = FromAABB(x0, y0, x1, y1, W, H);
-        const u64 val = base.value;
-        // Dãn nở bitboard 8x8 ra các ô lân cận bằng phép toán bit thuần túy (Morphological Dilation):
-        // Mặt nạ chặn tràn biên cột File A (cột 0) và File H (cột 7)
-        constexpr u64 NOT_FILE_A = 0xFEFEFEFEFEFEFEFEULL;
-        constexpr u64 NOT_FILE_H = 0x7F7F7F7F7F7F7F7FULL;
-        const u64 horiz = val | ((val & NOT_FILE_A) >> 1) | ((val & NOT_FILE_H) << 1);
-        const u64 expanded = horiz | (horiz >> 8) | (horiz << 8);
-        return Bitboard(expanded);
+        return Bitboard(SpatialBit64::from_aabb_conservative(x0, y0, x1, y1, W, H).value);
     }
-    // Chuyển đổi 64-bit spatial tile grid sang toạ độ scissor box OpenGL O(1) bằng toán học bitmask (0 lệnh if, 0 toán tử 3 ngôi)
     inline bool to_scissor_box(
         double W, double H,
         double& outX, double& outY, double& outW, double& outH
     ) const noexcept {
-        const u64 hasVal = (value | (~value + 1ULL)) >> 63;
-        const double valid_mask = static_cast<double>(hasVal);
-        const u64 safeVal = value | (hasVal ^ 1ULL);
-        const i32 rMin = static_cast<i32>(BitOps<u64>::lsb(safeVal)) >> 3;
-        const i32 rMax = static_cast<i32>(BitOps<u64>::msb(safeVal)) >> 3;
-        u64 folded = safeVal | (safeVal >> 32);
-        folded |= (folded >> 16);
-        folded |= (folded >> 8);
-        const u32 colMask = static_cast<u32>(folded & 0xFFULL);
-        const i32 cMin = static_cast<i32>(BitOps<u32>::lsb(colMask));
-        const i32 cMax = static_cast<i32>(BitOps<u32>::msb(colMask));
-        const double tileW = W * 0.125;
-        const double tileH = H * 0.125;
-        outX = (cMin * tileW) * valid_mask;
-        outW = ((cMax - cMin + 1) * tileW) * valid_mask;
-        outY = (H - (rMax + 1) * tileH) * valid_mask;
-        outH = ((rMax - rMin + 1) * tileH) * valid_mask;
-        return hasVal != 0ULL;
+        return SpatialBit64(value).to_scissor_gl(W, H, outX, outY, outW, outH);
     }
 };
 static_assert(sizeof(Bitboard) == 8, "Bitboard must be 8 bytes");
@@ -281,27 +195,29 @@ inline u32 pop_lsb(Bitboard& b) noexcept {
 
 // ============================================================================
 // [STOCKFISH DATA-STRUCTURE-CENTRIC CORE ENGINE ARCHITECTURE] (GEMINI.md Rule 7)
-// 1. TypeBitboardMap: Quản lý phân loại Bitboard theo EnumType (Stockfish byTypeBB[])
+// 1. TypeBB: Quản lý phân loại Bitboard theo EnumType (Stockfish byTypeBB[])
 //    - Trải phẳng toàn bộ vòng lặp duyệt for thành truy xuất O(1) và pop_lsb().
 //    - Zero-Allocation, cấu trúc tự chủ (Self-Contained Template Data Structure).
 // 2. EnumBitmask: Mặt nạ bit vô hướng đại số đóng cho EnumType (PassKindMask, EffectMask)
 //    - Loại bỏ triệt để việc duyệt mảng kiểm tra kiểu thủ tục bằng phép AND bitwise O(1).
 // ============================================================================
-template <typename EnumType, usize EnumCount>
-class alignas(8) TypeBitboardMap {
+template <typename EnumType, usize EnumCount, typename MaskT = Mask<u64[], 4>>
+class alignas(8) TypeBB {
 private:
-    MultiArray<Bitboard, EnumCount> bitboards_;
-    Bitboard allOccupied_{0ULL};
+    MultiArray<MaskT, EnumCount> bitboards_;
+    MaskT allOccupied_{};
 
 public:
-    constexpr TypeBitboardMap() noexcept = default;
+    constexpr TypeBB() noexcept = default;
 
     inline void clear() noexcept {
-        bitboards_.clear();
-        allOccupied_ = 0ULL;
+        for (usize i = 0; i < EnumCount; ++i) {
+            bitboards_[i].clear();
+        }
+        allOccupied_.clear();
     }
 
-    inline void set_direct(EnumType type, Bitboard bb) noexcept {
+    inline void set_direct(EnumType type, const MaskT& bb) noexcept {
         const usize t = static_cast<usize>(type);
         if (t < EnumCount) {
             bitboards_[t] = bb;
@@ -311,38 +227,52 @@ public:
 
     inline void add(EnumType type, u32 index) noexcept {
         const usize t = static_cast<usize>(type);
-        if (t < EnumCount && index < 64u) {
-            bitboards_[t].set_bit(static_cast<i32>(index));
-            allOccupied_.set_bit(static_cast<i32>(index));
+        if (t < EnumCount) {
+            if constexpr (std::is_same_v<MaskT, Bitboard>) {
+                if (index < 64u) {
+                    bitboards_[t].set_bit(static_cast<i32>(index));
+                    allOccupied_.set_bit(static_cast<i32>(index));
+                }
+            } else {
+                bitboards_[t].set_bit(index, true);
+                allOccupied_.set_bit(index, true);
+            }
         }
     }
 
     inline void remove(EnumType type, u32 index) noexcept {
         const usize t = static_cast<usize>(type);
-        if (t < EnumCount && index < 64u) {
-            bitboards_[t].clear_bit(static_cast<i32>(index));
-            recompute_occupied();
+        if (t < EnumCount) {
+            if constexpr (std::is_same_v<MaskT, Bitboard>) {
+                if (index < 64u) {
+                    bitboards_[t].clear_bit(static_cast<i32>(index));
+                    recompute_occupied();
+                }
+            } else {
+                bitboards_[t].clear_bit(index);
+                recompute_occupied();
+            }
         }
     }
 
     inline void recompute_occupied() noexcept {
-        Bitboard occ{0ULL};
+        allOccupied_.clear();
         for (usize i = 0; i < EnumCount; ++i) {
-            occ |= bitboards_[i];
+            allOccupied_ |= bitboards_[i];
         }
-        allOccupied_ = occ;
     }
 
-    [[nodiscard]] inline Bitboard get(EnumType type) const noexcept {
+    [[nodiscard]] inline const MaskT& get(EnumType type) const noexcept {
+        static const MaskT kEmpty{};
         const usize t = static_cast<usize>(type);
-        return (t < EnumCount) ? bitboards_[t] : Bitboard(0ULL);
+        return (t < EnumCount) ? bitboards_[t] : kEmpty;
     }
 
-    [[nodiscard]] inline Bitboard operator[](EnumType type) const noexcept {
+    [[nodiscard]] inline const MaskT& operator[](EnumType type) const noexcept {
         return get(type);
     }
 
-    [[nodiscard]] inline Bitboard occupied() const noexcept {
+    [[nodiscard]] inline const MaskT& occupied() const noexcept {
         return allOccupied_;
     }
 
@@ -355,30 +285,22 @@ public:
     }
 
     template <typename... Rest>
-    [[nodiscard]] inline Bitboard match_any(EnumType first, Rest... rest) const noexcept {
+    [[nodiscard]] inline MaskT match_any(EnumType first, Rest... rest) const noexcept {
         if constexpr (sizeof...(rest) == 0) {
             return get(first);
         } else {
-            return get(first) | match_any(rest...);
+            return MaskT(get(first) | match_any(rest...));
         }
     }
 
     template <typename Fn>
     inline void for_each(EnumType type, Fn&& fn) const noexcept {
-        Bitboard b = get(type);
-        while (b) {
-            const u32 idx = b.pop_lsb();
-            fn(idx);
-        }
+        get(type).for_each_active(std::forward<Fn>(fn));
     }
 
     template <typename Fn>
     inline void for_each_occupied(Fn&& fn) const noexcept {
-        Bitboard b = allOccupied_;
-        while (b) {
-            const u32 idx = b.pop_lsb();
-            fn(idx);
-        }
+        allOccupied_.for_each_active(std::forward<Fn>(fn));
     }
 };
 
@@ -443,8 +365,8 @@ using ByModeBB   = ByModeMask<Bitboard>;
 template <typename Mask = Bitboard>
 using ByTypeMask = MultiArray<Mask, MEDIA_TYPE_NB>;
 using ByTypeBB   = ByTypeMask<Bitboard>;
-using MediaTypeBitboardMap = TypeBitboardMap<MediaType, MEDIA_TYPE_NB>;
-static_assert(sizeof(MediaTypeBitboardMap) == 72, "MediaTypeBitboardMap must be exactly 72 bytes");
+using MediaTypeBitboardMap = TypeBB<MediaType, MEDIA_TYPE_NB, Bitboard>;
+static_assert(sizeof(MediaTypeBitboardMap) == 64, "MediaTypeBitboardMap must be exactly 64 bytes (1 L1 cacheline)");
 
 // 3. Phân loại Slot theo Phân tầng Động học (MediaTier)
 template <typename Mask = Bitboard>
@@ -463,8 +385,13 @@ using ByDynamicAxisBB     = ByDynamicAxisMask<Bitboard>;
 // 5. Bitboard Không gian Màn hình (8x8 Grid = 64 Tiles)
 using SpatialCoverage = Bitboard::SpatialCoverage;
 using IntervalOp      = Bitboard::IntervalOp;
+
+// Unified Stockfish 8,192-Bit Hierarchical WASM-SIMD128 Spatial Occlusion Grid (128x64)
+// Directly aliases unified Spatial<128, 64, bool> (defined in native/geom/spatial.h)
+using SpatialOcclusionGrid = Spatial<128u, 64u, bool>;
+
 // 6. Dấu chân không gian 64 Slot của Timeline
 using LayerTilesBB = MultiArray<Bitboard, MAX_TIMELINE_SLOTS>;
 // 7. Cấu trúc Quản lý Vùng bẩn Không gian & Khung hình Tập trung (Unified Frame Spatial Dirties)
-template <usize Slots> struct SpatialFrameDirty;
+template <usize Slots, typename SpatialT> struct FrameDirty;
 } // namespace stockcut

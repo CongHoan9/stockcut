@@ -1,0 +1,65 @@
+{
+  "id": "soft_glow",
+  "name": "Soft Glow",
+  "category": "Stylize",
+  "aliases": ["_soft_glow", "softglow"],
+  "domains": ["D2", "D4"],
+  "options": [
+    { "key": "spread",     "uniform": "_spread",     "type": "float", "default": 0.2,                        "range": [0.0, 1.0], "keyframable": true },
+    { "key": "brightness", "uniform": "_brightness", "type": "float", "default": 1.0,                        "range": [0.0, 2.0], "keyframable": true },
+    { "key": "color",      "uniform": "_color",      "type": "color", "default": [1.0, 0.598435, 0.570755, 1.0] },
+    { "key": "blend",      "uniform": "_blend",      "type": "float", "default": 0.5,                        "range": [0.0, 1.0], "keyframable": true },
+    { "key": "highlights", "uniform": "_highlights", "type": "float", "default": 0.5,                        "range": [0.0, 1.0], "keyframable": true },
+    { "key": "contrast",   "uniform": "_contrast",   "type": "float", "default": 0.4,                        "range": [0.0, 1.0], "keyframable": true }
+  ],
+  "prepass": [
+    {
+      "out": ["spread", "gaussSeeds[1]", "softParams[1]", "softColor[1]"],
+      "expr": "let sp = clamp(@opt.spread, 0.0, 1.0); let diag = sqrt(w * w + h * h); let rad = min(max(diag * (sp * 0.0474999994), 0.5), 256.0); let sig = max(rad * 0.465990603, 0.001); let g0 = 1.0 / (rad * 1.16806519); let g1 = exp(-0.5 / (sig * sig)); let g2 = g1 * g1; @out.spread = sp; @out.gaussSeeds[0] = rad; @out.gaussSeeds[1] = g0; @out.gaussSeeds[2] = g1; @out.gaussSeeds[3] = g2; @out.softParams[0] = @opt.brightness; @out.softParams[1] = @opt.blend; @out.softParams[2] = @opt.highlights; @out.softParams[3] = @opt.contrast; @out.softColor[0] = @opt.color.r; @out.softColor[1] = @opt.color.g; @out.softColor[2] = @opt.color.b; @out.softColor[3] = env;"
+    }
+  ],
+  "rts": [
+    { "id": "halfA", "size": "half", "format": "rgba8", "filter": "linear", "wrap": "clamp" },
+    { "id": "halfB", "size": "half", "format": "rgba8", "filter": "linear", "wrap": "clamp" }
+  ],
+  "passes": [
+    {
+      "fs": "shaders/downsample.glsl",
+      "cond": "scratch_gt:spread",
+      "in": { "_SourceTex": "scene" },
+      "out": "rt:halfA",
+      "clear": "discard"
+    },
+    {
+      "fs": "shaders/blur_1d.glsl",
+      "cond": "scratch_gt:spread",
+      "in": { "_InputTex": "rt:halfA" },
+      "out": "rt:halfB",
+      "clear": "discard",
+      "uniforms": {
+        "_AxisStep": "builtin:axis_h",
+        "_GaussSeeds": "scr_vec4:gaussSeeds"
+      }
+    },
+    {
+      "fs": "shaders/blur_1d.glsl",
+      "cond": "scratch_gt:spread",
+      "in": { "_InputTex": "rt:halfB" },
+      "out": "rt:halfA",
+      "clear": "discard",
+      "uniforms": {
+        "_AxisStep": "builtin:axis_v",
+        "_GaussSeeds": "scr_vec4:gaussSeeds"
+      }
+    },
+    {
+      "fs": "shaders/composite.glsl",
+      "in": { "_SourceTex": "scene", "_BluredTex": "rt:halfA" },
+      "out": "final",
+      "uniforms": {
+        "_SoftParams": "scr_vec4:softParams",
+        "_SoftColor": "scr_vec4:softColor"
+      }
+    }
+  ]
+}

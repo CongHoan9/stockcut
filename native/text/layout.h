@@ -4,7 +4,7 @@
 #pragma once
 
 #include "types.h"
-#include "data_structures.h"
+#include "ds.h"
 
 namespace stockcut {
 
@@ -26,7 +26,7 @@ struct alignas(32) LayoutGlyph {
 };
 static_assert(sizeof(LayoutGlyph) == 32, "LayoutGlyph must be exactly 32 bytes");
 
-struct alignas(64) TextLayoutResult {
+struct alignas(64) TextBox {
     float boundingWidth;
     float boundingHeight;
     u32   lineCount;
@@ -35,11 +35,11 @@ struct alignas(64) TextLayoutResult {
     float firstBaseline;
     MultiArray<u32, 10> reserved{};
 };
-static_assert(sizeof(TextLayoutResult) == 64, "TextLayoutResult must be 64 bytes");
+static_assert(sizeof(TextBox) == 64, "TextBox must be 64 bytes");
 
 u32*              text_get_input_buf();
 LayoutGlyph*      text_get_glyphs_ptr();
-TextLayoutResult* text_get_result_ptr();
+TextBox* text_get_result_ptr();
 
 void text_layout(
     u32 charCount,

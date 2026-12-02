@@ -6,7 +6,7 @@
 //
 // Tác dụng:
 //   Ngăn chặn triệt để hiện tượng trình duyệt tự ý F5 / reload khi bạn lưu
-//   file lyrics.txt, config.json, template.json, timeline.json hoặc thay đổi tài nguyên trong thư mục dự án!
+//   file lyrics.txt, config.json, controls.json, timeline.json hoặc thay đổi tài nguyên trong thư mục dự án!
 // ============================================================================
 (function (global) {
     'use strict';

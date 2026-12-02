@@ -15,13 +15,13 @@
 // Bottleneck: each project item requires repeated JSON field scans.
 // Optimization path: reuse tokenized spans and specialize per-media accumulation
 // through byType dispatch rather than branching inside the hot accumulator.
-#include "display_list.h"
+#include "types.h"
 namespace stockcut::timeline::project {
 constexpr u32 PROJECT_DURATION_HAS_PERCENT_TIMES = 1u << 0;
 struct DurationResult {
     double durationMs;
     u32 flags;
-    u32 reserved;
+    u32 itemCount;
 };
 // Computes project duration from a non-owning JSON span, returning -1 for invalid input.
 DurationResult computeProjectDuration(const char* json, u32 length);

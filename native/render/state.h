@@ -1,10 +1,10 @@
 // ============================================================================
 // native/render/state.h
-// HARDWARE GRAPHICS STATE TRACKER & COMPILE-TIME BACKEND POLICY
-// Tinh hoa Stockfish / AAA Engine: Compile-Time Template Specialization, Zero Branching
+// SINGLE-BACKEND PURE WEBGL2 / GLES3 HARDWARE STATE TRACKER
+// Zero multi-backend fragmentation, zero redundant GL state calls
 // ============================================================================
 #pragma once
-#include "data_structures.h"
+#include "ds.h"
 #include <cstring>
 
 #if defined(__EMSCRIPTEN__)
@@ -29,18 +29,13 @@ using GLintptr = stockcut::u32;
 namespace stockcut {
 namespace render {
 
-enum class BackendKind : u8 {
-    GLES3_Unified = 0, // WebGL2 (WASM) & Desktop Native OpenGL ES 3.0 / Google ANGLE
-    Dawn_WebGPU   = 1, // WebGPU Native (Google Dawn D3D12 / Metal / Vulkan)
-    Vulkan_Direct = 2  // Desktop Native Vulkan Extreme
-};
-
 #if defined(STOCKCUT_HAS_GLES3)
 struct alignas(64) StateManager {
     MultiArray<GLuint, 8> currentTex{};
-    MultiArray<GLuint, 4> currentUbo{};
-    MultiArray<GLintptr, 4> currentUboOffset{};
-    MultiArray<GLsizeiptr, 4> currentUboSize{};
+    MultiArray<GLuint, 4> currentTexArray{};
+    MultiArray<GLuint, 8> currentUbo{};
+    MultiArray<GLintptr, 8> currentUboOffset{};
+    MultiArray<GLsizeiptr, 8> currentUboSize{};
     GLuint currentProgram = 0;
     GLuint currentFbo = 0xFFFFFFFF;
     GLuint currentVao = 0;
@@ -53,6 +48,12 @@ struct alignas(64) StateManager {
     GLenum blendDstAlpha = 0;
     bool blendEnabled = false;
     bool scissorEnabled = false;
+    bool depthTestEnabled = false;
+    bool depthWriteEnabled = true;
+    i8   unpackFlipY = -1;
+    i8   unpackPremulAlpha = -1;
+    i32  unpackAlignment = -1;
+    i32  unpackRowLength = -1;
 
     static inline bool init_hardware_context(const char* canvasSelector) noexcept {
 #if defined(__EMSCRIPTEN__)
@@ -60,12 +61,12 @@ struct alignas(64) StateManager {
         emscripten_webgl_init_context_attributes(&attrs);
         attrs.majorVersion = 2;
         attrs.minorVersion = 0;
-        attrs.alpha = true;
-        attrs.depth = false;
+        attrs.alpha = false; // Opaque DXGI Flip-Model DirectComposition Overlay (zero DOM blend, hardware VSync!)
+        attrs.depth = true;
         attrs.stencil = false;
         attrs.antialias = false;
         attrs.premultipliedAlpha = true;
-        attrs.preserveDrawingBuffer = true;
+        attrs.preserveDrawingBuffer = false; // Zero-Copy SwapChain Flip (saves 66.36 MB/frame at 4K)
         attrs.powerPreference = EM_WEBGL_POWER_PREFERENCE_HIGH_PERFORMANCE;
         const char* selector = canvasSelector ? canvasSelector : "#engine-canvas";
         EMSCRIPTEN_WEBGL_CONTEXT_HANDLE ctx = emscripten_webgl_create_context(selector, &attrs);
@@ -73,9 +74,31 @@ struct alignas(64) StateManager {
             ctx = emscripten_webgl_create_context("#native-gl-canvas", &attrs);
         }
         if (ctx <= 0) {
+            ctx = EM_ASM_INT({
+                if (typeof Module !== 'undefined' && Module.canvas && typeof GL !== 'undefined' && GL.createContext) {
+                    return GL.createContext(Module.canvas, {
+                        majorVersion: 2,
+                        minorVersion: 0,
+                        alpha: false,
+                        depth: true,
+                        stencil: false,
+                        antialias: false,
+                        premultipliedAlpha: true,
+                        preserveDrawingBuffer: false,
+                        desynchronized: false,
+                        powerPreference: 'high-performance'
+                    });
+                }
+                return 0;
+            });
+        }
+        if (ctx <= 0) {
             return false;
         }
         emscripten_webgl_make_context_current(ctx);
+        emscripten_webgl_enable_extension(ctx, "EXT_color_buffer_float");
+        emscripten_webgl_enable_extension(ctx, "EXT_disjoint_timer_query_webgl2");
+        emscripten_webgl_enable_extension(ctx, "KHR_parallel_shader_compile");
         return true;
 #else
         (void)canvasSelector;
@@ -97,18 +120,58 @@ struct alignas(64) StateManager {
         currentFbo = 0xFFFFFFFF;
         currentVao = 0;
         currentTex.fill(0xFFFFFFFF);
+        currentTexArray.fill(0xFFFFFFFF);
         currentUbo.fill(0);
         currentUboOffset.fill(0);
         currentUboSize.fill(0);
         currentViewportW = 0;
         currentViewportH = 0;
-        currentActiveTexUnit = GL_TEXTURE0;
+        // Sentinel != GL_TEXTURE0..7: forces glActiveTexture on next bind after reset/project switch!
+        currentActiveTexUnit = 0;
         blendSrcRGB = 0;
         blendDstRGB = 0;
         blendSrcAlpha = 0;
         blendDstAlpha = 0;
+#if defined(__EMSCRIPTEN__)
+        if (emscripten_webgl_get_current_context() > 0) {
+            glDisable(GL_BLEND);
+            glDisable(GL_SCISSOR_TEST);
+            glDisable(GL_DEPTH_TEST);
+            glDepthMask(GL_TRUE);
+        }
+#endif
         blendEnabled = false;
         scissorEnabled = false;
+        depthTestEnabled = false;
+        depthWriteEnabled = true;
+        unpackFlipY = -1;
+        unpackPremulAlpha = -1;
+        unpackAlignment = -1;
+        unpackRowLength = -1;
+    }
+
+    // RAII / Cached PixelStore unpack hygiene (eliminates UNPACK_FLIP_Y_WEBGL & PREMULTIPLY leaks!)
+    inline void set_unpack_state(bool flipY, bool premulAlpha, i32 alignment = 4, i32 rowLength = 0) noexcept {
+        constexpr GLenum kUnpackFlipY       = 0x9240u;
+        constexpr GLenum kUnpackPremulAlpha = 0x9241u;
+        const i8 fy = flipY ? 1 : 0;
+        const i8 pm = premulAlpha ? 1 : 0;
+        if (unpackFlipY != fy) {
+            glPixelStorei(kUnpackFlipY, fy);
+            unpackFlipY = fy;
+        }
+        if (unpackPremulAlpha != pm) {
+            glPixelStorei(kUnpackPremulAlpha, pm);
+            unpackPremulAlpha = pm;
+        }
+        if (unpackAlignment != alignment) {
+            glPixelStorei(GL_UNPACK_ALIGNMENT, alignment);
+            unpackAlignment = alignment;
+        }
+        if (unpackRowLength != rowLength) {
+            glPixelStorei(GL_UNPACK_ROW_LENGTH, rowLength);
+            unpackRowLength = rowLength;
+        }
     }
 
     inline void use_program(GLuint prog) noexcept {
@@ -138,9 +201,8 @@ struct alignas(64) StateManager {
     }
 
     inline void discard_attachments(GLenum target, GLsizei numAttachments, const GLenum* attachments) noexcept {
-        if (numAttachments > 0 && attachments != nullptr) {
-            glInvalidateFramebuffer(target, numAttachments, attachments);
-        }
+        assert(numAttachments > 0 && attachments != nullptr);
+        glInvalidateFramebuffer(target, numAttachments, attachments);
     }
 
     inline void bind_vao(GLuint vao) noexcept {
@@ -186,31 +248,68 @@ struct alignas(64) StateManager {
         }
     }
 
-    // TRỤ CỘT 1: ZERO-REDUNDANT UNIFORM BUFFER OBJECT (UBO) RANGE BINDING
-    inline void bind_ubo_range(u32 slot, GLuint ubo, GLintptr offset, GLsizeiptr size) noexcept {
-        if (slot < 4) {
-            if (currentUbo[slot] != ubo || currentUboOffset[slot] != offset || currentUboSize[slot] != size) {
-                glBindBufferRange(GL_UNIFORM_BUFFER, slot, ubo, offset, size);
-                currentUbo[slot] = ubo;
-                currentUboOffset[slot] = offset;
-                currentUboSize[slot] = size;
+    template <bool Enable>
+    inline void set_depth_test() noexcept {
+        if (depthTestEnabled != Enable) {
+            if constexpr (Enable) {
+                glEnable(GL_DEPTH_TEST);
+            } else {
+                glDisable(GL_DEPTH_TEST);
             }
-        } else {
+            depthTestEnabled = Enable;
+        }
+    }
+
+    template <bool Enable>
+    inline void set_depth_write() noexcept {
+        if (depthWriteEnabled != Enable) {
+            glDepthMask(Enable ? GL_TRUE : GL_FALSE);
+            depthWriteEnabled = Enable;
+        }
+    }
+
+    inline void discard_depth_attachment(GLuint fbo) noexcept {
+        const GLenum attachment = (fbo == 0u) ? GL_DEPTH : GL_DEPTH_ATTACHMENT;
+        glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &attachment);
+    }
+
+    // TRỤ CỘT 1: ZERO-REDUNDANT UNIFORM BUFFER OBJECT (UBO) RANGE BINDING (Contract: slot < 8)
+    inline void bind_ubo_range(u32 slot, GLuint ubo, GLintptr offset, GLsizeiptr size) noexcept {
+        assert(slot < 8u);
+        if (currentUbo[slot] != ubo || currentUboOffset[slot] != offset || currentUboSize[slot] != size) {
             glBindBufferRange(GL_UNIFORM_BUFFER, slot, ubo, offset, size);
+            currentUbo[slot] = ubo;
+            currentUboOffset[slot] = offset;
+            currentUboSize[slot] = size;
         }
     }
 
     inline void bind_ubo_base(u32 slot, GLuint ubo) noexcept {
-        if (slot < 4) {
-            if (currentUbo[slot] != ubo || currentUboOffset[slot] != 0) {
-                glBindBufferBase(GL_UNIFORM_BUFFER, slot, ubo);
-                currentUbo[slot] = ubo;
-                currentUboOffset[slot] = 0;
-                currentUboSize[slot] = 0;
-            }
-        } else {
+        assert(slot < 8u);
+        if (currentUbo[slot] != ubo || currentUboOffset[slot] != 0) {
             glBindBufferBase(GL_UNIFORM_BUFFER, slot, ubo);
+            currentUbo[slot] = ubo;
+            currentUboOffset[slot] = 0;
+            currentUboSize[slot] = 0;
         }
+    }
+
+    inline void bind_texture_array_dynamic(u32 unitIdx, GLuint texArr) noexcept {
+        assert(unitIdx < 4u);
+        const GLenum unit = GL_TEXTURE0 + unitIdx;
+        if (currentActiveTexUnit != unit) {
+            glActiveTexture(unit);
+            currentActiveTexUnit = unit;
+        }
+        if (currentTexArray[unitIdx] != texArr) {
+            glBindTexture(GL_TEXTURE_2D_ARRAY, texArr);
+            currentTexArray[unitIdx] = texArr;
+        }
+    }
+
+    inline void invalidate_texture_array(u32 unitIdx) noexcept {
+        assert(unitIdx < 4u);
+        currentTexArray[unitIdx] = 0xFFFFFFFF;
     }
 
     template <u32 Unit = 0>
@@ -228,18 +327,15 @@ struct alignas(64) StateManager {
     }
 
     inline void bind_texture_dynamic(u32 unitIdx, GLuint tex) noexcept {
+        assert(unitIdx < 8u);
         const GLenum unit = GL_TEXTURE0 + unitIdx;
         if (currentActiveTexUnit != unit) {
             glActiveTexture(unit);
             currentActiveTexUnit = unit;
         }
-        if (unitIdx < 8) {
-            if (currentTex[unitIdx] != tex) {
-                glBindTexture(GL_TEXTURE_2D, tex);
-                currentTex[unitIdx] = tex;
-            }
-        } else {
+        if (currentTex[unitIdx] != tex) {
             glBindTexture(GL_TEXTURE_2D, tex);
+            currentTex[unitIdx] = tex;
         }
     }
 
@@ -259,29 +355,12 @@ struct alignas(64) StateManager {
         currentVao = 0;
     }
 
-    inline void blit_to_screen(GLuint srcFbo, u32 width, u32 height) noexcept {
-        if (srcFbo != 0) {
-            glBindFramebuffer(GL_READ_FRAMEBUFFER, srcFbo);
-            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-            glBlitFramebuffer(
-                0, 0, static_cast<GLint>(width), static_cast<GLint>(height),
-                0, 0, static_cast<GLint>(width), static_cast<GLint>(height),
-                GL_COLOR_BUFFER_BIT, GL_NEAREST
-            );
-            glBindFramebuffer(GL_FRAMEBUFFER, 0);
-            currentFbo = 0;
-        }
-    }
-
     inline void invalidate_all() noexcept {
         reset();
     }
 };
 
-template <BackendKind Kind = BackendKind::GLES3_Unified>
-struct alignas(64) GpuBackend : public StateManager {};
-
-extern GpuBackend<BackendKind::GLES3_Unified> g_gpuState;
+extern StateManager g_gpuState;
 
 #endif // defined(STOCKCUT_HAS_GLES3)
 

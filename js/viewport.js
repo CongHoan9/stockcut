@@ -118,9 +118,12 @@ function initViewportSize() {
     const zoomMul = (state.viewportZoom === 'fit' || !state.viewportZoom) ? 1.0 : state.viewportZoom;
     const scale = fitScale * zoomMul;
     state.currentScale = scale;
-    // JS chỉ truyền SỐ; CSS (#render-viewport) quyết định dùng nó cho width/height
-    UI.viewport.style.setProperty('--vp-w', (rc.baseW * scale) + 'px');
-    UI.viewport.style.setProperty('--vp-h', (rc.baseH * scale) + 'px');
+    // Snap to exact physical device-pixel integers -> zero Chromium fractional compositor resampling
+    const dpr = window.devicePixelRatio || 1;
+    const snappedW = Math.max(1, Math.round(rc.baseW * scale * dpr)) / dpr;
+    const snappedH = Math.max(1, Math.round(rc.baseH * scale * dpr)) / dpr;
+    UI.viewport.style.setProperty('--vp-w', snappedW + 'px');
+    UI.viewport.style.setProperty('--vp-h', snappedH + 'px');
     applyViewportTransform();
     if (window.SelectionTool && typeof window.SelectionTool.syncViewBox === 'function') {
         window.SelectionTool.syncViewBox();

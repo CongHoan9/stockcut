@@ -17,10 +17,9 @@
 // template specializations for media-specific accumulation. Remaining ifs validate
 // untrusted JSON bounds/syntax; they are not repeated per-media business rules.
 #include "duration.h"
-#include "data_structures.h"
-#include "json_reader.h"
-#include "json_buffer.h"
-#include "string_parse.h"
+#include "ds.h"
+#include "json.h"
+#include "parse.h"
 namespace stockcut::timeline::project
 {
     namespace
@@ -55,7 +54,6 @@ namespace stockcut::timeline::project
             &accumulateEndpoint<MediaType::Video>,
             &accumulateEndpoint<MediaType::Image>,
             &accumulateEndpoint<MediaType::Path>,
-            &accumulateEndpoint<MediaType::Lyric>,
             &accumulateEndpoint<MediaType::Text>,
             &accumulateEndpoint<MediaType::Audio>}};
         // Resolves an input type name to its compile-time-specialized accumulator row.
@@ -205,7 +203,6 @@ namespace stockcut::timeline::project
             keyframeModes<MediaType::Video>,
             keyframeModes<MediaType::Image>,
             keyframeModes<MediaType::Path>,
-            keyframeModes<MediaType::Lyric>,
             keyframeModes<MediaType::Text>,
             keyframeModes<MediaType::Audio>}};
     } // namespace
@@ -239,6 +236,7 @@ namespace stockcut::timeline::project
             const MediaType mType = readItemMediaType(json, itemStart);
             if (mType == MediaType::None)
                 continue;
+            ++result.itemCount;
             const usize mediaType = static_cast<usize>(mType);
             u32 keyframesStart = 0, keyframesEnd = 0;
             const usize hasKeyframes = static_cast<usize>(

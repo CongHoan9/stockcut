@@ -8,49 +8,14 @@
    (--vp-w, --vp-h, --progress, --fade, --wave-w, --font). Không gán style trực tiếp.
    ============================================================================ */
 
+/* Chỉ khai báo các token riêng của app.css; bộ token dùng chung nằm ở common.css */
 :root {
-    /* Dock & Panel Heights */
-    --panel-header-h: 50px;
-    --tabs-bar-h: 38px;
-    --drawer-header-h: 38px;
     --me-bg: #43ad6a;
     --other-bg: #24242c;
 
-    /* Surface Hierarchy (Restored Deep Dark Studio) */
-    --bg-canvas: #0e0e12;             /* Nền canvas / video stage sâu */
-    --bg-base: #141418;               /* Nền workspace dark */
-    --bg-surface: #18181d;            /* Nền panel, action drawer, media drawer */
-    --bg-surface-elevated: #1f1f26;   /* Nền card, status bar, header của drawer/tabs */
-    --bg-surface-hover: #272732;      /* Trạng thái hover của các surface */
-    --bg-surface-active: #2f2f3d;     /* Trạng thái active/pressed */
-
-    /* Border Hierarchy */
-    --border-subtle: #24242c;
-    --border-default: #2d2d38;
-    --border-hover: #3f3f50;
-    --border-focus: #43ad6a;
-
-    /* Typography Hierarchy */
-    --text-primary: #f2f2f8;
-    --text-secondary: #c4c4d4;
-    --text-muted: #828294;
-    --text-dim: #545464;
-    --text-accent: #43ad6a;
-
-    /* Semantic Status Colors */
-    --color-accent: #43ad6a;
-    --color-accent-hover: #52c57e;
-    --color-accent-active: #358d55;
-    --color-accent-subtle: rgba(67, 173, 106, 0.15);
-    --color-success: #10b981;
+    /* Semantic & Highlight Extras */
     --color-success-subtle: rgba(16, 185, 129, 0.20);
-    --color-warning: #f59e0b;
     --color-warning-subtle: rgba(245, 158, 11, 0.20);
-    --color-danger: #ef4444;
-    --color-info: #06b6d4;
-
-    /* Highlight Tokens (Stockfish Cool Green) */
-    --color-highlight: #43ad6a;
     --color-highlight-hover: #52c57e;
     --color-highlight-subtle: rgba(67, 173, 106, 0.20);
     --color-highlight-glow: rgba(67, 173, 106, 0.35);
@@ -58,13 +23,7 @@
     --color-highlight-active: #52c57e;
     --color-highlight-text: #ffffff;
 
-    /* Typography: 'Lexend', sans-serif */
-    /* Typography Tokens — Technical Psychology Hierarchy */
-    --font-heading: 'Lexend', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-    --font-label: 'Lexend', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-    --font-code: 'JetBrains Mono', 'Fira Code', 'Cascadia Code', 'Consolas', 'Courier New', monospace;
-    --font-mono: 'JetBrains Mono', 'Fira Code', 'Cascadia Code', 'Consolas', 'Courier New', monospace;
-    --font-main: 'Lexend', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    /* Font Sizes */
     --font-size-xs: 10px;
     --font-size-sm: 11px;
     --font-size-base: 12px;
@@ -72,17 +31,9 @@
     --font-size-lg: 16px;
     --font-size-xl: 18px;
 
-    /* Border Radius & Spacing */
-    --radius-xs: 2px;
-    --radius-sm: 4px;
-    --radius-md: 6px;
-    --radius-lg: 8px;
-    --radius-xl: 12px;
-    --radius-full: 9999px;
-    --drawer-padding: 20px 24px;
+    /* Layout & Drawer Extras */
     --drawer-header-height: 38px;
     --drawer-shadow: 0 10px 25px rgba(0, 0, 0, 0.7);
-
     --header-top-h: 60px;
     --status-bar-h: 25px;
     --drawer-avail-h: calc(100dvh - var(--header-top-h) - var(--status-bar-h));
@@ -146,11 +97,6 @@ body::-webkit-scrollbar {
     display: none !important;
     width: 0 !important;
     height: 0 !important;
-}
-
-::selection {
-    background: rgba(67, 173, 106, 0.4);
-    color: #ffffff;
 }
 
 /* Các trường nhập liệu văn bản là nơi DUY NHẤT được phép bôi đen & hiển thị con trỏ chữ */
@@ -334,7 +280,6 @@ label.ai-checkbox-inline {
 }
 
 input[type="text"] {
-    padding: 10px 15px;
     font-size: 1rem;
     border-radius: 0px !important;
     border: 1px solid #444;
@@ -896,15 +841,6 @@ button:disabled {
     box-sizing: border-box;
 }
 
-.tab-btn:hover {
-    background: transparent !important;
-    color: #e5e7eb;
-}
-
-.tab-btn.active {
-    color: #ffffff;
-}
-
 .tab-content {
     display: none;
     overflow-y: scroll;
@@ -1025,7 +961,12 @@ input[type="text"].workspace-search-input:focus-visible {
 }
 
 .effect-card:hover .effect-card-preview-wrap {
+    border-color: var(--border-hover, #3f3f50);
     filter: brightness(1.08);
+}
+
+.effect-card.active .effect-card-preview-wrap {
+    border-color: var(--border-focus, #43ad6a);
 }
 
 .effect-card:hover .effect-card-title {
@@ -1361,59 +1302,49 @@ body.viewport-is-panning * {
     border-top: none !important;
 }
 
+/* --- JSON Syntax Highlighting: VS Code GitHub Dark Palette --- */
+.hl-root-config,
+.hl-root-timeline { color: #7ee787; font-weight: 600; }
+.hl-root-controls { color: #d0d1d4; font-weight: 600; }
 
+/* Keys: VS Code Fresh Green */
+.hl-key { color: #7ee787; }
 
-.json-hl-textarea::-webkit-scrollbar:horizontal {
-    display: none !important;
-    height: 0 !important;
-    min-height: 0 !important;
-    max-height: 0 !important;
+/* Values: VS Code Sky Blue / Cyan */
+.hl-string,
+.hl-val-empty,
+.hl-val-unit,
+.hl-val-transform,
+.hl-val-function,
+.hl-type-div,
+.hl-type-effect,
+.hl-type-lyric,
+.hl-type-visual,
+.hl-type-audio,
+.hl-type-bg { color: #a5d6ff; }
+.hl-val-link {
+    color: #a5d6ff;
+    text-decoration: underline;
+    text-decoration-color: rgba(165, 214, 255, 0.45);
+    text-underline-offset: 2px;
 }
 
-.json-hl-textarea::-webkit-scrollbar-track:horizontal,
-.json-hl-textarea::-webkit-scrollbar-thumb:horizontal {
-    display: none !important;
-    height: 0 !important;
-}
+/* Primitives */
+.hl-number { color: #79c0ff; }
+.hl-bool,
+.hl-bool-true,
+.hl-bool-false,
+.hl-null { color: #569cd6; }
 
-.hl-root-config { color: var(--text-accent, #43ad6a); }
-.hl-root-template { color: #d0d1d4; }
-.hl-root-timeline { color: #ffaa00; }
-.hl-key { color: #ffaa00; }
-.hl-string { color: #55ff55; }
-.hl-number { color: var(--text-accent, #43ad6a); }
-.hl-bool { color: #ff5555; }
+/* Rainbow Brackets (Bracket Pair Colorization like VS Code) */
+.hl-bracket { font-weight: inherit; }
+.hl-bracket-0 { color: #ffd700; }  /* Level 0: Gold / Yellow */
+.hl-bracket-1 { color: #ff79c6; }  /* Level 1: Pink / Magenta */
+.hl-bracket-2 { color: #79c0ff; }  /* Level 2: Cyan / Blue */
+
+/* Exact Colors & Type Badges */
 .hl-color { color: var(--json-token-color); }
 .hl-type-badge { font-weight: inherit; }
-.hl-type-div { color: var(--text-accent, #43ad6a); }
-.hl-type-effect { color: #ff55ff; }
-.hl-type-lyric { color: #ffff55; }
-.hl-type-visual { color: #55ff55; }
-.hl-type-audio { color: #ffaa00; }
-.hl-type-bg { color: #aaaaaa; }
-
-textarea::-webkit-scrollbar {
-    width: 4px !important;
-    height: 4px !important;
-    display: block !important;
-}
-
-textarea::-webkit-scrollbar-track {
-    background: transparent !important;
-    border: none !important;
-    box-shadow: none !important;
-}
-
-textarea::-webkit-scrollbar-thumb {
-    background: #202028 !important;
-    border-radius: 4px !important;
-    border: none !important;
-    box-shadow: none !important;
-}
-
-textarea::-webkit-scrollbar-thumb:hover {
-    background: #343442 !important;
-}
 
 /* Hide scrollbar on JSON editor (Right edge of website) */
 #json-editor::-webkit-scrollbar,
@@ -1428,17 +1359,15 @@ textarea::-webkit-scrollbar-thumb:hover {
 }
 
 #json-editor::-webkit-scrollbar:horizontal,
-.json-hl-textarea::-webkit-scrollbar:horizontal {
+.json-hl-textarea::-webkit-scrollbar:horizontal,
+#json-editor::-webkit-scrollbar-track:horizontal,
+#json-editor::-webkit-scrollbar-thumb:horizontal,
+.json-hl-textarea::-webkit-scrollbar-track:horizontal,
+.json-hl-textarea::-webkit-scrollbar-thumb:horizontal {
     display: none !important;
     height: 0 !important;
     min-height: 0 !important;
     max-height: 0 !important;
-}
-
-#json-editor::-webkit-scrollbar-track:horizontal,
-#json-editor::-webkit-scrollbar-thumb:horizontal {
-    display: none !important;
-    height: 0 !important;
 }
 
 #json-editor.flash-ok {
@@ -2601,13 +2530,17 @@ input.drawer-inline-input::placeholder,
     z-index: 2;
 }
 
+.media-card-badge:empty {
+    display: none !important;
+}
+
 .media-card-info {
-    padding: 6px 8px !important;
+    padding: 5px 8px !important;
     background: #1b1b20;
     width: 100% !important;
     max-width: 100% !important;
     min-width: 0 !important;
-    height: 30px !important;
+    height: 26px !important;
     box-sizing: border-box !important;
     display: grid;
     align-items: center;
@@ -3283,71 +3216,27 @@ input.drawer-inline-input::placeholder,
    ========================================================================= */
 @media (max-width: 1024px) {
     .main-container {
-        display: grid !important;
         grid-template-columns: 60px 300px minmax(0, 1fr) !important;
         grid-template-rows: minmax(0, 1.3fr) minmax(220px, 1fr) !important;
         grid-template-areas:
             "rail chat stage"
             "rail chat json" !important;
-        height: 100vh !important;
-        height: 100dvh !important;
-        min-height: 0 !important;
-        overflow: hidden !important;
     }
 
     .studio-header {
         grid-area: auto !important;
-        height: 60px !important;
-        min-height: 60px !important;
-        max-height: 60px !important;
-        width: 100% !important;
-        background: #1f1f26 !important;
-        border-bottom: 1px solid var(--border-subtle, #24242c) !important;
-        box-shadow: none !important;
         border-left: none !important;
         border-right: none !important;
-        display: grid !important;
-        grid-template-columns: max-content 1fr max-content max-content max-content max-content !important;
-        align-items: center !important;
-        padding: 0 20px !important;
-        gap: 8px !important;
-        box-sizing: border-box !important;
-        z-index: 25 !important;
-        user-select: none !important;
-        overflow: hidden !important;
-        font-family: var(--font-heading) !important;
-        font-weight: normal !important;
     }
 
     /* 1. Side Panel & Tab chiếm trọn chiều cao ở cột 2 bên trái (không bị ảnh hưởng) */
     .chat-panel,
     .side-panel {
         grid-area: chat !important;
-        width: 100% !important;
-        height: 100% !important;
-        min-height: 0 !important;
-        overflow: hidden !important;
-        background: var(--bg-surface, #18181d) !important;
-        display: grid !important;
         grid-template-rows: 60px minmax(0, 1fr) !important;
-        box-sizing: border-box !important;
     }
     .workspace {
         grid-area: auto !important;
-        width: 100% !important;
-        height: 100% !important;
-        min-width: 0 !important;
-        min-height: 0 !important;
-        position: relative !important;
-        overflow: hidden !important;
-        background: #0e0e12 !important;
-        background-image: radial-gradient(#262626 1px, transparent 1px) !important;
-        background-size: 20px 20px !important;
-        border: none !important;
-        display: grid !important;
-        grid-template-rows: minmax(0, 1fr) auto !important;
-        grid-template-columns: 100% !important;
-        box-sizing: border-box !important;
     }
 
     /* 3. Bảng JSON Editor được đưa xuống dưới Viewport, không ép chiều ngang của View */
@@ -3356,13 +3245,7 @@ input.drawer-inline-input::placeholder,
         grid-area: json !important;
         width: 100% !important;
         max-width: 100% !important;
-        height: 100% !important;
-        min-width: 0 !important;
-        min-height: 0 !important;
-        border-left: none !important;
-        border-right: none !important;
-        border-top: none !important;
-        border-bottom: none !important;
+        border: none !important;
         box-shadow: none !important;
     }
 
@@ -4514,23 +4397,6 @@ mark.json-match-hl.active {
     box-sizing: border-box;
 }
 
-@supports not selector(::-webkit-scrollbar) {
-    .pane-scroll-area,
-    .agent-message-list,
-    .debug-drawer-content {
-        scrollbar-width: thin !important;
-        scrollbar-color: #202028 transparent !important;
-    }
-}
-
-#json-editor,
-.json-hl-textarea {
-    overflow-y: auto !important;
-    overflow-x: auto !important;
-    scrollbar-width: none !important;
-    -ms-overflow-style: none !important;
-}
-
 /* Toàn bộ các container cha: KHÔNG ĐƯỢC CÓ SCROLLBAR GÂY LỆCH DOM */
 .side-panel,
 .side-panel-body,
@@ -4547,34 +4413,6 @@ mark.json-match-hl.active {
     overflow: hidden !important;
     overflow-x: hidden !important;
     overflow-y: hidden !important;
-}
-
-/* Kiểu dáng thanh cuộn hệ thống: Siêu mảnh (4px), inline, không rãnh nền, màu sẫm trầm */
-::-webkit-scrollbar {
-    width: 4px !important;
-    height: 4px !important;
-}
-::-webkit-scrollbar-track {
-    background: transparent !important;
-    border: none !important;
-    box-shadow: none !important;
-}
-::-webkit-scrollbar-thumb {
-    background: #202028 !important;
-    border: none !important;
-    box-shadow: none !important;
-    border-radius: 4px !important;
-}
-::-webkit-scrollbar-thumb:hover {
-    background: #343442 !important;
-}
-::-webkit-scrollbar-corner {
-    background: transparent !important;
-}
-::-webkit-scrollbar-button {
-    display: none !important;
-    width: 0 !important;
-    height: 0 !important;
 }
 
 /* =========================================================================
@@ -4731,7 +4569,7 @@ mark.json-match-hl.active {
    2. TIER 2: VÙNG CHỨC NĂNG DÙNG CHUNG (.dock-func-section)
    ------------------------------------------------------------------------- */
 .dock-func-section {
-    background: #141418 !important;
+    background: var(--bg-surface, #18181d) !important;
     border-bottom: 1px solid var(--border-subtle, #24242c) !important;
     box-sizing: border-box !important;
     gap: 5px !important;
@@ -4741,6 +4579,12 @@ mark.json-match-hl.active {
     user-select: none !important;
     flex-shrink: 0 !important;
     width: 100% !important;
+}
+
+.dock-func-section:has(.dock-tabs-row) {
+    padding: 12px 15px 0 15px !important;
+    gap: 8px !important;
+    border-bottom-color: var(--border-default, #2d2d38) !important;
 }
 
 /* Cột 2 (Side Panel): Vùng chức năng (Search, Tabs, Filters) luôn nằm ở Hàng 1 (ngay dưới Header) */
@@ -4883,76 +4727,103 @@ mark.json-match-hl.active {
     align-items: center !important;
 }
 
-/* Hàng 2: Sub-tabs Row dùng chung */
+/* Hàng 2: Sub-tabs Row dùng chung (nằm sát mép dưới để tab active nối liền khung) */
 .dock-tabs-row,
 .pane-tabs-row,
 .editor-tabs-row {
     width: 100% !important;
     display: flex !important;
-    align-items: center !important;
-    height: 25px !important;
+    align-items: flex-end !important;
+    height: 30px !important;
     box-sizing: border-box !important;
     margin: 0 !important;
     padding: 0 !important;
-    margin-bottom: -6px !important;
 }
 
 .dock-tabs-nav,
 .media-sub-nav,
 .editor-tabs-nav {
     display: inline-flex !important;
-    align-items: center !important;
+    align-items: flex-end !important;
     height: 100% !important;
     user-select: none !important;
 }
 
-/* Nút Sub-Tab chung (.dock-sub-btn, .media-sub-btn, .editor-tab-btn) */
-.dock-sub-btn,
-.media-sub-btn,
-.editor-tab-btn,
-.editor-tabs-nav .tab-btn {
-    font-size: 0.82rem !important;
-    font-weight: normal !important;
-    color: #9ca3af !important;
+/* Nút Sub-Tab dùng chung (.dock-sub-btn — đã gắn cho cả Media và JSON Editor) */
+.tab-btn.dock-sub-btn,
+.dock-sub-btn {
+    height: 29px !important;
+    padding: 0 12px !important;
+    font-size: 0.78rem !important;
+    font-weight: 500 !important;
+    color: var(--text-muted, #828294) !important;
     background: transparent !important;
-    border: none !important;
+    border: 1px solid transparent !important;
     border-bottom: none !important;
+    border-radius: 8px 8px 0 0 !important;
     box-shadow: none !important;
     margin-bottom: 0 !important;
     outline: none !important;
     cursor: pointer !important;
     font-family: var(--font-heading) !important;
-    text-transform: uppercase !important;
     line-height: 1 !important;
+    display: inline-flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    box-sizing: border-box !important;
+    overflow: visible !important;
+    position: relative !important;
+    transition: none !important;
 }
 
-.dock-sub-btn:hover,
-.media-sub-btn:hover,
-.editor-tab-btn:hover,
-.editor-tabs-nav .tab-btn:hover {
-    color: #ffffff !important;
+.dock-sub-btn:hover {
+    color: var(--text-primary, #f2f2f8) !important;
 }
 
-.dock-sub-btn.active,
-.media-sub-btn.active,
-.editor-tab-btn.active,
-.editor-tabs-nav .tab-btn.active {
-    font-weight: normal !important;
+/* Tab đang chọn: cùng màu nền nội dung (#141418), giữ nguyên font-weight, phủ lên viền dưới 1px để nối liền không bị cắt */
+.tab-btn.dock-sub-btn.active,
+.dock-sub-btn.active {
+    height: 30px !important;
+    font-weight: 500 !important;
     color: #ffffff !important;
-    background: transparent !important;
-    border: none !important;
+    background: var(--bg-base, #141418) !important;
+    border: 1px solid var(--border-default, #2d2d38) !important;
     border-bottom: none !important;
+    border-radius: 8px 8px 0 0 !important;
     box-shadow: none !important;
-    margin-bottom: 0 !important;
+    margin-bottom: -1px !important;
+    padding-bottom: 1px !important;
+    z-index: 5 !important;
     text-shadow: none !important;
 }
 
-.dock-sub-btn::after,
-.media-sub-btn::after,
-.editor-tab-btn::after,
-.editor-tabs-nav .tab-btn::after {
-    display: none !important;
-    content: none !important;
+/* Vùng bo tròn lõm ở hai chân tab đang chọn (kiểu VS Code / Chrome tab) */
+.dock-sub-btn.active::before,
+.dock-sub-btn.active::after {
+    content: "" !important;
+    display: block !important;
+    position: absolute !important;
+    bottom: 0 !important;
+    width: 9px !important;
+    height: 9px !important;
+    background: var(--bg-surface, #18181d) !important;
+    border-bottom: 1px solid var(--border-default, #2d2d38) !important;
+    pointer-events: none !important;
+    box-sizing: border-box !important;
+}
+
+.dock-sub-btn.active::before {
+    left: -9px !important;
+    border-right: 1px solid var(--border-default, #2d2d38) !important;
+    border-bottom-right-radius: 8px !important;
+    box-shadow: 3px 3px 0 2px var(--bg-base, #141418) !important;
+}
+
+.dock-sub-btn.active::after {
+    right: -9px !important;
+    border-left: 1px solid var(--border-default, #2d2d38) !important;
+    border-bottom-left-radius: 8px !important;
+    box-shadow: -3px 3px 0 2px var(--bg-base, #141418) !important;
 }
 
 /* -------------------------------------------------------------------------
@@ -5091,6 +4962,7 @@ mark.json-match-hl.active {
     overflow-y: scroll !important;
     overflow-x: hidden !important;
     scrollbar-gutter: stable !important;
+    background: var(--bg-base, #141418) !important;
     box-sizing: border-box !important;
     padding: 15px 11px 20px 15px !important; /* Cân đối hoàn hảo trong Cột 2 (100%), loại bỏ hoàn toàn tràn lề phải */
 }
@@ -5138,8 +5010,7 @@ mark.json-match-hl.active {
 .media-grid,
 .audio-categories-grid,
 .media-audio-list,
-.text-templates-grid,
-.font-family-grid,
+.text-cards-grid,
 #effect-list-container,
 #body-effect-list-container {
     padding: 0 !important;
@@ -5423,7 +5294,7 @@ mark.json-match-hl.active {
     border-color: #ffffff !important;
 }
 
-/* --- C. COMPONENT CHUYÊN BIỆT: TAB TEXT & FONT FAMILY --- */
+/* --- C. COMPONENT CHUYÊN BIỆT: TAB TEXT & FONT FAMILY (SHARED .effect-card STYLE) --- */
 .text-basic-section {
     width: 100% !important;
     display: grid !important;
@@ -5463,6 +5334,7 @@ mark.json-match-hl.active {
     text-transform: uppercase !important;
     user-select: none !important;
     box-sizing: border-box !important;
+    white-space: nowrap !important;
 }
 
 .text-add-btn:hover {
@@ -5495,242 +5367,63 @@ mark.json-match-hl.active {
     color: #e6e8eb !important;
 }
 
-.text-filter-bar {
-    display: flex !important;
-    align-items: center !important;
-    gap: 10px !important;
-    width: 100% !important;
-    height: 25px !important;
-    padding: 0 !important;
-    margin: 0 !important;
-    margin-top: 10px !important;
-    background: transparent !important;
-    border: none !important;
+.text-catalog-section {
+    margin-bottom: 14px !important;
 }
 
-/* Đồng bộ 100% với .audio-chip (Phong cách không viền đen của Ảnh 4) */
-.text-pill-btn {
-    background: var(--bg-surface-elevated, #1f1f26) !important;
-    color: var(--text-secondary, #c4c4d4) !important;
-    border: 1px solid var(--border-default, #2d2d38) !important;
-    border-radius: 12px !important;
-    box-shadow: none !important;
-    font-family: var(--font-main) !important;
-    font-size: 11px !important;
-    font-weight: 500 !important;
-    letter-spacing: 0.3px !important;
-    height: 24px !important;
-    padding: 0 12px !important;
-    cursor: pointer !important;
-    white-space: nowrap !important;
-    user-select: none !important;
-    flex-shrink: 0 !important;
-    display: inline-flex !important;
-    align-items: center !important;
-    justify-content: center !important;
-    line-height: 1 !important;
-    text-transform: capitalize !important;
-    text-shadow: none !important;
-    box-sizing: border-box !important;
-    transition: background-color 0.15s ease, border-color 0.15s ease !important;
+.text-catalog-section:last-child {
+    margin-bottom: 0 !important;
 }
 
-.text-pill-btn:hover:not(.active) {
-    background: var(--bg-surface-hover, #272732) !important;
-    border-color: var(--border-hover, #3f3f50) !important;
-    color: #ffffff !important;
-    box-shadow: none !important;
-}
-
-.text-pill-btn.active {
-    background: rgba(67, 173, 106, 0.2) !important;
-    border-color: var(--border-focus, #43ad6a) !important;
-    color: #ffffff !important;
-    box-shadow: none !important;
-    text-shadow: none !important;
-}
-
-.text-pill-btn:active {
-    position: relative !important;
-    top: 1px !important;
-}
-
-.text-templates-grid {
+.text-cards-grid {
     display: grid !important;
-    grid-template-columns: repeat(3, 1fr) !important;
-    gap: 10px !important;
-}
-
-.text-template-card {
-    aspect-ratio: 1 / 1 !important;
-    border-radius: var(--radius-md, 6px) !important;
-    background: var(--bg-surface-elevated, #1f1f26) !important;
-    border: 1px solid var(--border-subtle, #24242c) !important;
-    box-shadow: none !important;
-    display: flex !important;
-    flex-direction: column !important;
-    align-items: center !important;
-    justify-content: center !important;
-    cursor: pointer !important;
-    padding: 10px !important;
-    box-sizing: border-box !important;
-    transition: border-color 0.15s ease, transform 0.15s ease, box-shadow 0.15s ease !important;
-    overflow: hidden !important;
-}
-
-.text-template-card:hover {
-    border-color: var(--border-hover, #3f3f50) !important;
-    background: var(--bg-surface-hover, #272732) !important;
-    transform: translateY(-2px);
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3) !important;
-}
-
-.text-template-card:hover {
-    border-color: #ffffff !important;
+    grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+    gap: 10px 8px !important;
 }
 
 .text-tmpl-preview {
-    font-size: 0.95rem !important;
     text-align: center !important;
-    line-height: 1.2 !important;
-    word-break: break-word !important;
-}
-
-.font-family-grid {
-    display: grid !important;
-    grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
-    gap: 12px 10px !important;
-    width: 100% !important;
-    box-sizing: border-box !important;
-}
-
-.font-card {
-    position: relative !important;
-    display: grid !important;
-    grid-template-rows: auto auto !important;
-    background: transparent !important;
-    border: none !important;
-    border-radius: 0 !important;
-    cursor: pointer !important;
-    box-sizing: border-box !important;
-    gap: 6px !important;
-    user-select: none !important;
-    width: 100% !important;
-}
-
-/* Unified Card Border Style */
-.font-card-preview-wrap {
-    position: relative !important;
-    width: 100% !important;
-    aspect-ratio: 1 / 1 !important;
-    background: var(--bg-surface-elevated, #1f1f26) !important;
-    border: 1px solid var(--border-subtle, #24242c) !important;
-    box-shadow: none !important;
-    border-radius: var(--radius-md, 6px) !important;
+    line-height: 1.1 !important;
+    white-space: nowrap !important;
     overflow: hidden !important;
-    display: flex !important;
-    align-items: center !important;
-    justify-content: center !important;
+    text-overflow: ellipsis !important;
+    max-width: 100% !important;
+    padding: 0 4px !important;
     box-sizing: border-box !important;
-    transition: border-color 0.15s ease, transform 0.15s ease, box-shadow 0.15s ease !important;
-}
-
-.font-card:hover .font-card-preview-wrap {
-    border-color: var(--border-hover, #3f3f50) !important;
-    transform: translateY(-2px);
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3) !important;
-}
-
-.font-card.active .font-card-preview-wrap {
-    border-color: var(--border-focus, #43ad6a) !important;
-    box-shadow: none !important;
-}
-
-.font-card.added-flash .font-card-preview-wrap {
-    border-color: var(--border-focus, #43ad6a) !important;
-    background: rgba(67, 173, 106, 0.25) !important;
+    pointer-events: none !important;
 }
 
 .font-card-preview {
-    font-size: 1.55rem !important;
+    font-size: 1.02rem !important;
     color: #ffffff !important;
     line-height: 1 !important;
     text-align: center !important;
-    letter-spacing: 0.5px !important;
+    letter-spacing: 0.4px !important;
     pointer-events: none !important;
     padding: 0 4px !important;
-    word-break: keep-all !important;
-}
-
-.font-card-title {
-    font-size: 11px !important;
-    font-weight: normal !important;
-    color: #e6e8eb !important;
-    text-align: left !important;
     white-space: nowrap !important;
-    overflow: hidden !important;
-    text-overflow: ellipsis !important;
-    text-transform: none !important;
-    line-height: 1.2 !important;
-    width: 100% !important;
-    padding: 0 2px !important;
-    font-family: var(--font-main) !important;
 }
 
-.font-card:hover .font-card-title {
-    color: #ffffff !important;
-}
-
-.font-art-card {
-    aspect-ratio: 1 / 1 !important;
-    border-radius: var(--radius-sm, 4px) !important;
-    background: var(--bg-surface, #18181d) !important;
-    border: 1px solid var(--border-subtle, #24242c) !important;
-    box-shadow: none !important;
-    display: flex !important;
-    flex-direction: column !important;
+.text-motion-preview {
+    display: inline-flex !important;
     align-items: center !important;
     justify-content: center !important;
-    cursor: pointer !important;
-    padding: 5px !important;
-    box-sizing: border-box !important;
-    transition: border-color 0.15s ease, background-color 0.15s ease !important;
-    position: relative !important;
-    user-select: none !important;
-    overflow: hidden !important;
+    font-family: var(--font-heading) !important;
+    font-size: 0.92rem !important;
+    font-weight: 600 !important;
+    letter-spacing: 0.3px !important;
+    color: #f4f4f8 !important;
+    pointer-events: none !important;
+    will-change: transform, opacity !important;
+    transform-origin: center center !important;
 }
 
-.font-art-card:hover {
-    border-color: var(--border-hover, #3f3f50) !important;
-    background: var(--bg-surface-hover, #272732) !important;
-    box-shadow: none !important;
+.text-motion-char {
+    display: inline-block !important;
+    will-change: transform, opacity !important;
+    transform-origin: center center !important;
 }
 
-.font-art-card.active {
-    border-color: var(--border-focus, #43ad6a) !important;
-    background: rgba(67, 173, 106, 0.1) !important;
-}
-
-.font-art-preview {
-    font-size: 1.65rem !important;
-    color: #ffffff !important;
-    line-height: 1 !important;
-    margin-bottom: 5px !important;
-    text-align: center !important;
-    letter-spacing: 0.5px !important;
-}
-
-.font-art-name {
-    font-size: 0.70rem !important;
-    color: #e6e8eb !important;
-    text-align: center !important;
-    white-space: nowrap !important;
-    overflow: hidden !important;
-    text-overflow: ellipsis !important;
-    max-width: 90% !important;
-    margin-top: 2px !important;
-    font-family: var(--font-main) !important;
-}
 
 /* --- D. COMPONENT CHUYÊN BIỆT: TAB EFFECT (4 Cột Rộng Rãi) --- */
 #effect-list-container,
@@ -5878,14 +5571,14 @@ mark.json-match-hl.active {
 }
 
 /* =========================================================================
-   IDE 3-COLUMN CODE EDITOR GRID (Col 1: Line Index 44px | Col 2: Fold 20px | Col 3: Content 1fr)
+   IDE 4-COLUMN CODE EDITOR GRID (Col 1: Index 44px | Col 2: Fold 20px | Col 3: Content 1fr | Col 4: Minimap 72px)
    ========================================================================= */
 .json-hl-wrapper {
     grid-row: 3 !important;
     grid-column: 1 !important;
     position: relative !important;
     display: grid !important;
-    grid-template-columns: 44px 20px minmax(0, 1fr) !important;
+    grid-template-columns: 44px 20px minmax(0, 1fr) 72px !important;
     grid-template-rows: 100% !important;
     width: 100% !important;
     height: 100% !important;
@@ -5924,7 +5617,7 @@ mark.json-match-hl.active {
     height: 100% !important;
     overflow: hidden !important;
     background: var(--bg-base, #141418) !important;
-    border-right: 1px solid var(--border-subtle, #24242c) !important;
+    border-right: none !important;
     user-select: none !important;
     -webkit-user-select: none !important;
     box-sizing: border-box !important;
@@ -6038,6 +5731,61 @@ mark.json-match-hl.active {
     user-select: none !important;
 }
 
+/* Cột 4: Minimap tổng quát toàn file như VS Code */
+.json-minimap-col {
+    grid-column: 4 !important;
+    grid-row: 1 !important;
+    position: relative !important;
+    width: 72px !important;
+    min-width: 72px !important;
+    max-width: 72px !important;
+    height: 100% !important;
+    background: var(--bg-base, #141418) !important;
+    overflow: hidden !important;
+    user-select: none !important;
+    cursor: pointer !important;
+    z-index: 5 !important;
+    box-sizing: border-box !important;
+}
+
+.json-minimap-canvas {
+    position: absolute !important;
+    top: 0 !important;
+    left: 0 !important;
+    width: 100% !important;
+    height: 100% !important;
+    pointer-events: none !important;
+}
+
+/* Slider vùng đang xem: vị trí top/height do JS điều khiển (KHÔNG khóa top bằng !important).
+   Mặc định ẩn, chỉ hiện khi hover vào minimap hoặc đang kéo — chuẩn VS Code. */
+.json-minimap-slider {
+    position: absolute !important;
+    left: 0 !important;
+    right: 0 !important;
+    background: rgba(121, 121, 121, 0.2) !important;
+    border: none !important;
+    border-radius: 1px !important;
+    box-sizing: border-box !important;
+    cursor: default !important;
+    opacity: 0 !important;
+    transition: opacity 0.15s ease, background 0.12s ease !important;
+    z-index: 10 !important;
+}
+
+.json-minimap-col:hover .json-minimap-slider,
+.json-minimap-col.is-dragging .json-minimap-slider {
+    opacity: 1 !important;
+}
+
+.json-minimap-slider:hover {
+    background: rgba(100, 100, 100, 0.35) !important;
+}
+
+.json-minimap-slider.is-dragging {
+    background: rgba(191, 191, 191, 0.4) !important;
+}
+
 #editor-panel > #json-editor {
     grid-row: 3 !important;
     grid-column: 1 !important;
@@ -6122,25 +5870,6 @@ mark.json-match-hl.active {
     border-top: none !important;
 }
 
-/* =========================================================================
-   UNIVERSAL SEAMLESS TAB SEPARATOR (|) - NEVER DASHED/DOTTED
-   ========================================================================= */
-.tab-sep,
-.media-tab-sep,
-.editor-tab-sep,
-.debug-tab-sep,
-.studio-tab-sep,
-.style-tab-sep,
-.debug-sep {
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif !important;
-    color: #4b5563 !important;
-    font-size: 0.74rem !important;
-    line-height: 1 !important;
-    padding: 0 4px !important;
-    user-select: none !important;
-    vertical-align: middle !important;
-}
-
 
 /* =========================================================================
    PANEL 4 COMPACT REFINEMENT (THU GỌN GAP, PADDING, TRIỆT TIÊU ANIMATION HOVER)
@@ -6162,8 +5891,6 @@ mark.json-match-hl.active {
 
 .editor-panel .editor-tab-btn,
 .editor-panel .dock-sub-btn {
-    font-size: 0.78rem !important;
-    padding: 0 3px !important;
     letter-spacing: 0.3px !important;
     transition: none !important;
 }
@@ -6244,14 +5971,19 @@ mark.json-match-hl.active {
 .col2-hdr-tab,
 .dock-tab-btn,
 .media-tab-btn,
-.editor-tab-btn,
-.dock-sub-btn,
 .tab-btn {
     font-family: var(--font-label) !important;
     font-size: 0.72rem !important;
     font-weight: 600 !important;
-    text-transform: uppercase !important;
     letter-spacing: 0.6px !important;
+}
+
+.editor-tab-btn,
+.dock-sub-btn {
+    font-family: var(--font-label) !important;
+    font-size: 0.74rem !important;
+    font-weight: 500 !important;
+    letter-spacing: 0.4px !important;
 }
 
 .audio-chip,
@@ -6276,12 +6008,7 @@ mark.json-match-hl.active {
 }
 
 /* --- TIER 3: EDITING & PRECISION DATA (--font-code) --- */
-.json-hl-wrapper #json-editor,
-.json-hl-wrapper .json-hl-textarea,
-.json-hl-wrapper .json-hl-backdrop,
-#json-editor,
-.json-hl-textarea,
-.json-hl-backdrop,
+/* #json-editor, .json-hl-textarea, .json-hl-backdrop đã khai báo đầy đủ ở khối IDE Editor phía trên */
 .json-line-num,
 .json-code-view {
     font-family: var(--font-code) !important;

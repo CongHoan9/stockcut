@@ -8,7 +8,7 @@
   "left": "70%",
   "top": "50%",
   "z-index": 1,
-  "children": [
+  "inlines": [
    {
     "type": "image",
     "src": "C:/Users/84352/Desktop/Video/Asset/image/HotelRoom.png",
@@ -50,15 +50,10 @@
  },
  {
   "type": "effect",
-  "effect": "rain drop",
-  "strength": 1,
-  "blur_type": "glass",
-  "childs": [
-   {
-    "rain-trail": false,
-    "scale": 0.1
-   }
-  ]
+  "effect": "camera",
+  "speed": 12,
+  "intensity": 12,
+  "z-index": 2
  },
  {
   "type": "effect",
@@ -67,39 +62,52 @@
   "end": 1000
  },
  {
-  "type": "lyric",
+  "type": "text",
   "start": 500,
   "end": 3399,
-  "keyframes": [
+  "class": "lyric",
+  "spans": [
    {
     "content": "for",
-    "offset": 0
+    "start": 0
    },
    {
     "content": "get",
-    "offset": 350
+    "start": 350
    },
    {
     "content": "\na",
-    "offset": 700
+    "start": 700
    },
    {
     "content": "bout",
-    "offset": 1100
+    "start": 1100
    },
    {
     "content": " your",
-    "offset": 1500
+    "start": 1500
    },
    {
     "content": "\nboy",
-    "offset": 1900
+    "start": 1900
    },
    {
     "content": "friend",
-    "offset": 2350
+    "start": 2350
    }
   ]
+ },
+ {
+  "type": "effect",
+  "effect": "water",
+  "amplitude": 0.1,
+  "speed": 1,
+  "frequency": 1.5,
+  "amp_mult": 1,
+  "octaves": 5,
+  "direction": -125,
+  "keep_edge": 1,
+  "z-index": 0
  },
  {
   "type": "background",
@@ -110,37 +118,38 @@
   "z-index": 0
  },
  {
-  "type": "lyric",
+  "type": "text",
   "start": 3400,
   "end": 6699,
-  "keyframes": [
+  "class": "lyric",
+  "spans": [
    {
     "content": "y",
-    "offset": 0
+    "start": 0
    },
    {
     "content": " ven",
-    "offset": 350
+    "start": 350
    },
    {
     "content": "te",
-    "offset": 700
+    "start": 700
    },
    {
     "content": "\npara",
-    "offset": 1100
+    "start": 1100
    },
    {
     "content": " el",
-    "offset": 1500
+    "start": 1500
    },
    {
     "content": "\nhotel",
-    "offset": 1900
+    "start": 1900
    },
    {
     "content": " room",
-    "offset": 2400
+    "start": 2400
    }
   ]
  },
@@ -153,39 +162,34 @@
   "z-index": 0
  },
  {
-  "type": "effect",
-  "effect": "glitch",
-  "speed": 0.5,
-  "z-index": 2
- },
- {
-  "type": "lyric",
+  "type": "text",
   "start": 6700,
   "end": 9299,
-  "keyframes": [
+  "class": "lyric",
+  "spans": [
    {
     "content": "trae",
-    "offset": 0
+    "start": 0
    },
    {
     "content": " a",
-    "offset": 400
+    "start": 400
    },
    {
     "content": "\ntus",
-    "offset": 800
+    "start": 800
    },
    {
     "content": "\na",
-    "offset": 1200
+    "start": 1200
    },
    {
     "content": "mi",
-    "offset": 1600
+    "start": 1600
    },
    {
     "content": "gas",
-    "offset": 2100
+    "start": 2100
    }
   ]
  },
@@ -198,34 +202,30 @@
   "z-index": 0
  },
  {
-  "type": "effect",
-  "effect": "shake",
-  "z-index": 2
- },
- {
-  "type": "lyric",
+  "type": "text",
   "start": 9300,
   "end": 11499,
-  "keyframes": [
+  "class": "lyric",
+  "spans": [
    {
     "content": "güey",
-    "offset": 0
+    "start": 0
    },
    {
     "content": ", ven",
-    "offset": 300
+    "start": 300
    },
    {
     "content": "te",
-    "offset": 600
+    "start": 600
    },
    {
     "content": "\npa",
-    "offset": 1100
+    "start": 1100
    },
    {
     "content": "ra—",
-    "offset": 1400
+    "start": 1400
    }
   ]
  },
@@ -238,33 +238,34 @@
   "z-index": 0
  },
  {
-  "type": "lyric",
+  "type": "text",
   "start": 11500,
   "end": 13800,
-  "keyframes": [
+  "class": "lyric",
+  "spans": [
    {
     "content": "y",
-    "offset": 0
+    "start": 0
    },
    {
     "content": " los",
-    "offset": 250
+    "start": 250
    },
    {
     "content": "\nvamo'",
-    "offset": 500
+    "start": 500
    },
    {
     "content": "\na",
-    "offset": 750
+    "start": 750
    },
    {
     "content": " ma",
-    "offset": 1000
+    "start": 1000
    },
    {
     "content": "tar",
-    "offset": 1300
+    "start": 1300
    }
   ]
  },

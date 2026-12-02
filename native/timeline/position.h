@@ -28,82 +28,33 @@
 // 3. Geometry is expressed in canonical stage coordinates for every visual.
 // ============================================================================
 #include "types.h"
-#include "render_constants.h"
-#include "dirty_rect.h"
+#include "consts.h"
+#include "rect.h"
 #include "timeline/bitboard.h"
-#include "timeline/dirty_fields.h"
-#include "display_list.h"
-#include "math_utils.h"
+#include "timeline/fields.h"
+#include "calc.h"
 #include "audio/script.h"
 #include "timeline/effect.h"
-#include "effect/monoid_operator.h"
+#include "effect/monoid.h"
 #include "cache/zobrist.h"
-#include "core/branchless_sort.h"
-#include "path/path_types.h"
+#include "core/sort.h"
+#include "../property/surface.h"
+#include "geom/path.h"
 #include "property/color.h"
-#include "property/property_types.h"
+#include "property/props.h"
 #include "property/block.h"
 #include "property/media.h"
 #include "property/text.h"
+#include "text/flow.h"
+#include "effect/arena.h"
 #include "property/bass.h"
+#include "render/spec.h"
 #include <cstring>
 #include <cstddef>
 namespace stockcut
 {
-   // ----------------------------------------------------------------------------
-   // Cấu trúc NativeKeyframe (32 bytes - 1/2 L1 Cacheline)
-   // ----------------------------------------------------------------------------
-   struct alignas(16) NativeKeyframe
-   {
-       i32 offsetMs;    // 0..3: mili-giây tính từ startMs của item
-       float opacity;   // 4..7: độ mờ đục (0.0 .. 1.0)
-       float x;         // 8..11: tọa độ X
-       float y;         // 12..15: tọa độ Y
-       float w;         // 16..19: chiều rộng (0: dùng baseW của item)
-       float h;         // 20..23: chiều cao (0: dùng baseH của item)
-       float rotateDeg; // 24..27: góc quay (độ)
-       float scale;     // 28..31: tỷ lệ phóng đại (1.0 = gốc)
-   };
-   static_assert(sizeof(NativeKeyframe) == 32, "NativeKeyframe must be exactly 32 bytes");
-
-   struct alignas(16) StyleColorKeyframe
-   {
-       ColorRGBA fillColor   = ColorRGBA(1.0f, 1.0f, 1.0f, 1.0f); // 0..15:  Fill / Text / Background color
-       ColorRGBA strokeColor = ColorRGBA(0.0f, 0.0f, 0.0f, 1.0f); // 16..31: Stroke / Border color
-       float     strokeWidth = 0.0f;                              // 32..35: Stroke width (px)
-       float     blurRadius  = 0.0f;                              // 36..39: Gaussian blur radius (px)
-       u32       colorFlags  = 0;                                 // 40..43: Bit 0: hasFill, Bit 1: hasStroke
-       u32       pad         = 0;                                 // 44..47: Explicit 16-byte alignment pad
-   };
-   static_assert(sizeof(StyleColorKeyframe) == 48, "StyleColorKeyframe must be exactly 48 bytes");
-
-   constexpr u8 KF_TRACK_FLAG_FROM_LEGACY = 1u << 0;
-
-   // Unified 32-byte KeyframeTrack header (1/2 L1 Cacheline).
-   // Replaces both the legacy 2,408-byte static KeyframeTrack and duplicate TypedKfSlotHeader.
-   // Actual keyframe SoA slices [NativeKeyframe 32B hot stream + optional StyleColorGroup 48B]
-   // live inside Position::keyframeArena (AlignedPtr<u8[]>).
-   struct alignas(32) KeyframeTrack
-   {
-       u64 keyframedProps = 0ULL;         // 0..7:   Bitmask 64-bit các thuộc tính biến đổi
-       u32 spatialOffset = INVALID_U32;   // 8..11:  NativeKeyframe[0..n+1] trong keyframeArena
-       u32 invSpanOffset = INVALID_U32;   // 12..15: double[0..n+1] (1.0 / spanMs) trong keyframeArena
-       u32 styleColorOffset = INVALID_U32;// 16..19: StyleColorGroup[0..n+1] khi activeColorKfMask != 0
-       u32 contentMask = 0;               // 20..23: Bitmask keyframe có trường "content"
-       u16 count = 0;                     // 24..25: Số keyframe thực tế
-       u8 activeColorKfMask = 0;          // 26:     bit 0: fill, 1: strokeCol, 2: blur, 3: strokeW
-       u8 easing = 0;                     // 27:     0: linear, 1: ease-in, 2: ease-out, 3: ease-in-out
-       u8 hasSpatial = 0;                 // 28:     1 nếu có biến thiên không gian / color / fx
-       u8 flags = 0;                      // 29:     bit 0: KF_TRACK_FLAG_FROM_LEGACY
-       mutable u8 lastTypedIdx = 0;       // 30:     Sequential cursor hint cho spatial/style keyframe
-       mutable u8 lastContentIdx = 0;     // 31:     Sequential cursor hint cho content keyframe
-
-       [[nodiscard]] inline bool has_arena_frames() const noexcept
-       {
-           return spatialOffset != INVALID_U32 && count > 0;
-       }
-   };
-   static_assert(sizeof(KeyframeTrack) == 32, "KeyframeTrack must be exactly 32 bytes");
+   // Keyframe<M>, KfArena và 32-byte Track được định nghĩa thống nhất tại property/block.h
+   // (1 cơ chế vô danh dùng chung cho mọi Media<M> và mọi Effect<B>, xóa sạch Kf/ColorKf/KfTrack).
    // ----------------------------------------------------------------------------
    // Cấu trúc TimelineItem (Căn chỉnh 64 bytes - Đúng 1 L1 Cacheline)
    // ----------------------------------------------------------------------------
@@ -118,7 +69,7 @@ namespace stockcut
        float baseW;       // 24..27: Chiều rộng cơ sở
        float baseH;       // 28..31: Chiều cao cơ sở
        float spinSpeed;   // 32..35: Vận tốc góc xoay (độ/giây)
-       float maskHole;    // 36..39: Radial image-mask hole ratio (0..1).
+       float reserved0;   // 36..39: Reserved (64B alignment; CSS masks live in surf::Slab)
        float volume;      // 40..43: Mức âm lượng
        i32 zIndex;        // 44..47: Thứ tự hiển thị z
        u32 resourceId;    // 48..51: Mã băm tài nguyên media / texture handle
@@ -127,213 +78,296 @@ namespace stockcut
        float rotateDeg;   // 60..63: Góc xoay cơ sở (độ) thay cho pad
    };
    static_assert(sizeof(TimelineItem) == 64, "TimelineItem must be exactly 64 bytes");
-   struct ItemPresentation
+   struct Present
    {
        u32 renderTier;
        u32 flags;
-       float maskHole;
+       u32 maskHandle;
        float rotateDeg;
        float spinSpeed;
        float volume;
-       u32 revealMode;
-       double revealDurationMs;
-       double revealStaggerMs;
    };
-   static_assert(sizeof(ItemPresentation) == 48);
+   static_assert(sizeof(Present) == 24);
    // ----------------------------------------------------------------------------
    // [PHÂN TẦNG KIẾN TRÚC KINH ĐIỂN]:
    // TÁCH BIỆT BIẾN KHAI BÁO (AUTHORING STATE) VÀ BIẾN ĐỌC RUNTIME (RUNTIME EVALUATED STATE)
-   // - Authoring State (TimelineItem, KeyframeTrack, TextBlock, BassBeatParams):
+   // - Authoring State (TimelineItem, KfTrack, TextBlock, BassCfg):
    //   Lưu trữ ý đồ khai báo (Cold Path), chỉnh sửa qua JSON/UI, không truy vấn đệ quy trong hot path.
-   // - Runtime Evaluated State (Evaluated):
-   //   Được tính toán tại mili-giây T (Hot Path 60-120 FPS), phẳng, căn lề 64 bytes (1 L1 Cacheline),
-   //   toàn bộ 64 slot = 4 KB vừa trọn L1 Data Cache.
+   // - Runtime Evaluated State (Pure Vector-Plane SoA + Bit-Planes — ZERO 64B AoS!):
+   //   Plane 0 (HOTTEST, 16B/slot = 4 slots/CL): evalBox4_   = Vec4f { x0, y0, x1, y1 }
+   //   Plane 1 (WARM,    16B/slot = 4 slots/CL): evalXform4_ = Vec4f { rotDeg, opacity, pivotOx, pivotOy }
+   //   Plane 2 (COLD,    16B/slot = 4 slots/CL): evalMeta_   = EvalMeta { resourceId, filter, opCode, flags, shadowBlur }
+   //   Plane 3 (REGISTERS, 1 bit/slot):          evalVisibleBB, evalCustomPivotBB, evalNonZeroRotBB, evalDynamicModeBB
    // ----------------------------------------------------------------------------
-   constexpr u32 EVALUATED_CUSTOM_PARAMS_NB = 5u;
-   struct alignas(64) Evaluated
+   struct alignas(16) EvalMeta
    {
-       Rect<float> aabb;    // 0..15: Tọa độ bounding box [x0, y0, x1, y1] tại mili-giây T (TransformAABB)
-       float rotateDeg;       // 16..19: Góc xoay thực tế (độ) (TransformRot)
-       float opacity;         // 20..23: Độ mờ [0.0 .. 1.0] (Opacity)
-       u32 resourceId;        // 24..27: Mã màu RGBA hoặc texture handle tại mili-giây T (Resource)
-       u32 filter;            // 28..31: Packed mask / reveal filter / filter slot (TextLayout)
-       u16 opCode;            // 32..33: Mã lệnh (CMD_DRAW_RECT, CMD_DRAW_IMAGE, CMD_DRAW_TEXT, etc.)
-       u16 flags;             // 34..35: Flags / rotate packed / progress permille
-       u16 zRank;             // 36..37: Thứ tự hiển thị z đã chuẩn hóa
-       u16 slot;              // 38..39: Slot index gốc (0..63)
-       u32 isVisible;         // 40..43: 1 nếu active và opacity > OPACITY_EPSILON, 0 nếu ẩn (Visibility)
-       MultiArray<float, EVALUATED_CUSTOM_PARAMS_NB> customParams; // 44..63: Tham số mở rộng (Uniforms)
+       u32   resourceId; // 0..3:  RGBA color or texture handle at time T
+       u32   filter;     // 4..7:  Packed mask / reveal filter
+       u16   opCode;     // 8..9:  CMD_DRAW_*
+       u16   flags;      // 10..11: Rotate packed / progress permille
+       float shadowBlur; // 12..15: Live animated text shadow blur
+   };
+   static_assert(sizeof(EvalMeta) == 16 && alignof(EvalMeta) == 16 &&
+                 std::is_standard_layout_v<EvalMeta> && std::is_trivially_copyable_v<EvalMeta>,
+                 "EvalMeta must be exactly 16 bytes (4 slots / L1 cacheline)");
 
-       inline void clear() noexcept {
-           std::memset(this, 0, sizeof(*this));
+   // Zero-copy C++ view into Position's Pure SoA EvalPlanes
+   struct EvalPlanesView
+   {
+       const Vec4f*    box4;
+       const Vec4f*    xform4;
+       const EvalMeta* meta;
+       u32             capacity;
+   };
+
+   // Zero-copy 32-byte WASM ABI descriptor for JS Debug Inspector SoA reads (32-bit wasm pointers)
+   struct alignas(8) EvalPlanesAbi
+   {
+       u32 box4Ptr;      // 0..3:   Vec4f*    (16B/slot: x0, y0, x1, y1)
+       u32 xform4Ptr;    // 4..7:   Vec4f*    (16B/slot: rotDeg, opacity, pivotOx, pivotOy)
+       u32 metaPtr;      // 8..11:  EvalMeta* (16B/slot: resourceId, filter, opCode, flags, shadowBlur)
+       u32 slotCap;      // 12..15: live slot capacity
+       u32 visWordsPtr;  // 16..19: u64* evalVisibleBB words
+       u32 dynWordsPtr;  // 20..23: u64* evalDynamicModeBB words
+       u32 zRankPtr;     // 24..27: SlotIdx* slotToZRank_
+       u32 visDepth;     // 28..31: word count of visWordsPtr
+   };
+   static_assert(sizeof(EvalPlanesAbi) == 32 && std::is_standard_layout_v<EvalPlanesAbi>);
+   // ----------------------------------------------------------------------------
+   // ----------------------------------------------------------------------------
+   // [TEMPORAL REGIME RAIL + INVARIANT HORIZON (STOCKFISH STRAIGHT-LINE EXECUTION)]
+   // Không có khái niệm overflow, fallback, hay kiểm tra tính hợp lệ trên hot path:
+   //   - Constructor thiết lập sẵn sentinel [TIME_MIN, TIME_MAX) -> mọi chỉ số luôn hợp lệ
+   //   - dir[0].first = 0 (pre-zero sentinel), dir[last].last = tail (post-end sentinel)
+   //   - Hot path chỉ chạy 1 phép so sánh đường chân trời [horizonStart_, horizonEnd_)
+   // ----------------------------------------------------------------------------
+   constexpr u32 TIME_CHUNK_SHIFT = limits::Timeline::TIME_CHUNK_SHIFT;
+
+   enum RegimeFlags : u8 {
+       REGIME_FLAG_NONE              = 0u,
+       REGIME_FLAG_VARYING_LIVE      = 1u << 0,
+       REGIME_FLAG_FULL_OPAQUE       = 1u << 1,
+       REGIME_FLAG_HAS_LIVE_VIS      = 1u << 2,
+       REGIME_FLAG_HAS_DYN_OPAQUE_BG = 1u << 3,
+       REGIME_FLAG_HAS_STYLE         = 1u << 4,
+       REGIME_FLAG_HAS_MEDIA_VARYING = 1u << 5,
+   };
+
+   struct Plane {
+       enum : u8 {
+           None    = 0u,
+           Box     = 1u << 0, // evalBox4_ (AABB x0..y1)
+           Rot     = 1u << 1, // evalXform4_.x (rotation / spin)
+           Opacity = 1u << 2, // evalXform4_.y (opacity)
+           Meta    = 1u << 3, // evalMeta_ (color / blur / font / path / text-step)
+           Vis     = 1u << 4, // visibility bitplane (display / visibility keyframes)
+           Style   = 1u << 5, // extended surface style (border-radius / border / shadow / object-fit)
+           All     = 0x3Fu
+       };
+   };
+
+   enum class StepGen : u8 {
+       STATIC_PURE         = 0u, // 0 varying visual slots -> 0 eval, 0 dirtyBB, 0 Zobrist
+       VARYING_SINGLE_PAIR = 1u, // Exactly 1 (Mode, Type) varying pair, 0 style, 0 dynOpaqueBg, 0 media
+       VARYING_MULTI_CLEAN = 2u, // >=2 varying pairs, 0 style, 0 dynOpaqueBg, 0 media
+       VARYING_MEDIA       = 3u, // Has 16-phase media clock (+ optional clean varying), 0 style, 0 dynOpaqueBg
+       VARYING_FULL        = 4u, // Has StyleSegment and/or Dynamic Opaque Bg (+ optional media)
+   };
+
+   struct alignas(64) RegimeEntry {
+       TimePoint tStart          = TIME_MIN_SENTINEL_I64;
+       TimePoint tEnd            = TIME_MAX_SENTINEL_I64;
+       Key       baseZobrist     = 0ULL;
+       Bitboard  opaqueTiles     = 0ULL;
+       u64       activeHash      = 0ULL;
+       u32       activeCount     = 0u;
+       u32       liveVisualCount = 0u;
+       u32       styleSegIdx     = INVALID_U32;
+       u32       varyingPairMask = 0u; // bit ((mode << 3) | type) for non-mediaOnly varying visual slots
+       u16       activeBgSlot    = 0xFFFFu;
+       u16       activeVisualCount = 0u; // (active & visualSlotsBB).popcount() pre-baked once per regime
+       u8        flags           = REGIME_FLAG_NONE;
+       u8        stepGen         = static_cast<u8>(StepGen::STATIC_PURE); // Pre-baked Stockfish GenType
+       u8        singlePairIdx   = 0u; // ((mode << 3) | type) when stepGen == VARYING_SINGLE_PAIR
+       u8        varyingPairCount = 0u; // popcount(varyingPairMask) — 0 dead padding bytes
+   };
+   static_assert(sizeof(RegimeEntry) == 64, "RegimeEntry must be exactly 64 bytes (1 L1 Cacheline)");
+   static_assert(TRACK_MODE_NB * MEDIA_TYPE_NB <= 32u, "varyingPairMask requires TRACK_MODE_NB * MEDIA_TYPE_NB <= 32");
+
+   struct alignas(8) RegimeDirEntry {
+       u32 firstRegime = 0u;
+       u32 lastRegime  = 0u; // inclusive upper bound
+   };
+   static_assert(sizeof(RegimeDirEntry) == 8, "RegimeDirEntry must be 8 bytes");
+
+   template <typename Mask = DefaultSlotMask>
+   struct alignas(64) TemporalRegimeTable {
+       static constexpr usize kBankBlocks    = Mask::kFixedWords;
+       static constexpr u32   kRowsPerRegime = 5u; // 0=active, 1=kfActive, 2=occluded, 3=culledSlots, 4=varyingLive
+       static constexpr u32   kMaxDirBuckets = 4096u;
+       using MaskBank      = typename stockcut::Mask<u64[], kBankBlocks>::Bank;
+       using MaskView      = stockcut::Mask<u64*, kBankBlocks>;
+       using ConstMaskView = stockcut::Mask<const u64*, kBankBlocks>;
+
+       MultiArray<RegimeEntry[], 64>     entries;
+       MultiArray<RegimeDirEntry[], 128> dir;
+       MaskBank                          maskBank;
+       u32                               regimeCount = 1u;
+       u32                               dirCount    = 1u;
+       u32                               dirShift    = TIME_CHUNK_SHIFT;
+       bool                              dirty       = true;
+
+       TemporalRegimeTable() noexcept {
+           reset_to_empty();
        }
 
-       // Chuyển đổi O(1) sang toán tử Monoid MathOp (64 bytes)
-       inline MathOp to_math_op() const noexcept {
-           const float alpha = (isVisible != 0) ? opacity : 0.0f;
-           float r = 1.0f, g = 1.0f, b = 1.0f;
-           if (opCode == CMD_DRAW_RECT && (resourceId >> 24) != 0) {
-               r = static_cast<float>((resourceId >> 16) & INVALID_U8) * INV_255_F32;
-               g = static_cast<float>((resourceId >> 8) & INVALID_U8) * INV_255_F32;
-               b = static_cast<float>(resourceId & INVALID_U8) * INV_255_F32;
+       inline void reset_to_empty() noexcept {
+           if (entries.capacity() < 1u) entries.ensure_zeroed(1u);
+           if (dir.capacity() < 1u)     dir.ensure_zeroed(1u);
+           maskBank.reshape(kRowsPerRegime, static_cast<u32>(kBankBlocks));
+           maskBank.clear_all();
+           entries[0] = RegimeEntry{};
+           dir[0]     = { 0u, 0u };
+           regimeCount = 1u;
+           dirCount    = 1u;
+           dirShift    = TIME_CHUNK_SHIFT;
+           dirty       = true;
+       }
+
+       inline void prepare_rebuild(u32 totalRegimes, u32 bucketCount, u32 shift, u32 maskDepth) noexcept {
+           if (entries.capacity() < totalRegimes) entries.ensure_zeroed(totalRegimes);
+           if (dir.capacity() < bucketCount)      dir.ensure_zeroed(bucketCount);
+           const u32 sd = (maskDepth > static_cast<u32>(kBankBlocks)) ? maskDepth : static_cast<u32>(kBankBlocks);
+           maskBank.reshape(totalRegimes * kRowsPerRegime, sd);
+           maskBank.clear_all();
+           regimeCount = totalRegimes;
+           dirCount    = bucketCount;
+           dirShift    = shift;
+       }
+
+       [[gnu::always_inline]] inline RegimeEntry&       entry(u32 r) noexcept       { return entries[r]; }
+       [[gnu::always_inline]] inline const RegimeEntry& entry(u32 r) const noexcept { return entries[r]; }
+
+       [[gnu::always_inline]] inline MaskView      active_bb(u32 r) noexcept             { return maskBank[r * kRowsPerRegime + 0u]; }
+       [[gnu::always_inline]] inline ConstMaskView active_bb(u32 r) const noexcept       { return maskBank[r * kRowsPerRegime + 0u]; }
+       [[gnu::always_inline]] inline MaskView      kf_bb(u32 r) noexcept                 { return maskBank[r * kRowsPerRegime + 1u]; }
+       [[gnu::always_inline]] inline ConstMaskView kf_bb(u32 r) const noexcept           { return maskBank[r * kRowsPerRegime + 1u]; }
+       [[gnu::always_inline]] inline MaskView      occ_bb(u32 r) noexcept                { return maskBank[r * kRowsPerRegime + 2u]; }
+       [[gnu::always_inline]] inline ConstMaskView occ_bb(u32 r) const noexcept          { return maskBank[r * kRowsPerRegime + 2u]; }
+       [[gnu::always_inline]] inline MaskView      culled_bb(u32 r) noexcept             { return maskBank[r * kRowsPerRegime + 3u]; }
+       [[gnu::always_inline]] inline ConstMaskView culled_bb(u32 r) const noexcept       { return maskBank[r * kRowsPerRegime + 3u]; }
+       [[gnu::always_inline]] inline MaskView      varying_live_bb(u32 r) noexcept       { return maskBank[r * kRowsPerRegime + 4u]; }
+       [[gnu::always_inline]] inline ConstMaskView varying_live_bb(u32 r) const noexcept { return maskBank[r * kRowsPerRegime + 4u]; }
+
+       // Một đường thẳng duy nhất khi chuyển đoạn hoặc seek (0 overflow, 0 fallback, 0 kiểm tra t<0/t>=max):
+       [[nodiscard]] inline u32 find_regime(TimePoint t, u32 hintId) const noexcept {
+           // Bước 1: Playback bước sang đoạn kề tiếp ngay sát -> 1 phép kiểm tra, 0 chạm directory
+           const u32 nextId = hintId + 1u;
+           if (nextId < regimeCount && t >= entries[nextId].tStart && t < entries[nextId].tEnd) [[likely]] {
+               return nextId;
            }
-           const float rotRad = rotateDeg * DEG_TO_RAD_F32;
-           return MathOp::make_layer(
-               aabb.x0, aabb.y0, aabb.x1, aabb.y1,
-               r, g, b, alpha,
-               1.0f, 1.0f, 1.0f,
-               1.0f, rotRad, 0.0f, 0.0f
-           );
+           // Bước 2: Seek bất kỳ -> clamp không nhánh + 1 vòng lặp thu hẹp duy nhất (0 lần lặp khi first == last)
+           const u64 clampedT = (t > 0) ? static_cast<u64>(t) : 0ULL;
+           const u32 rawB     = static_cast<u32>(clampedT >> dirShift);
+           const u32 bi       = (rawB < dirCount) ? rawB : (dirCount - 1u);
+           u32 lo = dir[bi].firstRegime;
+           u32 hi = dir[bi].lastRegime;
+           while (lo < hi) {
+               const u32 mid = lo + ((hi - lo) >> 1u);
+               if (t >= entries[mid].tEnd) lo = mid + 1u;
+               else hi = mid;
+           }
+           return lo;
        }
-   };
-   static_assert(sizeof(Evaluated) == 64, "Evaluated must be exactly 64 bytes");
-   static_assert(offsetof(Evaluated, aabb) == 0, "aabb must sit at offset 0");
-   static_assert(offsetof(Evaluated, rotateDeg) == 16, "rotateDeg must sit at offset 16");
-   static_assert(offsetof(Evaluated, opacity) == 20, "opacity must sit at offset 20");
-   static_assert(offsetof(Evaluated, resourceId) == 24, "resourceId must sit at offset 24");
-   static_assert(offsetof(Evaluated, filter) == 28, "filter must sit at offset 28");
-   static_assert(offsetof(Evaluated, opCode) == 32, "opCode must sit at offset 32");
-   static_assert(offsetof(Evaluated, flags) == 34, "flags must sit at offset 34");
-   static_assert(offsetof(Evaluated, zRank) == 36, "zRank must sit at offset 36");
-   static_assert(offsetof(Evaluated, slot) == 38, "slot must sit at offset 38");
-   static_assert(offsetof(Evaluated, isVisible) == 40, "isVisible must sit at offset 40");
-   static_assert(offsetof(Evaluated, customParams) == 44, "customParams must sit at offset 44");
-   // ----------------------------------------------------------------------------
-   // [TEMPORAL BITBOARD CHUNKING]:
-   // Chia trục thời gian timeline thành các chunk vừa vặn 64-bit đơn vị (256ms/chunk)
-   // Truy xuất O(1) tức thì khi tua/scrub và trong vòng lặp 60-120 FPS!
-   // ----------------------------------------------------------------------------
-   constexpr u32 TIME_CHUNK_SHIFT     = 8u;    // 256 ms per chunk
-   constexpr u32 MAX_TEMPORAL_CHUNKS  = 2048u; // 2048 * 256 ms = 524,288 ms (~8.7 phút)
-   constexpr u32 TEMPORAL_SUBCHUNK_NB = 4u;    // 4 sub-intervals per 256ms chunk
-   // ----------------------------------------------------------------------------
-   // [HARDWARE-ALIGNED BRANCHLESS TEMPORAL CHUNK (64 BYTES - ĐÚNG 1 L1 CACHELINE)]
-   // ----------------------------------------------------------------------------
-   struct alignas(32) TemporalTransition {
-       TimePoint t1;        // 0..7: Mốc chuyển tiếp 1 (ms)
-       TimePoint t2;        // 8..15: Mốc chuyển tiếp 2 (ms)
-       TimePoint t3;        // 16..23: Mốc chuyển tiếp 3 (ms)
-       u16 transitionCount; // 24..25: Số mốc hợp lệ (0..3)
-       u16 overflow;        // 26..27: 0 nếu <= 3 transitions, 1 nếu chunk có quá 3 mốc (fallback)
-       MultiArray<u8, TEMPORAL_SUBCHUNK_NB> activeBgSlot; // 28..31: Pre-baked O(1) active Background slot
-   };
-   static_assert(sizeof(TemporalTransition) == 32, "TemporalTransition must be exactly 32 bytes");
-
-   template <typename Mask = Mask<1>>
-   using TemporalChunk = stockcut::Chunk<TemporalTransition, Mask, TEMPORAL_SUBCHUNK_NB>;
-   static_assert(sizeof(TemporalChunk<Mask<1>>) == 64, "TemporalChunk must be exactly 64 bytes (1 L1 Cacheline)");
-
-   template <typename Mask = Mask<1>>
-   using TemporalChunkZobrist = stockcut::Chunk<MultiArray<Key, TEMPORAL_SUBCHUNK_NB>, Mask, TEMPORAL_SUBCHUNK_NB>;
-   static_assert(sizeof(TemporalChunkZobrist<Mask<1>>) == 64, "TemporalChunkZobrist must be exactly 64 bytes (1 L1 Cacheline)");
-
-   template <typename Mask = Mask<1>>
-   using TemporalChunkOcclusion = stockcut::Chunk<MultiArray<Bitboard, TEMPORAL_SUBCHUNK_NB>, Mask, TEMPORAL_SUBCHUNK_NB>;
-   static_assert(sizeof(TemporalChunkOcclusion<Mask<1>>) == 64, "TemporalChunkOcclusion must be 64 bytes (1 L1 Cacheline)");
-   
-   template <typename Mask = Mask<1>>
-   struct alignas(64) ChunkTable
-   {
-       using Chunk = TemporalChunk<Mask>;
-       using ChunkZobrist = TemporalChunkZobrist<Mask>;
-       using ChunkOcclusion = TemporalChunkOcclusion<Mask>;
-
-       Sentinel<Chunk, MAX_TEMPORAL_CHUNKS, 0, 1>          chunks;
-       Sentinel<ChunkZobrist, MAX_TEMPORAL_CHUNKS, 0, 1>   chunkZobrist;
-       Sentinel<ChunkOcclusion, MAX_TEMPORAL_CHUNKS, 0, 1> chunkOcclusion;
-       u32 validChunkCount = 0;
-       bool dirty = true;
    };
    // ============================================================================
     // COMPILE-TIME MEDIA CONSTANTS & TRAITS (CANH GIOI VO DANH TUYET DOI)
     // 0 Runtime Nominal Trait Tables, 0 Nominal Queries, Folded by Inliner
     // ============================================================================
+    // Stockfish numeric LUT indexed directly by MediaType ordinal (0 switch!)
     constexpr u16 media_opcode(MediaType t) noexcept {
-        switch (t) {
-            case MediaType::Background: return CMD_DRAW_RECT;
-            case MediaType::Video:      return CMD_DRAW_VIDEO;
-            case MediaType::Image:      return CMD_DRAW_IMAGE;
-            case MediaType::Path:       return CMD_DRAW_PATH;
-            case MediaType::Lyric:
-            case MediaType::Text:       return CMD_DRAW_TEXT;
-            default:                    return CMD_NOP;
-        }
+        constexpr MultiArray<u16, MEDIA_TYPE_NB> kOpCodeLut = {{
+            CMD_NOP,        // 0: None / Root
+            CMD_DRAW_RECT,  // 1: Background
+            CMD_DRAW_VIDEO, // 2: Video
+            CMD_DRAW_IMAGE, // 3: Image
+            CMD_DRAW_PATH,  // 4: Path
+            CMD_DRAW_TEXT,  // 5: Text
+            CMD_NOP         // 6: Audio
+        }};
+        const u32 idx = static_cast<u32>(t);
+        return (idx < MEDIA_TYPE_NB) ? kOpCodeLut[idx] : CMD_NOP;
     }
 
    template <MediaType Type>
-   struct MediaTrackTraits
+   struct MediaTraits
    {
+       using CtrlT = typename CtrlOf<Type>::type;
        static constexpr MediaType kType = Type;
        static constexpr u32 kTypeIdx = static_cast<u32>(Type);
-       static constexpr bool kIsVisual = (Type != MediaType::None && Type != MediaType::Audio);
-       static constexpr bool kIsText = (Type == MediaType::Text || Type == MediaType::Lyric);
-       static constexpr bool kIsBackground = (Type == MediaType::Background);
-       static constexpr bool kIsImage = (Type == MediaType::Image);
-       static constexpr bool kIsVideo = (Type == MediaType::Video);
-       static constexpr bool kIsPath = (Type == MediaType::Path);
+       static constexpr bool kIsVisual = (Type != MediaType::None) && CtrlT::kSpatial;
+       static constexpr bool kIsText = (CtrlT::kKind == Kind::Text);
+       static constexpr bool kIsBackground = (CtrlT::kKind == Kind::Bg);
+       static constexpr bool kIsImage = (CtrlT::kKind == Kind::Image);
+       static constexpr bool kIsVideo = (CtrlT::kKind == Kind::Video);
+       static constexpr bool kIsPath = (CtrlT::kKind == Kind::Path);
+       static constexpr bool kIsAudio = (CtrlT::kKind == Kind::Audio);
+       static constexpr bool kIsContinuous = CtrlT::kContinuous;
        static constexpr u16 kOpCode = media_opcode(Type);
    };
+   template <typename Fn>
+   [[gnu::always_inline]] constexpr decltype(auto) visit_media_type(MediaType t, Fn&& fn) noexcept {
+       switch (t) {
+           case MediaType::Background: return fn(std::integral_constant<MediaType, MediaType::Background>{});
+           case MediaType::Video:      return fn(std::integral_constant<MediaType, MediaType::Video>{});
+           case MediaType::Image:      return fn(std::integral_constant<MediaType, MediaType::Image>{});
+           case MediaType::Path:       return fn(std::integral_constant<MediaType, MediaType::Path>{});
+           case MediaType::Text:       return fn(std::integral_constant<MediaType, MediaType::Text>{});
+           case MediaType::Audio:      return fn(std::integral_constant<MediaType, MediaType::Audio>{});
+           default:                    return fn(std::integral_constant<MediaType, MediaType::None>{});
+       }
+   }
    template <MediaType Type>
    constexpr u16 media_opcode_T()
    {
-       return MediaTrackTraits<Type>::kOpCode;
-   }
-   inline u16 image_mask_filter(const TimelineItem &item)
-   {
-       constexpr u16 MASK_SHAPE_BITS = static_cast<u16>(ITEM_FLAG_MASK_HOLE | ITEM_FLAG_MASK_CIRCLE);
-       const u16 shape = item.flags & MASK_SHAPE_BITS;
-       if (shape == 0)
-       {
-           return 0;
-       }
-       constexpr float PERMILLE_MAX_F32 = static_cast<float>(PERMILLE_MAX);
-       const u32 hole = static_cast<u32>(stockcut::min(PERMILLE_MAX_F32, stockcut::max(0.0f, item.maskHole * PERMILLE_MAX_F32)) + 0.5f);
-       return static_cast<u16>((hole << 4) | shape);
+       return MediaTraits<Type>::kOpCode;
    }
    // ----------------------------------------------------------------------------
    // Cấu trúc StateInfo (Căn chỉnh 64 bytes - 2 L1 Cachelines = 128 bytes)
    // ----------------------------------------------------------------------------
-       template <typename Mask = Mask<1>>
+    template <typename Mask = DefaultSlotMask>
     struct alignas(64) StateInfo
     {
-        // Cacheline 1 (0..63):
-        Key key;                  // 0..7: Khóa băm Zobrist của toàn bộ frame hiện tại
-        Mask activeBB;            // 8..15: Bitmask các layer đang active (start <= t < end)
+        // Cacheline 1 (0..63 cho Mask<u64[1]>, zero explicit padding):
+        Key key;                  // 0..7:   Khóa băm Zobrist của toàn bộ frame hiện tại
+        Mask activeBB;            // 8..15:  Bitmask các layer đang active (start <= t < end)
         Mask dirtyBB;             // 16..23: Bitmask các layer có biến thiên (animation / lerp)
         Bitboard occludedBB;      // 24..31: Spatial 8x8 Bitboard các vùng bị che khuất (luôn 64 bit)
-        Mask occludedSlotsBB;     // 32..39: Bitmask các slot bị che phủ hoàn toàn (Precomputed O(1))
+        Mask occludedSlotsBB;     // 32..39: Bitmask các slot bị che phủ hoàn toàn (Composite O(1))
         TimePoint timeMs;         // 40..47: Mốc mili-giây chính xác của frame này
-        u32 commandCount;         // 48..51: Số lượng DisplayCommand 32-byte đã sinh ra
-        u16 generation;           // 52..53: Vòng đời frame
-        u16 chunkTag;             // 54..55: (chunkIdx << 2) | subIdx — Stockfish Invariant Carry-Over Tag
-        u32 dlReady;              // 56..59: 1 nếu DisplayList của state này đã được sinh
-        u32 pad;                  // 60..63: display-list arena generation for dlReady
+        Key visualExactKey;       // 48..55: Khóa Zobrist chính xác tuyệt đối cấp IEEE-754
+        u32 regimeId;             // 56..59: Chỉ số RegimeEntry bất biến (0..N, INVALID_U32 = none)
+        u32 activeVisualCount;    // 60..63: Pre-baked visual layer count (0 popcount in renderer!)
 
-        // Cacheline 2 (64..127):
-        StateInfo *previous;     // 64..71: Con trỏ lùi về frame trước (Stockfish backward pointer)
-#if defined(__wasm32__) || (defined(__SIZEOF_POINTER__) && __SIZEOF_POINTER__ == 4)
-        u32 _ptrPad = 0;          // 68..71: Đồng bộ ABI 64-bit cho Wasm32 (previous pointer là 32-bit)
-#endif
-        Mask dynamicVisualBB;     // 72..79: Active visual slots có biến thiên liên tục
-        Mask opaqueSlotsBB;       // 80..87: Active slots có độ đục 100%
-        Key visualExactKey;       // 88..95: Khóa Zobrist chính xác tuyệt đối cấp IEEE-754 cho DisplayList & CompositeCommand TT
-        Mask pseudoCulledBB;      // 96..103: Bitmask các slot bị loại bỏ sớm (O(1) speculative pseudo-cull)
-        Mask dirtyTransformBB;    // 104..111: Bitmask các layer có Transform bẩn
-        Mask dirtyOpacityBB;      // 112..119: Bitmask các layer có Opacity bẩn
-        Mask dirtyContentBB;      // 120..127: Bitmask các layer có Content / Uniforms bẩn
+        // Cacheline 2 (64..127 cho Mask<u64[1]>):
+        Mask culledSlotsBB;       // 64..71: Bitmask các slot bị loại sớm (Occlusion + Offscreen + Alpha-Zero)
+        Mask dirtyTransformBB;    // 72..79: Bitmask các layer có Transform bẩn
+        Mask dirtyOpacityBB;      // 80..87: Bitmask các layer có Opacity bẩn
+        Mask dirtyContentBB;      // 88..95: Bitmask các layer có Content / Uniforms bẩn
+        StateInfo *previous;      // 96..99 (wasm32) / 96..103 (x64): Con trỏ lùi về frame trước
+        u32 generation;           // Vòng đời frame (không tràn 16-bit)
+        u32 stateFlags;           // Bitflags trạng thái (bit 0 = evalPending, bit 1 = fullOpaque)
+        u32 activeCount;          // Pre-baked active slot count (reg.activeCount)
     };
-    static_assert(sizeof(StateInfo<Mask<1>>) == 128, "StateInfo must be exactly 128 bytes");
+    static_assert(sizeof(StateInfo<Mask<u64[1]>>) == 128, "StateInfo must be exactly 128 bytes");
          // Normalizes a finite angle into the interval [0, 360) without library calls.
    constexpr float FULL_CIRCLE_DEG_F32 = 360.0f;
    constexpr float INV_360_F32         = 1.0f / FULL_CIRCLE_DEG_F32;
    constexpr double MS_PER_SECOND_F64  = 1000.0;
    constexpr float INV_MS_PER_SEC_F32  = 0.001f;
-   inline float fast_fmod360(float angle)
+   [[nodiscard]] [[gnu::always_inline]] inline float fast_fmod360(float angle) noexcept
    {
-       const float q = angle * INV_360_F32;
-       const i32 qi = static_cast<i32>(q);
-       const float rem = angle - static_cast<float>(qi) * FULL_CIRCLE_DEG_F32;
-       return (rem < 0.0f) ? rem + FULL_CIRCLE_DEG_F32 : rem;
+       return angle - __builtin_floorf(angle * INV_360_F32) * FULL_CIRCLE_DEG_F32;
    }
    using EasingFn = float (*)(float) noexcept;
    inline constexpr MultiArray<EasingFn, EASING_CURVE_NB> kEasingTable{{
@@ -346,127 +380,216 @@ namespace stockcut
    // Lớp Position (Vận hành thế trận kịch bản ở tốc độ Nano-giây)
    // Áp dụng triết lý C++20 <T> Template Specialization chuẩn Stockfish
    // ----------------------------------------------------------------------------
+    static_assert(MEDIA_TYPE_NB == 7u && TRACK_MODE_NB == 4u, "MediaType/TrackMode contract");
+    static_assert(path_reg::EFFECTIVE_STROKE_W == text_reg::STROKE_WIDTH, "Path & Text stroke width share reg 12");
+    static_assert(path_reg::EFFECTIVE_FILL_COL == text_reg::COLOR,        "Path & Text fill color share reg 16");
+    static_assert(path_reg::EFFECTIVE_STROKE_C == text_reg::STROKE_COLOR, "Path & Text stroke color share reg 17");
+
     // ----------------------------------------------------------------------------
-    // Cấu trúc StyleSegment & StyleEnvironment (Global Ambient Style Blackboard)
-    // Dùng trực tiếp TextBlock (Block<24, 1>) làm nguồn dữ liệu thật duy nhất
+    // Cấu trúc StyleSegment & StyleEnv (Data-Plane Overwrite Source)
+    // targets[type] trực tiếp ghi đè vào activeSlotBlocks[s] qua SIMD128 bitselect.
+    // Khi không có style active, targets[type] là Sentinel rỗng (active == 0) -> 0 if!
     // ----------------------------------------------------------------------------
     struct alignas(64) StyleSegment {
         TimePoint startMs = 0;
         TimePoint endMs = 0;
         Key segmentZobristKey = 0ULL;
         u16 activeTypesMask = 0;
-        u8 pad0[6]{};
         MultiArray<TextBlock, MEDIA_TYPE_NB> targets;
+        MultiArray<Mask<u64[TextBlock::kRegBlocks]>, MEDIA_TYPE_NB> importantReg;
+        MultiArray<u64, MEDIA_TYPE_NB> bitMask;
+        MultiArray<u64, MEDIA_TYPE_NB> importantBits;
     };
 
-    struct alignas(64) StyleEnvironment {
+    struct alignas(64) StyleEnv {
         TimePoint currentStartMs = -1;
         TimePoint currentEndMs = -1;
         u32 activeSegmentIndex = INVALID_U32;
         u16 activeTypesMask = 0;
-        u8 pad0[2]{0, 0};
         Key styleZobristToken = 0ULL;
+        MultiArray<float, MEDIA_TYPE_NB> opacityMul;
         MultiArray<TextBlock, MEDIA_TYPE_NB> targets;
+        MultiArray<Mask<u64[TextBlock::kRegBlocks]>, MEDIA_TYPE_NB> importantReg;
+        MultiArray<u64, MEDIA_TYPE_NB> bitMask;
+        MultiArray<u64, MEDIA_TYPE_NB> importantBits;
 
         inline void clear() noexcept {
             currentStartMs = -1;
             currentEndMs = -1;
             activeSegmentIndex = INVALID_U32;
             activeTypesMask = 0;
-            pad0[0] = 0; pad0[1] = 0;
             styleZobristToken = 0ULL;
             for (u32 i = 0; i < MEDIA_TYPE_NB; ++i) {
+                opacityMul[i] = 1.0f;
                 targets[i].clear();
                 targets[i].set_value<text_reg::OPACITY>(1.0f);
                 targets[i].set_value<text_reg::LINE_HEIGHT>(1.25f);
                 targets[i].set_value<text_reg::FONT_WEIGHT>(400u);
+                importantReg[i].clear();
+                bitMask[i] = 0ULL;
+                importantBits[i] = 0ULL;
             }
         }
     };
-    static_assert(alignof(StyleEnvironment) == 64, "StyleEnvironment must be 64-byte aligned");
+    static_assert(alignof(StyleEnv) == 64, "StyleEnv must be 64-byte aligned");
 
-   template <typename Mask = Mask<1>>
+   template <typename Mask = DefaultSlotMask>
    class Position
    {
    public:
        static constexpr usize CAPACITY    = Mask::BITS;
        static constexpr usize BLOCK_COUNT = Mask::BLOCK_COUNT;
-        using Chunk = typename ChunkTable<Mask>::Chunk;
-        using ChunkZobrist = typename ChunkTable<Mask>::ChunkZobrist;
-        using ChunkOcclusion = typename ChunkTable<Mask>::ChunkOcclusion;
+       using SlotIdx = std::conditional_t<Mask::kIsDynamic, u16, SlotIdxOf<CAPACITY>>;
+       static constexpr u32 kSlotBits = Mask::kIsDynamic ? 16u : kSlotBitsOf<CAPACITY>;
+       static constexpr SlotIdx BG_SENTINEL = Mask::kIsDynamic ? static_cast<SlotIdx>(0xFFFFu) : static_cast<SlotIdx>(CAPACITY);
+       template <typename T>
+       using SlotStorage = std::conditional_t<Mask::kIsDynamic, MultiArray<T[], CAPACITY>, MultiArray<T, CAPACITY>>;
+       using RegimeTableT = TemporalRegimeTable<Mask>;
 
-        struct alignas(64) SlotStaticLayout {
+        [[nodiscard]] [[gnu::always_inline]] inline u32 capacity_slots() const noexcept {
+            if constexpr (Mask::kIsDynamic) return slotCap_;
+            else return static_cast<u32>(CAPACITY);
+        }
+        [[nodiscard]] [[gnu::always_inline]] inline u32 clamp_slot(u32 slot) const noexcept {
+            if constexpr (Mask::kIsDynamic) return slot & (slotCap_ - 1u);
+            else return slot & static_cast<u32>(CAPACITY - 1u);
+        }
+        [[nodiscard]] inline TextBlock make_default_slot_block() const noexcept {
+            TextBlock b; // KHONG CO {}: b.clear() zeroes once (eliminates double zero-fill)
+            b.clear();
+            b.set_value(0, true);
+            b.set_value(0, Rect<float>{stageW * 0.5f, stageH * 0.5f, stageW * 0.5f, stageH * 0.5f});
+            b.set_value(5, 1.0f);
+            b.set_value(6, 1.0f);
+            b.set_value(7, 0.5f);
+            b.set_value(8, 0.5f);
+            b.set_value(9, 32.0f);
+            b.set_value(10, 1.25f);
+            b.set_value(16, RGBA_OPAQUE_WHITE);
+            b.set_value(17, RGBA_OPAQUE_BLACK);
+            b.set_value(20, 400u);
+            b.template set_value<text_bit::LINE_COUNT_BASE, 8>(1u);
+            return b;
+        }
+        // Enforces Zero-Compare Pre-Populated Spatial Defaults on baseSlotBlocks[s] & activeSlotBlocks[s]:
+        // reg[0..3] = canonical AABB {x0, y0, x1, y1}, reg[4] = rotateDeg (visual non-Audio slots).
+        inline void sync_slot_block_spatial_defaults(u32 s) noexcept {
+            const TimelineItem& it = items[s];
+            if (it.type == MediaType::Audio || it.type == MediaType::None) return;
+            const Rect<float> aabb{it.baseX, it.baseY, it.baseX + it.baseW, it.baseY + it.baseH};
+            const auto apply = [&](TextBlock& blk) noexcept {
+                blk.reg[0] = aabb.x0;
+                blk.reg[1] = aabb.y0;
+                blk.reg[2] = aabb.x1;
+                blk.reg[3] = aabb.y1;
+                blk.reg[text_reg::ROTATE_DEG] = it.rotateDeg;
+            };
+            apply(baseSlotBlocks[s]);
+            apply(activeSlotBlocks[s]);
+        }
+        [[gnu::always_inline]] inline void ensure_slot_capacity(u32 needed) noexcept {
+            if constexpr (Mask::kIsDynamic) {
+                if (needed > slotCap_ || items.capacity() < slotCap_) [[unlikely]] {
+                    grow_slot_capacity(needed);
+                }
+            }
+        }
+        [[gnu::noinline]] void grow_slot_capacity(u32 needed) noexcept {
+            if constexpr (Mask::kIsDynamic) {
+                const u32 oldCap = (items.capacity() >= slotCap_) ? slotCap_ : 0u;
+                u32 newCap = (oldCap > 0u) ? oldCap : static_cast<u32>(CAPACITY);
+                while (newCap < needed) newCap <<= 1u;
+                newCap = (newCap + 63u) & ~63u;
+                if (newCap > 65536u) newCap = 65536u;
+                items.ensure_zeroed(newCap);
+                ctrls.ensure_zeroed(newCap);
+                zBucketLevels.ensure_zeroed(newCap);
+                slotVisibleTiles.ensure_zeroed(newCap);
+                slotScissorBoxes.ensure_zeroed(newCap);
+                zRankToSlot_.ensure_zeroed(newCap);
+                slotToZRank_.ensure_zeroed(newCap);
+                slotZLevel_.ensure_zeroed(newCap);
+                slotOrderKey_.ensure_zeroed(newCap);
+                staticLayout.ensure_zeroed(newCap);
+                tracks.ensure_zeroed(newCap);
+                slotDefProps.ensure_zeroed(newCap);
+                slotKfProps.ensure_zeroed(newCap);
+                slotImportantProps.ensure_zeroed(newCap);
+                slotImportantReg_.ensure_zeroed(newCap);
+                slotImportantBits_.ensure_zeroed(newCap);
+                slotAnimPlaneMask_.ensure_zeroed(newCap);
+                surfaces_.sync_slots(newCap);
+                surfTracks_.sync_slots(newCap);
+                bassParams.ensure_zeroed(newCap);
+                evalBox4_.ensure_zeroed(newCap);
+                evalXform4_.ensure_zeroed(newCap);
+                evalMeta_.ensure_zeroed(newCap);
+                baseSlotBlocks.ensure_zeroed(newCap);
+                activeSlotBlocks.ensure_zeroed(newCap);
+                slotHorner.ensure_zeroed(newCap);
+                slotHornerKey.ensure_zeroed(newCap);
+                slotPoly4.ensure_zeroed(newCap);
+                const TextBlock defBlk = make_default_slot_block();
+                for (u32 i = oldCap; i < newCap; ++i) {
+                    items[i].type = MediaType::None;
+                    cn::init(ctrls[i]);
+                    staticLayout[i] = Slot{};
+                    staticLayout[i].topLevelIndex = static_cast<u16>(i);
+                    tracks[i] = Track{};
+                    bassParams[i].clear();
+                    baseSlotBlocks[i] = defBlk;
+                    activeSlotBlocks[i] = defBlk;
+                    evalBox4_[i]   = Vec4f{0.0f, 0.0f, 0.0f, 0.0f};
+                    evalXform4_[i] = Vec4f{0.0f, 0.0f, 0.0f, 0.0f};
+                    evalMeta_[i]   = EvalMeta{0u, 0u, 0u, 0u, 0.0f};
+                    zRankToSlot_[i] = static_cast<SlotIdx>(i);
+                    slotToZRank_[i] = static_cast<SlotIdx>(i);
+                    slotZLevel_[i]  = 0u;
+                    slotOrderKey_[i] = 0;
+                }
+                const u32 newDepth = (newCap + 63u) >> 6;
+                zBuckets.reshape(newCap, newDepth);
+                zPrefixBelow_.reshape(1u, newDepth);
+                zShadowsDirty_ = true;
+                slotCap_ = newCap;
+            }
+        }
+
+        struct alignas(64) Slot {
             Rect<float> aabb{0.0f, 0.0f, 0.0f, 0.0f}; // 0..15
             Key staticZobristKey = 0ULL;              // 16..23
             Key dynamicZobristKey = 0ULL;             // 24..31 (Fused dynamic Zobrist delta key)
             Bitboard tileFootprint = 0ULL;            // 32..39
             Bitboard innerFootprint = 0ULL;           // 40..47
-            float originX = 0.0f;                     // 48..51
-            float originY = 0.0f;                     // 52..55
-            u16 maskFilter = 0u;                      // 56..57
+            u32 resolvedResource = 0u;                // 48..51: Pre-baked Zero-Compare resourceId / Text color / Path fill / Bg color
+            float resolvedOpacity = 1.0f;             // 52..55: Pre-baked Zero-Compare style opacity multiplier (default 1.0f)
+            u16 reserved0 = 0u;                       // 56..57
             u16 rotateFlags = 0u;                     // 58..59
-            u8 varyingProps = 0u;                     // 60: 7-bit varying property mask
-            TrackMode mode = TrackMode::Static;       // 61: Preclassified runtime motion mode
-            u8 topLevelIndex = 0u;                    // 62: Top-level item index
-            u8 hasCustomOrigin : 1 = 0u;              // 63 (bit 0)
-            u8 isFullyOccluded : 1 = 0u;              // 63 (bit 1)
-            u8 isPartiallyOccluded : 1 = 0u;          // 63 (bit 2)
-            u8 isGroupChild : 1 = 0u;                 // 63 (bit 3)
-            u8 padFlags : 4 = 0u;                     // 63 (bits 4..7)
+            u16 topLevelIndex = 0u;                   // 60..61: Top-level item index (up to 65,535)
+            u8 varyingProps = 0u;                     // 62: 7-bit varying property mask
+            TrackMode mode : 3 = TrackMode::Static;   // 63 (bits 0..2): Preclassified runtime motion mode
+            u8 isFullyOccluded : 1 = 0u;              // 63 (bit 3)
+            u8 isPartiallyOccluded : 1 = 0u;          // 63 (bit 4)
+            u8 isGroupChild : 1 = 0u;                 // 63 (bit 5)
         };
-        static_assert(sizeof(SlotStaticLayout) == 64, "SlotStaticLayout must be exactly 64 bytes");
-        static_assert(alignof(SlotStaticLayout) == 64, "SlotStaticLayout must be 64-byte aligned");
+        static_assert(sizeof(Slot) == 64, "Slot must be exactly 64 bytes");
+        static_assert(alignof(Slot) == 64, "Slot must be 64-byte aligned");
 
-        // --------------------------------------------------------------------
-        // Unified Typed Keyframe Arena (Stockfish memory.h AlignedPtr + Sentinels)
-        // Lưu trực tiếp mảng comp::Keyframe<MediaT> căn lề 64B, 0 byte lãng phí
-        // cho slot tĩnh hoặc không mang keyframe.
-        // --------------------------------------------------------------------
-        struct TypedKeyframeArena {
-            static constexpr usize INITIAL_SLAB_BYTES = 32768u;
-            AlignedPtr<u8[]> buffer;
-            usize capacity = 0;
-            usize cursor = 0;
-
-            inline void reset_cursor() noexcept {
-                cursor = 0;
-            }
-
-            [[nodiscard]] inline u8* alloc_aligned(usize bytes, usize alignment, u32& outOffset) noexcept {
-                const usize alignMask = (alignment > 1u) ? (alignment - 1u) : 0u;
-                const usize alignedPos = (cursor + alignMask) & ~alignMask;
-                const usize needed = alignedPos + bytes;
-                if (needed > capacity) {
-                    usize newCap = (capacity == 0) ? INITIAL_SLAB_BYTES : capacity;
-                    while (newCap < needed) newCap *= 2u;
-                    AlignedPtr<u8[]> next = make_unique_aligned<u8[]>(newCap);
-                    if (!next) return nullptr;
-                    if (buffer && cursor > 0) {
-                        std::memcpy(next.get(), buffer.get(), cursor);
-                    }
-                    buffer = std::move(next);
-                    capacity = newCap;
-                }
-                outOffset = static_cast<u32>(alignedPos);
-                cursor = needed;
-                return buffer.get() + alignedPos;
-            }
-        };
+        // Unified Typed Keyframe Arena (stockcut::KfArena in property/block.h)
+        using KfArena = stockcut::KfArena;
 
         static constexpr usize MAX_STYLE_SEGMENTS = 32;
         Sentinel<StyleSegment, MAX_STYLE_SEGMENTS, 0, 1> styleSegments;
         u32 styleSegmentCount = 0;
-        TimePoint styleValidFromMs = TIME_MIN_SENTINEL_I64;
-        TimePoint styleValidUntilMs = TIME_MAX_SENTINEL_I64;
-        StyleEnvironment activeStyleEnv;
+        StyleEnv activeStyleEnv;
 
         inline void clear_style_segments() noexcept {
             styleSegmentCount = 0;
             styleSegments[0].startMs = TIME_MAX_SENTINEL_I64;
             styleSegments[0].endMs = TIME_MAX_SENTINEL_I64;
-            styleValidFromMs = TIME_MIN_SENTINEL_I64;
-            styleValidUntilMs = TIME_MAX_SENTINEL_I64;
             activeStyleEnv.clear();
+            temporalTable.dirty = true;
+            invalidate_horizon();
         }
 
         inline void add_style_segment(
@@ -474,10 +597,20 @@ namespace stockcut
             TimePoint endMs,
             const TextBlock* inTargets,
             u16 typesMask,
-            Key zobrist
+            Key zobrist,
+            const stockcut::Mask<u64[TextBlock::kRegBlocks]>* inImportantReg = nullptr,
+            const u64* inBitMask = nullptr,
+            const u64* inImportantBits = nullptr
         ) noexcept {
             if (styleSegmentCount >= MAX_STYLE_SEGMENTS) return;
-            StyleSegment& seg = styleSegments[styleSegmentCount++];
+            // Maintain startMs ascending order (preserving tie insertion order) so Sentinel tail stop is exact
+            u32 ins = styleSegmentCount;
+            while (ins > 0u && styleSegments[ins - 1u].startMs > startMs) {
+                styleSegments[ins] = styleSegments[ins - 1u];
+                --ins;
+            }
+            ++styleSegmentCount;
+            StyleSegment& seg = styleSegments[ins];
             seg.startMs = startMs;
             seg.endMs = endMs;
             seg.segmentZobristKey = zobrist;
@@ -485,139 +618,235 @@ namespace stockcut
             for (u32 i = 0; i < MEDIA_TYPE_NB; ++i) {
                 if (inTargets) seg.targets[i] = inTargets[i];
                 else seg.targets[i].clear();
+                if (inImportantReg) seg.importantReg[i] = inImportantReg[i];
+                else seg.importantReg[i].clear();
+                seg.bitMask[i] = inBitMask ? inBitMask[i] : 0ULL;
+                seg.importantBits[i] = inImportantBits ? inImportantBits[i] : 0ULL;
             }
             styleSegments[styleSegmentCount].startMs = TIME_MAX_SENTINEL_I64;
             styleSegments[styleSegmentCount].endMs = TIME_MAX_SENTINEL_I64;
-            styleValidFromMs = TIME_MAX_SENTINEL_I64;
-            styleValidUntilMs = -1;
+            temporalTable.dirty = true;
+            invalidate_horizon();
         }
 
-        static constexpr MultiArray<MediaType, MEDIA_TYPE_NB> kStyleAliasType = {{
-            MediaType::Background, // Root falls back to Background style
-            MediaType::None,       // Background
-            MediaType::None,       // Video
-            MediaType::None,       // Image
-            MediaType::None,       // Path
-            MediaType::Text,       // Lyric falls back to Text style
-            MediaType::Lyric,      // Text falls back to Lyric style
-            MediaType::None        // Audio
-        }};
+        // Data-Plane Overwrite ("Ghi De"): overwrites activeSlotBlocks[s] from baseSlotBlocks[s] + parent StyleEnv
+        // via 0-if SIMD128 bitselect honoring !important locks, then updates hot 64B Slot::resolvedOpacity & resolvedResource.
+        // Single contract: sl.resolvedOpacity ALWAYS holds baseOpacity * (opLocked ? 1.0f : activeStyleEnv.opacityMul[typeIdx]).
+        template <MediaType Type>
+        static void sync_slot_style_T(Position& pos, u32 s) noexcept {
+            using Traits = MediaTraits<Type>;
+            const TimelineItem& it = pos.items[s];
+            Slot& sl = pos.staticLayout[s];
+            const TextBlock& parentStyle = pos.activeStyleEnv.targets[Traits::kTypeIdx];
+            const u32 slotImpReg = pos.slotImportantReg_[s];
+            stockcut::Mask<u64[TextBlock::kRegBlocks]> parentAllow;
+            parentAllow.words[0] = ~static_cast<u64>(slotImpReg) | pos.activeStyleEnv.importantReg[Traits::kTypeIdx].words[0];
+            if constexpr (TextBlock::kRegBlocks > 1u) {
+                for (usize k = 1u; k < TextBlock::kRegBlocks; ++k) {
+                    parentAllow.words[k] = ~0ULL;
+                }
+            }
+            const u64 bitAllow = (pos.activeStyleEnv.bitMask[Traits::kTypeIdx] & (~pos.slotImportantBits_[s])) |
+                                 (pos.activeStyleEnv.importantBits[Traits::kTypeIdx] & (~pos.slotImportantBits_[s]));
+            pos.activeSlotBlocks[s].overwrite_from(pos.baseSlotBlocks[s], parentStyle, parentAllow, bitAllow);
+            const float baseOp = pos.baseSlotBlocks[s].reg[text_reg::OPACITY];
+            pos.activeSlotBlocks[s].reg[text_reg::OPACITY] = baseOp;
+            const bool opLocked = ((slotImpReg & (1u << text_reg::OPACITY)) != 0u) &&
+                                  !pos.activeStyleEnv.importantReg[Traits::kTypeIdx].test_bit(text_reg::OPACITY);
+            sl.resolvedOpacity = baseOp * (opLocked ? 1.0f : pos.activeStyleEnv.opacityMul[Traits::kTypeIdx]);
+            if constexpr (Traits::kIsBackground) {
+                const bool bgLocked = (slotImpReg & (1u << text_reg::COLOR)) != 0u &&
+                                      !pos.activeStyleEnv.importantReg[Traits::kTypeIdx].test_bit(text_reg::COLOR);
+                sl.resolvedResource = (!bgLocked && (it.flags & 128u) == 0u && parentStyle.has_prop(text_reg::COLOR))
+                    ? parentStyle.template get_value<u32, text_reg::COLOR>()
+                    : it.resourceId;
+            } else if constexpr (Traits::kIsText) {
+                const bool colLocked = (slotImpReg & (1u << text_reg::COLOR)) != 0u &&
+                                       !pos.activeStyleEnv.importantReg[Traits::kTypeIdx].test_bit(text_reg::COLOR);
+                const u32 m = 0u - static_cast<u32>(!colLocked && parentStyle.has_prop(text_reg::COLOR));
+                const u32 activeCol = pos.activeSlotBlocks[s].template get_value<u32, text_reg::COLOR>();
+                const u32 fallbackCol = (it.resourceId != 0u)
+                    ? it.resourceId
+                    : ((activeCol != 0u) ? activeCol : RGBA_OPAQUE_WHITE);
+                sl.resolvedResource = (activeCol & m) | (fallbackCol & ~m);
+            } else if constexpr (Traits::kIsPath) {
+                sl.resolvedResource = pos.activeSlotBlocks[s].template get_value<u32, path_reg::EFFECTIVE_FILL_COL>();
+            } else {
+                sl.resolvedResource = it.resourceId;
+            }
+        }
 
-        [[nodiscard]] inline const TextBlock* resolve_active_style_preset(MediaType type) const noexcept {
-            if (activeStyleEnv.activeSegmentIndex == INVALID_U32) return nullptr;
-            const u32 idx = static_cast<u32>(type);
-            if (idx >= MEDIA_TYPE_NB) return nullptr;
-            if (activeStyleEnv.targets[idx].has_any_prop())
-                return &activeStyleEnv.targets[idx];
-            const u32 fbIdx = static_cast<u32>(kStyleAliasType[idx]);
-            if (fbIdx != 0u && fbIdx < MEDIA_TYPE_NB && activeStyleEnv.targets[fbIdx].has_any_prop())
-                return &activeStyleEnv.targets[fbIdx];
-            return nullptr;
+        inline void sync_slot_resolved_style(u32 s) noexcept {
+            visit_media_type(items[s].type, [this, s](auto tag) noexcept {
+                sync_slot_style_T<decltype(tag)::value>(*this, s);
+            });
         }
 
         inline void sync_active_slot_blocks() noexcept {
-            if (const TextBlock* rootPreset = resolve_active_style_preset(MediaType::Root)) {
-                this->activeRootBlock.merge_style(this->baseRootBlock, *rootPreset);
-            } else {
-                this->activeRootBlock = this->baseRootBlock;
-            }
+            this->activeRootBlock.overwrite_from(
+                this->baseRootBlock, activeStyleEnv.targets[static_cast<u32>(MediaType::Root)]);
+            populated_slots().for_each_active([this](u32 s) noexcept {
+                sync_slot_resolved_style(s);
+            });
+        }
 
-            for (Mask occ = populated_slots(); occ;) {
-                const u32 s = occ.pop_lsb();
-                if (const TextBlock* preset = resolve_active_style_preset(this->items[s].type)) {
-                    this->activeSlotBlocks[s].merge_style(this->baseSlotBlocks[s], *preset);
-                } else {
-                    this->activeSlotBlocks[s] = this->baseSlotBlocks[s];
-                }
+        [[nodiscard]] inline u32 find_style_segment(TimePoint nowMs) const noexcept {
+            // Sentinel-terminated walk: styleSegments[styleSegmentCount].startMs == TIME_MAX_SENTINEL_I64 (0 bounds check!)
+            const StyleSegment* const base = styleSegments.data();
+            for (const StyleSegment* p = base; p->startMs <= nowMs; ++p) {
+                if (nowMs < p->endMs) return static_cast<u32>(p - base);
             }
+            return INVALID_U32;
+        }
+
+        [[gnu::noinline]] bool apply_style_segment(u32 foundIdx) noexcept {
+            if (foundIdx == activeStyleEnv.activeSegmentIndex) return false;
+            activeStyleEnv.activeSegmentIndex = foundIdx;
+            if (foundIdx != INVALID_U32) {
+                const StyleSegment& seg = styleSegments[foundIdx];
+                activeStyleEnv.currentStartMs    = seg.startMs;
+                activeStyleEnv.currentEndMs      = seg.endMs;
+                activeStyleEnv.styleZobristToken = seg.segmentZobristKey;
+                activeStyleEnv.activeTypesMask   = seg.activeTypesMask;
+                activeStyleEnv.targets           = seg.targets;
+                activeStyleEnv.importantReg      = seg.importantReg;
+                activeStyleEnv.bitMask           = seg.bitMask;
+                activeStyleEnv.importantBits     = seg.importantBits;
+                // Materialize Root -> Background alias ONCE on segment transition (0 runtime alias lookup!)
+                if (!activeStyleEnv.targets[static_cast<u32>(MediaType::Root)].has_any_prop()) {
+                    activeStyleEnv.targets[static_cast<u32>(MediaType::Root)] =
+                        activeStyleEnv.targets[static_cast<u32>(MediaType::Background)];
+                }
+                for (u32 i = 0u; i < MEDIA_TYPE_NB; ++i) {
+                    const TextBlock& tb = activeStyleEnv.targets[i];
+                    activeStyleEnv.opacityMul[i] = tb.has_prop(text_reg::OPACITY)
+                        ? tb.template get_value<float, text_reg::OPACITY>()
+                        : 1.0f;
+                }
+            } else {
+                activeStyleEnv.clear();
+            }
+            sync_active_slot_blocks();
+            evalVisibleBB.clear();
+            evalInitializedBB.clear();
+            return true;
         }
 
         inline bool update_style_environment(TimePoint nowMs) noexcept {
-            if (__builtin_expect(static_cast<u64>(nowMs - styleValidFromMs) < static_cast<u64>(styleValidUntilMs - styleValidFromMs), 1)) {
-                return false;
-            }
-            if (__builtin_expect(styleSegmentCount == 0, 0)) {
-                styleValidFromMs = TIME_MIN_SENTINEL_I64;
-                styleValidUntilMs = TIME_MAX_SENTINEL_I64;
-                return false;
-            }
-
-            u32 foundIdx = INVALID_U32;
-            TimePoint nextStartGapMs = TIME_MAX_SENTINEL_I64;
-            for (u32 i = 0; i < styleSegmentCount; ++i) {
-                const StyleSegment& s = styleSegments[i];
-                if (nowMs >= s.startMs && nowMs < s.endMs) {
-                    foundIdx = i;
-                    break;
-                }
-                if (s.startMs > nowMs && s.startMs < nextStartGapMs) {
-                    nextStartGapMs = s.startMs;
-                }
-            }
-            if (foundIdx != INVALID_U32) {
-                styleValidFromMs = styleSegments[foundIdx].startMs;
-                styleValidUntilMs = styleSegments[foundIdx].endMs;
-            } else {
-                styleValidFromMs = nowMs;
-                styleValidUntilMs = nextStartGapMs;
-            }
-            if (foundIdx != activeStyleEnv.activeSegmentIndex) {
-                activeStyleEnv.activeSegmentIndex = foundIdx;
-                if (foundIdx != INVALID_U32) {
-                    const StyleSegment& seg = styleSegments[foundIdx];
-                    activeStyleEnv.currentStartMs = seg.startMs;
-                    activeStyleEnv.currentEndMs = seg.endMs;
-                    activeStyleEnv.styleZobristToken = seg.segmentZobristKey;
-                    activeStyleEnv.activeTypesMask = seg.activeTypesMask;
-                    activeStyleEnv.targets = seg.targets;
-                } else {
-                    activeStyleEnv.clear();
-                }
-                sync_active_slot_blocks();
-                return true;
-            }
-            return false;
+            return apply_style_segment(find_style_segment(nowMs));
         }
 
-        inline const StyleEnvironment& active_style_env() const noexcept {
+        inline const StyleEnv& active_style_env() const noexcept {
             return activeStyleEnv;
         }
 
         inline TextBlock& base_slot_block(u32 slot) noexcept {
-            assert(slot < CAPACITY);
+            assert(slot < capacity_slots());
             return this->baseSlotBlocks[slot];
         }
         inline const TextBlock& base_slot_block(u32 slot) const noexcept {
-            assert(slot < CAPACITY);
+            assert(slot < capacity_slots());
             return this->baseSlotBlocks[slot];
         }
         inline TextBlock& slot_block(u32 slot) noexcept {
-            assert(slot < CAPACITY);
+            assert(slot < capacity_slots());
             return this->activeSlotBlocks[slot];
         }
         inline const TextBlock& slot_block(u32 slot) const noexcept {
-            assert(slot < CAPACITY);
+            assert(slot < capacity_slots());
             return this->activeSlotBlocks[slot];
+        }
+
+        // Lazy Sparse Surface Pool + Flat Contiguous Mask Slab (0 B when unused!)
+        [[nodiscard]] [[gnu::always_inline]] inline bool has_surface(u32 slot) const noexcept {
+            return surfaces_.has(clamp_slot(slot));
+        }
+        [[nodiscard]] [[gnu::always_inline]] inline const Surface* find_surface(u32 slot) const noexcept {
+            return surfaces_.find(clamp_slot(slot));
+        }
+        [[nodiscard]] inline const Surface& slot_surface(u32 slot) const noexcept {
+            static const Surface kDefaultEmptySurface = surf::make_default();
+            return surfaces_.get(clamp_slot(slot), kDefaultEmptySurface);
+        }
+        [[nodiscard]] [[gnu::always_inline]] inline surf::Slab& mask_slab() noexcept { return maskSlab_; }
+        [[nodiscard]] [[gnu::always_inline]] inline const surf::Slab& mask_slab() const noexcept { return maskSlab_; }
+        [[nodiscard]] [[gnu::always_inline]] inline bool has_mask(u32 slot) const noexcept {
+            const Surface* sf = surfaces_.find(clamp_slot(slot));
+            return sf && sf->template get_value<bool, surf::bit::HAS_MASK, 1>() &&
+                   maskSlab_.valid_handle(sf->template get_value<u32, surf::reg::MASK_HANDLE>());
+        }
+        inline void clear_slot_surface(u32 slot) noexcept {
+            const u32 s = clamp_slot(slot);
+            surfaces_.erase(s);
+            surfTracks_.erase(s);
+            surfAnimBB_.clear_bit(s);
+            slotAnimPlaneMask_[s] &= static_cast<u8>(~Plane::Style);
+        }
+        inline void set_slot_surface(u32 slot, const Surface& s) noexcept {
+            ensure_slot_capacity(slot + 1u);
+            const u32 slIdx = clamp_slot(slot);
+            surfaces_.ensure_slot(slIdx, surf::make_default(), 16u) = s;
+            if (staticLayout[slIdx].staticZobristKey != 0ULL) {
+                staticLayout[slIdx].staticZobristKey = compute_slot_static_zobrist_key(slIdx);
+                recompute_slot_static_occlusion(slIdx);
+            }
+        }
+        inline void set_surface_keyframes(
+            u32 slot,
+            const Keyframe<surf::TrackCodec>* frames,
+            u32 count,
+            const Surface& baseSurf,
+            u8 defaultEasing,
+            const stockcut::Mask<u64[Surface::kRegBlocks]>& forceMask = stockcut::Mask<u64[Surface::kRegBlocks]>(0ULL)
+        ) noexcept {
+            if (!frames || count == 0u) return;
+            ensure_slot_capacity(slot + 1u);
+            const u32 s = clamp_slot(slot);
+            set_slot_surface(s, baseSurf);
+            Track& tr = surfTracks_.ensure_slot(s, Track{}, 8u);
+            surf::TrackCodec baseM{};
+            static_cast<Surface&>(baseM) = baseSurf;
+            tr.template bake_from_keyframes<surf::TrackCodec>(
+                keyframeArena, frames, count, baseM, defaultEasing, 0u, true, forceMask);
+            if (tr.has_any_anim()) {
+                surfAnimBB_.set_bit(s);
+                slotAnimPlaneMask_[s] |= Plane::Style;
+                pureBoxSlotsBB_.clear_bit(s);
+            } else {
+                surfAnimBB_.clear_bit(s);
+            }
+            recompute_track_mode(s);
+            touch();
+        }
+        [[gnu::always_inline]] inline void eval_surface_at(u32 slot, i32 relMs) noexcept {
+            if (__builtin_expect(!surfAnimBB_.test_bit(slot), 1)) return;
+            if (Track* tr = surfTracks_.find(slot)) {
+                if (Surface* dst = surfaces_.find(slot)) {
+                    bool isRamping = false;
+                    tr->eval_direct(keyframeArena, relMs, *dst, &isRamping);
+                    if (isRamping) rampingSlotsBB.set_bit(slot);
+                }
+            }
         }
 
         template <MediaType Type>
         [[nodiscard]] [[gnu::always_inline]] inline Media<Type>& slot_media(u32 slot) noexcept {
-            assert(slot < CAPACITY);
+            assert(slot < capacity_slots());
             return reinterpret_cast<Media<Type>&>(this->activeSlotBlocks[slot]);
         }
         template <MediaType Type>
         [[nodiscard]] [[gnu::always_inline]] inline const Media<Type>& slot_media(u32 slot) const noexcept {
-            assert(slot < CAPACITY);
+            assert(slot < capacity_slots());
             return reinterpret_cast<const Media<Type>&>(this->activeSlotBlocks[slot]);
         }
         template <MediaType Type>
         [[nodiscard]] [[gnu::always_inline]] inline Media<Type>& base_slot_media(u32 slot) noexcept {
-            assert(slot < CAPACITY);
+            assert(slot < capacity_slots());
             return reinterpret_cast<Media<Type>&>(this->baseSlotBlocks[slot]);
         }
         template <MediaType Type>
         [[nodiscard]] [[gnu::always_inline]] inline const Media<Type>& base_slot_media(u32 slot) const noexcept {
-            assert(slot < CAPACITY);
+            assert(slot < capacity_slots());
             return reinterpret_cast<const Media<Type>&>(this->baseSlotBlocks[slot]);
         }
         inline const TextBlock* slot_blocks_arena() const noexcept {
@@ -632,33 +861,58 @@ namespace stockcut
         inline TextBlock& root_block() noexcept {
             return this->activeRootBlock;
         }
-        [[nodiscard]] inline Mask eval_visible_bb() const noexcept {
+        [[nodiscard]] inline const Mask& eval_visible_bb() const noexcept {
             return this->evalVisibleBB;
         }
-        [[nodiscard]] inline Mask custom_origin_slots() const noexcept {
-            return this->customOriginBB;
+        [[nodiscard]] inline const Mask& eval_custom_pivot_bb() const noexcept {
+            return this->evalCustomPivotBB;
+        }
+        [[nodiscard]] inline const Mask& eval_non_zero_rot_bb() const noexcept {
+            return this->evalNonZeroRotBB;
+        }
+        [[nodiscard]] inline const Mask& eval_dynamic_mode_bb() const noexcept {
+            return this->evalDynamicModeBB;
+        }
+        [[nodiscard]] inline const Mask& pure_box_slots_bb() const noexcept {
+            return this->pureBoxSlotsBB_;
+        }
+        [[nodiscard]] inline u32 text_bg_rgba(u32 slot) const noexcept {
+            const u32 s = clamp_slot(slot);
+            const u32 rawBg = resolve_text_bg_color(s);
+            if ((rawBg >> 24) == 0u) return 0u;
+            ColorRGBA bg = ColorRGBA::from_packed(rawBg);
+            bg.a *= evalXform4_[s].y;
+            return bg.to_packed();
+        }
+        [[nodiscard]] inline const Mask& drawable_visual_bb() const noexcept {
+            return this->drawableVisualBB;
         }
         [[nodiscard]] inline Bitboard static_tile_footprint(u32 slot) const noexcept {
-            assert(slot < CAPACITY);
+            assert(slot < capacity_slots());
             return this->staticLayout[slot].tileFootprint;
         }
         [[nodiscard]] inline Bitboard slot_visible_tiles(u32 slot) const noexcept {
-            assert(slot < CAPACITY);
+            assert(slot < capacity_slots());
+            ensure_z_shadows();
             return this->slotVisibleTiles[slot];
         }
         [[nodiscard]] inline const Rect<float>& slot_scissor_box(u32 slot) const noexcept {
-            assert(slot < CAPACITY);
+            assert(slot < capacity_slots());
+            ensure_z_shadows();
             return this->slotScissorBoxes[slot];
         }
         [[nodiscard]] inline bool is_slot_fully_occluded(u32 slot) const noexcept {
-            assert(slot < CAPACITY);
+            assert(slot < capacity_slots());
+            ensure_z_shadows();
             return this->staticLayout[slot].isFullyOccluded != 0u;
         }
         [[nodiscard]] inline bool is_slot_partially_occluded(u32 slot) const noexcept {
-            assert(slot < CAPACITY);
+            assert(slot < capacity_slots());
+            ensure_z_shadows();
             return this->staticLayout[slot].isPartiallyOccluded != 0u;
         }
-        [[nodiscard]] inline Mask static_occluded_slots_bb() const noexcept {
+        [[nodiscard]] inline const Mask& static_occluded_slots_bb() const noexcept {
+            ensure_z_shadows();
             return this->staticOccludedSlotsBB;
         }
         inline const TextBlock& root_block() const noexcept {
@@ -677,45 +931,67 @@ namespace stockcut
         // WARM PATH: ATOMIC IN-PLACE MUTATION API (< 100ns, Zero JSON)
         // ====================================================================
         inline void mark_slot_dirty(u32 slot, u16 fieldBits = DirtyField::All) noexcept {
-            assert(slot < CAPACITY);
+            assert(slot < capacity_slots());
             warmDirtySlotsBB.set_bit(slot);
+            hasWarmDirty_ = true;
+            evalVisibleBB.clear_bit(slot);
+            evalInitializedBB.clear_bit(slot);
+            slotPoly4[slot].key = 0ULL;
             diffAccumulator.mark_field(slot, fieldBits);
-            if (st) {
+            if (st != &rootState_) {
                 st->dirtyBB.set_bit(slot);
                 if (fieldBits & DirtyField::Transform) st->dirtyTransformBB.set_bit(slot);
                 if (fieldBits & DirtyField::Opacity)   st->dirtyOpacityBB.set_bit(slot);
                 if (fieldBits & (DirtyField::Resource | DirtyField::TextLayout | DirtyField::Uniforms | DirtyField::Visibility))
                     st->dirtyContentBB.set_bit(slot);
-                st->dlReady = 0;
             }
             ++epoch;
+            invalidate_horizon();
         }
 
         inline void mutate_slot_reg_f32(u32 slot, u32 regIdx, float val) noexcept {
-            assert(slot < CAPACITY);
+            assert(slot < capacity_slots());
             baseSlotBlocks[slot].set_value(regIdx, val);
             activeSlotBlocks[slot].set_value(regIdx, val);
 
             TimelineItem& it = items[slot];
-            u16 dirtyField = DirtyField::TransformAABB;
-            switch (regIdx) {
-                case 0: it.baseX = val; break;
-                case 1: it.baseY = val; break;
-                case 2: it.baseW = val; break;
-                case 3: it.baseH = val; break;
-                case 4: it.rotateDeg = val; dirtyField = DirtyField::TransformRot; break;
-                case 6: dirtyField = DirtyField::Opacity; break;
-                default: dirtyField = DirtyField::All; break;
+            static constexpr MultiArray<float TimelineItem::*, 5> kRegFieldLut = {{
+                &TimelineItem::baseX, &TimelineItem::baseY, &TimelineItem::baseW, &TimelineItem::baseH, &TimelineItem::rotateDeg
+            }};
+            static constexpr MultiArray<u16, 8> kRegDirtyLut = {{
+                DirtyField::TransformAABB, DirtyField::TransformAABB,
+                DirtyField::TransformAABB, DirtyField::TransformAABB,
+                DirtyField::TransformRot,  DirtyField::All,
+                DirtyField::Opacity,       DirtyField::All
+            }};
+            if (regIdx < 5u) it.*kRegFieldLut[regIdx] = val;
+            const u16 dirtyField = kRegDirtyLut[(regIdx < 7u) ? regIdx : 7u];
+            if (regIdx >= 4u) {
+                pureBoxSlotsBB_.clear_bit(slot);
+                ++topologyEpoch;
             }
             if (regIdx <= 3) {
-                staticLayout[slot].aabb = {it.baseX, it.baseY, it.baseX + it.baseW, it.baseY + it.baseH};
-                evaluatedSlots[slot].aabb = staticLayout[slot].aabb;
+                const Rect<float> aabb{it.baseX, it.baseY, it.baseX + it.baseW, it.baseY + it.baseH};
+                staticLayout[slot].aabb = aabb;
+                evalBox4_[slot] = Vec4f{aabb.x0, aabb.y0, aabb.x1, aabb.y1};
+                if (it.type != MediaType::Audio && it.type != MediaType::None) {
+                    baseSlotBlocks[slot].reg[0] = aabb.x0;
+                    baseSlotBlocks[slot].reg[1] = aabb.y0;
+                    baseSlotBlocks[slot].reg[2] = aabb.x1;
+                    baseSlotBlocks[slot].reg[3] = aabb.y1;
+                    activeSlotBlocks[slot].reg[0] = aabb.x0;
+                    activeSlotBlocks[slot].reg[1] = aabb.y0;
+                    activeSlotBlocks[slot].reg[2] = aabb.x1;
+                    activeSlotBlocks[slot].reg[3] = aabb.y1;
+                }
             }
             if (regIdx == 4) {
-                evaluatedSlots[slot].rotateDeg = val;
+                evalXform4_[slot].x = val;
+                evalNonZeroRotBB.set_bit(slot, val != 0.0f);
                 staticLayout[slot].rotateFlags = static_cast<u16>(fast_fmod360(val));
             } else if (regIdx == 6) {
-                evaluatedSlots[slot].opacity = val;
+                sync_slot_resolved_style(slot);
+                evalXform4_[slot].y = staticLayout[slot].resolvedOpacity;
             }
             staticLayout[slot].staticZobristKey = compute_slot_static_zobrist_key(slot);
             recompute_slot_static_occlusion(slot);
@@ -723,54 +999,56 @@ namespace stockcut
         }
 
         inline void mutate_slot_reg_u32(u32 slot, u32 regIdx, u32 val) noexcept {
-            assert(slot < CAPACITY);
+            assert(slot < capacity_slots());
             baseSlotBlocks[slot].set_value(regIdx, val);
             activeSlotBlocks[slot].set_value(regIdx, val);
             if (regIdx == 16) {
-                evaluatedSlots[slot].resourceId = val;
+                evalMeta_[slot].resourceId = val;
             }
+            sync_slot_resolved_style(slot);
             const u16 dirtyField = (regIdx == 16 || regIdx == 17) ? DirtyField::Resource : DirtyField::All;
             mark_slot_dirty(slot, dirtyField);
         }
 
         inline void mutate_slot_bit(u32 slot, u32 bitIdx, u32 val) noexcept {
-            assert(slot < CAPACITY);
+            assert(slot < capacity_slots());
             baseSlotBlocks[slot].set_value(bitIdx, val != 0);
             activeSlotBlocks[slot].set_value(bitIdx, val != 0);
             if (bitIdx == 0) {
                 if (val == 0) items[slot].flags |= 1u;
                 else items[slot].flags &= ~1u;
             }
+            sync_slot_resolved_style(slot);
             mark_slot_dirty(slot, DirtyField::All);
         }
 
         [[nodiscard]] inline float get_slot_reg_f32(u32 slot, u32 regIdx) const noexcept {
-            assert(slot < CAPACITY);
+            assert(slot < capacity_slots());
             return activeSlotBlocks[slot].template get_value<float, 4>(regIdx);
         }
 
         [[nodiscard]] inline u32 get_slot_reg_u32(u32 slot, u32 regIdx) const noexcept {
-            assert(slot < CAPACITY);
+            assert(slot < capacity_slots());
             return activeSlotBlocks[slot].template get_value<u32, 4>(regIdx);
         }
 
         [[nodiscard]] inline bool get_slot_bit(u32 slot, u32 bitIdx) const noexcept {
-            assert(slot < CAPACITY);
+            assert(slot < capacity_slots());
             return activeSlotBlocks[slot].template get_value<bool, 1>(bitIdx);
         }
 
         [[nodiscard]] inline bool has_warm_dirty(u32 slot) const noexcept {
-            assert(slot < CAPACITY);
+            assert(slot < capacity_slots());
             return warmDirtySlotsBB.test_bit(slot);
         }
 
-        [[nodiscard]] inline Mask warm_dirty_mask() const noexcept {
+        [[nodiscard]] inline const Mask& warm_dirty_mask() const noexcept {
             return warmDirtySlotsBB;
         }
 
        // Initializes fixed arrays and bitboards for a fresh, allocation-free timeline instance.
        Position()
-           : st(nullptr), currentTimeMs(0), projectDurationMs(0),
+           : st(&rootState_), currentTimeMs(0), projectDurationMs(0),
              stageW(DEFAULT_STAGE_WIDTH_F32), stageH(DEFAULT_STAGE_HEIGHT_F32)
        {
            clear();
@@ -780,22 +1058,17 @@ namespace stockcut
        {
             clear_style_segments();
             keyframeArena.reset_cursor();
+            ensure_slot_capacity(static_cast<u32>(CAPACITY));
+            const u32 capSlots = capacity_slots();
+            const u32 maskDepth = (capSlots + 63u) >> 6;
+            zBuckets.reshape(capSlots, maskDepth);
+            zBuckets.clear_all();
+            zPrefixBelow_.reshape(1u, maskDepth);
+            zPrefixBelow_.clear_all();
+            zShadowsDirty_ = false;
            topLevelCount = 0;
-           TextBlock defaultSlotBlock{};
-           defaultSlotBlock.clear();
-           defaultSlotBlock.set_value(0, true);
-           defaultSlotBlock.set_value(0, RectF{stageW * 0.5f, stageH * 0.5f, 0.0f, 0.0f});
-           defaultSlotBlock.set_value(5, 1.0f);
-           defaultSlotBlock.set_value(6, 1.0f);
-           defaultSlotBlock.set_value(7, 0.5f);
-           defaultSlotBlock.set_value(8, 0.5f);
-           defaultSlotBlock.set_value(9, 32.0f);
-           defaultSlotBlock.set_value(10, 1.25f);
-           defaultSlotBlock.set_value(16, RGBA_OPAQUE_WHITE);
-           defaultSlotBlock.set_value(17, RGBA_OPAQUE_BLACK);
-           defaultSlotBlock.set_value(20, 400u);
-           defaultSlotBlock.set_value<text_bit::LINE_COUNT_BASE, 8>(1u);
-           for (u32 i = 0; i < CAPACITY; ++i)
+           const TextBlock defaultSlotBlock = make_default_slot_block();
+           for (u32 i = 0; i < capSlots; ++i)
            {
                items[i].uid = 0;
                items[i].type = MediaType::None;
@@ -804,37 +1077,42 @@ namespace stockcut
                items[i].baseY = 0.0f;
                items[i].baseW = 0.0f;
                items[i].baseH = 0.0f;
-               staticLayout[i] = SlotStaticLayout{};
-               staticLayout[i].topLevelIndex = static_cast<u8>(i);
-               tracks[i] = KeyframeTrack{};
-               path::PathStringArena::instance().clear_slot(static_cast<u32>(i));
+               cn::init(ctrls[i]);
+               staticLayout[i] = Slot{};
+               staticLayout[i].topLevelIndex = static_cast<u16>(i);
+               tracks[i] = Track{};
+               slotDefProps[i].clear();
+               slotKfProps[i].clear();
+               slotImportantProps[i].clear();
+               slotImportantReg_[i] = 0u;
+               slotImportantBits_[i] = 0ULL;
+               slotAnimPlaneMask_[i] = 0u;
+               path::PathArena::instance().clear_slot(static_cast<u32>(i));
+               unit::Arena::get().clear_slot(static_cast<u32>(i));
+               Specs::get().clear_slot(static_cast<u32>(i));
                bassParams[i].clear();
                baseSlotBlocks[i] = defaultSlotBlock;
                activeSlotBlocks[i] = defaultSlotBlock;
-               evaluatedSlots[i].clear();
-               zShadowBB[i] = 0ULL;
+               evalBox4_[i]   = Vec4f{0.0f, 0.0f, 0.0f, 0.0f};
+               evalXform4_[i] = Vec4f{0.0f, 0.0f, 0.0f, 0.0f};
+               evalMeta_[i]   = EvalMeta{0u, 0u, 0u, 0u, 0.0f};
                slotVisibleTiles[i] = 0ULL;
                slotScissorBoxes[i] = Rect<float>{};
-               kfPlateauEndMs[i] = 0;
-               zRankToSlot_[i] = static_cast<u8>(i);
-               slotToZRank_[i] = static_cast<u8>(i);
+               zRankToSlot_[i] = static_cast<SlotIdx>(i);
+               slotToZRank_[i] = static_cast<SlotIdx>(i);
+               slotZLevel_[i]  = 0u;
+               slotOrderKey_[i] = 0;
            }
+           explicitOrderKeyBB_.clear();
+           nonOccluderSlotsBB_.clear();
+            surfaces_.clear();
+            surfTracks_.clear();
+            surfAnimBB_.clear();
+            maskSlab_.clear();
            zRankCount_ = 0;
            baseBgInsertRank_ = 0;
-           overflowValidFromMs = TIME_MAX_SENTINEL_I64;
-           overflowValidUntilMs = -1;
-           overflowChunkTag = INVALID_U16;
-           overflowActiveBgSlot = static_cast<u8>(CAPACITY);
-           overflowBaseZobrist = 0ULL;
-           overflowKfActiveBB.clear();
-           overflowStaticOccludedBB.clear();
-           overflowStaticOpaqueTiles = 0ULL;
-           overflowActiveBB.clear();
-           staticFullscreenBlockersBB = 0ULL;
-           staticOccludedSlotsBB = 0ULL;
-           lastQueriedChunkStaticOccludedBB = 0ULL;
-           lastQueriedChunkStaticOpaqueTiles = 0ULL;
-           lastQueriedChunkActiveBgSlot = static_cast<u8>(CAPACITY);
+           staticFullscreenBlockersBB.clear();
+           staticOccludedSlotsBB.clear();
            baseRootBlock.clear();
            baseRootBlock.set_value(0, true);
            baseRootBlock.set_value(0, RectF{0.0f, 0.0f, stageW, stageH});
@@ -855,30 +1133,40 @@ namespace stockcut
            byNatureBB.clear();
            byDynamicAxisBB.clear();
            visualSlotsBB.clear();
+           drawableVisualBB.clear();
            textSlotsBB.clear();
-           audioSlotsBB.clear();
-           dirtyGenSlotsBB.clear();
            continuousDynBB.clear();
            runningDynamicZobrist = 0ULL;
-           lastQueriedChunkBaseZobrist = 0ULL;
-           lastQueriedChunkKfActiveBB = 0ULL;
-           prevChunkKfActiveBB = 0ULL;
-           rampingSlotsBB = 0ULL;
-           kfPlateauBB = 0ULL;
-           minKfPlateauEndMs = TIME_MAX_SENTINEL_I64;
-           evalVisibleBB = 0ULL;
+           prevChunkKfActiveBB.clear();
+           rampingSlotsBB.clear();
+           evalVisibleBB.clear();
+           evalInitializedBB.clear();
+           evalCustomPivotBB.clear();
+           evalNonZeroRotBB.clear();
+           evalDynamicModeBB.clear();
+           pureBoxSlotsBB_.clear();
            staticOffscreenBB.clear();
-           customOriginBB = 0ULL;
+           bassActiveBB_.clear();
+           hookedSlotsBB.clear();
+           timeHookBB.clear();
+           audioHookBB.clear();
+           cn::init(rootCtrl_);
+           cn::set_kind(rootCtrl_, Kind::Panel);
+           cn::set_type_id(rootCtrl_, CtrlReg::get().builtin(Kind::Panel));
+           rootCtrl_.set_value<cn_b::PANEL, 1>(true);
+           hasAnyBass_ = false;
            zBucketCount = 0;
-           st = nullptr;
+           rootState_ = StateInfo<Mask>{};
+           rootState_.timeMs = TIME_MIN_SENTINEL_I64;
+           st = &rootState_;
            currentTimeMs = -1;
            projectDurationMs = 0;
-           temporalTable.dirty = true;
-           temporalTable.validChunkCount = 0;
-           styleValidFromMs = TIME_MIN_SENTINEL_I64;
-           styleValidUntilMs = TIME_MAX_SENTINEL_I64;
+           temporalTable.reset_to_empty();
+           lastRegimeId_ = 0u;
+           invalidate_horizon();
            warmDirtySlotsBB.clear();
-            diffAccumulator.clear();
+           hasWarmDirty_ = false;
+           diffAccumulator.clear();
            ++epoch;
            ++topologyEpoch;
            rebuild_dynamic_caches();
@@ -892,87 +1180,123 @@ namespace stockcut
            {
                recompute_track_mode(occ.pop_lsb());
            }
-           rebuild_z_shadows();
+           zShadowsDirty_ = true;
            touch();
        }
        // Returns the canonical stage width used by geometry and display-list generation.
        inline float stage_w() const { return stageW; }
        // Returns the canonical stage height used by geometry and display-list generation.
        inline float stage_h() const { return stageH; }
+        template <MediaType Type>
+        static void init_slot_type_T(Position& pos, u32 slot) noexcept {
+            using Traits = MediaTraits<Type>;
+            const TimelineItem& item = pos.items[slot];
+            if constexpr (Traits::kIsPath) {
+                if (!pos.baseSlotBlocks[slot].template get_value<bool>(path_bit::HAS_FILL)) {
+                    pos.baseSlotBlocks[slot].template set_value<path_reg::EFFECTIVE_FILL_COL>(0u);
+                    pos.activeSlotBlocks[slot].template set_value<path_reg::EFFECTIVE_FILL_COL>(0u);
+                }
+                if (!pos.baseSlotBlocks[slot].template get_value<bool>(path_bit::HAS_STROKE)) {
+                    pos.baseSlotBlocks[slot].template set_value<path_reg::EFFECTIVE_STROKE_C>(0u);
+                    pos.baseSlotBlocks[slot].template set_value<path_reg::EFFECTIVE_STROKE_W>(0.0f);
+                    pos.activeSlotBlocks[slot].template set_value<path_reg::EFFECTIVE_STROKE_C>(0u);
+                    pos.activeSlotBlocks[slot].template set_value<path_reg::EFFECTIVE_STROKE_W>(0.0f);
+                }
+            }
+            pos.staticLayout[slot].reserved0 = 0u;
+            pos.staticLayout[slot].rotateFlags = static_cast<u16>(fast_fmod360(item.rotateDeg));
+            if (pos.items[slot].tier >= MEDIA_TIER_NB) {
+                pos.items[slot].tier = 0; // khong bao gio roi khoi bitboard
+            }
+            pos.byTypeBB[ALL_ITEMS].set_bit(slot);
+            pos.byTypeBB[Traits::kTypeIdx].set_bit(slot);
+            pos.presentTypesMask |= static_cast<u16>(1u << Traits::kTypeIdx);
+            if constexpr (Type != MediaType::Audio && Type != MediaType::None) {
+                pos.visualSlotsBB.set_bit(slot);
+            }
+            if constexpr (Traits::kIsText) {
+                pos.textSlotsBB.set_bit(slot);
+            }
+            if constexpr (Traits::kIsContinuous) {
+                pos.continuousDynBB.set_bit(slot);
+            }
+            const u32 tierIdx = static_cast<u32>(pos.items[slot].tier);
+            assert(tierIdx < MEDIA_TIER_NB);
+            pos.byTierBB[tierIdx].set_bit(slot);
+        }
+
+        template <bool HasInitialBlock>
+        inline void put_item_impl(u32 slot, const TimelineItem &item, const TextBlock *initialBlock)
+        {
+            ensure_slot_capacity(slot + 1u);
+            if (byTypeBB[ALL_ITEMS].test_bit(slot))
+                remove_item(slot);
+            evalVisibleBB.clear_bit(slot);
+            evalInitializedBB.clear_bit(slot);
+            items[slot] = item;
+            {
+                CtrlNode& cnNode = ctrls[slot];
+                const Kind ck = ctrl_kind(item.type);
+                cn::set_kind(cnNode, ck);
+                cn::set_uid(cnNode, item.uid);
+                if (cn::type_id(cnNode) == 0u) {
+                    const u16 bid = CtrlReg::get().builtin(ck);
+                    cn::set_type_id(cnNode, bid);
+                    if (const CtrlDef* cd = CtrlReg::get().def(bid)) {
+                        cn::set_hooks(cnNode, cd->hooks());
+                        cn::set_deps(cnNode, cd->deps());
+                        hookedSlotsBB.set_bit(slot, cd->hooks() != 0u);
+                        timeHookBB.set_bit(slot, (cd->deps() & DEP_TIME) != 0u);
+                        audioHookBB.set_bit(slot, (cd->deps() & DEP_AUDIO) != 0u);
+                    }
+                }
+            }
+            if constexpr (HasInitialBlock) {
+                baseSlotBlocks[slot] = *initialBlock;
+                activeSlotBlocks[slot] = *initialBlock;
+            } else {
+                sync_slot_block_spatial_defaults(slot);
+            }
+            visit_media_type(item.type, [this, slot](auto tag) noexcept {
+                init_slot_type_T<decltype(tag)::value>(*this, slot);
+            });
+            recompute_track_mode(slot);
+            insert_z_order_slot(slot);
+            zShadowsDirty_ = true;
+            recompute_slot_static_occlusion(slot);
+            touch();
+        }
         // Stores one normalized item and updates its fixed bitboard memberships.
-       inline void put_item(u32 slot, const TimelineItem &item)
-       {
-           if (byTypeBB[ALL_ITEMS].test_bit(slot))
-               remove_item(slot);
-           evalVisibleBB.clear_bit(slot);
-           kfPlateauBB.clear_bit(slot);
-           items[slot] = item;
-           staticLayout[slot].maskFilter = (item.type == MediaType::Image) ? image_mask_filter(item) : 0u;
-           staticLayout[slot].rotateFlags = static_cast<u16>(fast_fmod360(item.rotateDeg));
-           if (items[slot].tier >= MEDIA_TIER_NB)
-           {
-               items[slot].tier = 0; // không bao giờ rơi khỏi bitboard
-           }
-           const u32 typeIdx = static_cast<u32>(item.type);
-           byTypeBB[ALL_ITEMS].set_bit(slot);
-           if (typeIdx < MEDIA_TYPE_NB)
-           {
-               byTypeBB[typeIdx].set_bit(slot);
-               presentTypesMask |= static_cast<u16>(1u << typeIdx);
-           }
-           if (item.type != MediaType::Audio && item.type != MediaType::None)
-           {
-               visualSlotsBB.set_bit(slot);
-               dirtyGenSlotsBB.set_bit(slot);
-           }
-           if (item.type == MediaType::Text || item.type == MediaType::Lyric)
-           {
-               textSlotsBB.set_bit(slot);
-           }
-           if (item.type == MediaType::Audio)
-           {
-               audioSlotsBB.set_bit(slot);
-           }
-           if (item.type == MediaType::Video || item.type == MediaType::Audio)
-           {
-               continuousDynBB.set_bit(slot);
-           }
-           const u32 tierIdx = static_cast<u32>(items[slot].tier);
-           if (tierIdx < MEDIA_TIER_NB)
-           {
-               byTierBB[tierIdx].set_bit(slot);
-           }
-           recompute_track_mode(slot);
-           insert_z_order_slot(slot);
-           rebuild_z_shadows();
-           recompute_slot_static_occlusion(slot);
-           touch();
-       }
+        inline void put_item(u32 slot, const TimelineItem &item)
+        {
+            put_item_impl<false>(slot, item, nullptr);
+        }
+        inline void put_item(u32 slot, const TimelineItem &item, const TextBlock &initialBlock)
+        {
+            put_item_impl<true>(slot, item, &initialBlock);
+        }
         // Removes one slot and clears its media, tier, mode, text, and bass state.
        inline void remove_item(u32 slot)
        {
-           const u32 s = slot & (MAX_TIMELINE_SLOTS - 1u);
-        remove_z_order_slot(slot);
+           const u32 s = clamp_slot(slot);
+           remove_z_order_slot(slot);
+           explicitOrderKeyBB_.clear_bit(slot);
+           slotOrderKey_[s] = 0;
            visualSlotsBB.clear_bit(slot);
-           dirtyGenSlotsBB.clear_bit(slot);
+           drawableVisualBB.clear_bit(slot);
            textSlotsBB.clear_bit(slot);
-           audioSlotsBB.clear_bit(slot);
            continuousDynBB.clear_bit(slot);
            const u32 typeIdx = static_cast<u32>(items[slot].type);
-           if (typeIdx < MEDIA_TYPE_NB)
+           assert(typeIdx < MEDIA_TYPE_NB);
+           byTypeBB[typeIdx].clear_bit(slot);
+           if (byTypeBB[typeIdx].empty())
            {
-               byTypeBB[typeIdx].clear_bit(slot);
-               if (byTypeBB[typeIdx].empty())
-               {
-                   presentTypesMask &= static_cast<u16>(~(1u << typeIdx));
-               }
+               presentTypesMask &= static_cast<u16>(~(1u << typeIdx));
            }
            byTypeBB[ALL_ITEMS].clear_bit(slot);
            const u32 tierIdx = static_cast<u32>(items[slot].tier);
-           if (tierIdx < MEDIA_TIER_NB)
-           {
-               byTierBB[tierIdx].clear_bit(slot);
-           }
+           assert(tierIdx < MEDIA_TIER_NB);
+           byTierBB[tierIdx].clear_bit(slot);
            for (u32 m = 0; m < TRACK_MODE_NB; ++m)
            {
                byModeBB[m].clear_bit(slot);
@@ -988,68 +1312,482 @@ namespace stockcut
            items[slot].type = MediaType::None;
            items[slot].uid = 0;
            evalVisibleBB.clear_bit(slot);
-           customOriginBB.clear_bit(slot);
-           kfPlateauBB.clear_bit(slot);
-           staticLayout[slot] = SlotStaticLayout{};
-           staticLayout[slot].topLevelIndex = static_cast<u8>(s);
-           tracks[slot] = KeyframeTrack{};
-           baseSlotBlocks[slot].clear(); activeSlotBlocks[slot].clear();
-           path::PathStringArena::instance().clear_slot(slot);
+           evalInitializedBB.clear_bit(slot);
+           evalCustomPivotBB.clear_bit(slot);
+           evalNonZeroRotBB.clear_bit(slot);
+           evalDynamicModeBB.clear_bit(slot);
+           staticLayout[slot] = Slot{};
+           staticLayout[slot].topLevelIndex = static_cast<u16>(s);
+           evalBox4_[slot]   = Vec4f{0.0f, 0.0f, 0.0f, 0.0f};
+           evalXform4_[slot] = Vec4f{0.0f, 0.0f, 0.0f, 0.0f};
+           evalMeta_[slot]   = EvalMeta{0u, 0u, 0u, 0u, 0.0f};
+           tracks[slot] = Track{};
+           slotDefProps[slot].clear();
+           slotKfProps[slot].clear();
+           slotImportantProps[slot].clear();
+           slotImportantReg_[slot] = 0u;
+           slotImportantBits_[slot] = 0ULL;
+           slotAnimPlaneMask_[slot] = 0u;
+           surfaces_.erase(slot);
+           surfTracks_.erase(slot);
+           surfAnimBB_.clear_bit(slot);
+           {
+               const TextBlock defBlk = make_default_slot_block();
+               baseSlotBlocks[slot] = defBlk;
+               activeSlotBlocks[slot] = defBlk;
+           }
+           unlink_child(slot);
+           cn::init(ctrls[slot]);
+           hookedSlotsBB.clear_bit(slot);
+           timeHookBB.clear_bit(slot);
+           audioHookBB.clear_bit(slot);
+           path::PathArena::instance().clear_slot(slot);
+           unit::Arena::get().clear_slot(slot);
+           Specs::get().clear_slot(slot);
            bassParams[slot].clear();
-           rebuild_z_shadows();
+           bassActiveBB_.clear_bit(slot);
+           hasAnyBass_ = bassActiveBB_.any();
+           zShadowsDirty_ = true;
            touch();
+       }
+       // ---------------------------------------------------------------------
+       // CORE CONTROL FRAMEWORK API (VisualTree + .effects[] + Lifecycle Hooks)
+       // ---------------------------------------------------------------------
+       [[nodiscard]] inline CtrlNode& ctrl(u32 slot) noexcept {
+           ensure_slot_capacity(slot + 1u);
+           return ctrls[clamp_slot(slot)];
+       }
+       [[nodiscard]] inline const CtrlNode& ctrl(u32 slot) const noexcept {
+           return ctrls[clamp_slot(slot)];
+       }
+       [[nodiscard]] inline CtrlNode& root_ctrl() noexcept { return rootCtrl_; }
+       [[nodiscard]] inline const CtrlNode& root_ctrl() const noexcept { return rootCtrl_; }
+
+       inline void set_ctrl_type(u32 slot, u16 typeId) noexcept {
+           ensure_slot_capacity(slot + 1u);
+           const u32 s = clamp_slot(slot);
+           CtrlNode& n = ctrls[s];
+           cn::set_type_id(n, typeId);
+           u32 hks = 0u, deps = 0u;
+           if (const CtrlDef* cd = CtrlReg::get().def(typeId)) {
+               hks  = cd->hooks();
+               deps = cd->deps();
+               if (cd->kind() != Kind::None) cn::set_kind(n, cd->kind());
+           }
+           cn::set_hooks(n, hks);
+           cn::set_deps(n, deps);
+           hookedSlotsBB.set_bit(s, hks != 0u);
+           timeHookBB.set_bit(s, (deps & DEP_TIME) != 0u);
+           audioHookBB.set_bit(s, (deps & DEP_AUDIO) != 0u);
+           if (items[s].type != MediaType::None) {
+               recompute_track_mode(s);
+           }
+           touch();
+       }
+       [[nodiscard]] inline u16 ctrl_type(u32 slot) const noexcept {
+           return cn::type_id(ctrls[clamp_slot(slot)]);
+       }
+
+       inline void unlink_child(u32 childSlot) noexcept {
+           const u32 c = clamp_slot(childSlot);
+           CtrlNode& ch = ctrls[c];
+           const u16 pSlot = cn::parent(ch);
+           if (pSlot == INVALID_U16) return;
+           CtrlNode& par = (pSlot == ROOT_SLOT_SENTINEL) ? rootCtrl_ : ctrls[clamp_slot(pSlot)];
+           u16 cur = cn::first(par);
+           u16 prev = INVALID_U16;
+           u32 guard = 0u;
+           const u32 cap = capacity_slots();
+           while (cur != INVALID_U16 && cur < cap && guard < cap) {
+               const u16 nxt = cn::next(ctrls[cur]);
+               if (cur == static_cast<u16>(c)) {
+                   if (prev == INVALID_U16) cn::set_first(par, nxt);
+                   else cn::set_next(ctrls[prev], nxt);
+                   if (cn::last(par) == static_cast<u16>(c)) cn::set_last(par, prev);
+                   break;
+               }
+               prev = cur;
+               cur = nxt;
+               ++guard;
+           }
+           cn::set_parent(ch, INVALID_U16);
+           cn::set_next(ch, INVALID_U16);
+       }
+
+       inline void link_child(u32 parentSlot, u32 childSlot, void* addArg = nullptr) noexcept {
+           ensure_slot_capacity(childSlot + 1u);
+           if (parentSlot != ROOT_SLOT_SENTINEL) ensure_slot_capacity(parentSlot + 1u);
+           const u32 c = clamp_slot(childSlot);
+           if (parentSlot == c) return;
+           unlink_child(c);
+           CtrlNode& par = (parentSlot == ROOT_SLOT_SENTINEL) ? rootCtrl_ : ctrls[clamp_slot(parentSlot)];
+           CtrlNode& ch  = ctrls[c];
+           cn::set_parent(ch, static_cast<u16>(parentSlot));
+           cn::set_next(ch, INVALID_U16);
+           const u16 tail = cn::last(par);
+           if (tail == INVALID_U16) {
+               cn::set_first(par, static_cast<u16>(c));
+               cn::set_last(par, static_cast<u16>(c));
+           } else {
+               cn::set_next(ctrls[tail], static_cast<u16>(c));
+               cn::set_last(par, static_cast<u16>(c));
+           }
+           if (parentSlot != ROOT_SLOT_SENTINEL && cn::has_hook(par, HK_ADD)) {
+               fire_hook(parentSlot, HK_ADD, static_cast<double>(currentTimeMs), addArg, c);
+           }
+       }
+
+       template <typename Fn>
+       inline void for_each_child(u32 parentSlot, Fn&& fn) const noexcept {
+           const CtrlNode& par = (parentSlot == ROOT_SLOT_SENTINEL) ? rootCtrl_ : ctrls[clamp_slot(parentSlot)];
+           u16 cur = cn::first(par);
+           u32 idx = 0u;
+           const u32 cap = capacity_slots();
+           while (cur != INVALID_U16 && cur < cap && idx < cap) {
+               const u16 nxt = cn::next(ctrls[cur]);
+               fn(idx, cur);
+               cur = nxt;
+               ++idx;
+           }
+       }
+
+       [[nodiscard]] inline effect_catalog::FxList effects(u32 slot) noexcept {
+           ensure_slot_capacity(slot + 1u);
+           const u32 s = clamp_slot(slot);
+           return effect_catalog::FxList{ &effect_catalog::global_effect_arena(), &ctrls[s], static_cast<u16>(s) };
+       }
+       [[nodiscard]] inline effect_catalog::FxList stage_effects() noexcept {
+           return effect_catalog::FxList{ &effect_catalog::global_effect_arena(), &rootCtrl_, INVALID_U16 };
+       }
+
+       inline bool fire_hook(u32 slot, Hook hk, double nowMs = 0.0, void* arg = nullptr, u32 sub = 0u) noexcept {
+           const bool isRoot = (slot == ROOT_SLOT_SENTINEL);
+           const CtrlNode& n = isRoot ? rootCtrl_ : ctrls[clamp_slot(slot)];
+           if (!cn::has_hook(n, hk)) return false;
+           HookCtx ctx{};
+           ctx.pos  = this;
+           ctx.fx   = &effect_catalog::global_effect_arena();
+           ctx.blk  = isRoot ? static_cast<void*>(&activeRootBlock) : static_cast<void*>(&activeSlotBlocks[clamp_slot(slot)]);
+           ctx.arg  = arg;
+           ctx.t    = nowMs;
+           ctx.lt   = isRoot ? nowMs : (nowMs - static_cast<double>(items[clamp_slot(slot)].startMs));
+           ctx.bass = 0.0f;
+           if (AudioMap* am = get_active_music_script(); am && am->totalSamples > 0u) {
+               ctx.bass = am->sample_level(nowMs >= 0.0 ? nowMs : 0.0);
+           }
+           ctx.slot = slot;
+           ctx.sub  = sub;
+           ctx.bits = 0u;
+           CtrlReg::get().call(cn::type_id(n), hk, ctx);
+           return (ctx.bits & 1u) == 0u;
+       }
+
+       inline void activate_hooks(u32 slot, u32 extraDepMask) noexcept {
+           ensure_slot_capacity(slot + 1u);
+           const u32 s = clamp_slot(slot);
+           CtrlNode& n = ctrls[s];
+           const u32 deps = cn::deps(n) | (extraDepMask & 0x3Fu);
+           cn::set_deps(n, deps);
+           hookedSlotsBB.set_bit(s, true);
+           if (deps & DEP_TIME)  timeHookBB.set_bit(s, true);
+           if (deps & DEP_AUDIO) audioHookBB.set_bit(s, true);
+           if (items[s].type != MediaType::None) {
+               recompute_track_mode(s);
+           }
+           touch();
+       }
+
+       // Universal OnEmit -> OnAdd(Unit&) driver for Image/Video GridNxM, Path, & custom Controls
+       inline u32 emit_units(u32 slot) noexcept {
+           const u32 s = clamp_slot(slot);
+           CtrlNode& n = ctrls[s];
+           auto& ua = unit::Arena::get();
+           if (cn::has_hook(n, HK_EMIT)) {
+               fire_hook(s, HK_EMIT, static_cast<double>(items[s].startMs), &ua);
+               if (ua.has(s)) {
+                   cn::set_units(n, true);
+                   return ua.slot(s)->count;
+               }
+           }
+           // Text units (slot-level OR per-span autonomous split) are emitted after HarfBuzz shaping
+           if (items[s].type == MediaType::Text) {
+               const auto* fs = txt::FlowArena::instance().get_slot(s);
+               if (!ua.has_rules(s) && !(fs && fs->hasSpanUnits != 0u)) return 0u;
+               const u32 cnt = txt::FlowArena::instance().emit_units(s, cn::type_id(n), this);
+               if (cnt > 0u) cn::set_units(n, true);
+               return cnt;
+           }
+           if (!ua.has_rules(s)) return 0u;
+           const unit::Slot* sd0 = ua.slot(s);
+           if (!sd0) return 0u;
+
+           // Image / Video GridNxM tiling or Whole-item Unit emission
+           const u32 gx = (sd0->split == 4u && sd0->gridX > 0u) ? sd0->gridX : 1u;
+           const u32 gy = (sd0->split == 4u && sd0->gridY > 0u) ? sd0->gridY : 1u;
+           const u32 total = gx * gy;
+           if (!ua.begin_emit(s, total)) return 0u;
+
+           unit::Slot* sd = ua.slot_mut(s);
+           const unit::Rule* rules = (sd && sd->ruleCount > 0u) ? ua.rules(sd->ruleBegin) : nullptr;
+           const u32 ruleCnt       = sd ? sd->ruleCount : 0u;
+           const auto& engine      = vm::VM::get();
+           const float bw          = max(1.0f, items[s].baseW);
+           const float bh          = max(1.0f, items[s].baseH);
+           const float invX        = 1.0f / static_cast<float>(gx);
+           const float invY        = 1.0f / static_cast<float>(gy);
+           const u8 ukind          = (items[s].type == MediaType::Video) ? 2u
+                                   : (items[s].type == MediaType::Path)  ? 3u : 1u;
+           float maxSettle         = 0.0f;
+
+           u32 idx = 0u;
+           for (u32 ry = 0u; ry < gy; ++ry) {
+               for (u32 rx = 0u; rx < gx; ++rx, ++idx) {
+                   const float u0 = static_cast<float>(rx) * invX;
+                   const float v0 = static_cast<float>(ry) * invY;
+                   const float u1 = static_cast<float>(rx + 1u) * invX;
+                   const float v1 = static_cast<float>(ry + 1u) * invY;
+                   const float cx = (u0 + u1) * 0.5f * bw;
+                   const float cy = (v0 + v1) * 0.5f * bh;
+                   const u32 sh   = murmur3_fmix32((s + 1u) * 73856093u ^ (idx + 1u) * 19349663u);
+                   const float seed = static_cast<float>(sh & 0x00FFFFFFu) * (1.0f / 16777216.0f);
+
+                   Unit u;
+                   un::init(u, ukind, static_cast<u16>(s));
+                   un::set_slice(u, static_cast<u16>(idx), static_cast<u16>(idx + 1u));
+                   un::set_uv(u, u0, v0, u1, v1);
+                   const float sMs = static_cast<float>(idx) * (sd ? sd->staggerMs : 0.0f);
+                   un::set_timing(u, sMs, sMs + (sd ? sd->durMs : 0.0f));
+
+                   for (u32 r = 0u; r < ruleCnt; ++r) {
+                       const unit::Rule& rule = rules[r];
+                       if (!engine.pred(rule.whenTape, idx, total, ry, cx, cy, seed)) continue;
+                       if (rule.flags & 1u) {
+                           const float rs = static_cast<float>(idx) * rule.staggerMs;
+                           un::set_timing(u, rs, rs + rule.durMs);
+                       }
+                       if (rule.cpuTape != 0u) un::set_tape(u, rule.cpuTape);
+                       if (rule.gpuSchema != 0u) un::set_schema(u, rule.gpuSchema);
+                       if (rule.fxSlot != INVALID_U16) {
+                           un::set_fx_head(u, rule.fxSlot);
+                           un::set_fx_cnt(u, static_cast<u8>(min<u32>(255u, un::fx_cnt(u) + 1u)));
+                       }
+                       if (rule.blend != 0u) un::set_blend(u, rule.blend);
+                       if (rule.settleMs > 0.0f) {
+                           const float endH = un::start_ms(u) + rule.settleMs;
+                           if (endH > maxSettle) maxSettle = endH;
+                       }
+                   }
+
+                   const unit::Meta meta{
+                       static_cast<u16>(idx), static_cast<u16>(total),
+                       static_cast<u16>(ry), static_cast<u16>(rx), cx, cy
+                   };
+                   u32 localIdx = 0u;
+                   Unit* pushed = ua.push(s, u, meta, localIdx);
+                   if (pushed && cn::has_hook(n, HK_ADD)) {
+                       fire_hook(s, HK_ADD, static_cast<double>(items[s].startMs), pushed, localIdx);
+                   }
+               }
+           }
+
+           ua.finalize(s);
+           if (const unit::Slot* fsd = ua.slot(s)) {
+               const auto& fxA = effect_catalog::global_effect_arena();
+               bool allSettle = (fsd->bucketCount > 0u) && (maxSettle > 0.0f);
+               const unit::Bucket* bks = ua.buckets(fsd->bucketBegin);
+               for (u32 b = 0u; b < fsd->bucketCount && allSettle; ++b) {
+                   const vm::Tape* tp = engine.at(bks[b].tape);
+                   if (!tp || !(tp->flags & vm::tf::SETTLE) ||
+                       (bks[b].fxSlot != INVALID_U16 && fxA.has_sub(bks[b].fxSlot))) {
+                       allSettle = false;
+                   }
+               }
+               ua.set_horizon(s, maxSettle, allSettle);
+           }
+           cn::set_units(n, true);
+           return total;
+       }
+
+       inline void eval_ctrl_hook(u32 slot, TimePoint nowMs) noexcept {
+           const u32 s = clamp_slot(slot);
+           const CtrlNode& n = ctrls[s];
+
+           // 0. Data-Plane Overwrite for keyframed Fx p[0..15] from shared KfArena -> regSlab (0 if downstream!)
+           auto& fxArena = effect_catalog::global_effect_arena();
+           if (__builtin_expect(fxArena.has_kf() && cn::fx_cnt(n) > 0u, 0)) {
+               const i32 localMs = static_cast<i32>(nowMs - items[s].startMs);
+               bool anyFxRamping = false;
+               fxArena.for_each_in(n, [&](u32, u16 fxSlot, const Fx&) noexcept {
+                   if (fxArena.has_kf(fxSlot)) {
+                       bool fxRamp = false;
+                       fxArena.eval_kf<false>(fxSlot, keyframeArena, localMs, &fxRamp);
+                       anyFxRamping |= fxRamp;
+                   }
+               });
+               if (anyFxRamping) rampingSlotsBB.set_bit(s);
+           }
+
+           // 1. Evaluate nested sub-effects (`fx.effects[]`) live into parent Fx regSlab
+           if (__builtin_expect(fxArena.has_sub() && cn::fx_cnt(n) > 0u, 0)) {
+               const float localSec = static_cast<float>(nowMs - items[s].startMs) * 0.001f;
+               const float durSec   = static_cast<float>(max<TimePoint>(0, items[s].endMs - items[s].startMs)) * 0.001f;
+               const float nowSec   = static_cast<float>(nowMs) * 0.001f;
+               float bass = 0.0f;
+               if (AudioMap* am = get_active_music_script(); am && am->totalSamples > 0u) {
+                   bass = am->sample_level(nowMs >= 0 ? static_cast<double>(nowMs) : 0.0);
+               }
+               fxArena.for_each_in(n, [&](u32, u16 fxSlot, const Fx&) noexcept {
+                   if (fxArena.has_sub(fxSlot)) {
+                       fxArena.eval_sub(fxSlot, localSec, durSec, nowSec, bass);
+                   }
+               });
+           }
+
+           // 2. HK_GEOM (Video/Audio TimeMap remap or Path Trim -> writes Spec)
+           if (__builtin_expect(cn::has_hook(n, HK_GEOM), 0)) {
+               Spec& spec = Specs::get().mut(s);
+               fire_hook(s, HK_GEOM, static_cast<double>(nowMs), &spec);
+               cn::set_spec(ctrls[s], true);
+           }
+
+           // 3. HK_EVAL (item-level Block / EvalPlanes transform)
+           if (cn::has_hook(n, HK_EVAL)) {
+               TextBlock& ab = activeSlotBlocks[s];
+               Vec4f& bx     = evalBox4_[s];
+               Vec4f& xf     = evalXform4_[s];
+               EvalMeta& mt  = evalMeta_[s];
+               ab.reg[0] = bx.x;
+               ab.reg[1] = bx.y;
+               ab.reg[2] = bx.z;
+               ab.reg[3] = bx.w;
+               ab.reg[text_reg::ROTATE_DEG] = xf.x;
+               ab.reg[text_reg::OPACITY]    = xf.y;
+               const TextBlock pre = ab;
+               fire_hook(s, HK_EVAL, static_cast<double>(nowMs));
+               if (ab.reg[0] != pre.reg[0] || ab.reg[1] != pre.reg[1] ||
+                   ab.reg[2] != pre.reg[2] || ab.reg[3] != pre.reg[3]) {
+                   bx = Vec4f{ ab.reg[0], ab.reg[1], ab.reg[2], ab.reg[3] };
+               }
+               if (ab.reg[text_reg::ROTATE_DEG] != pre.reg[text_reg::ROTATE_DEG]) {
+                   xf.x = ab.reg[text_reg::ROTATE_DEG];
+                   evalNonZeroRotBB.set_bit(s, xf.x != 0.0f);
+               }
+               if (ab.reg[text_reg::OPACITY] != pre.reg[text_reg::OPACITY]) {
+                   xf.y = ab.reg[text_reg::OPACITY];
+               }
+               if (ab.reg[text_reg::COLOR] != pre.reg[text_reg::COLOR]) {
+                   mt.resourceId = ab.template get_value<u32, text_reg::COLOR>();
+               }
+               evalVisibleBB.set_bit(s, xf.y > OPACITY_EPSILON);
+           }
+
+           // 4. Non-Text Unit 8-Wide SIMD128 evaluation (Image/Video Grid tiles, Path units) + Settle Horizon
+           auto& ua = unit::Arena::get();
+           if (__builtin_expect(items[s].type != MediaType::Text && ua.has(s), 0)) {
+               const unit::Slot* sd = ua.slot(s);
+               if (sd && sd->bucketCount > 0u) {
+                   const float localMs = static_cast<float>(nowMs - items[s].startMs);
+                   float bass = 0.0f;
+                   if (!(sd->flags & unit::sf::CAN_SETTLE)) {
+                       if (AudioMap* am = get_active_music_script(); am && am->totalSamples > 0u) {
+                           bass = am->sample_level(nowMs >= 0 ? static_cast<double>(nowMs) : 0.0);
+                       }
+                   }
+                   const bool extLive = !(sd->flags & unit::sf::CAN_SETTLE) && (bass != 0.0f || fxArena.has_sub() || fxArena.has_kf());
+                   if (!ua.can_skip_eval(s, localMs, extLive)) {
+                       const float localSec = localMs * 0.001f;
+                       const float durSec   = static_cast<float>(max<TimePoint>(0, items[s].endMs - items[s].startMs)) * 0.001f;
+                       const float nowSec   = static_cast<float>(nowMs) * 0.001f;
+                       const Vec4f& bx      = evalBox4_[s];
+                       const auto& engine   = vm::VM::get();
+                       unit::Dyn* dynBase   = ua.dyn_mut(0u);
+                       const unit::Bucket* buckets = ua.buckets(sd->bucketBegin);
+                       for (u32 b = 0u; b < sd->bucketCount; ++b) {
+                           const unit::Bucket& bk = buckets[b];
+                           if (bk.tape == 0u || bk.count == 0u) continue;
+                           const float* pPtr = nullptr;
+                           u32 pCnt = 0u;
+                           if (bk.fxSlot != INVALID_U16 && bk.fxSlot < fxArena.instanceCount) {
+                               const Fx& fx = fxArena.item(bk.fxSlot);
+                               pCnt = fx.floats();
+                               pPtr = (pCnt > 0u) ? fxArena.reg_ptr(fx.roff()) : nullptr;
+                           }
+                           engine.exec_bucket(
+                               bk.tape, ua, sd->begin, bk,
+                               localSec, durSec, nowSec, bass,
+                               bx.x, bx.y, bx.z - bx.x, bx.w - bx.y,
+                               pPtr, pCnt, dynBase
+                           );
+                       }
+                       ua.commit_eval(s, localMs);
+                   }
+               }
+           }
+
+           // 5. Symbolic HK_SAMPLE(Spec&) & HK_RENDER(Spec&) hooks
+           if (__builtin_expect(cn::has_hook(n, HK_SAMPLE), 0)) {
+               Spec& spec = Specs::get().mut(s);
+               fire_hook(s, HK_SAMPLE, static_cast<double>(nowMs), &spec);
+               cn::set_spec(ctrls[s], true);
+           }
+           if (__builtin_expect(cn::has_hook(n, HK_RENDER), 0)) {
+               Spec& spec = Specs::get().mut(s);
+               fire_hook(s, HK_RENDER, static_cast<double>(nowMs), &spec);
+               cn::set_spec(ctrls[s], true);
+           }
        }
         // Configures bass analysis cadence, palette size, and activation for one slot.
        inline void set_bass_params(u32 slot, float hop, u32 colorCount, u32 isBassActive)
        {
-           const u32 s = slot & (MAX_TIMELINE_SLOTS - 1u);
-        bassParams[slot].hop = (hop > 0.0f) ? hop : DEFAULT_BASS_HOP_F32;
-           bassParams[slot].colorCount = (colorCount <= MAX_BASS_COLORS) ? colorCount : MAX_BASS_COLORS;
-           bassParams[slot].isBassActive = isBassActive;
-           recompute_track_mode(slot);
+           ensure_slot_capacity(slot + 1u);
+           const u32 s = clamp_slot(slot);
+        bassParams[s].hop = (hop > 0.0f) ? hop : DEFAULT_BASS_HOP_F32;
+           bassParams[s].colorCount = (colorCount <= MAX_BASS_COLORS) ? colorCount : MAX_BASS_COLORS;
+           bassParams[s].isBassActive = isBassActive;
+           bassActiveBB_.set_bit(s, (isBassActive != 0u) && (bassParams[s].colorCount != 0u));
+           hasAnyBass_ = bassActiveBB_.any();
+           recompute_track_mode(s);
            touch();
        }
         // Writes one background/text palette pair into the slot's fixed color arrays.
        inline void set_bass_color(u32 slot, u32 colorIdx, u32 bgRgba, u32 textRgba)
        {
-           const u32 s = slot & (MAX_TIMELINE_SLOTS - 1u);
+           ensure_slot_capacity(slot + 1u);
+           const u32 s = clamp_slot(slot);
         const u32 c = colorIdx & (MAX_BASS_COLORS - 1u);
-        bassParams[slot].colorsBg[colorIdx] = bgRgba;
-           bassParams[slot].colorsText[colorIdx] = textRgba;
+        bassParams[s].colorsBg[c] = bgRgba;
+           bassParams[s].colorsText[c] = textRgba;
            touch();
        }
         // Stores hit-index data in the preallocated shared native hit arena.
        inline void set_bass_hit_data(u32 slot, const u16 *hits, u32 count)
        {
            if (!hits) return;
-        const u32 s = slot & (MAX_TIMELINE_SLOTS - 1u);
+           ensure_slot_capacity(slot + 1u);
+        const u32 s = clamp_slot(slot);
         const u32 n = (count <= MAX_BASS_HITS) ? count : MAX_BASS_HITS;
-           bassParams[slot].hitCount = n;
-           u16 *dst = g_bassHits[slot].data();
-           for (const u16 *src = hits, *const srcEnd = hits + n; src < srcEnd; ++src)
-           {
-               *dst++ = *src;
-           }
+           bassParams[s].hitCount = n;
+           bassParams[s].hitOffset = g_bassHits.append(hits, n);
            touch();
        }
         // Reports whether the requested fixed slot is configured for bass reactivity.
        inline bool is_bass_active(u32 slot) const noexcept
        {
-           return bassParams[slot & (MAX_TIMELINE_SLOTS - 1u)].isBassActive != 0;
+           return bassParams[clamp_slot(slot)].isBassActive != 0;
        }
         // Maps timeline time to a palette index using the shared hit array and configured hop.
        inline u32 resolve_bass_hit_index(u32 slot, TimePoint nowMs) const
        {
-           const u32 s = slot & (MAX_TIMELINE_SLOTS - 1u);
-        const BassBeatParams &bp = bassParams[slot];
+           const u32 s = clamp_slot(slot);
+        const BassCfg &bp = bassParams[slot];
            if (!bp.isBassActive || bp.colorCount == 0)
                return 0;
-           const auto* script = get_active_music_script();
-           if (script && script->totalSamples > 0)
+           const auto& script = *get_active_music_script();
+           if (script.totalSamples > 0)
            {
-               const u32 curHit = script->sample_hit_index(static_cast<double>(nowMs));
+               const u32 curHit = script.sample_hit_index(static_cast<double>(nowMs));
                const TimePoint startMs = items[slot].startMs;
-               const u32 startHit = (startMs > 0) ? script->sample_hit_index(static_cast<double>(startMs)) : 0;
+               const u32 startHit = (startMs > 0) ? script.sample_hit_index(static_cast<double>(startMs)) : 0;
                const u32 relHit = (curHit >= startHit) ? (curHit - startHit) : 0;
                return relHit % bp.colorCount;
            }
@@ -1062,63 +1800,52 @@ namespace stockcut
            const u32 curPos = (nowMs > 0) ? static_cast<u32>((static_cast<double>(nowMs) / MS_PER_SECOND_F64) / static_cast<double>(hop)) : 0;
            const TimePoint startMs = items[slot].startMs;
            const u32 startPos = (startMs > 0) ? static_cast<u32>((static_cast<double>(startMs) / MS_PER_SECOND_F64) / static_cast<double>(hop)) : 0;
-           const u32 curHit = (curPos < n) ? g_bassHits[slot][curPos] : g_bassHits[slot][n - 1];
-           const u32 startHit = (startPos < n) ? g_bassHits[slot][startPos] : g_bassHits[slot][n - 1];
+           const u16 *hitSlice = g_bassHits.slice(bp.hitOffset);
+           if (!hitSlice) return 0;
+           const u32 curHit = (curPos < n) ? hitSlice[curPos] : hitSlice[n - 1];
+           const u32 startHit = (startPos < n) ? hitSlice[startPos] : hitSlice[n - 1];
            const u32 relHit = (curHit >= startHit) ? (curHit - startHit) : 0;
            return relHit % bp.colorCount;
        }
-        // Resolves a slot's current bass-reactive background color or its base resource color.
+        // Resolves a slot's current bass-reactive background color or its pre-overwritten staticLayout color.
        inline u32 resolve_bass_bg_color(u32 slot, TimePoint nowMs) const
         {
-            const u32 s = slot & (MAX_TIMELINE_SLOTS - 1u);
-            const BassBeatParams &bp = bassParams[slot];
+            const u32 s = clamp_slot(slot);
+            const BassCfg &bp = bassParams[s];
             if (!bp.isBassActive || bp.colorCount == 0)
-            {
-                const auto &st = activeStyleEnv.targets[static_cast<u32>(MediaType::Background)];
-                if ((items[slot].flags & 128u) == 0 && st.template get_value<bool, 0, 1>())
-                    return st.template get_value<u32, text_reg::COLOR>();
-                return items[slot].resourceId;
-            }
-            const u32 idx = resolve_bass_hit_index(slot, nowMs);
-            return bp.colorsBg[idx];
+                return staticLayout[s].resolvedResource;
+            return bp.colorsBg[resolve_bass_hit_index(s, nowMs)];
         }
         inline u32 resolve_bass_text_color(u32 slot, TimePoint nowMs) const
        {
-           const u32 s = slot & (MAX_TIMELINE_SLOTS - 1u);
-        const BassBeatParams &bp = bassParams[slot];
+           const u32 s = clamp_slot(slot);
+           const BassCfg &bp = bassParams[s];
            if (!bp.isBassActive || bp.colorCount == 0)
-               return activeSlotBlocks[slot].template get_value<u32, text_reg::COLOR>();
-           const u32 idx = resolve_bass_hit_index(slot, nowMs);
-           return bp.colorsText[idx];
+               return activeSlotBlocks[s].template get_value<u32, text_reg::COLOR>();
+           return bp.colorsText[resolve_bass_hit_index(s, nowMs)];
        }
         // Background active trên cùng tại một tập activeBB (dùng chung cho Cold-Path & Hot-Path Fallback)
-       inline u8 eval_active_bg_from_bb(Mask activeBB) const noexcept
+       inline SlotIdx eval_active_bg_from_bb(const Mask& activeBB) const noexcept
        {
-           Mask bb = activeBB & byTypeBB[static_cast<u32>(MediaType::Background)];
-           u32 best = static_cast<u32>(CAPACITY);
+           auto bb = activeBB & byTypeBB[static_cast<u32>(MediaType::Background)];
+           u32 best = static_cast<u32>(BG_SENTINEL);
            i64 bestKey = -1;
            bb.for_each_active([this, &best, &bestKey](u32 s) {
-               const TimelineItem &it = items[s];
-               const i64 key = ((static_cast<i64>(it.zIndex) + Z_INDEX_SORT_BIAS) << 6) | static_cast<i64>(s);
+               const i64 key = ((static_cast<i64>(effective_order_key(s)) + Z_INDEX_SORT_BIAS) << kSlotBits) | static_cast<i64>(s);
                const i64 take = static_cast<i64>(key > bestKey);
                const i64 mask = -take;
                best = static_cast<u32>((static_cast<i64>(s) & mask) | (static_cast<i64>(best) & ~mask));
                bestKey = (key & mask) | (bestKey & ~mask);
            });
-           return static_cast<u8>(best);
+           return static_cast<SlotIdx>(best);
        }
         // Background active trên cùng tại nowMs (zIndex lớn nhất; hòa -> slot lớn hơn).
        inline u32 active_background_slot(TimePoint nowMs) const
        {
-           if (lastQueriedChunkTag != INVALID_U16 && nowMs == currentTimeMs)
-               return static_cast<u32>(lastQueriedChunkActiveBgSlot);
-           if (st && nowMs == currentTimeMs)
-           {
-               const Mask bgActive = st->activeBB & byTypeBB[static_cast<u32>(MediaType::Background)];
-               return static_cast<u32>(eval_active_bg_from_bb(bgActive));
-           }
+           if (st != &rootState_ && nowMs == currentTimeMs)
+               return static_cast<u32>(temporalTable.entry(lastRegimeId_).activeBgSlot);
            Mask bgCandidates = byTypeBB[static_cast<u32>(MediaType::Background)];
-           Mask bgActive{};
+           Mask bgActive;
            bgCandidates.for_each_active([this, nowMs, &bgActive](u32 s) {
                const TimelineItem &it = items[s];
                const bool inRange = (nowMs >= it.startMs) & (nowMs < it.endMs);
@@ -1126,128 +1853,116 @@ namespace stockcut
            });
            return static_cast<u32>(eval_active_bg_from_bb(bgActive));
        }
-        // Màu fill runtime theo kiến trúc bộ nhớ vật lý: Đọc O(1) từ L1 cache không rẽ nhánh
+        // Direct Data-Plane Reads (0 activeStyleEnv touch, 0 if): activeSlotBlocks[s] is already overwritten!
         [[nodiscard]] inline ColorRGBA resolve_slot_color(u32 slot, TimePoint nowMs) const noexcept
         {
-            const u32 s = slot & (MAX_TIMELINE_SLOTS - 1u);
-            const BassBeatParams &bp = bassParams[s];
-            if (__builtin_expect(bp.isBassActive && bp.colorCount, 0))
+            const u32 s = clamp_slot(slot);
+            if (__builtin_expect(hasAnyBass_, 0))
             {
-                const u32 packed = (items[s].type == MediaType::Background)
-                    ? bp.colorsBg[resolve_bass_hit_index(s, nowMs)]
-                    : bp.colorsText[resolve_bass_hit_index(s, nowMs)];
-                return ColorRGBA::from_packed(packed);
+                const BassCfg &bp = bassParams[s];
+                if (bp.isBassActive && bp.colorCount)
+                {
+                    const u32 packed = (items[s].type == MediaType::Background)
+                        ? bp.colorsBg[resolve_bass_hit_index(s, nowMs)]
+                        : bp.colorsText[resolve_bass_hit_index(s, nowMs)];
+                    return ColorRGBA::from_packed(packed);
+                }
             }
-            return ColorRGBA::from_packed(activeSlotBlocks[s].template get_value<u32, 4>(16));
+            return ColorRGBA::from_packed(activeSlotBlocks[s].template get_value<u32, text_reg::COLOR>());
         }
 
-        // Màu chữ runtime: Đọc O(1) từ L1 cache, triệt tiêu 100% rẽ nhánh và quét background tìm cha
         inline u32 resolve_text_color(u32 slot, TimePoint nowMs) const noexcept
         {
-            const u32 s = slot & (MAX_TIMELINE_SLOTS - 1u);
-            const BassBeatParams &bp = bassParams[s];
-            if (__builtin_expect(bp.isBassActive && bp.colorCount, 0))
-                return bp.colorsText[resolve_bass_hit_index(s, nowMs)];
-
-            const MediaType type = items[s].type;
-            const u32 typeIdx = static_cast<u32>(type);
-            if (typeIdx < MEDIA_TYPE_NB)
+            const u32 s = clamp_slot(slot);
+            if (__builtin_expect(hasAnyBass_, 0))
             {
-                const auto &st = activeStyleEnv.targets[typeIdx];
-                if (st.has_prop(text_reg::COLOR)) return st.template get_value<u32, text_reg::COLOR>();
+                const BassCfg &bp = bassParams[s];
+                if (bp.isBassActive && bp.colorCount)
+                    return bp.colorsText[resolve_bass_hit_index(s, nowMs)];
             }
-            if (type == MediaType::Lyric)
-            {
-                const auto &stText = activeStyleEnv.targets[static_cast<u32>(MediaType::Text)];
-                if (stText.has_prop(text_reg::COLOR)) return stText.template get_value<u32, text_reg::COLOR>();
-            }
-            else if (type == MediaType::Text)
-            {
-                const auto &stLyric = activeStyleEnv.targets[static_cast<u32>(MediaType::Lyric)];
-                if (stLyric.has_prop(text_reg::COLOR)) return stLyric.template get_value<u32, text_reg::COLOR>();
-            }
-            const u32 tc = activeSlotBlocks[s].template get_value<u32, text_reg::COLOR>();
-            return (tc != 0u) ? tc : RGBA_OPAQUE_WHITE;
+            return activeSlotBlocks[s].template get_value<u32, text_reg::COLOR>();
         }
-        [[nodiscard]] inline u32 resolve_text_bg_color(u32 slot) const noexcept
+        [[gnu::noinline]] u32 resolve_text_color_or_res(u32 slot, TimePoint nowMs) const noexcept
         {
-            const u32 s = slot & (MAX_TIMELINE_SLOTS - 1u);
-            const MediaType type = items[s].type;
-            const u32 typeIdx = static_cast<u32>(type);
-            if (typeIdx < MEDIA_TYPE_NB)
-            {
-                const auto &st = activeStyleEnv.targets[typeIdx];
-                if (st.has_prop(text_reg::BG_COLOR)) return st.template get_value<u32, text_reg::BG_COLOR>();
-            }
-            return activeSlotBlocks[s].template get_value<u32, text_reg::BG_COLOR>();
+            const u32 s = clamp_slot(slot);
+            const u32 typeIdx = static_cast<u32>(items[s].type);
+            if (activeStyleEnv.targets[typeIdx].has_prop(text_reg::COLOR) || items[s].resourceId != 0u)
+                return staticLayout[s].resolvedResource;
+            return resolve_text_color(s, nowMs);
         }
-        [[nodiscard]] inline u32 resolve_path_fill_color(u32 slot, TimePoint nowMs) const noexcept
+        [[nodiscard]] [[gnu::always_inline]] inline u32 resolve_text_bg_color(u32 slot) const noexcept
         {
-            (void)nowMs;
-            const u32 s = slot & (MAX_TIMELINE_SLOTS - 1u);
-            const auto &st = activeStyleEnv.targets[static_cast<u32>(MediaType::Path)];
-            if (__builtin_expect(st.has_prop(text_reg::COLOR), 1)) return st.template get_value<u32, text_reg::COLOR>();
-            if (!activeSlotBlocks[s].template get_value<bool>(path_bit::HAS_FILL)) return 0u;
-            return activeSlotBlocks[s].template get_value<u32, 4>(path_reg::EFFECTIVE_FILL_COL);
+            return activeSlotBlocks[clamp_slot(slot)].template get_value<u32, text_reg::BG_COLOR>();
         }
-        [[nodiscard]] inline u32 resolve_path_stroke_color(u32 slot, TimePoint nowMs) const noexcept
+        [[nodiscard]] [[gnu::always_inline]] inline u32 resolve_path_fill_color(u32 slot, TimePoint) const noexcept
         {
-            (void)nowMs;
-            const u32 s = slot & (MAX_TIMELINE_SLOTS - 1u);
-            const auto &st = activeStyleEnv.targets[static_cast<u32>(MediaType::Path)];
-            if (st.has_prop(text_reg::STROKE_COLOR)) return st.template get_value<u32, text_reg::STROKE_COLOR>();
-            if (!activeSlotBlocks[s].template get_value<bool>(path_bit::HAS_STROKE)) return 0u;
-            return activeSlotBlocks[s].template get_value<u32, 4>(path_reg::EFFECTIVE_STROKE_C);
+            return activeSlotBlocks[clamp_slot(slot)].template get_value<u32, path_reg::EFFECTIVE_FILL_COL>();
         }
-        [[nodiscard]] inline float resolve_path_stroke_width(u32 slot, TimePoint nowMs) const noexcept
+        [[nodiscard]] [[gnu::always_inline]] inline u32 resolve_path_stroke_color(u32 slot, TimePoint) const noexcept
         {
-            (void)nowMs;
-            const u32 s = slot & (MAX_TIMELINE_SLOTS - 1u);
-            const auto &st = activeStyleEnv.targets[static_cast<u32>(MediaType::Path)];
-            if (st.has_prop(text_reg::STROKE_WIDTH)) return st.template get_value<float, text_reg::STROKE_WIDTH>();
-            if (!activeSlotBlocks[s].template get_value<bool>(path_bit::HAS_STROKE)) return 0.0f;
-            return activeSlotBlocks[s].template get_value<float, 4>(path_reg::EFFECTIVE_STROKE_W);
+            return activeSlotBlocks[clamp_slot(slot)].template get_value<u32, path_reg::EFFECTIVE_STROKE_C>();
         }
-        inline const BassBeatParams &get_bass_params(u32 slot) const
+        [[nodiscard]] [[gnu::always_inline]] inline float resolve_path_stroke_width(u32 slot, TimePoint) const noexcept
+        {
+            return activeSlotBlocks[clamp_slot(slot)].template get_value<float, path_reg::EFFECTIVE_STROKE_W>();
+        }
+        inline const BassCfg &get_bass_params(u32 slot) const
        {
-           return bassParams[slot & (MAX_TIMELINE_SLOTS - 1u)];
+           return bassParams[clamp_slot(slot)];
        }
-        // Stores normalized text layout/reveal parameters and refreshes slot specialization.
+        // Stores normalized text/media layout parameters and enforces Zero-Compare Pre-Populated Default invariants.
        inline void set_slot_text_block(u32 slot, const TextBlock &b)
        {
-           const u32 s = slot & (MAX_TIMELINE_SLOTS - 1u);
-           baseSlotBlocks[s] = b;
-           activeSlotBlocks[s] = b;
-           recompute_track_mode(slot);
+           ensure_slot_capacity(slot + 1u);
+           const u32 s = clamp_slot(slot);
+           const float prevOpacity = baseSlotBlocks[s].reg[text_reg::OPACITY];
+           TextBlock normalized = b;
+           // Normalize cold authoring defaults so Hot Path reads unconditionally without cmp/test
+           if (!normalized.template get_value<bool>(0) && normalized.reg[text_reg::OPACITY] == 0.0f) {
+               normalized.reg[text_reg::OPACITY] = (prevOpacity > 0.0f) ? prevOpacity : 1.0f;
+           }
+           if (normalized.reg[text_reg::LINE_HEIGHT] <= 0.0f) {
+               normalized.reg[text_reg::LINE_HEIGHT] = static_cast<float>(DEFAULT_LINE_HEIGHT);
+           }
+           const MediaType t = items[s].type;
+           if (t == MediaType::Text &&
+               normalized.template get_value<u32, text_reg::COLOR>() == 0u) {
+               normalized.template set_value<text_reg::COLOR>(RGBA_OPAQUE_WHITE);
+           } else if (t == MediaType::Path) {
+               if (!normalized.template get_value<bool>(path_bit::HAS_FILL)) {
+                   normalized.template set_value<path_reg::EFFECTIVE_FILL_COL>(0u);
+               }
+               if (!normalized.template get_value<bool>(path_bit::HAS_STROKE)) {
+                   normalized.template set_value<path_reg::EFFECTIVE_STROKE_C>(0u);
+                   normalized.template set_value<path_reg::EFFECTIVE_STROKE_W>(0.0f);
+               }
+           }
+           baseSlotBlocks[s] = normalized;
+           activeSlotBlocks[s] = normalized;
+           sync_slot_block_spatial_defaults(s);
+           recompute_track_mode(s);
            touch();
        }
-        // Returns immutable native text parameters for the requested slot.
-       inline const KeyframeTrack &get_track(u32 slot) const
+        // Returns immutable unified 32-byte Track header for the requested slot.
+       inline const Track &get_track(u32 slot) const noexcept
        {
-           return tracks[slot & (MAX_TIMELINE_SLOTS - 1u)];
+           return tracks[clamp_slot(slot)];
+       }
+       [[nodiscard]] inline const KfArena &keyframe_arena() const noexcept
+       {
+           return keyframeArena;
+       }
+       [[nodiscard]] inline KfArena &keyframe_arena_mut() noexcept
+       {
+           return keyframeArena;
+       }
+       [[nodiscard]] inline bool has_animated_text_shape(u32 slot) const noexcept
+       {
+           return (tracks[clamp_slot(slot)].animRegMaskLo & text_reg::kShapeRegMask) != 0u;
        }
        inline const TextBlock &slot_text_block(u32 slot) const noexcept
        {
-           return activeSlotBlocks[slot & (MAX_TIMELINE_SLOTS - 1u)];
-       }
-        inline void set_text_reveal_timing(
-           u32 slot, double durationMs, double staggerMs
-       )
-       {
-           const u32 s = slot & (MAX_TIMELINE_SLOTS - 1u);
-           baseSlotBlocks[s].template set_value<text_reg::REVEAL_DURATION_MS>(static_cast<float>(durationMs));
-           baseSlotBlocks[s].template set_value<text_reg::REVEAL_STAGGER_MS>(static_cast<float>(staggerMs));
-           activeSlotBlocks[s].template set_value<text_reg::REVEAL_DURATION_MS>(static_cast<float>(durationMs));
-           activeSlotBlocks[s].template set_value<text_reg::REVEAL_STAGGER_MS>(static_cast<float>(staggerMs));
-           touch();
-       }
-        inline double get_text_reveal_duration_ms(u32 slot) const
-       {
-           return static_cast<double>(activeSlotBlocks[slot & (MAX_TIMELINE_SLOTS - 1u)].template get_value<float, text_reg::REVEAL_DURATION_MS>());
-       }
-        inline double get_text_reveal_stagger_ms(u32 slot) const
-       {
-           return static_cast<double>(activeSlotBlocks[slot & (MAX_TIMELINE_SLOTS - 1u)].template get_value<float, text_reg::REVEAL_STAGGER_MS>());
+           return activeSlotBlocks[clamp_slot(slot)];
        }
         // Exposes the slot blocks arena for zero-copy host reads.
        inline const TextBlock *text_params_arena() const noexcept
@@ -1255,325 +1970,191 @@ namespace stockcut
            return activeSlotBlocks.data();
        }
 
-        // Writes one normalized keyframe directly into the unified KeyframeArena SoA Hot Stream (C-ABI / legacy shim).
-       inline void set_keyframe(u32 slot, u32 kfIdx, i32 offsetMs, float opacity, float x, float y, float w, float h, float rotateDeg, float scale)
-       {
-           const u32 s = slot & (CAPACITY - 1u);
-           const u32 k = (kfIdx < MAX_KEYFRAMES_PER_SLOT) ? kfIdx : (MAX_KEYFRAMES_PER_SLOT - 1u);
-           KeyframeTrack &hdr = tracks[s];
-
-           if (hdr.spatialOffset == INVALID_U32 ||
-               (hdr.flags & KF_TRACK_FLAG_FROM_LEGACY) == 0u ||
-               !keyframeArena.buffer)
-           {
-               const u32 prevCount = hdr.count;
-               const u32 prevContentMask = hdr.contentMask;
-               const u8 prevEasing = hdr.easing;
-               const u8 prevHasSpatial = hdr.hasSpatial;
-               const u64 prevKfProps = hdr.keyframedProps;
-               constexpr usize maxSentinelSlots = MAX_KEYFRAMES_PER_SLOT + 2u;
-               u32 kfOff = INVALID_U32;
-               u8 *kfMem = keyframeArena.alloc_aligned(maxSentinelSlots * sizeof(NativeKeyframe), alignof(NativeKeyframe), kfOff);
-               u32 invOff = INVALID_U32;
-               u8 *invMem = keyframeArena.alloc_aligned(maxSentinelSlots * sizeof(double), alignof(double), invOff);
-               if (!kfMem || !invMem)
-                   return;
-               std::memset(kfMem, 0, maxSentinelSlots * sizeof(NativeKeyframe));
-               std::memset(invMem, 0, maxSentinelSlots * sizeof(double));
-               hdr = KeyframeTrack{};
-               hdr.spatialOffset = kfOff;
-               hdr.invSpanOffset = invOff;
-               hdr.styleColorOffset = INVALID_U32;
-               hdr.count = prevCount;
-               hdr.contentMask = prevContentMask;
-               hdr.easing = prevEasing;
-               hdr.hasSpatial = prevHasSpatial;
-               hdr.keyframedProps = prevKfProps;
-               hdr.flags = KF_TRACK_FLAG_FROM_LEGACY;
-           }
-
-           NativeKeyframe *arr = reinterpret_cast<NativeKeyframe *>(keyframeArena.buffer.get() + hdr.spatialOffset);
-           arr[k + 1u] = NativeKeyframe{offsetMs, opacity, x, y, w, h, rotateDeg, scale};
-           if (k + 1u > hdr.count)
-               hdr.count = static_cast<u16>(k + 1u);
-           bake_track_sentinels_impl(s, true);
-           touch();
-       }
-
-       // Lưu trữ trực tiếp dòng Keyframe SoA vào KeyframeArena (Zero intermediate comp::Keyframe copy):
-       // - Hot Spatial Stream (32B/kf): NativeKeyframe[0..n+1] + double invSpan[0..n+1]
-       // - Conditional StyleColor Stream (48B/kf): CHỈ cấp phát khi cMask != 0!
-       inline void set_staged_keyframes(
+       // Universal Anonymous Keyframe Setter: accepts Keyframe<M> for ANY Media<M>
+       // (Text, Lyric, Path, Image, Video, Background, Audio) and bakes sparse SoA into KfArena.
+       template <typename M>
+       inline void set_keyframes(
            u32 slot,
-           const NativeKeyframe* inSpatial,
-           const StyleColorKeyframe* inStyleColor,
+           const Keyframe<M>* inKfs,
            u32 count,
-           u32 easing,
-           const NativeKeyframe& baseSpatial,
-           const StyleColorKeyframe& baseStyleColor,
-           u8 cMask,
-           u64 kfPropsWord0 = 0ULL
+           const M& baseState,
+           u32 easing = 0u,
+           u32 contentMask = 0u,
+           u64 kfPropsWord0 = 0ULL,
+           bool forceSpatialFlag = false,
+           stockcut::Mask<u64[M::kRegBlocks]> forceAnimMask = stockcut::Mask<u64[M::kRegBlocks]>{}
        ) noexcept
        {
-           const u32 s = slot & (CAPACITY - 1u);
-           KeyframeTrack& hdr = tracks[s];
-           const u32 prevContentMask = hdr.contentMask;
-           const u8 prevHasSpatial = hdr.hasSpatial;
-           hdr = KeyframeTrack{};
-           hdr.easing = static_cast<u8>(easing & (EASING_CURVE_NB - 1u));
-           hdr.contentMask = prevContentMask;
-           hdr.hasSpatial = prevHasSpatial;
-           if (!inSpatial || count == 0) {
-               return;
+           ensure_slot_capacity(slot + 1u);
+           const u32 s = clamp_slot(slot);
+           Track& hdr = tracks[s];
+           const u32 prevContentMask = (contentMask != 0u) ? contentMask : hdr.contentMask;
+           hdr.template bake_from_keyframes<M>(
+               keyframeArena,
+               inKfs,
+               count,
+               baseState,
+               static_cast<u8>(easing & TRACK_EASING_MASK),
+               prevContentMask,
+               forceSpatialFlag,
+               forceAnimMask);
+           if (kfPropsWord0 != 0ULL) {
+               slotKfProps[s].clear();
+               slotKfProps[s].words[0] = kfPropsWord0;
            }
-           const u32 n = (count <= MAX_KEYFRAMES_PER_SLOT) ? count : MAX_KEYFRAMES_PER_SLOT;
-           hdr.count = static_cast<u16>(n);
-
-           const usize kfCountWithSentinels = static_cast<usize>(n) + 2u;
-           u32 kfOff = INVALID_U32;
-           u8* kfMem = keyframeArena.alloc_aligned(kfCountWithSentinels * sizeof(NativeKeyframe), alignof(NativeKeyframe), kfOff);
-           u32 invOff = INVALID_U32;
-           u8* invMem = keyframeArena.alloc_aligned(kfCountWithSentinels * sizeof(double), alignof(double), invOff);
-           if (!kfMem || !invMem) {
-               hdr = KeyframeTrack{};
-               return;
-           }
-           NativeKeyframe* sentinelArr = reinterpret_cast<NativeKeyframe*>(kfMem);
-           double* invArr = reinterpret_cast<double*>(invMem);
-
-           for (u32 i = 0; i < n; ++i) {
-               sentinelArr[i + 1u] = inSpatial[i];
-           }
-           sentinelArr[0] = (n > 0) ? sentinelArr[1] : baseSpatial;
-           sentinelArr[0].offsetMs = KF_GATEKEEPER_MIN_I32;
-           sentinelArr[n + 1u] = (n > 0) ? sentinelArr[n] : baseSpatial;
-           sentinelArr[n + 1u].offsetMs = KF_GATEKEEPER_MAX_I32;
-
-           invArr[0] = 0.0;
-           invArr[n + 1u] = 0.0;
-           for (u32 k = 0; k < n; ++k) {
-               if (k + 1u < n) {
-                   const i32 span = sentinelArr[k + 2u].offsetMs - sentinelArr[k + 1u].offsetMs;
-                   invArr[k + 1u] = (span > 0) ? (1.0 / static_cast<double>(span)) : 0.0;
-               } else {
-                   invArr[k + 1u] = 0.0;
-               }
-           }
-
-           hdr.spatialOffset = kfOff;
-           hdr.invSpanOffset = invOff;
-           hdr.activeColorKfMask = cMask;
-           if (cMask != 0 && inStyleColor) {
-               u32 scOff = INVALID_U32;
-               u8* scMem = keyframeArena.alloc_aligned(
-                   kfCountWithSentinels * sizeof(StyleColorKeyframe), alignof(StyleColorKeyframe), scOff);
-               if (scMem) {
-                   StyleColorKeyframe* scArr = reinterpret_cast<StyleColorKeyframe*>(scMem);
-                   for (u32 i = 0; i < n; ++i) {
-                       scArr[i + 1u] = inStyleColor[i];
-                   }
-                   scArr[0] = (n > 0) ? scArr[1] : baseStyleColor;
-                   scArr[n + 1u] = (n > 0) ? scArr[n] : baseStyleColor;
-                   hdr.styleColorOffset = scOff;
-               }
-           }
-
-           hdr.keyframedProps = kfPropsWord0;
-           hdr.lastTypedIdx = 0;
-           hdr.lastContentIdx = 0;
-           if (hdr.activeColorKfMask != 0) {
-               hdr.hasSpatial = 1u;
-           }
+           activeSlotBlocks[s] = baseSlotBlocks[s];
+           slotHornerKey[s] = 0ULL;
+           slotPoly4[s].key = 0ULL;
+           evalVisibleBB.clear_bit(s);
+           evalInitializedBB.clear_bit(s);
            recompute_track_mode(s);
            touch();
        }
 
-       [[nodiscard]] inline const KeyframeTrack& typed_kf_header(u32 slot) const noexcept {
-           return tracks[slot & (CAPACITY - 1u)];
+       // C-ABI single-keyframe writer: writes directly into anonymous Keyframe<Media<MediaType::Text>> -> Track.
+       // Zero Kf / ColorKf / KfTrack structs!
+       inline void set_keyframe(u32 slot, u32 kfIdx, i32 offsetMs, float opacity, float x, float y, float w, float h, float rotateDeg, float scale)
+       {
+           ensure_slot_capacity(slot + 1u);
+           const u32 s = clamp_slot(slot);
+           const u32 k = (kfIdx < MAX_KEYFRAMES_PER_SLOT) ? kfIdx : (MAX_KEYFRAMES_PER_SLOT - 1u);
+           const Track& oldTr = tracks[s];
+           const u32 newCount = (k + 1u > oldTr.count) ? (k + 1u) : oldTr.count;
+           const u8 easing = oldTr.default_easing();
+           const u32 prevContentMask = oldTr.contentMask;
+
+           using UniversalMedia = Media<MediaType::Text, TextBlock>;
+           UniversalMedia baseM{};
+           static_cast<TextBlock&>(baseM) = baseSlotBlocks[s];
+           const TimelineItem& it = items[s];
+           baseM.reg[0] = it.baseX;
+           baseM.reg[1] = it.baseY;
+           baseM.reg[2] = it.baseX + it.baseW;
+           baseM.reg[3] = it.baseY + it.baseH;
+           baseM.reg[4] = it.rotateDeg;
+           baseM.reg[5] = 1.0f;
+           baseM.reg[6] = baseSlotBlocks[s].template get_value<float, text_reg::OPACITY>();
+
+           MultiArray<Keyframe<UniversalMedia>, MAX_KEYFRAMES_PER_SLOT> staging;
+           for (u32 i = 0u; i < newCount; ++i) {
+               staging[i].offsetMs = (i < oldTr.count) ? oldTr.offset_ms(keyframeArena, i) : 0;
+               staging[i].easing = easing;
+               staging[i].state = baseM;
+               if (i < oldTr.count && oldTr.has_frames() && oldTr.lerpOff != INVALID_U32) {
+                   const u8* addrs = oldTr.lerp_addrs_ptr(keyframeArena);
+                   const float* row = oldTr.lerp_vals_ptr(keyframeArena) + (static_cast<usize>(i) + 1u) * oldTr.lerp_stride();
+                   for (u32 c = 0u; c < oldTr.lerpCh; ++c) {
+                       staging[i].state.reg[addrs[c]] = row[c];
+                   }
+               }
+           }
+
+           const float effW = (w > 0.0f || scale == 0.0f) ? w : it.baseW;
+           const float effH = (h > 0.0f || scale == 0.0f) ? h : it.baseH;
+           staging[k].offsetMs = offsetMs;
+           staging[k].easing = easing;
+           staging[k].state.reg[0] = x;
+           staging[k].state.reg[1] = y;
+           staging[k].state.reg[2] = x + effW;
+           staging[k].state.reg[3] = y + effH;
+           staging[k].state.reg[4] = rotateDeg;
+           staging[k].state.reg[5] = scale;
+           staging[k].state.reg[6] = opacity;
+
+           tracks[s].template bake_from_keyframes<UniversalMedia>(
+               keyframeArena,
+               staging.data(),
+               newCount,
+               baseM,
+               easing,
+               prevContentMask,
+               true,
+               stockcut::Mask<u64[1]>(0x7FULL));
+           slotHornerKey[s] = 0ULL;
+           slotPoly4[s].key = 0ULL;
+           evalVisibleBB.clear_bit(s);
+           evalInitializedBB.clear_bit(s);
+           touch();
        }
 
        [[nodiscard]] inline i32 keyframe_offset_ms(u32 slot, u32 kfIdx) const noexcept
        {
-           const u32 s = slot & (CAPACITY - 1u);
-           const KeyframeTrack &tr = tracks[s];
-           if (tr.spatialOffset == INVALID_U32 || kfIdx >= tr.count || !keyframeArena.buffer)
-               return 0;
-           const NativeKeyframe *arr = reinterpret_cast<const NativeKeyframe *>(keyframeArena.buffer.get() + tr.spatialOffset);
-           return arr[kfIdx + 1u].offsetMs;
+           return tracks[clamp_slot(slot)].offset_ms(keyframeArena, kfIdx);
        }
 
-       [[nodiscard]] inline NativeKeyframe get_keyframe_view(u32 slot, u32 kfIdx) const noexcept
-       {
-           const u32 s = slot & (CAPACITY - 1u);
-           const KeyframeTrack &tr = tracks[s];
-           if (tr.spatialOffset == INVALID_U32 || kfIdx >= tr.count || !keyframeArena.buffer)
-               return NativeKeyframe{};
-           const NativeKeyframe *arr = reinterpret_cast<const NativeKeyframe *>(keyframeArena.buffer.get() + tr.spatialOffset);
-           return arr[kfIdx + 1u];
-       }
-
-       // Duy nhất 1 hàm nội suy Hot Path 32-byte/frame SoA cho MỌI MediaType (0 memset stack, 0 template 9x bloat)
-       inline bool evaluate_unified_kinematic(
+       // Evaluates slot's sparse Track directly into target TextBlock via Horner SIMD128 + RGBA8 SIMD128.
+       inline bool eval_slot_track(
            u32 slot,
            i32 relMs,
-           Rect<float>& outBox,
-           float& outOpacity,
-           float& outRotate,
-           u32& outFillPacked,
-           float& outBlur,
+           TextBlock& outBlock,
            bool& outRamping,
            TimePoint* outPlateauRelEndMs = nullptr
        ) const noexcept
        {
-           const u32 s = slot & (CAPACITY - 1u);
-           const KeyframeTrack& hdr = tracks[s];
-           if (__builtin_expect(hdr.spatialOffset == INVALID_U32 || hdr.count == 0 || !keyframeArena.buffer, 0)) {
-               return false;
-           }
-           const NativeKeyframe* base = reinterpret_cast<const NativeKeyframe*>(keyframeArena.buffer.get() + hdr.spatialOffset);
-           const double* invSpans = reinterpret_cast<const double*>(keyframeArena.buffer.get() + hdr.invSpanOffset);
-           const NativeKeyframe* kf = Sentinel<NativeKeyframe, 0>::step_raw_moment(
-               base, hdr.lastTypedIdx, relMs, [](const NativeKeyframe& k) noexcept { return k.offsetMs; });
-           const u32 rawIdx = hdr.lastTypedIdx;
-
-           const double invSpan = invSpans[rawIdx];
-           if (invSpan == 0.0) {
-               outOpacity = kf->opacity;
-               outRotate = kf->rotateDeg;
-               outBox = {kf->x, kf->y, kf->x + kf->w, kf->y + kf->h};
-               if (__builtin_expect(hdr.activeColorKfMask != 0 && hdr.styleColorOffset != INVALID_U32, 0)) {
-                   const StyleColorKeyframe* sc =
-                       reinterpret_cast<const StyleColorKeyframe*>(keyframeArena.buffer.get() + hdr.styleColorOffset) + rawIdx;
-                   if (hdr.activeColorKfMask & 1u) outFillPacked = sc->fillColor.to_packed();
-                   if (hdr.activeColorKfMask & 4u) outBlur = sc->blurRadius;
-               }
-               outRamping = false;
-               if (outPlateauRelEndMs) *outPlateauRelEndMs = static_cast<TimePoint>((kf + 1)->offsetMs);
-               return true;
-           }
-           outRamping = true;
-           const NativeKeyframe& k1 = *(kf + 1);
-           const float linear = static_cast<float>(static_cast<double>(relMs - kf->offsetMs) * invSpan);
-           const u32 curve = static_cast<u32>(hdr.easing & (EASING_CURVE_NB - 1u));
-           const u32 quadMode = curve + static_cast<u32>((curve == 3u) & (linear >= 0.5f));
-           const u64 hornerKey = (static_cast<u64>(epoch) << 32) |
-                                 (static_cast<u64>(rawIdx) << 4) |
-                                 static_cast<u64>(quadMode);
-           auto& hm = slotHorner[s];
-           if (__builtin_expect(slotHornerKey[s] != hornerKey, 0)) {
-               hm.trackCount = 0u;
-               hm.bake_quad_mode(quadMode, static_cast<u16>(s), 0u, kf->x, k1.x);
-               hm.bake_quad_mode(quadMode, static_cast<u16>(s), 1u, kf->y, k1.y);
-               hm.bake_quad_mode(quadMode, static_cast<u16>(s), 2u, kf->w, k1.w);
-               hm.bake_quad_mode(quadMode, static_cast<u16>(s), 3u, kf->h, k1.h);
-               hm.bake_quad_mode(quadMode, static_cast<u16>(s), 4u, kf->opacity, k1.opacity);
-               hm.bake_quad_mode(quadMode, static_cast<u16>(s), 5u, kf->rotateDeg, k1.rotateDeg);
-               hm.bake_quad_mode(quadMode, static_cast<u16>(s), 6u, 0.0f, 1.0f); // exact eased t in lane 6
-               hm.bake_quad_mode(quadMode, static_cast<u16>(s), 7u, 0.0f, 0.0f);
-               slotHornerKey[s] = hornerKey;
-           }
-           alignas(16) MultiArray<float, 8> evVals;
-           hm.template eval_tau_fixed<2u>(linear, evVals.data());
-           outBox = {evVals[0], evVals[1], evVals[0] + evVals[2], evVals[1] + evVals[3]};
-           outOpacity = evVals[4];
-           outRotate = evVals[5];
-           if (__builtin_expect(hdr.activeColorKfMask != 0 && hdr.styleColorOffset != INVALID_U32, 0)) {
-               const float t = evVals[6];
-               const StyleColorKeyframe* scArr =
-                   reinterpret_cast<const StyleColorKeyframe*>(keyframeArena.buffer.get() + hdr.styleColorOffset);
-               const StyleColorKeyframe& s0 = scArr[rawIdx];
-               const StyleColorKeyframe& s1 = scArr[rawIdx + 1u];
-               if (hdr.activeColorKfMask & 1u) outFillPacked = s0.fillColor.lerp(s1.fillColor, t).to_packed();
-               if (hdr.activeColorKfMask & 4u) outBlur = s0.blurRadius + t * (s1.blurRadius - s0.blurRadius);
-           }
-           return true;
+           const u32 s = clamp_slot(slot);
+           return tracks[s].eval_into(
+               keyframeArena,
+               relMs,
+               outBlock,
+               slotHorner[s],
+               slotHornerKey[s],
+               epoch,
+               static_cast<u16>(s),
+               outRamping,
+               outPlateauRelEndMs);
        }
+
        inline void set_slot_custom_origin(u32 slot, float ox, float oy) noexcept
        {
-           const u32 s = slot & (MAX_TIMELINE_SLOTS - 1u);
-           staticLayout[s].originX = ox;
-           staticLayout[s].originY = oy;
-           staticLayout[s].hasCustomOrigin = 1u;
-           customOriginBB.set_bit(s);
+           ensure_slot_capacity(slot + 1u);
+           const u32 s = clamp_slot(slot);
+           evalCustomPivotBB.set_bit(s);
+           pureBoxSlotsBB_.clear_bit(s);
+           evalXform4_[s].z = ox;
+           evalXform4_[s].w = oy;
            touch();
        }
-       inline bool get_slot_custom_origin(u32 slot, float &ox, float &oy) const noexcept
-       {
-           const u32 s = slot & (MAX_TIMELINE_SLOTS - 1u);
-           if (!staticLayout[s].hasCustomOrigin) return false;
-           ox = staticLayout[s].originX;
-           oy = staticLayout[s].originY;
-           return true;
-       }
-       inline void bake_track_sentinels_impl(u32 slot, bool rebakeLegacy) noexcept
-       {
-           const u32 s = slot & (CAPACITY - 1u);
-           KeyframeTrack &tr = tracks[s];
-           const u32 n = (tr.count <= MAX_KEYFRAMES_PER_SLOT) ? tr.count : MAX_KEYFRAMES_PER_SLOT;
-           if (n == 0 || tr.spatialOffset == INVALID_U32 || !keyframeArena.buffer)
-           {
-               tr.lastTypedIdx = 0;
-               tr.lastContentIdx = 0;
-               return;
-           }
-           if (tr.lastTypedIdx > n) tr.lastTypedIdx = 0;
-           if (tr.lastContentIdx > n) tr.lastContentIdx = 0;
-           if (!rebakeLegacy)
-               return;
 
-           const TimelineItem &it = items[s];
-           NativeKeyframe *arr = reinterpret_cast<NativeKeyframe *>(keyframeArena.buffer.get() + tr.spatialOffset);
-           double *invArr = reinterpret_cast<double *>(keyframeArena.buffer.get() + tr.invSpanOffset);
-
-           if (tr.flags & KF_TRACK_FLAG_FROM_LEGACY)
-           {
-               for (u32 k = 0; k < n; ++k)
-               {
-                   NativeKeyframe &f = arr[k + 1u];
-                   f.w = (f.w > 0.0f || f.scale == 0.0f) ? f.w : it.baseW;
-                   f.h = (f.h > 0.0f || f.scale == 0.0f) ? f.h : it.baseH;
-               }
-           }
-           arr[0] = arr[1];
-           arr[0].offsetMs = KF_GATEKEEPER_MIN_I32;
-           arr[n + 1u] = arr[n];
-           arr[n + 1u].offsetMs = KF_GATEKEEPER_MAX_I32;
-
-           invArr[0] = 0.0;
-           invArr[n + 1u] = 0.0;
-           for (u32 k = 0; k < n; ++k)
-           {
-               if (k + 1u < n)
-               {
-                   const i32 span = arr[k + 2u].offsetMs - arr[k + 1u].offsetMs;
-                   invArr[k + 1u] = (span > 0) ? (1.0 / static_cast<double>(span)) : 0.0;
-               }
-               else
-               {
-                   invArr[k + 1u] = 0.0;
-               }
-           }
-       }
-       inline void bake_track_sentinels(u32 slot) noexcept
+       inline void clear_slot_custom_origin(u32 slot) noexcept
        {
-           const u32 s = slot & (CAPACITY - 1u);
-           bake_track_sentinels_impl(s, (tracks[s].flags & KF_TRACK_FLAG_FROM_LEGACY) != 0u);
+           ensure_slot_capacity(slot + 1u);
+           const u32 s = clamp_slot(slot);
+           evalCustomPivotBB.clear_bit(s);
+           evalXform4_[s].z = 0.0f;
+           evalXform4_[s].w = 0.0f;
        }
-        // Sets keyframe count/easing/content metadata and recomputes the slot's track mode.
+
+       // Sets keyframe metadata (easing/contentMask/spatial/kfProps) and recomputes track specialization.
        inline void set_track_info(u32 slot, u32 count, u32 easing, u32 contentMask = 0, u32 hasSpatial = 1, u64 kfProps = 0ULL)
        {
-           const u32 s = slot & (MAX_TIMELINE_SLOTS - 1u);
-           KeyframeTrack &tr = tracks[s];
-           tr.count = static_cast<u16>((count <= MAX_KEYFRAMES_PER_SLOT) ? count : MAX_KEYFRAMES_PER_SLOT);
-           tr.easing = static_cast<u8>(easing & (EASING_CURVE_NB - 1u));
-           tr.contentMask = contentMask;
-           tr.hasSpatial = static_cast<u8>((hasSpatial != 0u || tr.activeColorKfMask != 0u) ? 1u : 0u);
-           if (kfProps != 0ULL)
-           {
-               tr.keyframedProps = kfProps;
+           ensure_slot_capacity(slot + 1u);
+           const u32 s = clamp_slot(slot);
+           Track &tr = tracks[s];
+           const u8 e = static_cast<u8>(easing & TRACK_EASING_MASK);
+           if (count == 0u) {
+               tr.count = 0u;
+           } else if (tr.count == 0u) {
+               tr.count = static_cast<u16>((count <= MAX_KEYFRAMES_PER_SLOT) ? count : MAX_KEYFRAMES_PER_SLOT);
            }
+           tr.contentMask = contentMask;
+           tr.meta = static_cast<u8>((tr.meta & ~(TRACK_EASING_MASK | TRACK_FLAG_HAS_SPATIAL)) |
+                                     e |
+                                     ((hasSpatial != 0u || tr.has_any_anim()) ? TRACK_FLAG_HAS_SPATIAL : 0u));
+           if (tr.has_frames() && keyframeArena.buffer) {
+               u8* segEasings = tr.seg_easings_ptr_mut(keyframeArena);
+               const u32 n2 = static_cast<u32>(tr.count) + 2u;
+               for (u32 i = 0u; i < n2; ++i) segEasings[i] = e;
+               tr.cursor = 0u;
+               tr.contentCursor = 0u;
+           }
+           if (kfProps != 0ULL) {
+               slotKfProps[s].words[0] |= kfProps;
+           }
+           slotHornerKey[s] = 0ULL;
+           slotPoly4[s].key = 0ULL;
+           evalVisibleBB.clear_bit(s);
+           evalInitializedBB.clear_bit(s);
            recompute_track_mode(s);
-           bake_track_sentinels(s);
            staticLayout[s].staticZobristKey = compute_slot_static_zobrist_key(s);
            recompute_slot_static_occlusion(s);
            touch();
@@ -1586,20 +2167,18 @@ namespace stockcut
        {
            if (realW <= 0.0f || realH <= 0.0f)
                return;
-           const u32 s = slot & (MAX_TIMELINE_SLOTS - 1u);
+           const u32 s = clamp_slot(slot);
            TimelineItem &it = items[s];
-           if (it.type != MediaType::Text && it.type != MediaType::Lyric)
+           if (it.type != MediaType::Text)
                return;
-            const float anchorX = activeSlotBlocks[s].template get_value<float, text_reg::ANCHOR_X>();
-            const float anchorY = activeSlotBlocks[s].template get_value<float, text_reg::ANCHOR_Y>();
-           // Reconstruct the authoring origin point:
+           const float anchorX = activeSlotBlocks[s].template get_value<float, text_reg::ANCHOR_X>();
+           const float anchorY = activeSlotBlocks[s].template get_value<float, text_reg::ANCHOR_Y>();
            const float originX = it.baseX + anchorX * it.baseW;
            const float originY = it.baseY + anchorY * it.baseH;
            const bool hasExplicitWidth = (it.flags & ITEM_FLAG_EXPLICIT_WIDTH) != 0;
            const bool hasExplicitHeight = (it.flags & ITEM_FLAG_EXPLICIT_HEIGHT) != 0;
            const float effW = hasExplicitWidth ? it.baseW : realW;
            const float effH = hasExplicitHeight ? it.baseH : realH;
-           // Re-anchor to the real shaped bounds:
            const float newX0 = originX - anchorX * effW;
            const float newY0 = originY - anchorY * effH;
            constexpr float TEXT_BOUNDS_EPSILON_F32 = 0.05f;
@@ -1617,43 +2196,93 @@ namespace stockcut
            it.baseW = effW;
            it.baseH = effH;
            staticLayout[s].aabb = {newX0, newY0, newX0 + effW, newY0 + effH};
-           evaluatedSlots[s].aabb = staticLayout[s].aabb;
-           KeyframeTrack &tr = tracks[s];
-           if (tr.has_arena_frames() && keyframeArena.buffer)
+           evalBox4_[s] = Vec4f{newX0, newY0, newX0 + effW, newY0 + effH};
+           sync_slot_block_spatial_defaults(s);
+           Track &tr = tracks[s];
+           if (tr.has_frames() && tr.lerpOff != INVALID_U32 && keyframeArena.buffer)
            {
-               const u32 n = (tr.count <= MAX_KEYFRAMES_PER_SLOT) ? tr.count : MAX_KEYFRAMES_PER_SLOT;
-               NativeKeyframe *arr = reinterpret_cast<NativeKeyframe *>(keyframeArena.buffer.get() + tr.spatialOffset);
-               for (u32 k = 0; k < n; ++k)
-               {
-                   NativeKeyframe &f = arr[k + 1u];
-                   if (f.w <= 0.0f || abs_val(f.w - oldBaseW) < TEXT_BOUNDS_EPSILON_F32)
-                       f.w = effW;
-                   if (f.h <= 0.0f || abs_val(f.h - oldBaseH) < TEXT_BOUNDS_EPSILON_F32)
-                       f.h = effH;
+               const u8* addrs = tr.lerp_addrs_ptr(keyframeArena);
+               i32 cX0 = -1, cY0 = -1, cX1 = -1, cY1 = -1;
+               for (u32 c = 0u; c < tr.lerpCh; ++c) {
+                   if (addrs[c] == 0u) cX0 = static_cast<i32>(c);
+                   else if (addrs[c] == 1u) cY0 = static_cast<i32>(c);
+                   else if (addrs[c] == 2u) cX1 = static_cast<i32>(c);
+                   else if (addrs[c] == 3u) cY1 = static_cast<i32>(c);
                }
-               bake_track_sentinels_impl(s, true);
+               if (cX1 >= 0 || cY1 >= 0) {
+                   const u32 stride = tr.lerp_stride();
+                   float* vals = tr.lerp_vals_ptr_mut(keyframeArena);
+                   const u32 n2 = static_cast<u32>(tr.count) + 2u;
+                   for (u32 rowIdx = 0u; rowIdx < n2; ++rowIdx) {
+                       float* row = vals + static_cast<usize>(rowIdx) * stride;
+                       const float rx0 = (cX0 >= 0) ? row[cX0] : newX0;
+                       const float ry0 = (cY0 >= 0) ? row[cY0] : newY0;
+                       if (cX1 >= 0) {
+                           const float curW = row[cX1] - rx0;
+                           if (curW <= 0.0f || abs_val(curW - oldBaseW) < TEXT_BOUNDS_EPSILON_F32)
+                               row[cX1] = rx0 + effW;
+                       }
+                       if (cY1 >= 0) {
+                           const float curH = row[cY1] - ry0;
+                           if (curH <= 0.0f || abs_val(curH - oldBaseH) < TEXT_BOUNDS_EPSILON_F32)
+                               row[cY1] = ry0 + effH;
+                       }
+                   }
+                   slotHornerKey[s] = 0ULL;
+                   slotPoly4[s].key = 0ULL;
+                   evalInitializedBB.clear_bit(s);
+                   if (st == &rootState_ || !st->activeBB.test_bit(s)) {
+                       evalVisibleBB.clear_bit(s);
+                   }
+               }
            }
            staticLayout[s].staticZobristKey = compute_slot_static_zobrist_key(s);
            recompute_slot_static_occlusion(s);
-           touch();
+           // In-place Warm-Path spatial update: NEVER call touch() here!
+           // update_slot_text_bounds runs mid-frame inside QuadStream::build_from_position
+           // (e.g. when onAdd with flowBefore=0 grows text line count). Calling touch()
+           // resets st = &rootState_ (0 active items), causing subsequent renderEffectsOnly()
+           // on the SAME frame to emit a ClearScene-only pass (1-frame black flash).
+           slotHornerKey[s] = 0ULL;
+           slotPoly4[s].key = 0ULL;
+           diffAccumulator.mark_field(s, DirtyField::TransformAABB | DirtyField::TextLayout);
+           if (st != &rootState_) {
+               st->dirtyBB.set_bit(s);
+               st->dirtyTransformBB.set_bit(s);
+               st->dirtyContentBB.set_bit(s);
+           }
+           invalidate_horizon();
+           ++epoch;
        }
+        [[nodiscard]] inline bool slot_has_fx_kf(u32 slot) const noexcept
+        {
+            const auto& fxArena = effect_catalog::global_effect_arena();
+            if (__builtin_expect(!fxArena.has_kf(), 1)) return false;
+            const CtrlNode& n = ctrls[slot];
+            if (cn::fx_cnt(n) == 0u) return false;
+            bool found = false;
+            fxArena.for_each_in(n, [&](u32, u16 fxSlot, const Fx&) noexcept {
+                if (fxArena.has_kf(fxSlot)) found = true;
+            });
+            return found;
+        }
         // Initializes canonical geometry and selects the compile-time media track path.
-       template <MediaType Type>
-       inline void init_slot_geometry_T(u32 slot)
-       {
-           const TimelineItem &it = items[slot];
-           if constexpr (Type == MediaType::None)
-           {
-               staticLayout[slot].mode = TrackMode::Static;
-               return;
-           }
-           else
-           {
-               staticLayout[slot].aabb = {it.baseX, it.baseY, it.baseX + it.baseW, it.baseY + it.baseH};
-           }
-            const KeyframeTrack &tr = tracks[slot];
-            const bool hasTypedDynamics = (tr.count > 1 && tr.activeColorKfMask != 0);
-            if ((tr.count > 1 && tr.hasSpatial != 0) || hasTypedDynamics)
+        template <MediaType Type>
+        inline void init_slot_geometry_T(u32 slot)
+        {
+            const TimelineItem &it = items[slot];
+            if constexpr (Type == MediaType::None)
+            {
+                staticLayout[slot].mode = TrackMode::Static;
+                return;
+            }
+            else
+            {
+                staticLayout[slot].aabb = {it.baseX, it.baseY, it.baseX + it.baseW, it.baseY + it.baseH};
+            }
+            const Track &tr = tracks[slot];
+            const bool surfKin = surfAnimBB_.test_bit(slot);
+            if (surfKin || slot_has_fx_kf(slot) || (tr.count > 1 && (tr.has_spatial() || tr.has_any_anim())))
             {
                 staticLayout[slot].mode = TrackMode::Kinematic;
                 byModeBB[static_cast<u32>(TrackMode::Kinematic)].set_bit(slot);
@@ -1663,9 +2292,13 @@ namespace stockcut
                staticLayout[slot].mode = TrackMode::Harmonic;
                byModeBB[static_cast<u32>(TrackMode::Harmonic)].set_bit(slot);
            }
-           else if constexpr (Type == MediaType::Text || Type == MediaType::Lyric)
+           else if constexpr (Type == MediaType::Text)
            {
-               if (activeSlotBlocks[slot].template get_value<float, text_reg::REVEAL_DURATION_MS>() > 0.0f || activeSlotBlocks[slot].template get_value<u8, text_bit::REVEAL_MODE_0, 4>() > 0 || tr.contentMask != 0 || bassParams[slot].isBassActive != 0)
+               if (txt::StepArena::instance().has_steps(slot) ||
+                   txt::FlowArena::instance().is_flow(slot) ||
+                   tr.contentMask != 0 ||
+                   bassParams[slot].isBassActive != 0 ||
+                   cn::has_dep(ctrls[slot], DEP_TIME | DEP_AUDIO))
                {
                    staticLayout[slot].mode = TrackMode::Procedural;
                    byModeBB[static_cast<u32>(TrackMode::Procedural)].set_bit(slot);
@@ -1676,7 +2309,7 @@ namespace stockcut
                    byModeBB[static_cast<u32>(TrackMode::Static)].set_bit(slot);
                }
            }
-           else if (bassParams[slot].isBassActive != 0)
+           else if (bassParams[slot].isBassActive != 0 || cn::has_dep(ctrls[slot], DEP_TIME | DEP_AUDIO))
            {
                staticLayout[slot].mode = TrackMode::Procedural;
                byModeBB[static_cast<u32>(TrackMode::Procedural)].set_bit(slot);
@@ -1698,60 +2331,68 @@ namespace stockcut
         // - Axis 1 (IntrinsicDynamic): Video, Audio, Effect, Spin, Bass
         // - Axis 2 (KeyframeDynamic) : Các thuộc tính thực sự biến đổi theo Keyframe/Reveal
         // --------------------------------------------------------------------
-        static constexpr u64 VARY_GEOM_BIT    = (1ULL << 0);
-        static constexpr u64 VARY_ROTATE_BIT  = (1ULL << 1);
-        static constexpr u64 VARY_OPACITY_BIT = (1ULL << 2);
-        static constexpr u64 VARY_COLOR_BIT   = (1ULL << 3);
-        static constexpr u64 VARY_REVEAL_BIT  = (1ULL << 4);
-        static constexpr u64 VARY_MEDIA_BIT   = (1ULL << 5);
-        static constexpr u64 VARY_VOLUME_BIT  = (1ULL << 6);
+        static constexpr u64 VARY_GEOM_BIT         = (1ULL << 0);
+        static constexpr u64 VARY_ROTATE_BIT       = (1ULL << 1);
+        static constexpr u64 VARY_OPACITY_BIT      = (1ULL << 2);
+        static constexpr u64 VARY_COLOR_BIT        = (1ULL << 3);
+        static constexpr u64 VARY_CONTENT_STEP_BIT = (1ULL << 4);
+        static constexpr u64 VARY_MEDIA_BIT        = (1ULL << 5);
+        static constexpr u64 VARY_VOLUME_BIT       = (1ULL << 6);
+        static constexpr u64 VARY_HOOK_BIT         = (1ULL << 7);
         static constexpr float VARY_POS_EPSILON     = 0.01f;
         static constexpr float VARY_SCALE_EPSILON   = 0.001f;
         static constexpr float VARY_OPACITY_EPSILON = 0.0005f;
         static constexpr TimePoint MEDIA_FRAME_QUANT_MS = 16;
        inline u64 compute_slot_varying_props_mask(u32 slot) const noexcept
         {
-            slot &= (MAX_TIMELINE_SLOTS - 1u);
+            slot = clamp_slot(slot);
             const TimelineItem &it = items[slot];
             if (it.type == MediaType::None) return 0ULL;
-           u64 vMask = 0ULL;
-            const KeyframeTrack &tr = tracks[slot];
-           // 1. Phân tích sự biến đổi thực tế giữa các Keyframe (Dynamic Keyframe)
-            if (tr.count > 1 && tr.has_arena_frames())
+            u64 vMask = 0ULL;
+            const Track &tr = tracks[slot];
+            // 1. O(1) sparse channel variance analysis across ALL Media<M> registers (Zero Kf!)
+            if (tr.count > 1u && tr.has_frames() && keyframeArena.buffer)
             {
-                const NativeKeyframe f0 = get_keyframe_view(slot, 0);
-                const float w0 = (f0.w > 0.0f || f0.scale == 0.0f) ? f0.w : it.baseW;
-                const float h0 = (f0.h > 0.0f || f0.scale == 0.0f) ? f0.h : it.baseH;
-                for (u32 k = 1; k < tr.count; ++k)
+                if (tr.lerpCh > 0u && tr.lerpOff != INVALID_U32)
                 {
-                    const NativeKeyframe fi = get_keyframe_view(slot, k);
-                    const float wi = (fi.w > 0.0f || fi.scale == 0.0f) ? fi.w : it.baseW;
-                    const float hi = (fi.h > 0.0f || fi.scale == 0.0f) ? fi.h : it.baseH;
-                    if (abs_val(fi.x - f0.x) > VARY_POS_EPSILON || abs_val(fi.y - f0.y) > VARY_POS_EPSILON ||
-                        abs_val(wi - w0) > VARY_POS_EPSILON || abs_val(hi - h0) > VARY_POS_EPSILON ||
-                        abs_val(fi.scale - f0.scale) > VARY_SCALE_EPSILON)
+                    const u8* addrs = tr.lerp_addrs_ptr(keyframeArena);
+                    const float* vals = tr.lerp_vals_ptr(keyframeArena);
+                    const u32 stride = tr.lerp_stride();
+                    const float* r0 = vals + stride; // kf[0]
+                    for (u32 c = 0u; c < tr.lerpCh; ++c)
                     {
-                        vMask |= VARY_GEOM_BIT;
-                    }
-                    if (abs_val(fi.rotateDeg - f0.rotateDeg) > VARY_POS_EPSILON)
-                    {
-                        vMask |= VARY_ROTATE_BIT;
-                    }
-                    if (abs_val(fi.opacity - f0.opacity) > VARY_OPACITY_EPSILON)
-                    {
-                        if (it.type == MediaType::Audio)
-                            vMask |= VARY_VOLUME_BIT;
-                        else
-                            vMask |= VARY_OPACITY_BIT;
+                        const u8 reg = addrs[c];
+                        const float eps = (reg == 6u) ? VARY_OPACITY_EPSILON
+                                                      : ((reg == 5u) ? VARY_SCALE_EPSILON : VARY_POS_EPSILON);
+                        bool varies = false;
+                        for (u32 k = 1u; k < tr.count; ++k)
+                        {
+                            if (abs_val(vals[(static_cast<usize>(k) + 1u) * stride + c] - r0[c]) > eps)
+                            {
+                                varies = true;
+                                break;
+                            }
+                        }
+                        if (!varies) continue;
+                        if (reg <= 3u || reg == 5u)      vMask |= VARY_GEOM_BIT;
+                        else if (reg == 4u)              vMask |= VARY_ROTATE_BIT;
+                        else if (reg == 6u)              vMask |= (it.type == MediaType::Audio) ? VARY_VOLUME_BIT : VARY_OPACITY_BIT;
+                        else                             vMask |= VARY_COLOR_BIT; // fontSize, blur, strokeW, trimStart, etc.
                     }
                 }
-            }
-           // 2. Phân tích Reveal / Content steps của Lyric & Text (Dynamic Keyframe)
-            if (it.type == MediaType::Text || it.type == MediaType::Lyric)
-            {
-                if (tr.contentMask != 0 || activeSlotBlocks[slot].template get_value<float, text_reg::REVEAL_DURATION_MS>() > 0.0f || activeSlotBlocks[slot].template get_value<u8, text_bit::REVEAL_MODE_0, 4>() > 0)
+                if (tr.colorCh > 0u || tr.stepCh > 0u || tr.has_bit_anim())
                 {
-                    vMask |= VARY_REVEAL_BIT;
+                    vMask |= VARY_COLOR_BIT;
+                }
+            }
+            // 2. Unified Text Content Steps & Inline Flow Runs
+            if (it.type == MediaType::Text)
+            {
+                if (txt::StepArena::instance().has_steps(slot) ||
+                    txt::FlowArena::instance().is_flow(slot) ||
+                    tr.contentMask != 0)
+                {
+                    vMask |= VARY_CONTENT_STEP_BIT;
                 }
                 if (bassParams[slot].isBassActive != 0)
                 {
@@ -1763,7 +2404,7 @@ namespace stockcut
             {
                 vMask |= VARY_ROTATE_BIT;
             }
-            if (bassParams[slot].isBassActive != 0 || tracks[slot].activeColorKfMask != 0)
+            if (bassParams[slot].isBassActive != 0 || tr.colorCh != 0u)
             {
                 vMask |= VARY_COLOR_BIT;
             }
@@ -1771,12 +2412,20 @@ namespace stockcut
             {
                 vMask |= VARY_MEDIA_BIT;
             }
-           return vMask;
+            if (surfAnimBB_.test_bit(slot) || slot_has_fx_kf(slot))
+            {
+                vMask |= VARY_COLOR_BIT;
+            }
+            if (cn::has_dep(ctrls[slot], DEP_TIME | DEP_AUDIO))
+            {
+                vMask |= (VARY_HOOK_BIT | VARY_GEOM_BIT | VARY_ROTATE_BIT | VARY_OPACITY_BIT | VARY_COLOR_BIT);
+            }
+            return vMask;
         }
        // Tự động phân loại TrackMode, Dual-Axis Dynamic Bitboards & Khóa Tĩnh Zobrist
         inline void recompute_track_mode(u32 slot)
         {
-            slot &= (CAPACITY - 1u);
+            slot = clamp_slot(slot);
             for (u32 m = 0; m < TRACK_MODE_NB; ++m)
             {
                 byModeBB[m].clear_bit(slot);
@@ -1789,33 +2438,28 @@ namespace stockcut
             {
                 byDynamicAxisBB[a].clear_bit(slot);
             }
-           using GeomInitFn = void (*)(Position &, u32);
-            static constexpr MultiArray<GeomInitFn, MEDIA_TYPE_NB> kGeomTable{{
-                &Position::dispatch_init_geometry<MediaType::None>,
-                &Position::dispatch_init_geometry<MediaType::Background>,
-                &Position::dispatch_init_geometry<MediaType::Video>,
-                &Position::dispatch_init_geometry<MediaType::Image>,
-                &Position::dispatch_init_geometry<MediaType::Path>,
-                &Position::dispatch_init_geometry<MediaType::Lyric>,
-                &Position::dispatch_init_geometry<MediaType::Text>,
-                &Position::dispatch_init_geometry<MediaType::Audio>
-            }};
             const TimelineItem &it = items[slot];
-            const u32 t = static_cast<u32>(it.type);
-            kGeomTable[t](*this, slot);
-           if (it.type == MediaType::None)
+            visit_media_type(it.type, [this, slot](auto tag) noexcept {
+                dispatch_init_geometry<decltype(tag)::value>(*this, slot);
+            });
+           if (it.type == MediaType::None || static_cast<u32>(it.type) >= MEDIA_TYPE_NB)
             {
                 staticLayout[slot].varyingProps = 0u;
                 staticLayout[slot].staticZobristKey = 0ULL;
                 staticLayout[slot].dynamicZobristKey = 0ULL;
-                evaluatedSlots[slot].isVisible = 0;
+                evalVisibleBB.clear_bit(slot);
                 return;
             }
-           // Trục 1: Bản chất nội tại (IntrinsicDynamic: Video, Audio, Effect, Spin, Bass)
+           // Trục 1: Bản chất nội tại (IntrinsicDynamic: Video, Audio, Temporal ItemFX, Spin, Bass)
+           // Static CSS filters & static Projection stay IntrinsicStatic -> StepGen::STATIC_PURE -> L0 Zobrist Skip!
+            const Spec* slotSpec = Specs::get().at(slot);
+            const bool hasItemTimeFx = (slotSpec != nullptr) && slotSpec->has_time_fx();
             const bool isIntrinsicDynamic =
                 (it.type == MediaType::Video || it.type == MediaType::Audio) ||
                 (it.spinSpeed != 0.0f) ||
-                (bassParams[slot].isBassActive != 0);
+                (bassParams[slot].isBassActive != 0) ||
+                hasItemTimeFx ||
+                cn::has_dep(ctrls[slot], DEP_TIME | DEP_AUDIO);
             if (isIntrinsicDynamic)
             {
                 byNatureBB[static_cast<u32>(DynamicNature::IntrinsicDynamic)].set_bit(slot);
@@ -1829,14 +2473,41 @@ namespace stockcut
             {
                 byNatureBB[static_cast<u32>(DynamicNature::IntrinsicStatic)].set_bit(slot);
             }
-            // Trục 2: Động học do Keyframe / Reveal tác động (KeyframeDynamic)
+            // Trục 2: Động học do Keyframe / Content Steps / Surface / Effect Keyframes (KeyframeDynamic -> Bounded Horizon!)
             const u64 vMask = compute_slot_varying_props_mask(slot);
             staticLayout[slot].varyingProps = static_cast<u8>(vMask);
-            const u64 kfVaryMask = vMask & (VARY_GEOM_BIT | VARY_ROTATE_BIT | VARY_OPACITY_BIT | VARY_COLOR_BIT | VARY_REVEAL_BIT | VARY_VOLUME_BIT);
-            const bool isText = (it.type == MediaType::Text || it.type == MediaType::Lyric);
-            const bool hasKfOrReveal = ((tracks[slot].count > 1) && kfVaryMask != 0ULL) ||
-                                       (isText && (vMask & VARY_REVEAL_BIT) != 0ULL);
-            if (hasKfOrReveal)
+            const bool hasSurfAnim = surfAnimBB_.test_bit(slot);
+            const bool hasFxKf = slot_has_fx_kf(slot);
+            {
+                u8 pMask = 0u;
+                const Track &tr = tracks[slot];
+                if (tr.count > 1u && tr.has_frames())
+                {
+                    if ((tr.animRegMaskLo & 0x0Fu) != 0u)               pMask |= Plane::Box;
+                    if ((tr.animRegMaskLo & (1u << text_reg::ROTATE_DEG)) != 0u) pMask |= Plane::Rot;
+                    if ((tr.animRegMaskLo & (1u << text_reg::OPACITY)) != 0u)    pMask |= Plane::Opacity;
+                    if ((tr.animRegMaskLo & ~0x7Fu) != 0u || tr.colorCh > 0u || tr.stepCh > 0u)
+                        pMask |= Plane::Meta;
+                    if (tr.has_bit_anim()) pMask |= Plane::Vis;
+                }
+                if (it.spinSpeed != 0.0f) pMask |= Plane::Rot;
+                if (bassParams[slot].isBassActive != 0) pMask |= Plane::Meta;
+                if (it.type == MediaType::Text &&
+                    (txt::FlowArena::instance().is_flow(slot) || txt::StepArena::instance().has_steps(slot) || tr.contentMask != 0u))
+                {
+                    pMask |= Plane::Meta;
+                }
+                if (hasSurfAnim || hasFxKf) pMask |= Plane::Style;
+                if (cn::has_dep(ctrls[slot], DEP_TIME | DEP_AUDIO)) pMask = Plane::All;
+                slotAnimPlaneMask_[slot] = pMask;
+            }
+            const u64 kfVaryMask = vMask & (VARY_GEOM_BIT | VARY_ROTATE_BIT | VARY_OPACITY_BIT | VARY_COLOR_BIT | VARY_CONTENT_STEP_BIT | VARY_VOLUME_BIT);
+            const bool isText = (it.type == MediaType::Text);
+            const bool hasKfOrContent = ((tracks[slot].count > 1) && kfVaryMask != 0ULL) ||
+                                        hasSurfAnim ||
+                                        hasFxKf ||
+                                        (isText && (vMask & VARY_CONTENT_STEP_BIT) != 0ULL);
+            if (hasKfOrContent)
             {
                 byDynamicAxisBB[static_cast<u32>(DynamicAxis::Keyframe)].set_bit(slot);
                 if (it.type != MediaType::Audio && it.type != MediaType::None)
@@ -1844,16 +2515,16 @@ namespace stockcut
                     byDynamicAxisBB[static_cast<u32>(DynamicAxis::KeyframeVisual)].set_bit(slot);
                 }
             }
-           bake_track_sentinels(slot);
-           staticLayout[slot].staticZobristKey = compute_slot_static_zobrist_key(slot);
-           recompute_slot_static_occlusion(slot);
+            staticLayout[slot].staticZobristKey = compute_slot_static_zobrist_key(slot);
+            sync_slot_resolved_style(slot);
+            recompute_slot_static_occlusion(slot);
         }
        // --------------------------------------------------------------------
         // HOMOMORPHIC CHUNK-DELTA ZOBRIST PRE-BAKING & INCREMENTAL DELTA O(1)
         // --------------------------------------------------------------------
         inline Key compute_slot_static_zobrist_key(u32 slot) const noexcept
         {
-            slot &= (MAX_TIMELINE_SLOTS - 1u);
+            slot = clamp_slot(slot);
             const TimelineItem &it = items[slot];
             if (it.type == MediaType::None) return 0ULL;
             const auto &sl = staticLayout[slot];
@@ -1870,71 +2541,157 @@ namespace stockcut
             }
             if ((vMask & VARY_COLOR_BIT) == 0u)
             {
-                const u32 extraCol = (it.type == MediaType::Text || it.type == MediaType::Lyric)
+                const u32 extraCol = (it.type == MediaType::Text)
                                          ? activeSlotBlocks[slot].template get_value<u32, text_reg::COLOR>()
                                          : 0u;
                 k ^= hzobrist_resource(slot, it.resourceId, extraCol);
             }
-            if ((vMask & VARY_REVEAL_BIT) == 0u)
+            if ((vMask & VARY_CONTENT_STEP_BIT) == 0u)
             {
-                const u32 filterVal = sl.maskFilter;
-                k ^= hzobrist_reveal(slot, static_cast<u32>(PERMILLE_MAX), filterVal);
+                k ^= hzobrist_content_step(slot, 0u, 0u);
+            }
+            if (const Surface* sf = surfaces_.find(slot))
+            {
+                k ^= surf::hash(*sf);
+                const u32 mHandle = sf->template get_value<u32, surf::reg::MASK_HANDLE>();
+                if (mHandle != 0u) k ^= maskSlab_.hash_handle(mHandle);
+            }
+            if (cn::fx_cnt(ctrls[slot]) > 0u && !slot_has_fx_kf(slot))
+            {
+                k ^= effect_catalog::global_effect_arena().hash_chain_regs(ctrls[slot]);
             }
             return k;
         }
-       // Register-Direct Dynamic Zobrist Key Evaluator (0 intermediate structs, 1 L1 cacheline)
+        // Single-Source Dynamic Zobrist Key: fast-path geometry-only slots with 0 MediaType load/dispatch,
+        // falling back to Stockfish direct numeric LUT indexed by MediaType ordinal (0 switch!).
         [[nodiscard]] inline Key compute_slot_dynamic_key(u32 slot, TimePoint nowMs) const noexcept
         {
-            slot &= (MAX_TIMELINE_SLOTS - 1u);
+            slot = clamp_slot(slot);
             const u8 vMask = staticLayout[slot].varyingProps;
             if (vMask == 0u || !visualSlotsBB.test_bit(slot)) return 0ULL;
+            if (__builtin_expect(vMask == VARY_GEOM_BIT, 1))
+            {
+                const Vec4f& bx = evalBox4_[slot];
+#if defined(__wasm_simd128__)
+                return hzobrist_bijective_zero_hi(
+                    slot, hzobrist_pack_geom64_v128(wasm_v128_load(bx.data())));
+#else
+                return hzobrist_bijective_zero_hi(
+                    slot, hzobrist_pack_geom64(bx.x, bx.y, bx.z, bx.w));
+#endif
+            }
+            using DynKeyFn = Key (*)(const Position*, u32, TimePoint) noexcept;
+            static constexpr MultiArray<DynKeyFn, MEDIA_TYPE_NB> kDynKeyLut = {{
+                [](const Position*, u32, TimePoint) noexcept -> Key { return 0ULL; },
+                [](const Position* p, u32 s, TimePoint t) noexcept -> Key { return p->compute_slot_dynamic_key_T<MediaType::Background>(s, t); },
+                [](const Position* p, u32 s, TimePoint t) noexcept -> Key { return p->compute_slot_dynamic_key_T<MediaType::Video>(s, t); },
+                [](const Position* p, u32 s, TimePoint t) noexcept -> Key { return p->compute_slot_dynamic_key_T<MediaType::Image>(s, t); },
+                [](const Position* p, u32 s, TimePoint t) noexcept -> Key { return p->compute_slot_dynamic_key_T<MediaType::Path>(s, t); },
+                [](const Position* p, u32 s, TimePoint t) noexcept -> Key { return p->compute_slot_dynamic_key_T<MediaType::Text>(s, t); },
+                [](const Position*, u32, TimePoint) noexcept -> Key { return 0ULL; }
+            }};
+            const u32 tIdx = static_cast<u32>(items[slot].type);
+            return (tIdx < MEDIA_TYPE_NB) ? kDynKeyLut[tIdx](this, slot, nowMs) : 0ULL;
+        }
+        // Compile-Time MediaType Specialized Dynamic Zobrist Key (0 runtime type/valid checks on verified varying slots)
+        template <MediaType Type>
+        [[nodiscard]] [[gnu::always_inline]] inline Key compute_slot_dynamic_key_T(u32 slot, TimePoint nowMs) const noexcept
+        {
+            assert(slot < capacity_slots());
+            const u8 vMask = staticLayout[slot].varyingProps;
+            assert(vMask != 0u && visualSlotsBB.test_bit(slot) && items[slot].type == Type);
+            const Vec4f& bx = evalBox4_[slot];
+            // Straight-line fast gate for geometry-only kinematic slots (zero TimelineItem / EvalXform / EvalMeta load!)
+            if (__builtin_expect(vMask == VARY_GEOM_BIT, 1))
+            {
+#if defined(__wasm_simd128__)
+                return hzobrist_bijective_zero_hi(
+                    slot, hzobrist_pack_geom64_v128(wasm_v128_load(bx.data())));
+#else
+                return hzobrist_bijective_zero_hi(
+                    slot, hzobrist_pack_geom64(bx.x, bx.y, bx.z, bx.w));
+#endif
+            }
+            const Vec4f& xf = evalXform4_[slot];
+            const EvalMeta& mt = evalMeta_[slot];
             const TimelineItem &it = items[slot];
-            if (it.type == MediaType::None) return 0ULL;
-            const Evaluated &ev = evaluatedSlots[slot];
-            const u64 relFrame = (vMask & VARY_MEDIA_BIT)
-                                     ? (static_cast<u64>(nowMs > it.startMs ? (nowMs - it.startMs) : 0) >> 4u)
-                                     : 0ULL;
-            if (vMask == VARY_MEDIA_BIT)
+            u64 relFrame = 0ULL;
+            if constexpr (MediaTraits<Type>::kIsVideo)
             {
-                const u64 lo = (relFrame << 32) | static_cast<u64>(ev.resourceId);
-                const u64 hi = (relFrame & INVALID_U16) << 48;
-                return hzobrist_bijective128_to_64(slot, lo, hi);
+                relFrame = (vMask & VARY_MEDIA_BIT)
+                               ? (static_cast<u64>(nowMs > it.startMs ? (nowMs - it.startMs) : 0) >> 4u)
+                               : 0ULL;
+                if (vMask == VARY_MEDIA_BIT)
+                {
+                    const u64 lo = (relFrame << 32) | static_cast<u64>(it.resourceId);
+                    const u64 hi = (relFrame & INVALID_U16) << 48;
+                    return hzobrist_bijective128_to_64(slot, lo, hi);
+                }
             }
-            u64 lo = 0ULL;
-            if (vMask & VARY_GEOM_BIT)
+            u32 resolvedCol = mt.resourceId;
+            if constexpr (MediaTraits<Type>::kIsText)
             {
-                lo = hzobrist_pack_geom64(ev.aabb.x0, ev.aabb.y0, ev.aabb.x1, ev.aabb.y1);
+                if ((vMask & VARY_COLOR_BIT) != 0u &&
+                    (vMask & VARY_HOOK_BIT) == 0u &&
+                    (tracks[slot].animRegMaskLo & (1u << text_reg::COLOR)) == 0u)
+                {
+                    resolvedCol = resolve_text_color(slot, nowMs);
+                }
             }
-            else
-            {
-                const u32 dynCol = (vMask & VARY_COLOR_BIT)
-                                       ? (((it.type == MediaType::Text || it.type == MediaType::Lyric) && (tracks[slot].activeColorKfMask & 1u) == 0u)
-                                              ? resolve_text_color(slot, nowMs)
-                                              : ev.resourceId)
-                                       : ev.resourceId;
-                lo = (relFrame << 32) | static_cast<u64>(dynCol);
-            }
+            const u64 lo = (vMask & VARY_GEOM_BIT)
+                               ? hzobrist_pack_geom64(bx.x, bx.y, bx.z, bx.w)
+                               : ((relFrame << 32) | static_cast<u64>(resolvedCol));
             const u64 qRot = (vMask & VARY_ROTATE_BIT)
-                                 ? static_cast<u64>(hzobrist_pack_rot16(ev.rotateDeg))
+                                 ? static_cast<u64>(hzobrist_pack_rot16(xf.x))
                                  : 0ULL;
             const u64 qOpVis = (vMask & (VARY_OPACITY_BIT | VARY_VOLUME_BIT))
-                                   ? (static_cast<u64>(hzobrist_pack_opacity16(ev.opacity)) |
-                                      (static_cast<u64>(ev.isVisible & 1u) << 15))
+                                   ? (static_cast<u64>(hzobrist_pack_opacity16(xf.y)) |
+                                      (static_cast<u64>(evalVisibleBB.test_bit(slot) ? 1u : 0u) << 15))
                                    : 0ULL;
-            const u64 qRevFlags = (vMask & VARY_REVEAL_BIT)
-                                      ? static_cast<u64>(ev.flags)
-                                      : 0ULL;
-            u16 aux16 = (vMask & VARY_REVEAL_BIT) ? static_cast<u16>(ev.filter) : 0u;
+            u64 qRevFlags = 0ULL;
+            u16 aux16 = 0u;
+            if constexpr (MediaTraits<Type>::kIsText)
+            {
+                if (vMask & VARY_CONTENT_STEP_BIT)
+                {
+                    qRevFlags = static_cast<u64>(mt.flags);
+                    aux16 = static_cast<u16>(mt.filter);
+                }
+            }
             if (vMask & VARY_COLOR_BIT)
             {
-                const u32 col = ((it.type == MediaType::Text || it.type == MediaType::Lyric) && (tracks[slot].activeColorKfMask & 1u) == 0u)
-                                    ? resolve_text_color(slot, nowMs)
-                                    : ev.resourceId;
-                aux16 ^= static_cast<u16>((col ^ (col >> 16)) & INVALID_U16);
+                aux16 ^= static_cast<u16>((resolvedCol ^ (resolvedCol >> 16)) & INVALID_U16);
             }
-            if (vMask & VARY_MEDIA_BIT)
+            if constexpr (MediaTraits<Type>::kIsVideo)
             {
-                aux16 ^= static_cast<u16>(relFrame & INVALID_U16);
+                if (vMask & VARY_MEDIA_BIT)
+                {
+                    aux16 ^= static_cast<u16>(relFrame & INVALID_U16);
+                }
+            }
+            if (__builtin_expect((vMask & VARY_HOOK_BIT) != 0u, 0))
+            {
+                if (timeHookBB.test_bit(slot) || audioHookBB.test_bit(slot))
+                {
+                    const u64 tMix = hzobrist_mix64(static_cast<u64>(nowMs) ^ (static_cast<u64>(slot) * HASH_GOLDEN_64));
+                    qRevFlags ^= (tMix & 0xFFFFu);
+                    aux16     ^= static_cast<u16>((tMix >> 16) & 0xFFFFu);
+                }
+            }
+            if (surfAnimBB_.test_bit(slot))
+            {
+                if (const Surface* sf = surfaces_.find(slot))
+                {
+                    const u64 sH = surf::hash(*sf);
+                    qRevFlags ^= (sH & 0xFFFFu);
+                    aux16     ^= static_cast<u16>((sH >> 16) & 0xFFFFu);
+                }
+            }
+            if (__builtin_expect(cn::fx_cnt(ctrls[slot]) > 0u && effect_catalog::global_effect_arena().has_kf(), 0))
+            {
+                const u64 fH = effect_catalog::global_effect_arena().hash_chain_regs(ctrls[slot]);
+                qRevFlags ^= (fH & 0xFFFFu);
+                aux16     ^= static_cast<u16>((fH >> 16) & 0xFFFFu);
             }
             const u64 hi = qRot | (qOpVis << 16) | (qRevFlags << 32) | (static_cast<u64>(aux16) << 48);
             return hzobrist_bijective128_to_64(slot, lo, hi);
@@ -1942,8 +2699,8 @@ namespace stockcut
         // Merkle Pyramid Tier 0: Evaluated visual leaf hash for slot s (Single L1 Cacheline Read)
         [[nodiscard]] inline Key slot_leaf_hash(u32 slot, const StateInfo<Mask> &stateRecord) const noexcept
         {
-            const u32 s = slot & (CAPACITY - 1u);
-            if (!stateRecord.activeBB.test_bit(s) || stateRecord.pseudoCulledBB.test_bit(s) || !visualSlotsBB.test_bit(s))
+            const u32 s = clamp_slot(slot);
+            if (!stateRecord.activeBB.test_bit(s) || stateRecord.culledSlotsBB.test_bit(s) || !visualSlotsBB.test_bit(s))
             {
                 return 0ULL;
             }
@@ -1952,7 +2709,7 @@ namespace stockcut
         }
         [[nodiscard]] inline Key slot_leaf_hash(u32 slot) const noexcept
         {
-            const u32 s = slot & (CAPACITY - 1u);
+            const u32 s = clamp_slot(slot);
             if (!visualSlotsBB.test_bit(s))
             {
                 return 0ULL;
@@ -1972,13 +2729,15 @@ namespace stockcut
             u32& outExtraKey
         ) const noexcept
         {
-            const u32 s = slot & (CAPACITY - 1u);
-            const Evaluated& ev = evaluatedSlots[s];
+            const u32 s = clamp_slot(slot);
+            const Vec4f& bx = evalBox4_[s];
+            const Vec4f& xf = evalXform4_[s];
+            const EvalMeta& mt = evalMeta_[s];
             const TimelineItem& it = items[s];
-            float x0 = ev.aabb.x0 * scaleX;
-            float y0 = ev.aabb.y0 * scaleY;
-            float x1 = ev.aabb.x1 * scaleX;
-            float y1 = ev.aabb.y1 * scaleY;
+            float x0 = bx.x * scaleX;
+            float y0 = bx.y * scaleY;
+            float x1 = bx.z * scaleX;
+            float y1 = bx.w * scaleY;
 
             const bool isText = textSlotsBB.test_bit(s);
             if (isText)
@@ -2007,8 +2766,8 @@ namespace stockcut
             }
 
             const bool hasRot = isText
-                ? (ev.filter == 0u && ev.flags != 0u)
-                : (ev.rotateDeg != 0.0f || ev.flags != 0u);
+                ? (mt.filter == 0u && mt.flags != 0u)
+                : (xf.x != 0.0f || mt.flags != 0u);
             if (hasRot)
             {
                 const float cx = (x0 + x1) * 0.5f;
@@ -2027,15 +2786,15 @@ namespace stockcut
             outBounds.x1 = min(stageW, x1);
             outBounds.y1 = min(stageH, y1);
             outExtraKey = isText
-                ? ((static_cast<u32>(ev.filter & INVALID_U16) << 16) | (static_cast<u32>(ev.flags) & INVALID_U16))
-                : (ev.resourceId ^ (static_cast<u32>(ev.filter & INVALID_U16) << 16));
+                ? ((static_cast<u32>(mt.filter & INVALID_U16) << 16) | (static_cast<u32>(mt.flags) & INVALID_U16))
+                : (mt.resourceId ^ (static_cast<u32>(mt.filter & INVALID_U16) << 16));
             outIsContinuous = (it.type == MediaType::Video) ||
-                              (isText && ev.filter > 0u && static_cast<i32>(ev.flags) < PERMILLE_MAX);
+                              (isText && mt.filter > 0u && static_cast<i32>(mt.flags) < PERMILLE_MAX);
         }
-        // Pha E: Single-Pass O(1) Commit Digest (replaces triple SlotSnapshot rebuild in NNUECutProjectBrain)
+        // Pha E: Single-Pass O(1) Commit Digest (replaces triple SlotSnapshot rebuild in NnueBrain)
         inline void compute_slot_commit_digest(u32 slot, u64& outFullKey, u32& outSubCheck) const noexcept
         {
-            const u32 s = slot & (CAPACITY - 1u);
+            const u32 s = clamp_slot(slot);
             const TimelineItem& it = items[s];
             if (it.type == MediaType::None)
             {
@@ -2048,13 +2807,13 @@ namespace stockcut
             };
             const u64 tHash = (static_cast<u64>(it.startMs) * SPLITMIX_MUL1) ^
                               (static_cast<u64>(it.endMs) * SPLITMIX_MUL2);
-            const KeyframeTrack& tr = tracks[s];
+            const Track& tr = tracks[s];
             const u64 kHash = (static_cast<u64>(tr.count) << 40) ^
-                              (static_cast<u64>(tr.easing) << 32) ^
+                              (static_cast<u64>(tr.meta) << 32) ^
                               static_cast<u64>(tr.contentMask) ^
-                              static_cast<u64>(tr.keyframedProps) ^
-                              static_cast<u64>(tr.activeColorKfMask);
-            const BassBeatParams& bp = bassParams[s];
+                              slotKfProps[s].words[0] ^
+                              static_cast<u64>(tr.animRegMaskLo);
+            const BassCfg& bp = bassParams[s];
             const u64 sHash = staticLayout[s].staticZobristKey ^
                               (static_cast<u64>(activeSlotBlocks[s].template get_value<u32, text_reg::COLOR>()) << 32) ^
                               static_cast<u64>(activeSlotBlocks[s].template get_value<u32, text_reg::RESOLVED_FONT_ID>()) ^
@@ -2074,132 +2833,196 @@ namespace stockcut
        // Kiểm tra xem trong khoảng thời gian [winStartMs, winEndMs], slot có thực sự đang biến đổi
         inline bool is_slot_keyframe_varying_in_window(u32 slot, TimePoint winStartMs, TimePoint winEndMs) const noexcept
         {
-            slot &= (MAX_TIMELINE_SLOTS - 1u);
+            slot = clamp_slot(slot);
             const TimelineItem &it = items[slot];
             if (it.type == MediaType::None) return false;
            const i64 relStart = winStartMs - it.startMs;
             const i64 relEnd   = winEndMs - it.startMs;
-            const KeyframeTrack &tr = tracks[slot];
-           if (it.type == MediaType::Text || it.type == MediaType::Lyric)
+            const Track &tr = tracks[slot];
+            if (it.type == MediaType::Text)
             {
-                const u16 rDur = static_cast<u16>(activeSlotBlocks[slot].template get_value<float, text_reg::REVEAL_DURATION_MS>());
-                const u8 rMode = activeSlotBlocks[slot].template get_value<u8, text_bit::REVEAL_MODE_0, 4>();
-                const i64 revDur = (rDur > 0) ? static_cast<i64>(rDur) : 0LL;
-                if (tr.contentMask != 0 && tr.count > 0 && tr.has_arena_frames())
+                const auto& stepArena = txt::StepArena::instance();
+                if (stepArena.has_steps(slot))
                 {
-                    bool varying = false;
-                    stockcut::Mask<1> cMask(tr.contentMask & ((1ULL << tr.count) - 1ULL));
-                    cMask.for_each_active([&](u32 i) {
-                        const i64 kfStart = static_cast<i64>(keyframe_offset_ms(slot, i));
-                        const i64 kfEnd   = kfStart + (revDur > 0 ? revDur : 1LL);
-                        varying |= (relEnd >= kfStart && relStart <= kfEnd);
-                    });
-                    if (varying) return true;
+                    const i32 s0 = stepArena.resolve_active_step(slot, static_cast<i32>(relStart - 1));
+                    const i32 s1 = stepArena.resolve_active_step(slot, static_cast<i32>(relEnd));
+                    if (s0 != s1) return true;
                 }
-                else if (revDur > 0)
+                const auto& fa = txt::FlowArena::instance();
+                if (const auto* fs = fa.get_slot(slot))
                 {
-                    if (relStart <= revDur && relEnd >= 0) return true;
-                }
-                else if (rMode > 0)
-                {
-                    return true;
-                }
-            }
-           if (tr.count > 1 && tr.has_arena_frames())
-            {
-                for (u32 i = 0; i + 1u < tr.count; ++i)
-                {
-                    const NativeKeyframe k0 = get_keyframe_view(slot, i);
-                    const NativeKeyframe k1 = get_keyframe_view(slot, i + 1u);
-                    const i64 s0 = static_cast<i64>(k0.offsetMs);
-                    const i64 s1 = static_cast<i64>(k1.offsetMs);
-                    if (relEnd < s0 || relStart > s1) continue;
-                    if (tr.activeColorKfMask != 0u) return true;
-                    const float w0 = (k0.w > 0.0f || k0.scale == 0.0f) ? k0.w : it.baseW;
-                    const float w1 = (k1.w > 0.0f || k1.scale == 0.0f) ? k1.w : it.baseW;
-                    const float h0 = (k0.h > 0.0f || k0.scale == 0.0f) ? k0.h : it.baseH;
-                    const float h1 = (k1.h > 0.0f || k1.scale == 0.0f) ? k1.h : it.baseH;
-                    if (k1.x != k0.x ||
-                        k1.y != k0.y ||
-                        w1 != w0 ||
-                        h1 != h0 ||
-                        k1.opacity != k0.opacity ||
-                        k1.rotateDeg != k0.rotateDeg ||
-                        k1.scale != k0.scale)
+                    const double w0 = static_cast<double>(winStartMs);
+                    const double w1 = static_cast<double>(winEndMs);
+                    for (u32 i = 0u; i < fs->spanCount; ++i)
                     {
-                        return true;
+                        const auto* sp = fa.get_span(fs->spanBegin + i);
+                        if (!sp) continue;
+                        const double spStart = fs->parentStartMs + static_cast<double>(sp->startRelMs);
+                        const double spEnd   = fs->parentStartMs + static_cast<double>(sp->endRelMs);
+                        if ((spStart >= w0 && spStart <= w1) ||
+                            (spEnd   >= w0 && spEnd   <= w1))
+                        {
+                            return true;
+                        }
+                        if (((sp->flags & (txt::SF_HAS_TRACK | txt::SF_FLOW_ANIM)) != 0u || sp->spanTape != 0u) &&
+                            w1 >= spStart && w0 <= spEnd)
+                        {
+                            return true;
+                        }
                     }
                 }
             }
+            auto trackVaryingInWindow = [&](const Track &tk) noexcept -> bool {
+                if (tk.count <= 1u || !tk.has_frames() || !keyframeArena.buffer) return false;
+                const i32* times = tk.times_ptr(keyframeArena);
+                const float* lerpVals = (tk.lerpOff != INVALID_U32) ? tk.lerp_vals_ptr(keyframeArena) : nullptr;
+                const u32 stride = tk.lerp_stride();
+                for (u32 i = 0u; i + 1u < tk.count; ++i)
+                {
+                    const i64 s0 = static_cast<i64>(times[i + 1u]);
+                    const i64 s1 = static_cast<i64>(times[i + 2u]);
+                    if (relEnd <= s0 || relStart >= s1) continue;
+                    if (tk.colorCh != 0u || tk.stepCh != 0u || tk.has_bit_anim()) return true;
+                    if (lerpVals) {
+                        const float* r0 = lerpVals + (static_cast<usize>(i) + 1u) * stride;
+                        const float* r1 = r0 + stride;
+                        for (u32 c = 0u; c < tk.lerpCh; ++c) {
+                            if (r1[c] != r0[c]) return true;
+                        }
+                    }
+                }
+                return false;
+            };
+            if (trackVaryingInWindow(tr)) return true;
+            if (surfAnimBB_.test_bit(slot)) {
+                if (const auto *st = surfTracks_.find(slot); st && trackVaryingInWindow(*st)) return true;
+            }
+            const auto& fxArena = effect_catalog::global_effect_arena();
+            if (__builtin_expect(fxArena.has_kf() && cn::fx_cnt(ctrls[slot]) > 0u, 0)) {
+                bool fxVary = false;
+                fxArena.for_each_in(ctrls[slot], [&](u32, u16 fxSlot, const Fx&) noexcept {
+                    if (!fxVary) {
+                        if (const Track* ftk = fxArena.kf_track(fxSlot); ftk && trackVaryingInWindow(*ftk)) {
+                            fxVary = true;
+                        }
+                    }
+                });
+                if (fxVary) return true;
+            }
             return false;
         }
-        // O(1) Sequential Cursor + Two-Sided Gatekeeper trực tiếp trên KeyframeArena 32B hot slice
-        inline u16 walk_arena_kf_cursor(const KeyframeTrack &tr, u8 &cursorIdx, i32 relMs) const noexcept
+        // O(1) Sequential Cursor + Two-Sided Gatekeeper trực tiếp trên 4-byte timestamps trong KfArena
+        inline u16 walk_arena_kf_cursor(const Track &tr, u8 &cursorIdx, i32 relMs) const noexcept
         {
-            if (tr.spatialOffset == INVALID_U32 || tr.count == 0 || !keyframeArena.buffer)
-                return 0u;
-            const NativeKeyframe *base = reinterpret_cast<const NativeKeyframe *>(keyframeArena.buffer.get() + tr.spatialOffset);
-            Sentinel<NativeKeyframe, 0>::step_raw_moment(
-                base, cursorIdx, relMs, [](const NativeKeyframe &k) noexcept { return k.offsetMs; });
-            return cursorIdx;
+            return tr.walk_cursor(keyframeArena, cursorIdx, relMs);
         }
         inline u64 opacity_state_key(u32 slot, TimePoint nowMs) const
        {
            constexpr float OPACITY_HASH_QUANT = 1024.0f;
-           const u32 s = slot & (CAPACITY - 1u);
+           const u32 s = clamp_slot(slot);
            const TimelineItem &it = items[s];
-           const KeyframeTrack &tr = tracks[s];
-           float op = baseSlotBlocks[s].template get_value<float, 4>(6);
-           if (tr.has_arena_frames())
+           const Track &tr = tracks[s];
+           float op = baseSlotBlocks[s].template get_value<float, text_reg::OPACITY>();
+           if (tr.has_frames() && (tr.animRegMaskLo & (1u << text_reg::OPACITY)) != 0u)
            {
-               const i32 relMs = static_cast<i32>(nowMs - it.startMs);
-               const u16 idx = walk_arena_kf_cursor(tr, tr.lastTypedIdx, relMs);
-               const NativeKeyframe *base = reinterpret_cast<const NativeKeyframe *>(keyframeArena.buffer.get() + tr.spatialOffset);
-               const double *invSpans = reinterpret_cast<const double *>(keyframeArena.buffer.get() + tr.invSpanOffset);
-               const NativeKeyframe &k0 = base[idx];
-               const double invSpan = invSpans[idx];
-               if (invSpan == 0.0)
-               {
-                   op = k0.opacity;
-               }
-               else
-               {
-                   const NativeKeyframe &k1 = base[idx + 1u];
-                   const float t = static_cast<float>(static_cast<double>(relMs - k0.offsetMs) * invSpan);
-                   op = k0.opacity + (k1.opacity - k0.opacity) * t;
-               }
+               TextBlock tmp = baseSlotBlocks[s];
+               tr.eval_direct(keyframeArena, static_cast<i32>(nowMs - it.startMs), tmp);
+               op = tmp.reg[text_reg::OPACITY];
            }
            const u64 qOp = static_cast<u64>(static_cast<i64>(op * OPACITY_HASH_QUANT));
            const u64 h = HASH_GOLDEN_64 ^ (qOp * SPLITMIX_MUL1);
            return h ^ (h >> 31);
        }
+        inline void set_property_masks(u32 slot, const prop::PropMask& defMask, const prop::PropMask& kfMask)
+       {
+           ensure_slot_capacity(slot + 1u);
+           slot = clamp_slot(slot);
+           slotDefProps[slot] = defMask;
+           slotKfProps[slot]  = kfMask;
+           recompute_track_mode(slot);
+           touch();
+       }
         inline void set_property_masks(u32 slot, u64 defMask, u64 kfMask)
        {
-           (void)defMask;
-           slot &= (MAX_TIMELINE_SLOTS - 1u);
-           tracks[slot].keyframedProps = kfMask;
+           ensure_slot_capacity(slot + 1u);
+           slot = clamp_slot(slot);
+           slotDefProps[slot].clear();
+           slotDefProps[slot].words[0] = defMask;
+           slotKfProps[slot].clear();
+           slotKfProps[slot].words[0] = kfMask;
            recompute_track_mode(slot);
+           touch();
+       }
+        inline void set_slot_important_masks(
+           u32 slot,
+           const prop::PropMask& impProps,
+           u32 impRegMask,
+           u64 impBitMask = 0ULL)
+       {
+           ensure_slot_capacity(slot + 1u);
+           slot = clamp_slot(slot);
+           slotImportantProps[slot] = impProps;
+           slotImportantReg_[slot]  = impRegMask;
+           slotImportantBits_[slot] = impBitMask;
+           sync_slot_resolved_style(slot);
            touch();
        }
         inline u64 defined_props(u32 slot) const noexcept
        {
-           return baseSlotBlocks[slot & (MAX_TIMELINE_SLOTS - 1u)].active.words[0];
+           const u32 s = clamp_slot(slot);
+           return slotDefProps[s].any() ? slotDefProps[s].words[0] : baseSlotBlocks[s].active.words[0];
+       }
+        inline u64 defined_props_word(u32 slot, u32 wordIdx) const noexcept
+       {
+           const u32 s = clamp_slot(slot);
+           if (slotDefProps[s].any()) {
+               return (wordIdx < prop::kPropWords) ? slotDefProps[s].words[wordIdx] : 0ULL;
+           }
+           return (wordIdx < TextBlock::kRegBlocks) ? baseSlotBlocks[s].active.words[wordIdx] : 0ULL;
+       }
+        inline const prop::PropMask& defined_prop_mask(u32 slot) const noexcept
+       {
+           return slotDefProps[clamp_slot(slot)];
        }
         inline u64 keyframed_props(u32 slot) const noexcept
        {
-           return tracks[slot & (MAX_TIMELINE_SLOTS - 1u)].keyframedProps;
+           return slotKfProps[clamp_slot(slot)].words[0];
+       }
+        inline u64 keyframed_props_word(u32 slot, u32 wordIdx) const noexcept
+       {
+           const u32 s = clamp_slot(slot);
+           return (wordIdx < prop::kPropWords) ? slotKfProps[s].words[wordIdx] : 0ULL;
+       }
+        inline const prop::PropMask& keyframed_prop_mask(u32 slot) const noexcept
+       {
+           return slotKfProps[clamp_slot(slot)];
+       }
+        inline const prop::PropMask& important_prop_mask(u32 slot) const noexcept
+       {
+           return slotImportantProps[clamp_slot(slot)];
+       }
+        inline u32 important_reg_mask(u32 slot) const noexcept
+       {
+           return slotImportantReg_[clamp_slot(slot)];
        }
         inline Key static_zobrist_key(u32 slot) const noexcept
        {
-           return staticLayout[slot & (MAX_TIMELINE_SLOTS - 1u)].staticZobristKey;
+           return staticLayout[clamp_slot(slot)].staticZobristKey;
        }
         inline bool is_property_defined(u32 slot, prop::PropertyId prop) const noexcept
        {
-           return baseSlotBlocks[slot & (MAX_TIMELINE_SLOTS - 1u)].active.test_bit(prop);
+           const u32 s = clamp_slot(slot);
+           if (prop >= prop::STANDARD_PROP_COUNT) return false;
+           if (slotDefProps[s].any()) return slotDefProps[s].test_bit(prop);
+           return (prop < 64u) && baseSlotBlocks[s].active.test_bit(prop);
        }
         inline bool is_property_keyframed(u32 slot, prop::PropertyId prop) const noexcept
        {
-           return (prop < 64u) && ((tracks[slot & (MAX_TIMELINE_SLOTS - 1u)].keyframedProps & (1ULL << prop)) != 0ULL);
+           return (prop < prop::STANDARD_PROP_COUNT) && slotKfProps[clamp_slot(slot)].test_bit(prop);
+       }
+        inline bool is_property_important(u32 slot, prop::PropertyId prop) const noexcept
+       {
+           return (prop < prop::STANDARD_PROP_COUNT) && slotImportantProps[clamp_slot(slot)].test_bit(prop);
        }
         // Stores the total project duration used by timeline consumers.
        inline void set_duration(TimePoint durMs)
@@ -2219,14 +3042,33 @@ namespace stockcut
        {
            return populated_slots().any();
        }
-       inline Mask populated_slots() const noexcept {
+       inline const Mask& populated_slots() const noexcept {
            return byTypeBB[ALL_ITEMS];
        }
        inline bool empty(u32 slot) const noexcept {
            return !byTypeBB[ALL_ITEMS].test_bit(slot);
        }
-       // Returns the active-slot mask or zero before the first timeline step.
-       inline Mask active_items() const { return st ? st->activeBB : Mask{}; }
+       // Returns the active-slot mask directly via rootState_ invariant (0 null check, 0 copy!).
+       [[nodiscard]] [[gnu::always_inline]] inline const Mask& active_items() const noexcept {
+           return st->activeBB;
+       }
+       [[nodiscard]] [[gnu::always_inline]] inline u32 current_regime_id() const noexcept {
+           return lastRegimeId_;
+       }
+       [[nodiscard]] [[gnu::always_inline]] inline const RegimeEntry& current_regime() const noexcept {
+           return temporalTable.entry(lastRegimeId_);
+       }
+       [[nodiscard]] [[gnu::always_inline]] inline u64 regime_token() const noexcept {
+           return regimeToken_;
+       }
+       [[nodiscard]] [[gnu::always_inline]] inline u32 current_live_visual_count() const noexcept {
+           return temporalTable.entry(lastRegimeId_).liveVisualCount;
+       }
+       [[gnu::always_inline]] inline void invalidate_horizon() noexcept {
+           horizonStart_ = 1;
+           horizonEnd_   = 0;
+           ++regimeToken_;
+       }
        // Returns the number of populated, sorted z-level bitboards.
        inline u32 z_bucket_count() const { return zBucketCount; }
        // Returns one sorted z-level value.
@@ -2237,65 +3079,117 @@ namespace stockcut
        // Returns the slots sharing one z level as a bitboard.
        inline Mask z_bucket(u32 index) const
        {
-           return index < zBucketCount ? zBuckets[index] : Mask{};
+           return index < zBucketCount ? Mask(zBuckets[index]) : Mask{};
+       }
+       // Non-owning 0-copy view into zBuckets[index] (for 1-pass Lazy BitExpr)
+       [[nodiscard]] [[gnu::always_inline]] inline stockcut::Mask<const u64*> z_bucket_view(u32 index) const noexcept
+       {
+           return (index < zBucketCount) ? zBuckets[index] : stockcut::Mask<const u64*>{};
        }
        // Returns active audio/video slots used by browser media synchronization.
        inline Mask active_media_items() const
        {
-           return st ? (st->activeBB & (byTypeBB[static_cast<u32>(MediaType::Audio)] | byTypeBB[static_cast<u32>(MediaType::Video)])) : Mask{};
+           return Mask(st->activeBB & (byTypeBB[static_cast<u32>(MediaType::Audio)] | byTypeBB[static_cast<u32>(MediaType::Video)]));
        }
        // Returns active audio slots.
        inline Mask active_audio_items() const
        {
-           return st ? (st->activeBB & by_type_bb<MediaType::Audio>()) : Mask{};
+           return Mask(st->activeBB & by_type_bb<MediaType::Audio>());
        }
         // Bitboard of intrinsic dynamic tracks (Video, Audio, Effect, Spin, Bass).
-        inline Mask intrinsic_dynamic_bb() const noexcept
+        inline const Mask& intrinsic_dynamic_bb() const noexcept
         {
             return byDynamicAxisBB[static_cast<u32>(DynamicAxis::Intrinsic)];
         }
        // Bitboard of visual-only intrinsic dynamic tracks (excludes Audio).
-        inline Mask intrinsic_visual_dynamic_bb() const noexcept
+        inline const Mask& intrinsic_visual_dynamic_bb() const noexcept
         {
             return byDynamicAxisBB[static_cast<u32>(DynamicAxis::IntrinsicVisual)];
         }
+        inline void mark_slot_intrinsic_visual(u32 slot) noexcept
+        {
+            if (slot >= capacity_slots()) return;
+            byNatureBB[static_cast<u32>(DynamicNature::IntrinsicStatic)].clear_bit(slot);
+            byNatureBB[static_cast<u32>(DynamicNature::IntrinsicDynamic)].set_bit(slot);
+            byDynamicAxisBB[static_cast<u32>(DynamicAxis::Intrinsic)].set_bit(slot);
+            byDynamicAxisBB[static_cast<u32>(DynamicAxis::IntrinsicVisual)].set_bit(slot);
+            cachedContinuousTracksBB.set_bit(slot);
+            hasIntrinsicVisual_ = true;
+        }
        // Bitboard of keyframe-driven tracks (both intrinsic-static and intrinsic-dynamic items).
-        inline Mask keyframe_dynamic_bb() const noexcept
+        inline const Mask& keyframe_dynamic_bb() const noexcept
         {
             return byDynamicAxisBB[static_cast<u32>(DynamicAxis::Keyframe)];
         }
        // Bitboard of visual-only keyframe-driven tracks (excludes Audio volume keyframes).
-        inline Mask keyframe_visual_dynamic_bb() const noexcept
+        inline const Mask& keyframe_visual_dynamic_bb() const noexcept
         {
             return byDynamicAxisBB[static_cast<u32>(DynamicAxis::KeyframeVisual)];
         }
                // Bitboard of all visual tracks that can exhibit variation across time.
-        inline Mask continuous_tracks_bb() const noexcept
+        inline const Mask& continuous_tracks_bb() const noexcept
         {
-            return byDynamicAxisBB[static_cast<u32>(DynamicAxis::IntrinsicVisual)] |
-                   byDynamicAxisBB[static_cast<u32>(DynamicAxis::KeyframeVisual)];
+            return cachedContinuousTracksBB;
         }
-        // Bitboard of all active visual slots with strictly lower Z-order than slot.
+        [[gnu::always_inline]] inline void ensure_z_shadows() const noexcept {
+            if (__builtin_expect(zShadowsDirty_, 0)) {
+                const_cast<Position*>(this)->rebuild_z_shadows();
+            }
+        }
+        // Bitboard of all active visual slots with strictly lower Z-order than slot (O(1) Prefix-Z Bank, 0 NxN matrix!).
         inline Mask z_shadow_bb(u32 slot) const noexcept
         {
-            return zShadowBB[slot & (CAPACITY - 1u)];
+            ensure_z_shadows();
+            return Mask(zPrefixBelow_[slotZLevel_[clamp_slot(slot)]]);
+        }
+        [[nodiscard]] [[gnu::always_inline]] inline stockcut::Mask<const u64*> z_shadow_view(u32 slot) const noexcept
+        {
+            ensure_z_shadows();
+            return zPrefixBelow_[slotZLevel_[clamp_slot(slot)]];
         }
         // Bitboard of all slots that are static fullscreen opaque blockers.
-        inline Mask static_fullscreen_blockers_bb() const noexcept
+        inline const Mask& static_fullscreen_blockers_bb() const noexcept
         {
             return staticFullscreenBlockersBB;
         }
         // Bitboard of 8x8 spatial tiles covered by static slot.
         inline Bitboard static_tile_footprint_bb(u32 slot) const noexcept
         {
-            return staticLayout[slot & (MAX_TIMELINE_SLOTS - 1u)].tileFootprint;
+            return staticLayout[clamp_slot(slot)].tileFootprint;
         }
-        [[nodiscard]] inline u32 z_rank_count() const noexcept { return zRankCount_; }
-        [[nodiscard]] inline u32 z_rank_to_slot(u32 rank) const noexcept { return zRankToSlot_[rank & (CAPACITY - 1u)]; }
-        [[nodiscard]] inline u32 slot_to_z_rank(u32 slot) const noexcept { return slotToZRank_[slot & (CAPACITY - 1u)]; }
-        [[nodiscard]] inline u32 base_bg_insert_rank() const noexcept { return baseBgInsertRank_; }
-        inline void rebuild_z_shadows() noexcept
+        [[nodiscard]] inline i32 effective_order_key(u32 slot) const noexcept {
+            const u32 s = clamp_slot(slot);
+            return explicitOrderKeyBB_.test_bit(s) ? slotOrderKey_[s] : items[s].zIndex;
+        }
+        inline void set_slot_order_key(u32 slot, i32 orderKey) noexcept {
+            ensure_slot_capacity(slot + 1u);
+            const u32 s = clamp_slot(slot);
+            const bool inZ = visualSlotsBB.test_bit(s);
+            if (inZ) remove_z_order_slot(s);
+            slotOrderKey_[s] = orderKey;
+            explicitOrderKeyBB_.set_bit(s);
+            if (inZ) insert_z_order_slot(s);
+            zShadowsDirty_ = true;
+            if (inZ) touch();
+        }
+        inline void set_non_occluder_mask(const Mask& m) noexcept {
+            nonOccluderSlotsBB_ = m;
+            zShadowsDirty_ = true;
+        }
+        [[nodiscard]] [[gnu::always_inline]] inline const Mask& non_occluder_bb() const noexcept {
+            return nonOccluderSlotsBB_;
+        }
+        [[nodiscard]] inline u32 z_rank_count() const noexcept { ensure_z_shadows(); return zRankCount_; }
+        [[nodiscard]] inline u32 z_rank_to_slot(u32 rank) const noexcept { ensure_z_shadows(); return zRankToSlot_[clamp_slot(rank)]; }
+        [[nodiscard]] inline u32 slot_to_z_rank(u32 slot) const noexcept { ensure_z_shadows(); return slotToZRank_[clamp_slot(slot)]; }
+        [[nodiscard]] inline u32 base_bg_insert_rank() const noexcept { ensure_z_shadows(); return baseBgInsertRank_; }
+        [[gnu::noinline]] inline void rebuild_z_shadows() noexcept
         {
+            const u32 maskDepth = (capacity_slots() + 63u) >> 6;
+            const u32 prefixRows = (zBucketCount > 0u) ? zBucketCount : 1u;
+            zPrefixBelow_.reshape(prefixRows, maskDepth);
+            zPrefixBelow_.clear_all();
+
             Mask accum{};
             u32 rank = 0u;
             u32 bgRank = 0u;
@@ -2308,24 +3202,26 @@ namespace stockcut
                     bgRank = rank;
                     bgRankFound = true;
                 }
-                zBuckets[level].for_each_active([this, accum, &rank](u32 slot) {
-                    zShadowBB[slot] = accum;
-                    zRankToSlot_[rank] = static_cast<u8>(slot);
-                    slotToZRank_[slot] = static_cast<u8>(rank);
+                zPrefixBelow_[level] = accum;
+                zBuckets[level].for_each_active([this, level, &rank](u32 slot) {
+                    slotZLevel_[slot]  = static_cast<u16>(level);
+                    zRankToSlot_[rank] = static_cast<SlotIdx>(slot);
+                    slotToZRank_[slot] = static_cast<SlotIdx>(rank);
                     ++rank;
                 });
                 accum |= zBuckets[level];
             }
             if (!bgRankFound) bgRank = rank;
-            zRankCount_ = static_cast<u8>(rank);
-            baseBgInsertRank_ = static_cast<u8>(bgRank);
+            zRankCount_ = static_cast<SlotIdx>(rank);
+            baseBgInsertRank_ = static_cast<SlotIdx>(bgRank);
+            zShadowsDirty_ = false;
 
             // ================================================================
             // KHÁM PHÁ CHE KHUẤT KHÔNG GIAN ĐA TẦNG (SPATIAL OCCLUSION & CLIPPING)
             // Duyệt từ Z cao nhất xuống Z thấp nhất:
             // Layer trên báo vùng che, layer dưới tự cắt bỏ vùng bị che.
             // ================================================================
-            staticOccludedSlotsBB = 0ULL;
+            staticOccludedSlotsBB.clear();
             if (zBucketCount > 0)
             {
                 for (i32 level = static_cast<i32>(zBucketCount) - 1; level >= 0; --level)
@@ -2336,12 +3232,21 @@ namespace stockcut
                         const TimePoint myStart = items[slot].startMs;
                         const TimePoint myEnd = items[slot].endMs;
 
+                        if (nonOccluderSlotsBB_.test_bit(slot))
+                        {
+                            slotVisibleTiles[slot] = myCoverage;
+                            sl.isFullyOccluded = 0;
+                            sl.isPartiallyOccluded = 0;
+                            return;
+                        }
+                        const i32 myOrderKey = effective_order_key(slot);
                         Bitboard accumUpperTiles = 0ULL;
                         for (u32 uLevel = static_cast<u32>(level + 1); uLevel < zBucketCount; ++uLevel)
                         {
-                            zBuckets[uLevel].for_each_active([this, myStart, myEnd, &accumUpperTiles](u32 uSlot) {
+                            zBuckets[uLevel].for_each_active([this, myStart, myEnd, myOrderKey, &accumUpperTiles](u32 uSlot) {
+                                if (nonOccluderSlotsBB_.test_bit(uSlot)) return;
                                 const TimelineItem &uItem = items[uSlot];
-                                if (uItem.startMs <= myStart && uItem.endMs >= myEnd)
+                                if (effective_order_key(uSlot) > myOrderKey && uItem.startMs <= myStart && uItem.endMs >= myEnd)
                                 {
                                     accumUpperTiles |= staticLayout[uSlot].innerFootprint;
                                 }
@@ -2382,31 +3287,29 @@ namespace stockcut
         }
         inline void recompute_slot_static_occlusion(u32 slot) noexcept
         {
-            slot &= (CAPACITY - 1u);
+            slot = clamp_slot(slot);
             const TimelineItem &it = items[slot];
             staticFullscreenBlockersBB.clear_bit(slot);
             auto &sl = staticLayout[slot];
             sl.tileFootprint = 0ULL;
             sl.innerFootprint = 0ULL;
             if (it.type == MediaType::None) return;
-            const bool isVisual = (it.type == MediaType::Background) ||
-                                  (it.type == MediaType::Image) ||
-                                  (it.type == MediaType::Video) ||
-                                  (it.type == MediaType::Lyric) ||
-                                  (it.type == MediaType::Text) ||
-                                  (it.type == MediaType::Path);
+            // Stockfish ordinal range check: MediaType::Background(1)..Text(5) in 1 sub+cmp!
+            const bool isVisual = (static_cast<u32>(it.type) - 1u) < 5u;
             if (!isVisual) return;
-            if (it.type == MediaType::Background)
-            {
-                staticFullscreenBlockersBB.set_bit(slot);
-                sl.tileFootprint = ~0ULL;
-                sl.innerFootprint = ~0ULL;
-                return;
-            }
+
+            const Spec* sp = Specs::get().at(slot);
+            const bool isProj = (sp != nullptr) && sp->has_project();
             const bool noKeyframeVariation = (sl.varyingProps == 0ULL);
-            const bool noRotation = (it.rotateDeg == 0.0f);
-            const bool noHole = (it.maskHole == 0.0f);
-            const bool isStaticFullscreen = noKeyframeVariation && noRotation && noHole &&
+            const bool noRotation = (it.rotateDeg == 0.0f && it.spinSpeed == 0.0f);
+            const Surface* sf = surfaces_.find(slot);
+            const bool noSurfaceAlpha = !sf || !surf::has_alpha_cut(*sf);
+            const float baseOpacity = baseSlotBlocks[slot].template get_value<float, text_reg::OPACITY>();
+            const bool solidColorOpaque = (it.type != MediaType::Background) || ((it.resourceId >> 24) == 255u);
+            const bool canOcclude = !isProj && noKeyframeVariation && noRotation && noSurfaceAlpha && solidColorOpaque &&
+                                    (baseOpacity >= OPACITY_OPAQUE_MIN) &&
+                                    (it.type != MediaType::Text) && (it.type != MediaType::Path);
+            const bool isStaticFullscreen = canOcclude &&
                                             (it.baseX <= 0.0f) && (it.baseY <= 0.0f) &&
                                             (it.baseX + it.baseW >= stageW) && (it.baseY + it.baseH >= stageH);
             const Rect<float>& aabb = sl.aabb;
@@ -2419,151 +3322,367 @@ namespace stockcut
                 sl.tileFootprint = Bitboard::FromAABBT<Bitboard::SpatialCoverage::ExactAABB>(
                     aabb.x0, aabb.y0, aabb.x1, aabb.y1, stageW, stageH
                 );
-                sl.innerFootprint = Bitboard::FromAABBT<Bitboard::SpatialCoverage::ConservativeInner>(
-                    aabb.x0, aabb.y0, aabb.x1, aabb.y1, stageW, stageH
-                );
+                sl.innerFootprint = canOcclude
+                    ? Bitboard::FromAABBT<Bitboard::SpatialCoverage::ConservativeInner>(
+                          aabb.x0, aabb.y0, aabb.x1, aabb.y1, stageW, stageH)
+                    : Bitboard(0ULL);
             }
         }
-        inline void eval_chunk_sub_occlusion(Mask activeBB, Mask &outOccludedBB, Bitboard &outOpaqueTiles) const noexcept
-        {
-            outOccludedBB = activeBB & staticOccludedSlotsBB;
-            outOpaqueTiles = 0ULL;
-            const Mask activeBlockers = activeBB & staticFullscreenBlockersBB;
-            if (activeBlockers)
-            {
-                outOpaqueTiles = ~0ULL;
-                activeBlockers.for_each_active([this, &outOccludedBB, activeBB](u32 slot) {
-                    outOccludedBB |= (activeBB & zShadowBB[slot]);
-                });
-            }
-        }
-        // Rebuilds the 64-bit unit temporal chunk bitboard index for O(1) time slicing.
-       inline void rebuild_temporal_index()
-       {
-           TimePoint maxEnd = projectDurationMs;
-           for (Mask slots = populated_slots(); slots;)
-           {
-               const u32 s = slots.pop_lsb();
-               if (items[s].endMs > maxEnd)
-               {
-                   maxEnd = items[s].endMs;
-               }
-           }
-           constexpr TimePoint CHUNK_SPAN_MS = (1LL << TIME_CHUNK_SHIFT);
-           u32 maxChunks = static_cast<u32>((maxEnd + (CHUNK_SPAN_MS - 1LL)) >> TIME_CHUNK_SHIFT);
-           if (maxChunks == 0) maxChunks = 1;
-           if (maxChunks > MAX_TEMPORAL_CHUNKS) maxChunks = MAX_TEMPORAL_CHUNKS;
-           std::memset(temporalTable.chunks.data(), 0, maxChunks * sizeof(Chunk));
-           std::memset(temporalTable.chunkZobrist.data(), 0, maxChunks * sizeof(ChunkZobrist));
-           std::memset(temporalTable.chunkOcclusion.data(), 0, maxChunks * sizeof(ChunkOcclusion));
-           const Mask visualMask = cachedVisualMask;
-           const Mask kfCandidates = cachedKfDynAll;
-           auto eval_chunk_sub_zobrist = [this, visualMask, kfCandidates](
-               Mask activeBB, TimePoint subStart, TimePoint subEnd,
-               Key &outBaseZobrist, Mask &outKfActiveBB) {
-               Key baseSum = 0ULL;
-               (activeBB & visualMask).for_each_active([this, &baseSum](u32 s) {
-                   baseSum ^= staticLayout[s].staticZobristKey;
-               });
-               outBaseZobrist = baseSum;
-               Mask kfActive{};
-               (activeBB & kfCandidates).for_each_active([this, subStart, subEnd, &kfActive](u32 s) {
-                   if (is_slot_keyframe_varying_in_window(s, subStart, subEnd))
-                   {
-                       kfActive.set_bit(s);
-                   }
-               });
-               outKfActiveBB = kfActive;
-           };
-           auto push_unique_transition = [](ValueList<TimePoint, MAX_TIMELINE_SLOTS * 2> &list,
-                                            TimePoint t, TimePoint lo, TimePoint hi) noexcept
-           {
-               if (t <= lo || t >= hi) return;
-               for (usize i = 0; i < list.size(); ++i)
-               {
-                   if (list[i] == t) return;
-               }
-               list.push_back(t);
-           };
-           constexpr u32 MAX_INLINE_TRANSITIONS = TEMPORAL_SUBCHUNK_NB - 1u;
-           for (u32 c = 0; c < maxChunks; ++c)
-           {
-               auto &chunk = temporalTable.chunks[c];
-               const TimePoint chunkStart = static_cast<TimePoint>(c) << TIME_CHUNK_SHIFT;
-               const TimePoint chunkEnd = chunkStart + CHUNK_SPAN_MS;
-               ValueList<TimePoint, MAX_TIMELINE_SLOTS * 2> trans;
-               for (Mask slots = populated_slots(); slots;)
-               {
-                   const u32 slot = slots.pop_lsb();
-                   const TimelineItem &it = items[slot];
-                   if (it.endMs <= it.startMs) continue;
-                   push_unique_transition(trans, it.startMs, chunkStart, chunkEnd);
-                   push_unique_transition(trans, it.endMs, chunkStart, chunkEnd);
-               }
-               DynamicSortingNetwork<TimePoint, SortOrder::Ascending>::sort(trans.data(), trans.size());
-               const u32 transCount = static_cast<u32>(trans.size());
-                if (transCount > MAX_INLINE_TRANSITIONS)
-                {
-                    chunk.payload.overflow = 1;
-                    chunk.payload.transitionCount = static_cast<u16>(transCount);
-                }
-                else
-                {
-                    chunk.payload.overflow = 0;
-                    chunk.payload.transitionCount = static_cast<u16>(transCount);
-                    chunk.payload.t1 = (transCount >= 1u) ? trans[0] : TIME_MAX_SENTINEL_I64;
-                    chunk.payload.t2 = (transCount >= 2u) ? trans[1] : TIME_MAX_SENTINEL_I64;
-                    chunk.payload.t3 = (transCount >= 3u) ? trans[2] : TIME_MAX_SENTINEL_I64;
-                    MultiArray<TimePoint, TEMPORAL_SUBCHUNK_NB + 1> subBounds{{
-                        chunkStart,
-                        (transCount >= 1u) ? chunk.payload.t1 : chunkEnd,
-                        (transCount >= 2u) ? chunk.payload.t2 : chunkEnd,
-                        (transCount >= 3u) ? chunk.payload.t3 : chunkEnd,
-                        chunkEnd,
-                    }};
-                    auto &cz = temporalTable.chunkZobrist[c];
-                    auto &co = temporalTable.chunkOcclusion[c];
-                    for (u32 sub = 0; sub < TEMPORAL_SUBCHUNK_NB; ++sub)
-                    {
-                        if (sub == 0 || sub <= transCount)
-                        {
-                            chunk.bb[sub] = query_active_fallback(subBounds[sub]);
-                            chunk.payload.activeBgSlot[sub] = eval_active_bg_from_bb(chunk.bb[sub]);
-                            eval_chunk_sub_zobrist(chunk.bb[sub], subBounds[sub], subBounds[sub + 1],
-                                                   cz.payload[sub], cz.mask[sub]);
-                            eval_chunk_sub_occlusion(chunk.bb[sub], co.mask[sub], co.payload[sub]);
-                        }
-                        else
-                        {
-                            chunk.bb[sub] = chunk.bb[sub - 1];
-                            chunk.payload.activeBgSlot[sub] = chunk.payload.activeBgSlot[sub - 1];
-                            cz.payload[sub] = cz.payload[sub - 1];
-                            cz.mask[sub] = cz.mask[sub - 1];
-                            co.mask[sub] = co.mask[sub - 1];
-                            co.payload[sub] = co.payload[sub - 1];
-                        }
+        // Hash chuẩn dùng chung với Timeline::PlanTT (khớp 100% với runtime.cpp::hash_slot_mask)
+        template <typename MaskSrc>
+        [[nodiscard]] static inline u64 hash_regime_mask(const MaskSrc& m) noexcept {
+            u64 h = m.fixed_word(0);
+            if constexpr (MaskSrc::kFixedWords > 1u) {
+                u64 hi = 0ULL;
+                for (u32 b = 1u; b < MaskSrc::kFixedWords; ++b) hi |= m.fixed_word(b);
+                if (hi != 0ULL) [[unlikely]] {
+                    for (u32 b = 1u; b < MaskSrc::kFixedWords; ++b) {
+                        const u64 w = m.fixed_word(b);
+                        if (w != 0ULL) h = hzobrist_mix64(h ^ (w + static_cast<u64>(b) * HASH_GOLDEN_64));
                     }
                 }
             }
-           temporalTable.validChunkCount = maxChunks;
-           {
-               auto &sentChunk = temporalTable.chunks[maxChunks];
-               sentChunk.payload.t1 = TIME_MAX_SENTINEL_I64;
-               sentChunk.payload.t2 = TIME_MAX_SENTINEL_I64;
-               sentChunk.payload.t3 = TIME_MAX_SENTINEL_I64;
-               sentChunk.payload.transitionCount = 0u;
-               sentChunk.payload.overflow = 0u;
-               sentChunk.payload.activeBgSlot.fill(static_cast<u8>(CAPACITY));
-               sentChunk.bb.fill(Mask{});
-               temporalTable.chunkZobrist[maxChunks].payload.fill(0ULL);
-               temporalTable.chunkZobrist[maxChunks].mask.fill(Mask{});
-               temporalTable.chunkOcclusion[maxChunks].mask.fill(Mask{});
-               temporalTable.chunkOcclusion[maxChunks].payload.fill(Bitboard(0ULL));
-           }
-           temporalTable.dirty = false;
-       }
-        // Fast branchless fallback scanner iterating only valid slots via pop_lsb
-        [[nodiscard]] inline Mask query_active_fallback(TimePoint timeMs) const noexcept {
+            if (m.has_tail()) [[unlikely]] {
+                const u32 wc = m.word_count();
+                for (u32 b = MaskSrc::kFixedWords; b < wc; ++b) {
+                    const u64 w = m.word(b);
+                    if (w != 0ULL) h = hzobrist_mix64(h ^ (w + static_cast<u64>(b) * HASH_GOLDEN_64));
+                }
+            }
+            return h;
+        }
+
+        // Compile-Time Window Culling Analysis (Cold Path):
+        // Kiểm tra Conservative Swept Spatial Envelope (Kinematic) và Alpha-Zero Dead Window trên [winStart, winEnd)
+        [[nodiscard]] inline bool is_slot_culled_in_window(u32 slot, TimePoint winStart, TimePoint winEnd) const noexcept {
+            if (hookedSlotsBB.test_bit(slot)) return false;
+            if (const Spec* sp = Specs::get().at(slot); sp && sp->has_project()) return false;
+            const auto& sl = staticLayout[slot];
+            const TimelineItem& it = items[slot];
+            const Track& tr = tracks[slot];
+            const i32 relStart = static_cast<i32>(winStart - it.startMs);
+            const i32 relEnd   = static_cast<i32>(winEnd - it.startMs);
+
+            // Lớp 3: Alpha-Zero Dead Window (chỉ kích hoạt khi không có StyleSegment ghi đè opacity)
+            if (styleSegmentCount == 0u) {
+                if (sl.mode == TrackMode::Static) {
+                    if (baseSlotBlocks[slot].reg[text_reg::OPACITY] <= OPACITY_EPSILON) return true;
+                } else if (tr.count > 1u && tr.has_frames() && keyframeArena.buffer &&
+                           (tr.animRegMaskLo & (1u << text_reg::OPACITY)) != 0u) {
+                    TextBlock b0 = baseSlotBlocks[slot];
+                    TextBlock b1 = baseSlotBlocks[slot];
+                    tr.eval_direct(keyframeArena, relStart, b0);
+                    tr.eval_direct(keyframeArena, relEnd,   b1);
+                    float maxOp = stockcut::max(b0.reg[text_reg::OPACITY], b1.reg[text_reg::OPACITY]);
+                    if (maxOp <= OPACITY_EPSILON) {
+                        const i32* times = tr.times_ptr(keyframeArena);
+                        for (u32 i = 0u; i < tr.count; ++i) {
+                            const i32 kt = times[i + 1u];
+                            if (kt > relStart && kt < relEnd) {
+                                TextBlock bk = baseSlotBlocks[slot];
+                                tr.eval_direct(keyframeArena, kt, bk);
+                                if (bk.reg[text_reg::OPACITY] > maxOp) maxOp = bk.reg[text_reg::OPACITY];
+                                if (maxOp > OPACITY_EPSILON) break;
+                            }
+                        }
+                        if (maxOp <= OPACITY_EPSILON) return true;
+                    }
+                }
+            }
+
+            // Lớp 2: Conservative Swept Spatial Envelope cho Kinematic (không xoay, có đủ 4 biên AABB [0..3])
+            if (sl.mode == TrackMode::Kinematic &&
+                it.type != MediaType::Background &&
+                it.rotateDeg == 0.0f && it.spinSpeed == 0.0f && sl.rotateFlags == 0u &&
+                tr.count > 1u && tr.has_frames() && keyframeArena.buffer &&
+                (tr.animRegMaskLo & (1u << text_reg::ROTATE_DEG)) == 0u &&
+                (tr.animRegMaskLo & 0x0Fu) == 0x0Fu) {
+                constexpr float PADDING_HALO = 32.0f;
+                TextBlock b0 = baseSlotBlocks[slot];
+                TextBlock b1 = baseSlotBlocks[slot];
+                tr.eval_direct(keyframeArena, relStart, b0);
+                tr.eval_direct(keyframeArena, relEnd,   b1);
+                float minX0 = stockcut::min(b0.reg[0], b1.reg[0]);
+                float minY0 = stockcut::min(b0.reg[1], b1.reg[1]);
+                float maxX1 = stockcut::max(b0.reg[2], b1.reg[2]);
+                float maxY1 = stockcut::max(b0.reg[3], b1.reg[3]);
+                const i32* times = tr.times_ptr(keyframeArena);
+                for (u32 i = 0u; i < tr.count; ++i) {
+                    const i32 kt = times[i + 1u];
+                    if (kt > relStart && kt < relEnd) {
+                        TextBlock bk = baseSlotBlocks[slot];
+                        tr.eval_direct(keyframeArena, kt, bk);
+                        if (bk.reg[0] < minX0) minX0 = bk.reg[0];
+                        if (bk.reg[1] < minY0) minY0 = bk.reg[1];
+                        if (bk.reg[2] > maxX1) maxX1 = bk.reg[2];
+                        if (bk.reg[3] > maxY1) maxY1 = bk.reg[3];
+                    }
+                }
+                if ((maxX1 + PADDING_HALO <= 0.0f) || (minX0 - PADDING_HALO >= stageW) ||
+                    (maxY1 + PADDING_HALO <= 0.0f) || (minY0 - PADDING_HALO >= stageH)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Xây dựng TemporalRegimeTable + Direct Directory + 3-Layer Speculative Culling (0 overflow, unbounded duration)
+        inline void rebuild_temporal_index()
+        {
+            ensure_z_shadows();
+            const Mask& popMask = populated_slots();
+            const u32 popCount = popMask.popcount();
+            const u32 maskDepth = (popMask.depth() > 0u) ? popMask.depth() : 1u;
+
+            // Thu thập mọi mốc thời gian [startMs, endMs) + keyframe ramp (Track + Surface + EffectArena) + unit settleMs + styleSegments
+            const auto& fxArena = effect_catalog::global_effect_arena();
+            const auto& ua = unit::Arena::get();
+            const u32 fxEvCap = fxArena.has_kf() ? (fxArena.kfCount * 2u) : 0u;
+            const u32 maxEvents = popCount * 7u + fxEvCap + styleSegmentCount * 2u + 2u;
+            AlignedPtr<TimePoint[]> events = make_unique_aligned_uninit<TimePoint[]>(maxEvents);
+            u32 evCount = 0u;
+            events[evCount++] = 0;
+            TimePoint maxEnd = projectDurationMs;
+            popMask.for_each_active([this, &events, &evCount, &maxEnd, maxEvents, &fxArena, &ua](u32 s) {
+                const TimelineItem& it = items[s];
+                if (it.endMs <= it.startMs) return;
+                if (it.endMs > maxEnd) maxEnd = it.endMs;
+                if (it.startMs > 0 && evCount < maxEvents) events[evCount++] = it.startMs;
+                if (it.endMs   > 0 && evCount < maxEvents) events[evCount++] = it.endMs;
+                auto pushTrackKfBounds = [&](const Track& tk) noexcept {
+                    if (tk.count > 1u && tk.has_frames() && keyframeArena.buffer) {
+                        const i32* times = tk.times_ptr(keyframeArena);
+                        const TimePoint kfStart = it.startMs + static_cast<TimePoint>(times[1u]);
+                        const TimePoint kfEnd   = it.startMs + static_cast<TimePoint>(times[tk.count]);
+                        if (kfStart > it.startMs && kfStart < it.endMs && kfStart > 0 && evCount < maxEvents) events[evCount++] = kfStart;
+                        if (kfEnd   > it.startMs && kfEnd   < it.endMs && kfEnd   > 0 && evCount < maxEvents) events[evCount++] = kfEnd;
+                    }
+                };
+                pushTrackKfBounds(tracks[s]);
+                if (surfAnimBB_.test_bit(s)) {
+                    if (const auto* st = surfTracks_.find(s)) pushTrackKfBounds(*st);
+                }
+                if (__builtin_expect(fxArena.has_kf() && cn::fx_cnt(ctrls[s]) > 0u, 0)) {
+                    fxArena.for_each_in(ctrls[s], [&](u32, u16 fxSlot, const Fx&) noexcept {
+                        if (const Track* ftk = fxArena.kf_track(fxSlot)) pushTrackKfBounds(*ftk);
+                    });
+                }
+                if (__builtin_expect(ua.has(s), 0)) {
+                    if (const unit::Slot* sd = ua.slot(s); sd && (sd->flags & unit::sf::CAN_SETTLE) && sd->maxSettleMs > 0.0f) {
+                        const TimePoint settleT = it.startMs + static_cast<TimePoint>(std::ceil(sd->maxSettleMs));
+                        if (settleT > it.startMs && settleT < it.endMs && settleT > 0 && evCount < maxEvents) {
+                            events[evCount++] = settleT;
+                        }
+                    }
+                }
+            });
+            for (u32 i = 0u; i < styleSegmentCount; ++i) {
+                const StyleSegment& seg = styleSegments[i];
+                if (seg.endMs <= seg.startMs) continue;
+                if (seg.endMs > maxEnd) maxEnd = seg.endMs;
+                if (seg.startMs > 0) events[evCount++] = seg.startMs;
+                if (seg.endMs   > 0) events[evCount++] = seg.endMs;
+            }
+            if (maxEnd > 0) events[evCount++] = maxEnd;
+
+            // Sắp xếp và khử trùng lặp mốc thời gian -> danh sách khoảng bất biến liên tiếp
+            std::sort(events.get(), events.get() + evCount);
+            u32 uniqCount = 0u;
+            for (u32 i = 0u; i < evCount; ++i) {
+                if (uniqCount == 0u || events[i] != events[uniqCount - 1u]) {
+                    events[uniqCount++] = events[i];
+                }
+            }
+
+            const u32 spanCount    = (uniqCount >= 2u) ? (uniqCount - 1u) : 0u;
+            const u32 totalRegimes = spanCount + 2u; // [0]=pre-zero, [1..spanCount]=active spans, [spanCount+1]=tail
+            const u32 tailId       = spanCount + 1u;
+            const TimePoint finalEndMs = (uniqCount > 0u) ? events[uniqCount - 1u] : 0;
+
+            // Dynamic shift cho Direct Directory: <= 4096 buckets bất kể video dài 10 giây hay 10 giờ
+            u32 shift = TIME_CHUNK_SHIFT;
+            while (shift < 24u && finalEndMs > 0 && ((static_cast<u64>(finalEndMs) >> shift) + 1u) > RegimeTableT::kMaxDirBuckets) {
+                ++shift;
+            }
+            const u32 bucketCount = (finalEndMs > 0) ? (static_cast<u32>(static_cast<u64>(finalEndMs) >> shift) + 1u) : 1u;
+            temporalTable.prepare_rebuild(totalRegimes, bucketCount, shift, maskDepth);
+
+            // Regime 0: Pre-zero sentinel [TIME_MIN, 0)
+            {
+                RegimeEntry& e0 = temporalTable.entry(0u);
+                e0 = RegimeEntry{};
+                e0.tStart = TIME_MIN_SENTINEL_I64;
+                e0.tEnd   = 0;
+                e0.activeBgSlot = static_cast<u16>(BG_SENTINEL);
+            }
+
+            // Nướng 3-Layer Culling + Pre-Baked Execution Schedule cho từng khoảng [tStart, tEnd)
+            Mask tmpActive;
+            Mask tmpKf;
+            Mask tmpOcc;
+            Mask tmpCulled;
+            Mask tmpVarying;
+            const Mask& kfCandidates = cachedKfDynAll;
+
+            for (u32 r = 1u; r <= spanCount; ++r) {
+                const TimePoint tStart = events[r - 1u];
+                const TimePoint tEnd   = events[r];
+                RegimeEntry& e = temporalTable.entry(r);
+                e = RegimeEntry{};
+                e.tStart      = tStart;
+                e.tEnd        = tEnd;
+                e.styleSegIdx = find_style_segment(tStart);
+
+                tmpActive = scan_active_slots(tStart);
+                temporalTable.active_bb(r) = tmpActive;
+                e.activeBgSlot = static_cast<u16>(eval_active_bg_from_bb(tmpActive));
+                e.activeHash   = hash_regime_mask(tmpActive);
+                e.activeCount  = tmpActive.popcount();
+
+                // Static Zobrist XOR + Keyframe varying-in-window mask
+                Key baseSum = 0ULL;
+                (tmpActive & visualSlotsBB).for_each_active([this, &baseSum](u32 s) {
+                    baseSum ^= staticLayout[s].staticZobristKey;
+                });
+                e.baseZobrist = baseSum;
+
+                tmpKf.clear();
+                (tmpActive & kfCandidates).for_each_active([this, tStart, tEnd, &tmpKf](u32 s) {
+                    if (is_slot_keyframe_varying_in_window(s, tStart, tEnd)) {
+                        tmpKf.set_bit(s);
+                    }
+                });
+                temporalTable.kf_bb(r) = tmpKf;
+
+                // LAYER 1: Composite 64-bit Tile Occlusion (Top-to-Bottom theo SSOT effective_order_key trong [tStart, tEnd))
+                tmpOcc = tmpActive & staticOccludedSlotsBB;
+                u64 accumOpaque = 0ULL;
+                u64 pendingZBandOpaque = 0ULL;
+                i32 prevOrderKey = std::numeric_limits<i32>::max();
+                bool hasPrevZ = false;
+                for (i32 level = static_cast<i32>(zBucketCount) - 1; level >= 0; --level) {
+                    (zBuckets[static_cast<u32>(level)] & tmpActive).for_each_active([&](u32 slot) {
+                        const i32 curOrderKey = effective_order_key(slot);
+                        if (hasPrevZ && curOrderKey < prevOrderKey) {
+                            accumOpaque |= pendingZBandOpaque;
+                            pendingZBandOpaque = 0ULL;
+                        }
+                        prevOrderKey = curOrderKey;
+                        hasPrevZ = true;
+                        if (nonOccluderSlotsBB_.test_bit(slot)) return;
+                        const auto& sl = staticLayout[slot];
+                        if (accumOpaque == ~0ULL) {
+                            tmpOcc.set_bit(slot);
+                            return;
+                        }
+                        if (accumOpaque != 0ULL &&
+                            sl.mode == TrackMode::Static &&
+                            sl.tileFootprint != 0ULL &&
+                            (sl.tileFootprint.value & ~accumOpaque) == 0ULL) {
+                            tmpOcc.set_bit(slot);
+                            return;
+                        }
+                        if (staticFullscreenBlockersBB.test_bit(slot) ||
+                            (items[slot].type == MediaType::Background &&
+                             sl.varyingProps == 0u &&
+                             sl.innerFootprint.value != 0ULL &&
+                             baseSlotBlocks[slot].template get_value<float, text_reg::OPACITY>() >= OPACITY_OPAQUE_MIN)) {
+                            pendingZBandOpaque |= sl.innerFootprint.value;
+                        }
+                    });
+                }
+                accumOpaque |= pendingZBandOpaque;
+                e.opaqueTiles = Bitboard(accumOpaque);
+                temporalTable.occ_bb(r) = tmpOcc;
+
+                // LAYER 2 & 3: Offscreen (Static + Swept Kinematic Envelope) + Alpha-Zero Dead Window
+                tmpCulled = tmpOcc | (tmpActive & staticOffscreenBB);
+                ((tmpActive & visualSlotsBB) - tmpCulled).for_each_active([&](u32 s) {
+                    if (is_slot_culled_in_window(s, tStart, tEnd)) {
+                        tmpCulled.set_bit(s);
+                    }
+                });
+                temporalTable.culled_bb(r) = tmpCulled;
+
+                // Tập visual slot động còn sống (Audio không phá Static Horizon, đã loại sạch culled slots)
+                const auto liveVisualExpr = (tmpActive & visualSlotsBB) - tmpCulled;
+                tmpVarying = liveVisualExpr &
+                             (byDynamicAxisBB[static_cast<u32>(DynamicAxis::IntrinsicVisual)] | tmpKf);
+                temporalTable.varying_live_bb(r) = tmpVarying;
+
+                // Nướng sẵn lịch thực thi (TrackMode, MediaType) vào bitmask 32-bit trong cacheline RegimeEntry!
+                u32 pairMask = 0u;
+                (tmpVarying - mediaOnlySlotsBB_).for_each_active([this, &pairMask](u32 s) {
+                    const u32 m = static_cast<u32>(staticLayout[s].mode);
+                    const u32 t = static_cast<u32>(items[s].type);
+                    assert(m < TRACK_MODE_NB && t < MEDIA_TYPE_NB);
+                    pairMask |= (1u << ((m << 3u) | t));
+                });
+                e.varyingPairMask = pairMask;
+                e.varyingPairCount = static_cast<u8>(__builtin_popcount(pairMask));
+                e.activeVisualCount = static_cast<u16>((tmpActive & visualSlotsBB).popcount());
+
+                const u32 liveVis = liveVisualExpr.popcount();
+                e.liveVisualCount = liveVis;
+                u8 flags = REGIME_FLAG_NONE;
+                if (tmpVarying.any())     flags |= REGIME_FLAG_VARYING_LIVE;
+                if (accumOpaque == ~0ULL) flags |= REGIME_FLAG_FULL_OPAQUE;
+                if (liveVis > 0u)         flags |= REGIME_FLAG_HAS_LIVE_VIS;
+                if (accumOpaque != ~0ULL && (tmpVarying & byTypeBB[static_cast<u32>(MediaType::Background)]).any()) {
+                    flags |= REGIME_FLAG_HAS_DYN_OPAQUE_BG;
+                }
+                if (e.styleSegIdx != INVALID_U32) {
+                    flags |= REGIME_FLAG_HAS_STYLE;
+                }
+                if ((tmpVarying & mediaOnlySlotsBB_).any()) {
+                    flags |= REGIME_FLAG_HAS_MEDIA_VARYING;
+                }
+                e.flags = flags;
+                if ((flags & REGIME_FLAG_VARYING_LIVE) == 0u) {
+                    e.stepGen = static_cast<u8>(StepGen::STATIC_PURE);
+                } else if ((flags & (REGIME_FLAG_HAS_DYN_OPAQUE_BG | REGIME_FLAG_HAS_STYLE)) != 0u) {
+                    e.stepGen = static_cast<u8>(StepGen::VARYING_FULL);
+                } else if ((flags & REGIME_FLAG_HAS_MEDIA_VARYING) != 0u) {
+                    e.stepGen = static_cast<u8>(StepGen::VARYING_MEDIA);
+                } else if (pairMask != 0u && (pairMask & (pairMask - 1u)) == 0u) {
+                    e.stepGen = static_cast<u8>(StepGen::VARYING_SINGLE_PAIR);
+                    e.singlePairIdx = static_cast<u8>(BitOps<u32>::lsb(pairMask));
+                } else {
+                    e.stepGen = static_cast<u8>(StepGen::VARYING_MULTI_CLEAN);
+                }
+            }
+
+            // Regime tailId: Post-end sentinel [finalEndMs, TIME_MAX)
+            {
+                RegimeEntry& et = temporalTable.entry(tailId);
+                et = RegimeEntry{};
+                et.tStart = finalEndMs;
+                et.tEnd   = TIME_MAX_SENTINEL_I64;
+                et.activeBgSlot = static_cast<u16>(BG_SENTINEL);
+            }
+
+            // Xây Direct Directory O(B + R) hai con trỏ (bao trọn 2 đầu sentinel -> 0 if t<0 / t>=max!)
+            const TimePoint bucketSpan = 1LL << shift;
+            u32 curR = 1u;
+            for (u32 b = 0u; b < bucketCount; ++b) {
+                const TimePoint bStart = static_cast<TimePoint>(b) << shift;
+                const TimePoint bEnd   = bStart + bucketSpan;
+                while (curR <= spanCount && temporalTable.entry(curR).tEnd <= bStart) ++curR;
+                const u32 firstR = (curR <= spanCount) ? curR : tailId;
+                u32 lastR = firstR;
+                while (lastR < spanCount && temporalTable.entry(lastR + 1u).tStart < bEnd) ++lastR;
+                temporalTable.dir[b] = { firstR, lastR };
+            }
+            temporalTable.dir[0u].firstRegime               = 0u;
+            temporalTable.dir[bucketCount - 1u].lastRegime  = tailId;
+
+            temporalTable.dirty = false;
+            lastRegimeId_ = 0u;
+            invalidate_horizon();
+        }
+
+        // Branchless active-slot scanner used during temporal regime index compilation
+        [[nodiscard]] inline Mask scan_active_slots(TimePoint timeMs) const noexcept {
             Mask active{};
             populated_slots().for_each_active([this, timeMs, &active](u32 slot) {
                 const TimelineItem& it = items[slot];
@@ -2573,378 +3692,409 @@ namespace stockcut
             return active;
         }
 
-        // Resolves the 64-bit active item bitboard in O(1) time via Sentinel Chunk clamping (0 right-bound fallback).
+        // Direct regime query into outActive (0 overflow, 0 fallback!)
+        inline u32 query_regime_into(TimePoint timeMs, Mask& outActive)
+        {
+            if (__builtin_expect(temporalTable.dirty, 0)) {
+                rebuild_temporal_index();
+            }
+            const u32 rId = temporalTable.find_regime(timeMs, lastRegimeId_);
+            lastRegimeId_ = rId;
+            outActive = temporalTable.active_bb(rId);
+            return rId;
+        }
+
+        inline void query_active_bb_into(TimePoint timeMs, Mask& outActive)
+        {
+            (void)query_regime_into(timeMs, outActive);
+        }
        inline Mask query_active_bb(TimePoint timeMs)
        {
-           lastQueriedChunkTag = INVALID_U16;
-           lastQueriedChunkActiveBgSlot = static_cast<u8>(CAPACITY);
-           if (__builtin_expect(temporalTable.dirty, 0))
-           {
-               rebuild_temporal_index();
-           }
-           if (__builtin_expect(timeMs < 0, 0))
-           {
-               return query_active_fallback(timeMs);
-           }
-           const u32 rawC = static_cast<u32>(timeMs) >> TIME_CHUNK_SHIFT;
-           const u32 c = (rawC < temporalTable.validChunkCount) ? rawC : temporalTable.validChunkCount;
-           const auto &chunk = temporalTable.chunks[c];
-           if (__builtin_expect(chunk.payload.overflow != 0, 0))
-           {
-               if (__builtin_expect(timeMs >= overflowValidFromMs && timeMs < overflowValidUntilMs, 1))
-               {
-                   lastQueriedChunkTag = overflowChunkTag;
-                   lastQueriedChunkActiveBgSlot = overflowActiveBgSlot;
-                   lastQueriedChunkBaseZobrist = overflowBaseZobrist;
-                   lastQueriedChunkKfActiveBB = overflowKfActiveBB;
-                   lastQueriedChunkStaticOccludedBB = overflowStaticOccludedBB;
-                   lastQueriedChunkStaticOpaqueTiles = overflowStaticOpaqueTiles;
-                   return overflowActiveBB;
-               }
-               constexpr TimePoint CHUNK_SPAN_MS = (1LL << TIME_CHUNK_SHIFT);
-               const TimePoint chunkStart = static_cast<TimePoint>(c) << TIME_CHUNK_SHIFT;
-               const TimePoint chunkEnd = chunkStart + CHUNK_SPAN_MS;
-               TimePoint subStart = chunkStart;
-               TimePoint subEnd = chunkEnd;
-               Mask active{};
-               populated_slots().for_each_active([this, timeMs, &subStart, &subEnd, &active](u32 slot) {
-                   const TimelineItem &it = items[slot];
-                   if (it.endMs <= it.startMs) return;
-                   if (it.startMs <= timeMs && timeMs < it.endMs)
-                   {
-                       active.set_bit(slot);
-                       if (it.startMs > subStart) subStart = it.startMs;
-                       if (it.endMs < subEnd) subEnd = it.endMs;
-                   }
-                   else if (it.endMs <= timeMs)
-                   {
-                       if (it.endMs > subStart) subStart = it.endMs;
-                   }
-                   else if (it.startMs > timeMs)
-                   {
-                       if (it.startMs < subEnd) subEnd = it.startMs;
-                   }
-               });
-               overflowValidFromMs = subStart;
-               overflowValidUntilMs = subEnd;
-               overflowActiveBB = active;
-               overflowChunkTag = static_cast<u16>(0x8000u | ((c & 0x7Eu) << 8) | (static_cast<u32>(subStart - chunkStart) & 0xFFu));
-               overflowActiveBgSlot = eval_active_bg_from_bb(active);
-               Key baseSum = 0ULL;
-               (active & cachedVisualMask).for_each_active([this, &baseSum](u32 s) {
-                   baseSum ^= staticLayout[s].staticZobristKey;
-               });
-               overflowBaseZobrist = baseSum;
-               Mask kfActive{};
-               (active & cachedKfDynAll).for_each_active([this, subStart, subEnd, &kfActive](u32 s) {
-                   if (is_slot_keyframe_varying_in_window(s, subStart, subEnd))
-                   {
-                       kfActive.set_bit(s);
-                   }
-               });
-               overflowKfActiveBB = kfActive;
-               eval_chunk_sub_occlusion(active, overflowStaticOccludedBB, overflowStaticOpaqueTiles);
-               lastQueriedChunkTag = overflowChunkTag;
-               lastQueriedChunkActiveBgSlot = overflowActiveBgSlot;
-               lastQueriedChunkBaseZobrist = overflowBaseZobrist;
-               lastQueriedChunkKfActiveBB = overflowKfActiveBB;
-               lastQueriedChunkStaticOccludedBB = overflowStaticOccludedBB;
-               lastQueriedChunkStaticOpaqueTiles = overflowStaticOpaqueTiles;
-               return active;
-           }
-           const u32 nextC = c + 1;
-           if (__builtin_expect(nextC <= temporalTable.validChunkCount, 1))
-           {
-               __builtin_prefetch(&temporalTable.chunks[nextC], 0, 1);
-               __builtin_prefetch(&temporalTable.chunkZobrist[nextC], 0, 1);
-           }
-            // Zero-loop, branchless interval index calculation via hardware flags / SIMD
-           const u32 idx = static_cast<u32>(timeMs >= chunk.payload.t1) +
-                           static_cast<u32>(timeMs >= chunk.payload.t2) +
-                           static_cast<u32>(timeMs >= chunk.payload.t3);
-           constexpr u32 CHUNK_TAG_INDEX_MASK = 0x3FFFu;
-           lastQueriedChunkTag = static_cast<u16>(((c & CHUNK_TAG_INDEX_MASK) << 2) | (idx & (TEMPORAL_SUBCHUNK_NB - 1u)));
-           lastQueriedChunkActiveBgSlot = chunk.payload.activeBgSlot[idx];
-           const auto &cz = temporalTable.chunkZobrist[c];
-           lastQueriedChunkBaseZobrist = cz.payload[idx];
-           lastQueriedChunkKfActiveBB  = cz.mask[idx];
-           const auto &co = temporalTable.chunkOcclusion[c];
-           lastQueriedChunkStaticOccludedBB = co.mask[idx];
-           lastQueriedChunkStaticOpaqueTiles = co.payload[idx];
-           return chunk.bb[idx];
+           Mask res{};
+           query_active_bb_into(timeMs, res);
+           return res;
        }
-       // Shared visual exact Zobrist key builder & dynamic XOR accumulator (Zero Duplication)
-       inline void finalize_state_zobrist_keys(StateInfo<Mask> &newSt, Key composedKey, Mask currActive, TimePoint nextTimeMs) const noexcept
+       // Shared visual exact Zobrist key builder (Compile-Time Style Specialization!)
+       template <bool HasStyle = true>
+       inline void finalize_state_zobrist_keys(StateInfo<Mask> &newSt, Key composedKey, const Mask& currActive, TimePoint nextTimeMs) const noexcept
        {
-           const Key k = composedKey ^ activeStyleEnv.styleZobristToken;
+           const Key k = HasStyle ? (composedKey ^ activeStyleEnv.styleZobristToken) : composedKey;
            newSt.key = (k != 0ULL) ? k : 1ULL;
-           const bool hasActiveRamp = (currActive & (rampingSlotsBB | byDynamicAxisBB[static_cast<u32>(DynamicAxis::IntrinsicVisual)])).any();
+           const bool hasActiveRamp = hasIntrinsicVisual_
+               ? (currActive & (rampingSlotsBB | byDynamicAxisBB[static_cast<u32>(DynamicAxis::IntrinsicVisual)])).any()
+               : (currActive & rampingSlotsBB).any();
            newSt.visualExactKey = newSt.key ^ (hasActiveRamp ? (static_cast<u64>(nextTimeMs) * HASH_GOLDEN_64 ^ ZOBRIST_MUL_A) : 0ULL);
        }
-       inline Key accumulate_dynamic_zobrist_xor(Mask varSlots, TimePoint nextTimeMs) noexcept
+       // ========================================================================
+       // STOCKFISH template<StepGen> INTERLEAVED HORIZON ENGINE
+       // Một luồng duy nhất dùng if constexpr lồng ghép xen kẽ theo GenType đã nướng sẵn:
+       //   - STATIC_PURE         : 0 varying, 0 media -> bỏ 100% eval & Zobrist
+       //   - VARYING_SINGLE_PAIR : đúng 1 (Mode,Type), 0 style/media -> 0 giao byMode/byType
+       //   - VARYING_MULTI_CLEAN : >=2 pairs, 0 style/media -> bỏ style, dynOpaqueBg, media clock
+       //   - VARYING_MEDIA       : media 16-phase (+ clean varying) -> bỏ style & dynOpaqueBg
+       //   - VARYING_FULL        : đầy đủ style / dynOpaqueBg / media
+       // ========================================================================
+       [[gnu::always_inline]] inline void step_to(TimePoint nextTimeMs, StateInfo<Mask> &newSt)
        {
-           Key dynXor = 0ULL;
-           varSlots.for_each_active([this, nextTimeMs, &dynXor](u32 slot) {
-               const Key delta = compute_slot_dynamic_key(slot, nextTimeMs);
-               staticLayout[slot].dynamicZobristKey = delta;
-               dynXor ^= delta;
-           });
-           return dynXor;
+           if (__builtin_expect(nextTimeMs >= horizonStart_ && nextTimeMs < horizonEnd_, 1))
+           {
+               const StateInfo<Mask>* prevSt = st;
+               const u32 rId = lastRegimeId_;
+               const RegimeEntry& reg = temporalTable.entry(rId);
+
+               newSt.timeMs            = nextTimeMs;
+               newSt.previous          = st;
+               newSt.regimeId          = rId;
+               newSt.occludedBB        = reg.opaqueTiles;
+               newSt.activeVisualCount = reg.activeVisualCount;
+               newSt.activeCount       = reg.activeCount;
+               newSt.generation        = prevSt->generation + 1u;
+               newSt.stateFlags   = (reg.flags & REGIME_FLAG_FULL_OPAQUE) ? 2u : 0u;
+               if (&newSt != prevSt) {
+                   newSt.activeBB        = prevSt->activeBB;
+                   newSt.occludedSlotsBB = prevSt->occludedSlotsBB;
+                   newSt.culledSlotsBB   = prevSt->culledSlotsBB;
+               }
+               currentTimeMs = nextTimeMs;
+               st = &newSt;
+
+               const StepGen gen = static_cast<StepGen>(reg.stepGen);
+               if (__builtin_expect(gen == StepGen::STATIC_PURE, 1)) {
+                   newSt.dirtyBB.clear();
+                   newSt.dirtyTransformBB.clear();
+                   newSt.dirtyOpacityBB.clear();
+                   newSt.dirtyContentBB.clear();
+                   newSt.key            = staticFrameKey_;
+                   newSt.visualExactKey = staticFrameKey_;
+                   return;
+               }
+               // Compile-time template dispatch -> direct WASM br_table / call (0 call_indirect trampoline!)
+               if (__builtin_expect(gen == StepGen::VARYING_SINGLE_PAIR, 1)) {
+                   step_horizon_T<StepGen::VARYING_SINGLE_PAIR>(nextTimeMs, prevSt->timeMs, rId, reg, newSt);
+               } else if (gen == StepGen::VARYING_MULTI_CLEAN) {
+                   step_horizon_T<StepGen::VARYING_MULTI_CLEAN>(nextTimeMs, prevSt->timeMs, rId, reg, newSt);
+               } else if (gen == StepGen::VARYING_MEDIA) {
+                   step_horizon_T<StepGen::VARYING_MEDIA>(nextTimeMs, prevSt->timeMs, rId, reg, newSt);
+               } else {
+                   step_horizon_T<StepGen::VARYING_FULL>(nextTimeMs, prevSt->timeMs, rId, reg, newSt);
+               }
+               return;
+           }
+           step_transition_cold(nextTimeMs, newSt);
        }
-       // Advances state in the caller-provided record and computes its half-open active interval mask,
-        // Dual-Axis incremental dirtyBB, Keyframe Plateau moment skip, and O(1) Homomorphic Chunk-Delta Zobrist key.
-         inline void step_to(TimePoint nextTimeMs, StateInfo<Mask> &newSt)
-         {
-             const StateInfo<Mask> *prevSt = st;
-             const bool validHistory = (prevSt != nullptr && stepEpoch == epoch);
-             const bool styleChanged = update_style_environment(nextTimeMs);
-             newSt.timeMs = nextTimeMs;
-             newSt.previous = st;
-             newSt.activeBB = query_active_bb(nextTimeMs);
-             newSt.chunkTag = lastQueriedChunkTag;
-             newSt.dirtyBB = 0ULL;
-             newSt.occludedBB = lastQueriedChunkStaticOpaqueTiles;
-             newSt.occludedSlotsBB = lastQueriedChunkStaticOccludedBB;
-             newSt.dynamicVisualBB = newSt.activeBB & continuous_tracks_bb();
-             newSt.opaqueSlotsBB = newSt.activeBB & staticFullscreenBlockersBB;
-             newSt.commandCount = 0;
-             newSt.dlReady = 0;
-             newSt.pad = 0;
-             newSt.generation = prevSt ? (prevSt->generation + 1) : 0;
-             const Mask currActive = newSt.activeBB;
-             newSt.pseudoCulledBB = currActive & (newSt.occludedSlotsBB | staticOffscreenBB);
-             const Mask visualMask = cachedVisualMask;
-             const bool sameChunkTag = validHistory &&
-                                       (newSt.chunkTag != INVALID_U16) &&
-                                       (newSt.chunkTag == prevSt->chunkTag);
-             const bool sameActiveSetForward = validHistory &&
-                                               (newSt.chunkTag != INVALID_U16) &&
-                                               (prevSt->chunkTag != INVALID_U16) &&
-                                               (nextTimeMs >= prevSt->timeMs) &&
-                                               (currActive == prevSt->activeBB);
-             const bool sameSubChunk = sameChunkTag || sameActiveSetForward;
-             const Mask activeChunkDyn  = (newSt.chunkTag != INVALID_U16)
-                                              ? (cachedIntrinsicDynAll | lastQueriedChunkKfActiveBB |
-                                                 (sameChunkTag ? Mask{0ULL} : (prevChunkKfActiveBB | rampingSlotsBB | kfPlateauBB)))
-                                              : cachedAllDyn;
-             prevChunkKfActiveBB = lastQueriedChunkKfActiveBB;
-             if (sameSubChunk)
-             {
-                 const TimePoint prevTimeMs = prevSt->timeMs;
-                 Mask candidateDirty = currActive & activeChunkDyn;
-                 const Mask reenteredBB = prevSt->pseudoCulledBB & ~newSt.pseudoCulledBB & currActive;
-                 candidateDirty |= reenteredBB;
-                 if (__builtin_expect(kfPlateauBB.any(), 0))
-                 {
-                     if (__builtin_expect(nextTimeMs >= prevTimeMs, 1))
-                     {
-                         if (__builtin_expect(nextTimeMs < minKfPlateauEndMs, 1))
-                         {
-                             candidateDirty &= ~(kfPlateauBB & ~cachedIntrinsicDynAll);
-                         }
-                         else
-                         {
-                             Mask steadyKf = candidateDirty & kfPlateauBB & ~cachedIntrinsicDynAll;
-                             if (__builtin_expect(steadyKf.any(), 0))
-                             {
-                                 TimePoint newMinEnd = TIME_MAX_SENTINEL_I64;
-                                 steadyKf.for_each_active([this, nextTimeMs, &candidateDirty, &newMinEnd](u32 s) {
-                                     const TimePoint pEnd = kfPlateauEndMs[s];
-                                     if (nextTimeMs < pEnd) {
-                                         candidateDirty.clear_bit(s);
-                                         if (pEnd < newMinEnd) newMinEnd = pEnd;
-                                     } else {
-                                         kfPlateauBB.clear_bit(s);
-                                     }
-                                 });
-                                 minKfPlateauEndMs = newMinEnd;
-                             }
-                         }
-                     }
-                     else
-                     {
-                         kfPlateauBB.clear();
-                         minKfPlateauEndMs = TIME_MAX_SENTINEL_I64;
-                     }
-                 }
-                 Mask styleDirtyMask{0ULL};
-                 if (__builtin_expect(styleChanged, 0))
-                 {
-                     const Mask styleAffectedBB = byTypeBB[static_cast<u32>(MediaType::Text)] |
-                                                  byTypeBB[static_cast<u32>(MediaType::Lyric)] |
-                                                  byTypeBB[static_cast<u32>(MediaType::Background)] |
-                                                  byTypeBB[static_cast<u32>(MediaType::Path)];
-                     styleDirtyMask = currActive & styleAffectedBB;
-                 }
-                 const Mask warmSlots = warmDirtySlotsBB;
-                 newSt.dirtyBB = candidateDirty | styleDirtyMask | warmSlots;
-                 warmDirtySlotsBB.clear();
-                 currentTimeMs = nextTimeMs;
-                 stepEpoch = epoch;
-                 st = &newSt;
-                 if (!newSt.dirtyBB.any())
-                 {
-                     newSt.dirtyTransformBB.clear();
-                     newSt.dirtyOpacityBB.clear();
-                     newSt.dirtyContentBB.clear();
-                     finalize_state_zobrist_keys(newSt, lastQueriedChunkBaseZobrist ^ runningDynamicZobrist, currActive, nextTimeMs);
-                     return;
-                 }
-                 evaluate_runtime_slots(newSt, styleChanged || warmSlots.any());
-                 Mask dynVisScan = newSt.dirtyBB & visualMask;
-                 const bool cleanStyle = !styleChanged;
-                 const bool noWarm = !warmSlots.any();
-                 dynVisScan.for_each_active([this, nextTimeMs, prevTimeMs, &newSt, cleanStyle, noWarm, styleDirtyMask, warmSlots](u32 slot) {
-                     auto &sl = staticLayout[slot];
-                     if (sl.varyingProps == VARY_MEDIA_BIT && noWarm)
-                     {
-                         const TimePoint startMs = items[slot].startMs;
-                         const u64 curBucket = static_cast<u64>(nextTimeMs > startMs ? (nextTimeMs - startMs) : 0) >> 4u;
-                         const u64 prevBucket = static_cast<u64>(prevTimeMs > startMs ? (prevTimeMs - startMs) : 0) >> 4u;
-                         if (curBucket == prevBucket)
-                         {
-                             if (cleanStyle || !styleDirtyMask.test_bit(slot))
-                             {
-                                 newSt.dirtyBB.clear_bit(slot);
-                             }
-                             return;
-                         }
-                     }
-                     const Key newDelta = compute_slot_dynamic_key(slot, nextTimeMs);
-                     if (newDelta != sl.dynamicZobristKey)
-                     {
-                         runningDynamicZobrist ^= (sl.dynamicZobristKey ^ newDelta);
-                         sl.dynamicZobristKey = newDelta;
-                     }
-                     else if ((cleanStyle || !styleDirtyMask.test_bit(slot)) && (noWarm || !warmSlots.test_bit(slot)))
-                     {
-                         newSt.dirtyBB.clear_bit(slot);
-                     }
-                 });
-                 if (__builtin_expect(!noWarm, 0)) {
-                     Key baseSum = 0ULL;
-                     (currActive & visualMask).for_each_active([this, &baseSum](u32 s) {
-                         baseSum ^= staticLayout[s].staticZobristKey;
-                     });
-                     lastQueriedChunkBaseZobrist = baseSum;
-                 }
-                 newSt.dirtyTransformBB = newSt.dirtyBB & (diffAccumulator.transformSlots | cachedTransformDynBB);
-                 newSt.dirtyOpacityBB   = newSt.dirtyBB & (diffAccumulator.opacitySlots   | cachedOpacityDynBB);
-                 newSt.dirtyContentBB   = newSt.dirtyBB & (diffAccumulator.contentSlots   | cachedContentDynBB);
-                 finalize_state_zobrist_keys(newSt, lastQueriedChunkBaseZobrist ^ runningDynamicZobrist, currActive, nextTimeMs);
-                 return;
-             }
-             kfPlateauBB.clear();
-             minKfPlateauEndMs = TIME_MAX_SENTINEL_I64;
-             // [CHUNK BOUNDARY / ENTER-EXIT / SEEK PATH]:
-             Mask enteredBB = currActive;
-             Mask exitedBB{0ULL};
-             Mask reenteredBB{0ULL};
-             bool bgEdge = false;
-             const Mask warmSlots = warmDirtySlotsBB;
-             warmDirtySlotsBB.clear();
-             if (validHistory)
-             {
-                 const Mask prevActive = prevSt->activeBB;
-                 enteredBB = currActive & ~prevActive;
-                 exitedBB  = prevActive & ~currActive;
-                 reenteredBB = prevSt->pseudoCulledBB & ~newSt.pseudoCulledBB & currActive;
-                 bgEdge = ((enteredBB | exitedBB) & byTypeBB[static_cast<u32>(MediaType::Background)]).any();
-                 Mask mutatedBB = currActive & cachedAllDyn;
-                 if (__builtin_expect(bgEdge | styleChanged, 0))
-                 {
-                     const Mask styleAffectedBB = byTypeBB[static_cast<u32>(MediaType::Text)] |
-                                                  byTypeBB[static_cast<u32>(MediaType::Lyric)] |
-                                                  byTypeBB[static_cast<u32>(MediaType::Background)] |
-                                                  byTypeBB[static_cast<u32>(MediaType::Path)];
-                     mutatedBB |= (currActive & styleAffectedBB);
-                 }
-                 newSt.dirtyBB = enteredBB | exitedBB | mutatedBB | reenteredBB | warmSlots;
-             }
-             else
-             {
-                 newSt.dirtyBB = currActive | warmSlots;
-             }
-             currentTimeMs = nextTimeMs;
-             stepEpoch = epoch;
-             st = &newSt;
-             const Mask allVaryingVisual = currActive & cachedAllVaryingVisual;
-             rampingSlotsBB &= activeChunkDyn;
-             evaluate_runtime_slots(newSt, !validHistory || styleChanged || bgEdge || warmSlots.any());
-             Key baseZobrist = lastQueriedChunkBaseZobrist;
-             if (newSt.chunkTag == INVALID_U16)
-             {
-                 baseZobrist = 0ULL;
-                 (currActive & visualMask).for_each_active([this, &baseZobrist](u32 s) {
-                     baseZobrist ^= staticLayout[s].staticZobristKey;
-                 });
-                 lastQueriedChunkBaseZobrist = baseZobrist;
-             }
-             const Key dynXor = accumulate_dynamic_zobrist_xor(allVaryingVisual, nextTimeMs);
-             runningDynamicZobrist = dynXor;
-             const Mask enteredOrReentered = enteredBB | reenteredBB;
-             newSt.dirtyTransformBB = (newSt.dirtyBB & (diffAccumulator.transformSlots | cachedTransformDynBB)) | enteredOrReentered;
-             newSt.dirtyOpacityBB   = (newSt.dirtyBB & (diffAccumulator.opacitySlots   | cachedOpacityDynBB))   | enteredOrReentered;
-             newSt.dirtyContentBB   = (newSt.dirtyBB & (diffAccumulator.contentSlots   | cachedContentDynBB))   | enteredOrReentered | exitedBB;
-             finalize_state_zobrist_keys(newSt, baseZobrist ^ dynXor, currActive, nextTimeMs);
-         }
+
+       template <StepGen Gen>
+       [[gnu::noinline]] void step_horizon_T(
+           TimePoint nextTimeMs, TimePoint prevTimeMs, u32 rId, const RegimeEntry& reg, StateInfo<Mask>& newSt)
+       {
+           static_assert(Gen != StepGen::STATIC_PURE, "STATIC_PURE is handled inline in step_to");
+           const auto varyingView = temporalTable.varying_live_bb(rId);
+
+           // 1. Nạp dirtyBB (lồng ghép: chỉ trừ mediaOnlySlotsBB_ ở các chế độ có thể chứa media!)
+           if constexpr (Gen == StepGen::VARYING_SINGLE_PAIR || Gen == StepGen::VARYING_MULTI_CLEAN)
+           {
+               newSt.dirtyBB = varyingView;
+           }
+           else
+           {
+               if (reg.varyingPairMask != 0u) {
+                   newSt.dirtyBB = varyingView - mediaOnlySlotsBB_;
+               } else {
+                   newSt.dirtyBB.clear();
+               }
+           }
+
+           // 2. Đánh giá tập slot động (chuyên biệt mã máy theo đúng StepGen!)
+           if constexpr (Gen == StepGen::VARYING_SINGLE_PAIR)
+           {
+               constexpr u32 kKinematicImagePair =
+                   (static_cast<u32>(TrackMode::Kinematic) << 3u) | static_cast<u32>(MediaType::Image);
+               if (__builtin_expect(reg.singlePairIdx == kKinematicImagePair, 1)) {
+                   evaluate_varying_bucket_T<TrackMode::Kinematic, MediaType::Image>(newSt.dirtyBB, nextTimeMs, newSt);
+               } else {
+                   evaluate_varying_in_horizon<true>(reg.singlePairIdx, nextTimeMs, newSt);
+               }
+           }
+           else if constexpr (Gen == StepGen::VARYING_MULTI_CLEAN || Gen == StepGen::VARYING_MEDIA)
+           {
+               if constexpr (Gen == StepGen::VARYING_MEDIA) {
+                   if (reg.varyingPairMask != 0u) {
+                       evaluate_varying_in_horizon<false>(reg.varyingPairMask, nextTimeMs, newSt);
+                   }
+               } else {
+                   evaluate_varying_in_horizon<false>(reg.varyingPairMask, nextTimeMs, newSt);
+               }
+           }
+           else // StepGen::VARYING_FULL
+           {
+               if (reg.varyingPairMask != 0u) {
+                   if (__builtin_expect((reg.flags & REGIME_FLAG_HAS_DYN_OPAQUE_BG) != 0u &&
+                                        (newSt.occludedBB.value != ~0ULL), 0)) {
+                       evaluate_runtime_slots(newSt, false);
+                       Key dynXor = 0ULL;
+                       newSt.dirtyBB.for_each_active([this, nextTimeMs, &newSt, &dynXor](u32 slot) {
+                           auto& sl = staticLayout[slot];
+                           const Key newDelta = compute_slot_dynamic_key(slot, nextTimeMs);
+                           if (newDelta != sl.dynamicZobristKey) {
+                               dynXor ^= (sl.dynamicZobristKey ^ newDelta);
+                               sl.dynamicZobristKey = newDelta;
+                           } else {
+                               newSt.dirtyBB.clear_bit(slot);
+                           }
+                       });
+                       runningDynamicZobrist ^= dynXor;
+                   } else {
+                       evaluate_varying_in_horizon<false>(reg.varyingPairMask, nextTimeMs, newSt);
+                   }
+               }
+           }
+
+           // 3. 16-Phase Media Clock (CHỈ tồn tại trong mã máy của VARYING_MEDIA & VARYING_FULL!)
+           if constexpr (Gen == StepGen::VARYING_MEDIA || Gen == StepGen::VARYING_FULL)
+           {
+               if ((reg.flags & REGIME_FLAG_HAS_MEDIA_VARYING) != 0u) {
+                   const auto activeMedia = varyingView & mediaOnlySlotsBB_;
+                   const i64 dt = nextTimeMs - prevTimeMs;
+                   Key mediaXor = 0ULL;
+                   auto touchMediaSlot = [this, nextTimeMs, &newSt, &mediaXor](u32 slot) noexcept {
+                       auto& sl = staticLayout[slot];
+                       assert(sl.varyingProps == VARY_MEDIA_BIT);
+                       const TimelineItem& it = items[slot];
+                       const u64 relFrame = static_cast<u64>(nextTimeMs > it.startMs ? (nextTimeMs - it.startMs) : 0) >> 4u;
+                       const u64 lo = (relFrame << 32) | static_cast<u64>(it.resourceId);
+                       const u64 hi = (relFrame & INVALID_U16) << 48;
+                       const Key newDelta = hzobrist_bijective128_to_64(slot, lo, hi);
+                       if (newDelta != sl.dynamicZobristKey) {
+                           mediaXor ^= (sl.dynamicZobristKey ^ newDelta);
+                           sl.dynamicZobristKey = newDelta;
+                           newSt.dirtyBB.set_bit(slot);
+                       }
+                   };
+                   if (__builtin_expect(dt == 1LL, 1)) {
+                       (activeMedia & mediaPhaseBB_[static_cast<u32>(nextTimeMs) & 15u]).for_each_active(touchMediaSlot);
+                   } else if (dt > 1LL && dt < 16LL) {
+                       for (TimePoint t = prevTimeMs + 1LL; t <= nextTimeMs; ++t) {
+                           (activeMedia & mediaPhaseBB_[static_cast<u32>(t) & 15u]).for_each_active(touchMediaSlot);
+                       }
+                   } else if (dt != 0LL) {
+                       activeMedia.for_each_active(touchMediaSlot);
+                   }
+                   runningDynamicZobrist ^= mediaXor;
+               }
+           }
+
+           // 4. Dirty Field Masks & Zobrist Finalize (dùng chung mọi Gen != STATIC_PURE!)
+           if (__builtin_expect(!diffAccumulator.has_dirty(), 1)) {
+               newSt.dirtyTransformBB = newSt.dirtyBB & cachedTransformDynBB;
+               newSt.dirtyOpacityBB   = newSt.dirtyBB & cachedOpacityDynBB;
+               if (hasContentDyn_) newSt.dirtyContentBB = newSt.dirtyBB & cachedContentDynBB;
+               else                newSt.dirtyContentBB.clear();
+           } else {
+               newSt.dirtyTransformBB = newSt.dirtyBB & (diffAccumulator.transformSlots | cachedTransformDynBB);
+               newSt.dirtyOpacityBB   = newSt.dirtyBB & (diffAccumulator.opacitySlots   | cachedOpacityDynBB);
+               newSt.dirtyContentBB   = newSt.dirtyBB & (diffAccumulator.contentSlots   | cachedContentDynBB);
+           }
+           constexpr bool kHasStyle = (Gen == StepGen::VARYING_FULL);
+           finalize_state_zobrist_keys<kHasStyle>(newSt, reg.baseZobrist ^ runningDynamicZobrist, newSt.activeBB, nextTimeMs);
+       }
+
+       // ========================================================================
+       // UNIFIED STRAIGHT-LINE TRANSITION (STOCKFISH ROOT-SENTINEL INVARIANT)
+       // st LUÔN trỏ tới StateInfo hợp lệ (rootState_ khi mới reset) ->
+       //   - 0 cờ nghi ngờ validHistory / prevSt != nullptr
+       //   - 0 phân đôi sameRegime / else
+       //   - 0 nhánh phòng thủ (validHistory && !styleChanged && !bgEdge && warmSlots.empty())
+       //   - 1 công thức đại số Bitboard & 1 đường Delta Zobrist duy nhất!
+       // ========================================================================
+       [[gnu::noinline]] void step_transition_cold(TimePoint nextTimeMs, StateInfo<Mask>& newSt)
+       {
+           if (__builtin_expect(temporalTable.dirty, 0)) {
+               rebuild_temporal_index();
+           }
+
+           const StateInfo<Mask>* prevSt = st;
+           const u32 rId = temporalTable.find_regime(nextTimeMs, lastRegimeId_);
+           RegimeEntry& reg = temporalTable.entry(rId);
+           const bool styleChanged = (styleSegmentCount > 0u) ? apply_style_segment(reg.styleSegIdx) : false;
+           lastRegimeId_ = rId;
+           ++regimeToken_;
+
+           newSt.timeMs            = nextTimeMs;
+           newSt.previous          = st;
+           newSt.regimeId          = rId;
+           newSt.occludedBB        = reg.opaqueTiles;
+           newSt.activeVisualCount = reg.activeVisualCount;
+           newSt.activeCount       = reg.activeCount;
+           newSt.generation        = prevSt->generation + 1u;
+           newSt.stateFlags      = (reg.flags & REGIME_FLAG_FULL_OPAQUE) ? 2u : 0u;
+           newSt.activeBB        = temporalTable.active_bb(rId);
+           newSt.occludedSlotsBB = temporalTable.occ_bb(rId);
+           newSt.culledSlotsBB   = temporalTable.culled_bb(rId);
+
+           const Mask& currActive = newSt.activeBB;
+           const Mask& prevActive = prevSt->activeBB;
+           const auto  currKfView = temporalTable.kf_bb(rId);
+           const bool hasWarm = hasWarmDirty_;
+
+           // 1 công thức đại số Bitboard duy nhất (0 prevKfCopy, 0 warmSlots stack ctor!)
+           const auto enteredExpr   = currActive - prevActive;
+           const auto exitedExpr    = prevActive - currActive;
+           const auto reenteredExpr = (prevSt->culledSlotsBB - newSt.culledSlotsBB) & currActive;
+           const auto newlyCulled   = (newSt.culledSlotsBB - prevSt->culledSlotsBB) & prevActive;
+           const bool bgEdge = ((presentTypesMask & (1u << static_cast<u32>(MediaType::Background))) != 0u) &&
+                               ((enteredExpr | exitedExpr) & byTypeBB[static_cast<u32>(MediaType::Background)]).any();
+
+           newSt.dirtyBB = enteredExpr | exitedExpr | reenteredExpr |
+                           temporalTable.varying_live_bb(rId) |
+                           ((currActive & prevChunkKfActiveBB) - newSt.culledSlotsBB);
+           prevChunkKfActiveBB = currKfView;
+           if (__builtin_expect(hasWarm, 0)) {
+               newSt.dirtyBB |= warmDirtySlotsBB;
+               warmDirtySlotsBB.clear();
+               hasWarmDirty_ = false;
+           }
+           if (bgEdge | styleChanged) {
+               newSt.dirtyBB |= currActive & drawableVisualBB;
+           }
+
+           currentTimeMs = nextTimeMs;
+           stepEpoch     = epoch;
+           st            = &newSt;
+           rampingSlotsBB &= (cachedIntrinsicDynAll | currKfView);
+           if (__builtin_expect(hookedSlotsBB.any(), 0)) {
+               (exitedExpr & hookedSlotsBB).for_each_active([this, nextTimeMs](u32 s) {
+                   fire_hook(s, HK_EXIT, static_cast<double>(nextTimeMs));
+               });
+               (enteredExpr & hookedSlotsBB).for_each_active([this, nextTimeMs](u32 s) {
+                   fire_hook(s, HK_ENTER, static_cast<double>(nextTimeMs));
+               });
+           }
+           evaluate_runtime_slots(newSt, (prevSt == &rootState_) | styleChanged | bgEdge | hasWarm);
+
+           // 1 đường Delta Zobrist duy nhất (bất biến: mọi slot inactive/culled đều có dynamicZobristKey == 0ULL!)
+           if (hasVaryingVisual_) {
+               ((exitedExpr | newlyCulled) & cachedAllVaryingVisual).for_each_active([this](u32 s) {
+                   runningDynamicZobrist ^= staticLayout[s].dynamicZobristKey;
+                   staticLayout[s].dynamicZobristKey = 0ULL;
+               });
+               const TimePoint prevTimeMs = prevSt->timeMs;
+               const auto dynVisMask = (currActive - newSt.culledSlotsBB) & newSt.dirtyBB & cachedAllVaryingVisual;
+               if (dynVisMask.any()) {
+                   Key dynXor = 0ULL;
+                   for_each_present_visual_type([&](auto tag) noexcept {
+                       constexpr MediaType T = decltype(tag)::value;
+                       const auto tMask = dynVisMask & byTypeBB[static_cast<u32>(T)];
+                       if (!tMask.any()) return;
+                       tMask.for_each_active([this, nextTimeMs, prevTimeMs, hasWarm, &dynXor](u32 s) noexcept {
+                           auto& sl = staticLayout[s];
+                           if constexpr (MediaTraits<T>::kIsVideo) {
+                               if (!hasWarm && sl.varyingProps == VARY_MEDIA_BIT && sl.dynamicZobristKey != 0ULL) {
+                                   const TimePoint startMs = items[s].startMs;
+                                   const u64 curBucket  = static_cast<u64>(nextTimeMs > startMs ? (nextTimeMs - startMs) : 0) >> 4u;
+                                   const u64 prevBucket = static_cast<u64>(prevTimeMs > startMs ? (prevTimeMs - startMs) : 0) >> 4u;
+                                   if (curBucket == prevBucket) return;
+                               }
+                           }
+                           const Key d = compute_slot_dynamic_key_T<T>(s, nextTimeMs);
+                           if (d != sl.dynamicZobristKey) {
+                               dynXor ^= (sl.dynamicZobristKey ^ d);
+                               sl.dynamicZobristKey = d;
+                           }
+                       });
+                   });
+                   runningDynamicZobrist ^= dynXor;
+               }
+           }
+
+           if (hasWarm) {
+               Key baseSum = 0ULL;
+               (currActive & visualSlotsBB).for_each_active([this, &baseSum](u32 s) {
+                   baseSum ^= staticLayout[s].staticZobristKey;
+               });
+               reg.baseZobrist = baseSum;
+           }
+
+           const auto enteredOrReentered = enteredExpr | reenteredExpr;
+           if (__builtin_expect(!diffAccumulator.has_dirty(), 1)) {
+               newSt.dirtyTransformBB = (newSt.dirtyBB & cachedTransformDynBB) | enteredOrReentered;
+               newSt.dirtyOpacityBB   = (newSt.dirtyBB & cachedOpacityDynBB)   | enteredOrReentered;
+               if (hasContentDyn_) {
+                   newSt.dirtyContentBB = (newSt.dirtyBB & cachedContentDynBB) | enteredOrReentered | exitedExpr;
+               } else {
+                   newSt.dirtyContentBB = enteredOrReentered | exitedExpr;
+               }
+           } else {
+               newSt.dirtyTransformBB = (newSt.dirtyBB & (diffAccumulator.transformSlots | cachedTransformDynBB)) | enteredOrReentered;
+               newSt.dirtyOpacityBB   = (newSt.dirtyBB & (diffAccumulator.opacitySlots   | cachedOpacityDynBB))   | enteredOrReentered;
+               newSt.dirtyContentBB   = (newSt.dirtyBB & (diffAccumulator.contentSlots   | cachedContentDynBB))   | enteredOrReentered | exitedExpr;
+           }
+           if (styleSegmentCount > 0u) {
+               finalize_state_zobrist_keys<true>(newSt, reg.baseZobrist ^ runningDynamicZobrist, currActive, nextTimeMs);
+           } else {
+               finalize_state_zobrist_keys<false>(newSt, reg.baseZobrist ^ runningDynamicZobrist, currActive, nextTimeMs);
+           }
+
+           // Đóng khung Unified Invariant Horizon (style & StepGen đã nướng sẵn trong reg -> lấy thẳng [tStart, tEnd)!)
+           horizonStart_    = reg.tStart;
+           horizonEnd_      = reg.tEnd;
+           staticFrameKey_  = newSt.key;
+       }
         // Restores the previous state if its history-ring generation has not been overwritten.
        inline bool undo_step()
        {
-           if (!st || !st->previous)
+           if (!st->previous || st->previous == &rootState_)
                return false;
            // Ring 256 ô bị ghi đè sau khi quay vòng: previous không còn đúng đời thì từ chối lùi
            if (st->previous->generation + 1 != st->generation)
                return false;
            st = st->previous;
            currentTimeMs = st->timeMs;
-           if (st) evaluate_runtime_slots(*st, true);
+           lastRegimeId_ = st->regimeId;
+           invalidate_horizon();
+           evaluate_runtime_slots(*st, true);
            return true;
        }
         // true nếu state hiện hành đã đúng thời điểm t và dữ liệu chưa đổi kể từ lần step_to
        // Checks timestamp and configuration epoch for idempotent state reuse.
        inline bool is_current(TimePoint t) const
        {
-           return st != nullptr && currentTimeMs == t && stepEpoch == epoch;
+           return st != &rootState_ && currentTimeMs == t && stepEpoch == epoch;
        }
        // Xóa sạch lịch sử bước nhảy khi seek hoặc loop để buộc tính toán vi sai lại từ đầu
        inline void invalidate_history() noexcept
        {
-           st = nullptr;
+           st = &rootState_;
            currentTimeMs = -1;
            stepEpoch = INVALID_U32;
-           lastQueriedChunkTag = INVALID_U16;
-           lastQueriedChunkBaseZobrist = 0ULL;
-           lastQueriedChunkKfActiveBB.clear();
+           lastRegimeId_ = 0u;
+           invalidate_horizon();
            prevChunkKfActiveBB.clear();
+           cachedAllVaryingVisual.for_each_active([this](u32 s) {
+               staticLayout[s].dynamicZobristKey = 0ULL;
+           });
            runningDynamicZobrist = 0ULL;
-           overflowValidFromMs = TIME_MAX_SENTINEL_I64;
-           overflowValidUntilMs = -1;
-           kfPlateauBB.clear();
-           minKfPlateauEndMs = TIME_MAX_SENTINEL_I64;
            evalVisibleBB.clear();
+           evalInitializedBB.clear();
            warmDirtySlotsBB.clear();
-       }
-       inline bool is_live_dl_current(u32 cmdCount) const noexcept
-       {
-           return st != nullptr && stepEpoch == epoch && st->dlReady != 0 &&
-                  st->pad == display_list_generation() && st->commandCount == cmdCount;
+           hasWarmDirty_ = false;
        }
         // Invalidates current-state reuse after a timeline configuration update.
        inline void rebuild_dynamic_caches() noexcept
        {
-           visualSlotsBB   = ~byTypeBB[static_cast<u32>(MediaType::Audio)] & byTypeBB[ALL_ITEMS];
-           textSlotsBB     = byTypeBB[static_cast<u32>(MediaType::Text)] | byTypeBB[static_cast<u32>(MediaType::Lyric)];
-           audioSlotsBB    = byTypeBB[static_cast<u32>(MediaType::Audio)];
-           dirtyGenSlotsBB = visualSlotsBB;
+           visualSlotsBB    = byTypeBB[ALL_ITEMS] - byTypeBB[static_cast<u32>(MediaType::Audio)];
+           drawableVisualBB = byTypeBB[static_cast<u32>(MediaType::Background)] |
+                              byTypeBB[static_cast<u32>(MediaType::Video)] |
+                              byTypeBB[static_cast<u32>(MediaType::Image)] |
+                              byTypeBB[static_cast<u32>(MediaType::Path)] |
+                              byTypeBB[static_cast<u32>(MediaType::Text)];
+           textSlotsBB      = byTypeBB[static_cast<u32>(MediaType::Text)];
            continuousDynBB = byTypeBB[static_cast<u32>(MediaType::Video)] | byTypeBB[static_cast<u32>(MediaType::Audio)];
-           cachedVisualMask = visualSlotsBB;
            cachedIntrinsicDynAll = byDynamicAxisBB[static_cast<u32>(DynamicAxis::Intrinsic)];
            cachedKfDynAll        = byDynamicAxisBB[static_cast<u32>(DynamicAxis::Keyframe)];
            cachedAllDyn          = cachedIntrinsicDynAll | cachedKfDynAll;
-           cachedAllVaryingVisual = cachedVisualMask &
-               (byDynamicAxisBB[static_cast<u32>(DynamicAxis::IntrinsicVisual)] |
-                byDynamicAxisBB[static_cast<u32>(DynamicAxis::KeyframeVisual)]);
+           cachedContinuousTracksBB = byDynamicAxisBB[static_cast<u32>(DynamicAxis::IntrinsicVisual)] |
+                                      byDynamicAxisBB[static_cast<u32>(DynamicAxis::KeyframeVisual)];
+           cachedAllVaryingVisual = visualSlotsBB & cachedContinuousTracksBB;
            cachedTransformDynBB = byModeBB[static_cast<u32>(TrackMode::Harmonic)] |
                                   byModeBB[static_cast<u32>(TrackMode::Kinematic)];
            cachedOpacityDynBB   = byModeBB[static_cast<u32>(TrackMode::Kinematic)];
@@ -2952,21 +4102,56 @@ namespace stockcut
                                   byModeBB[static_cast<u32>(TrackMode::Procedural)] |
                                   byTypeBB[static_cast<u32>(MediaType::Video)] |
                                   byTypeBB[static_cast<u32>(MediaType::Background)];
+           hasIntrinsicVisual_  = byDynamicAxisBB[static_cast<u32>(DynamicAxis::IntrinsicVisual)].any();
+           hasContentDyn_       = cachedContentDynBB.any();
+           hasVaryingVisual_    = cachedAllVaryingVisual.any();
+           presentModesMask_    = 0u;
+           for (u32 m = 0u; m < TRACK_MODE_NB; ++m) {
+               if (byModeBB[m].any()) presentModesMask_ |= static_cast<u8>(1u << m);
+           }
+           mediaOnlySlotsBB_.clear();
+           for (u32 p = 0u; p < 16u; ++p) mediaPhaseBB_[p].clear();
+           (byTypeBB[static_cast<u32>(MediaType::Video)] & byModeBB[static_cast<u32>(TrackMode::Static)])
+               .for_each_active([this](u32 s) {
+                   if (staticLayout[s].varyingProps == VARY_MEDIA_BIT) {
+                       mediaOnlySlotsBB_.set_bit(s);
+                       mediaPhaseBB_[static_cast<u32>(items[s].startMs) & 15u].set_bit(s);
+                   }
+               });
+           pureBoxSlotsBB_.clear();
+           ((byTypeBB[static_cast<u32>(MediaType::Image)] | byTypeBB[static_cast<u32>(MediaType::Video)]) &
+            byModeBB[static_cast<u32>(TrackMode::Kinematic)])
+               .for_each_active([this](u32 s) {
+                   const Track& hdr = tracks[s];
+                   const auto& sl = staticLayout[s];
+                   if ((sl.varyingProps == VARY_GEOM_BIT) &&
+                       ((hdr.animRegMaskLo & ~0x0Fu) == 0u) &&
+                       (hdr.colorCh == 0u) &&
+                       (hdr.stepOff == INVALID_U32) &&
+                       !hookedSlotsBB.test_bit(s) &&
+                       !evalCustomPivotBB.test_bit(s) &&
+                       (items[s].rotateDeg == 0.0f) &&
+                       (items[s].spinSpeed == 0.0f) &&
+                       !surfaces_.has(s)) {
+                       pureBoxSlotsBB_.set_bit(s);
+                   }
+               });
            recompute_static_offscreen_bb();
        }
 
        inline void recompute_static_offscreen_bb() noexcept
        {
            staticOffscreenBB.clear();
-           const Mask staticOrHarmonic = (byModeBB[static_cast<u32>(TrackMode::Static)] |
-                                          byModeBB[static_cast<u32>(TrackMode::Harmonic)]) &
-                                         cachedVisualMask &
-                                         ~byTypeBB[static_cast<u32>(MediaType::Background)];
+           const Mask staticOrHarmonic = ((byModeBB[static_cast<u32>(TrackMode::Static)] |
+                                           byModeBB[static_cast<u32>(TrackMode::Harmonic)]) &
+                                          visualSlotsBB) -
+                                         byTypeBB[static_cast<u32>(MediaType::Background)];
            if (!staticOrHarmonic)
                return;
 
            constexpr float PADDING_HALO = 32.0f;
            staticOrHarmonic.for_each_active([this, PADDING_HALO](u32 s) {
+               if (const Spec* sp = Specs::get().at(s); sp && sp->has_project()) return;
                const auto &sl = staticLayout[s];
                const TimelineItem &it = items[s];
                const Rect<float> &b = sl.aabb;
@@ -2988,8 +4173,10 @@ namespace stockcut
                }
                else
                {
-                   const float px = sl.hasCustomOrigin ? sl.originX : (b.x0 + 0.5f * w);
-                   const float py = sl.hasCustomOrigin ? sl.originY : (b.y0 + 0.5f * h);
+                   const bool isCust = evalCustomPivotBB.test_bit(s);
+                   const Vec4f& xf = evalXform4_[s];
+                   const float px = isCust ? xf.z : (b.x0 + 0.5f * w);
+                   const float py = isCust ? xf.w : (b.y0 + 0.5f * h);
                    const float maxDx = stockcut::max(std::abs(b.x0 - px), std::abs(b.x1 - px));
                    const float maxDy = stockcut::max(std::abs(b.y0 - py), std::abs(b.y1 - py));
                    const float radius = sqrt_f32(maxDx * maxDx + maxDy * maxDy) + PADDING_HALO;
@@ -3002,12 +4189,15 @@ namespace stockcut
                }
            });
        }
-       inline Mask static_offscreen_bb() const noexcept { return staticOffscreenBB; }
+       inline const Mask& static_offscreen_bb() const noexcept { return staticOffscreenBB; }
        inline void touch()
        {
            temporalTable.dirty = true;
-           overflowValidFromMs = TIME_MAX_SENTINEL_I64;
-           overflowValidUntilMs = -1;
+           st = &rootState_;
+           runningDynamicZobrist = 0ULL;
+           prevChunkKfActiveBB.clear();
+           lastRegimeId_ = 0u;
+           invalidate_horizon();
            ++epoch;
            ++topologyEpoch;
            rebuild_dynamic_caches();
@@ -3015,67 +4205,35 @@ namespace stockcut
        // Returns the configuration epoch guarding cached frame state.
        inline u32 configuration_epoch() const { return epoch; }
        inline u32 topology_epoch() const noexcept { return topologyEpoch; }
-        // Counts activated keyframe.content entries for deterministic native text reveal state.
-        inline u16 resolve_active_kf_content_steps(u32 slot, TimePoint nowMs) const noexcept
-       {
-           const u32 s = slot & (CAPACITY - 1u);
-           const KeyframeTrack &tr = tracks[s];
-           if (tr.contentMask == 0 || !tr.has_arena_frames())
-               return 0;
-           const i32 relMs = static_cast<i32>(nowMs - items[s].startMs);
-           const u16 storageIdx = walk_arena_kf_cursor(tr, tr.lastContentIdx, relMs);
-           const u32 activeMask = static_cast<u32>((1ULL << storageIdx) - 1ULL) & tr.contentMask;
-           return static_cast<u16>(BitOps<u32>::popcount(activeMask));
-       }
-        // Computes text reveal progress and packs content-step/mode data for CMD_DRAW_TEXT.
+        // Evaluates unified Text: FlowArena visual hash when multi-run/per-char, else pure StepArena index.
        inline void evaluate_text_state(u32 slot, TimePoint nowMs, u16 &outFlags, u16 &outFilterSlot) const
        {
-           constexpr u16 PERMILLE_MAX_U16 = static_cast<u16>(PERMILLE_MAX);
            const TimelineItem &it = items[slot];
-           const u8 revMode = activeSlotBlocks[slot].template get_value<u8, text_bit::REVEAL_MODE_0, 4>();
-           const u16 revDur = static_cast<u16>(activeSlotBlocks[slot].template get_value<float, text_reg::REVEAL_DURATION_MS>());
-           const u16 kfSteps = resolve_active_kf_content_steps(slot, nowMs);
-            outFilterSlot = static_cast<u16>((kfSteps << 8) | (revMode & INVALID_U8));
-           if (revMode == 0 && revDur == 0)
+           const auto &fa = txt::FlowArena::instance();
+           if (fa.is_flow(slot))
            {
-               outFlags = PERMILLE_MAX_U16;
+               const u64 h = fa.compute_state_hash(slot, static_cast<double>(nowMs), activeSlotBlocks[slot]);
+               outFlags      = static_cast<u16>(((h >> 16) ^ (h >> 48)) & 0xFFFFu);
+               outFilterSlot = static_cast<u16>((h ^ (h >> 32)) & 0xFFFFu);
                return;
            }
-           const i64 elapsedMs = nowMs - it.startMs;
-           if (elapsedMs <= 0)
-           {
-               outFlags = 0;
-           }
-           else if (revDur > 0)
-           {
-               outFlags = (elapsedMs < revDur)
-                   ? static_cast<u16>((elapsedMs * PERMILLE_MAX) / revDur)
-                   : PERMILLE_MAX_U16;
-           }
-           else
-           {
-               const i64 dur = (it.endMs > it.startMs) ? (it.endMs - it.startMs) : 1;
-               outFlags = (elapsedMs < dur) ? static_cast<u16>((elapsedMs * PERMILLE_MAX) / dur) : PERMILLE_MAX_U16;
-           }
+           const i32 relMs = static_cast<i32>(nowMs - it.startMs);
+           const i32 step  = txt::StepArena::instance().resolve_active_step(slot, relMs);
+           outFlags        = 0u;
+           outFilterSlot   = static_cast<u16>(step + 1);
        }
-        // Interpolates a fixed keyframe track directly from KeyframeArena (Cold/Aux & fallback accessor).
+        // Interpolates a sparse Track directly into a TextBlock (Zero-Compare pre-populated defaults).
        inline void interpolate_kinematic(u32 slot, TimePoint nowMs, Rect<float> &outBox, float &outOpacity, float &outRotate) const
        {
-           const u32 s = slot & (CAPACITY - 1u);
-           u32 unusedFill = 0u;
-           float unusedBlur = 0.0f;
+           const u32 s = clamp_slot(slot);
+           TextBlock tmp = baseSlotBlocks[s];
            bool isRamping = false;
            const i32 relMs = static_cast<i32>(nowMs - items[s].startMs);
-           if (!evaluate_unified_kinematic(s, relMs, outBox, outOpacity, outRotate, unusedFill, unusedBlur, isRamping))
-           {
-               rampingSlotsBB.clear_bit(s);
-               outBox = staticLayout[s].aabb;
-               outOpacity = baseSlotBlocks[s].template get_value<float, 4>(6);
-               outRotate = items[s].rotateDeg;
-               return;
-           }
-           if (isRamping) rampingSlotsBB.set_bit(s);
-           else rampingSlotsBB.clear_bit(s);
+           const bool evaluated = eval_slot_track(s, relMs, tmp, isRamping);
+           outBox     = Rect<float>{tmp.reg[0], tmp.reg[1], tmp.reg[2], tmp.reg[3]};
+           outOpacity = tmp.reg[text_reg::OPACITY];
+           outRotate  = tmp.reg[text_reg::ROTATE_DEG];
+           rampingSlotsBB.set_bit(s, evaluated & isRamping);
        }
 
        template <MediaType Type = MediaType::None>
@@ -3086,25 +4244,30 @@ namespace stockcut
 
        // Returns the preclassified runtime motion mode for one slot.
         inline TrackMode mode_of(u32 slot) const noexcept { return staticLayout[slot].mode; }
-        inline Bitboard static_inner_footprint_bb(u32 slot) const noexcept { return staticLayout[slot & (MAX_TIMELINE_SLOTS - 1u)].innerFootprint; }
+        inline Bitboard static_inner_footprint_bb(u32 slot) const noexcept { return staticLayout[clamp_slot(slot)].innerFootprint; }
        template <TrackMode Mode>
-       inline Mask by_mode_bb() const noexcept { return byModeBB[static_cast<u32>(Mode)]; }
+       inline const Mask& by_mode_bb() const noexcept { return byModeBB[static_cast<u32>(Mode)]; }
        template <MediaType Type>
-       inline Mask by_type_bb() const noexcept { return byTypeBB[static_cast<u32>(Type)]; }
+       inline const Mask& by_type_bb() const noexcept { return byTypeBB[static_cast<u32>(Type)]; }
        template <MediaTier Tier>
-       inline Mask by_tier_bb() const noexcept { return byTierBB[static_cast<u32>(Tier)]; }
+       inline const Mask& by_tier_bb() const noexcept { return byTierBB[static_cast<u32>(Tier)]; }
        template <DynamicNature Nature>
-       inline Mask by_nature_bb() const noexcept { return byNatureBB[static_cast<u32>(Nature)]; }
+       inline const Mask& by_nature_bb() const noexcept { return byNatureBB[static_cast<u32>(Nature)]; }
        template <DynamicAxis Axis>
-       inline Mask by_dynamic_axis_bb() const noexcept { return byDynamicAxisBB[static_cast<u32>(Axis)]; }
+       inline const Mask& by_dynamic_axis_bb() const noexcept { return byDynamicAxisBB[static_cast<u32>(Axis)]; }
        inline const ByModeMask<Mask>& by_mode_bb_array() const noexcept { return byModeBB; }
        inline const ByTypeMask<Mask>& by_type_bb_array() const noexcept { return byTypeBB; }
        inline const ByTierMask<Mask>& by_tier_bb_array() const noexcept { return byTierBB; }
        inline const ByDynamicNatureMask<Mask>& by_nature_bb_array() const noexcept { return byNatureBB; }
        inline const ByDynamicAxisMask<Mask>& by_dynamic_axis_bb_array() const noexcept { return byDynamicAxisBB; }
-       inline u32 varying_props_mask(u32 slot) const noexcept { return static_cast<u32>(staticLayout[slot & (MAX_TIMELINE_SLOTS - 1u)].varyingProps); }
-       inline Mask chunk_kf_active_bb() const noexcept { return lastQueriedChunkKfActiveBB; }
-       inline Key chunk_base_zobrist() const noexcept { return lastQueriedChunkBaseZobrist; }
+       inline u32 varying_props_mask(u32 slot) const noexcept { return static_cast<u32>(staticLayout[clamp_slot(slot)].varyingProps); }
+       [[nodiscard]] [[gnu::always_inline]] inline u8 anim_plane_mask(u32 slot) const noexcept { return slotAnimPlaneMask_[clamp_slot(slot)]; }
+       [[nodiscard]] [[gnu::always_inline]] inline auto chunk_kf_active_bb() const noexcept {
+           return temporalTable.kf_bb(lastRegimeId_);
+       }
+       [[nodiscard]] [[gnu::always_inline]] inline Key chunk_base_zobrist() const noexcept {
+           return temporalTable.entry(lastRegimeId_).baseZobrist;
+       }
        inline Key running_dynamic_zobrist() const noexcept { return runningDynamicZobrist; }
         // Hashes quantized interpolated geometry/opacity/rotation for kinematic cache validation.
        inline u64 kinematic_state_key(u32 slot, TimePoint nowMs) const
@@ -3125,404 +4288,559 @@ namespace stockcut
            h = (h ^ q(rot, KINEMATIC_GEOM_QUANT)) * SPLITMIX_MUL1;
            return h ^ (h >> 31);
        }
-       // Generates the ordered display command list for a precomputed state.
-       u32 generate_display_list(StateInfo<Mask> *targetSt);
        // Returns a read-only reference to the stored item record.
        inline const TimelineItem &item(u32 slot) const noexcept { return items[slot]; }
        // Returns cached static bounds for the slot.
        inline const Rect<float> &static_aabb(u32 slot) const noexcept { return staticLayout[slot].aabb; }
        inline void set_slot_top_level(u32 slot, u16 topLevel, bool isGroupChild) noexcept
        {
-           const u32 s = slot & (MAX_TIMELINE_SLOTS - 1u);
-           staticLayout[s].topLevelIndex = static_cast<u8>(topLevel);
+           ensure_slot_capacity(slot + 1u);
+           const u32 s = clamp_slot(slot);
+           staticLayout[s].topLevelIndex = static_cast<u16>(topLevel);
            staticLayout[s].isGroupChild = isGroupChild ? 1u : 0u;
        }
        inline u16 slot_top_level(u32 slot) const noexcept
        {
-           return staticLayout[slot & (MAX_TIMELINE_SLOTS - 1u)].topLevelIndex;
+           return staticLayout[clamp_slot(slot)].topLevelIndex;
        }
        inline bool slot_is_group_child(u32 slot) const noexcept
        {
-           return staticLayout[slot & (MAX_TIMELINE_SLOTS - 1u)].isGroupChild != 0u;
+           return staticLayout[clamp_slot(slot)].isGroupChild != 0u;
        }
        inline void set_top_level_count(u32 count) noexcept { topLevelCount = count; }
        inline u32 get_top_level_count() const noexcept { return topLevelCount; }
 
 
-        // Stockfish-Style Compile-Time Slot Evaluator: 0 runtime type/mode branches inside hot path.
-       template <TrackMode Mode, MediaType Type>
+        // Stockfish-Style Compile-Time Slot Evaluator:
+        // Zero-Compare Pre-Baked Slot::resolvedResource & Slot::resolvedOpacity (0 activeStyleEnv loads, 0 HasStyle duplication!)
+       template <TrackMode Mode, MediaType Type, bool HasBass = true>
        inline void evaluate_slot_T(u32 slot, TimePoint nowMs)
        {
+           assert(slot < capacity_slots());
            constexpr u16 PERMILLE_MAX_U16 = static_cast<u16>(PERMILLE_MAX);
-           using Traits = MediaTrackTraits<Type>;
+           using Traits = MediaTraits<Type>;
            const TimelineItem &it = items[slot];
-           Evaluated &ev = evaluatedSlots[slot];
-           ev.slot = static_cast<u16>(slot);
-           ev.zRank = static_cast<u16>(it.zIndex);
-           ev.filter = 0;
-           constexpr float kModeParam = (Mode == TrackMode::Static) ? 0.0f : 1.0f;
-           ev.customParams[0] = kModeParam;
-            const auto &sl = staticLayout[slot];
-            if constexpr (!Traits::kIsVisual)
+           if constexpr (!Traits::kIsVisual)
            {
-               ev.isVisible = 0;
+               evalMeta_[slot].filter = 0u;
+               evalVisibleBB.clear_bit(slot);
                return;
            }
-           else if constexpr (Mode == TrackMode::Static)
+           // ULTRA-FAST 16B PURE-AABB KINEMATIC PATH (4 slots/cacheline! 0 evalXform4_/evalMeta_ touch!)
+           if constexpr (Mode == TrackMode::Kinematic && (Traits::kIsImage || Traits::kIsVideo))
            {
-               ev.aabb = sl.aabb;
-               ev.opacity = 1.0f;
-               ev.rotateDeg = it.rotateDeg;
-               ev.opCode = Traits::kOpCode;
+               const Track &hdr = tracks[slot];
+               if (__builtin_expect(
+                       evalInitializedBB.test_bit(slot) &&
+                       ((hdr.animRegMaskLo & ~0x0Fu) == 0u) &&
+                       (hdr.colorCh == 0u) &&
+                       (hdr.stepOff == INVALID_U32) &&
+                       !surfAnimBB_.test_bit(slot) &&
+                       !hookedSlotsBB.test_bit(slot), 1))
+               {
+                   bool isRamping = false;
+                   const i32 relMs = static_cast<i32>(nowMs - it.startMs);
+                   if (__builtin_expect(
+                           hdr.eval_aabb4_direct(
+                               keyframeArena, relMs, baseSlotBlocks[slot].reg.data(),
+                               slotPoly4[slot], epoch, evalBox4_[slot].data(), isRamping), 1))
+                   {
+                       evalVisibleBB.set_bit(slot);
+                       rampingSlotsBB.set_bit(slot, isRamping);
+                       return;
+                   }
+               }
+           }
+           // ULTRA-FAST SCALAR OPACITY-ONLY KINEMATIC PATH (1 FMA, 0 TextBlock/evalBox4_/evalMeta_ touch!)
+           if constexpr (Mode == TrackMode::Kinematic)
+           {
+               const Track &hdr = tracks[slot];
+               if (__builtin_expect(
+                       evalInitializedBB.test_bit(slot) &&
+                       slotAnimPlaneMask_[slot] == Plane::Opacity &&
+                       !activeSlotBlocks[slot].template get_value<bool, text_bit::CSS_HIDDEN, 1>() &&
+                       (hdr.stepOff == INVALID_U32) &&
+                       !hookedSlotsBB.test_bit(slot), 1))
+               {
+                   bool isRamping = false;
+                   float opScalar = baseSlotBlocks[slot].reg[text_reg::OPACITY];
+                   const i32 relMs = static_cast<i32>(nowMs - it.startMs);
+                   if (__builtin_expect(
+                           hdr.template eval_aabb4_direct<text_reg::OPACITY>(
+                               keyframeArena, relMs, baseSlotBlocks[slot].reg.data(),
+                               slotPoly4[slot], epoch, &opScalar, isRamping), 1))
+                   {
+                       const float op = opScalar * activeStyleEnv.opacityMul[Traits::kTypeIdx];
+                       rampingSlotsBB.set_bit(slot, isRamping);
+                       if (__builtin_expect(op <= OPACITY_EPSILON, 0)) {
+                           evalXform4_[slot].y = 0.0f;
+                           evalVisibleBB.clear_bit(slot);
+                           evalInitializedBB.clear_bit(slot);
+                       } else {
+                           evalXform4_[slot].y = op;
+                           evalVisibleBB.set_bit(slot);
+                       }
+                       return;
+                   }
+               }
+           }
+           Vec4f &bx = evalBox4_[slot];
+           Vec4f &xf = evalXform4_[slot];
+           EvalMeta &mt = evalMeta_[slot];
+           const bool alreadyInit = evalInitializedBB.test_bit(slot);
+           const u8 dirtyPlanes = alreadyInit ? slotAnimPlaneMask_[slot] : Plane::All;
+           if (!alreadyInit || (dirtyPlanes & Plane::Meta) != 0u) {
+               mt.filter = 0u;
+           }
+           evalDynamicModeBB.set_bit(slot, Mode != TrackMode::Static);
+           const auto &sl = staticLayout[slot];
+           const bool staticCssVis = !activeSlotBlocks[slot].template get_value<bool, text_bit::CSS_HIDDEN, 1>();
+           bool vis = false;
+           if constexpr (Mode == TrackMode::Static)
+           {
+               bx = Vec4f{sl.aabb.x0, sl.aabb.y0, sl.aabb.x1, sl.aabb.y1};
+               xf.x = it.rotateDeg;
+               xf.y = sl.resolvedOpacity;
+               evalNonZeroRotBB.set_bit(slot, it.rotateDeg != 0.0f);
+               mt.opCode = Traits::kOpCode;
+               mt.resourceId = sl.resolvedResource;
                if constexpr (Traits::kIsBackground)
                {
-                   ev.resourceId = resolve_bass_bg_color(slot, nowMs);
-                   ev.flags = 1;
+                   if constexpr (HasBass) { if (__builtin_expect(hasAnyBass_, 0)) mt.resourceId = resolve_bass_bg_color(slot, nowMs); }
+                   mt.flags = 1u;
+               }
+               else if constexpr (Traits::kIsText)
+               {
+                   if constexpr (HasBass) { if (__builtin_expect(hasAnyBass_, 0)) mt.resourceId = resolve_text_color_or_res(slot, nowMs); }
+                   mt.flags = PERMILLE_MAX_U16;
                }
                else
                {
-                   if constexpr (Traits::kIsText)
-                   {
-                       const auto &st = activeStyleEnv.targets[static_cast<u32>(MediaType::Text)];
-                       const auto &stL = activeStyleEnv.targets[static_cast<u32>(MediaType::Lyric)];
-                       if (st.has_prop(text_reg::COLOR))
-                           ev.resourceId = st.template get_value<u32, text_reg::COLOR>();
-                       else if (stL.has_prop(text_reg::COLOR))
-                           ev.resourceId = stL.template get_value<u32, text_reg::COLOR>();
-                       else if (it.resourceId != 0)
-                           ev.resourceId = it.resourceId;
-                       else
-                           ev.resourceId = resolve_text_color(slot, nowMs);
-                       ev.flags = PERMILLE_MAX_U16;
-                       if (st.has_prop(text_reg::OPACITY)) ev.opacity *= st.template get_value<float, text_reg::OPACITY>();
-                   }
-                   else
-                   {
-                       ev.resourceId = it.resourceId;
-                       ev.flags = sl.rotateFlags;
-                       if constexpr (Traits::kIsPath)
-                       {
-                           ev.resourceId = resolve_path_fill_color(slot, nowMs);
-                           const auto &st = activeStyleEnv.targets[static_cast<u32>(MediaType::Path)];
-                           if (st.has_prop(text_reg::OPACITY)) ev.opacity *= st.template get_value<float, text_reg::OPACITY>();
-                       }
-                   }
-                   if constexpr (Traits::kIsImage || Traits::kIsVideo)
-                   {
-                       const auto &st = activeStyleEnv.targets[static_cast<u32>(it.type)];
-                       if (st.has_prop(text_reg::OPACITY)) ev.opacity *= st.template get_value<float, text_reg::OPACITY>();
-                   }
-                   if constexpr (Traits::kIsImage)
-                   {
-                       ev.filter = sl.maskFilter;
-                   }
+                   mt.flags = sl.rotateFlags;
+                   mt.filter = 0u;
                }
-               ev.isVisible = (ev.opacity > OPACITY_EPSILON) ? 1u : 0u;
+               vis = staticCssVis && (xf.y > OPACITY_EPSILON);
            }
            else if constexpr (Mode == TrackMode::Harmonic)
            {
                const float relMs = (nowMs > it.startMs) ? static_cast<float>(nowMs - it.startMs) : 0.0f;
                const float spinAngle = fast_fmod360(relMs * (it.spinSpeed * INV_MS_PER_SEC_F32));
                const float totalRot = fast_fmod360(spinAngle + it.rotateDeg);
-                ev.aabb = sl.aabb;
-               ev.opacity = 1.0f;
-               ev.rotateDeg = totalRot;
-               ev.resourceId = it.resourceId;
-               ev.opCode = Traits::kOpCode;
+               bx = Vec4f{sl.aabb.x0, sl.aabb.y0, sl.aabb.x1, sl.aabb.y1};
+               xf.x = totalRot;
+               xf.y = sl.resolvedOpacity;
+               evalNonZeroRotBB.set_bit(slot, totalRot != 0.0f);
+               mt.resourceId = sl.resolvedResource;
+               mt.opCode = Traits::kOpCode;
                if constexpr (Traits::kIsText)
                {
-                   const auto &st = activeStyleEnv.targets[static_cast<u32>(MediaType::Text)];
-                   const auto &stL = activeStyleEnv.targets[static_cast<u32>(MediaType::Lyric)];
-                   if (st.has_prop(text_reg::COLOR))
-                       ev.resourceId = st.template get_value<u32, text_reg::COLOR>();
-                   else if (stL.has_prop(text_reg::COLOR))
-                       ev.resourceId = stL.template get_value<u32, text_reg::COLOR>();
-                   else if (it.resourceId != 0)
-                       ev.resourceId = it.resourceId;
-                   else
-                       ev.resourceId = resolve_text_color(slot, nowMs);
-                   ev.flags = PERMILLE_MAX_U16;
-                   if (st.has_prop(text_reg::OPACITY)) ev.opacity *= st.template get_value<float, text_reg::OPACITY>();
+                   if constexpr (HasBass) { if (__builtin_expect(hasAnyBass_, 0)) mt.resourceId = resolve_text_color_or_res(slot, nowMs); }
+                   mt.flags = PERMILLE_MAX_U16;
                }
                else
                {
-                   ev.flags = static_cast<u16>(totalRot);
-                   if constexpr (Traits::kIsPath)
-                   {
-                       ev.resourceId = resolve_path_fill_color(slot, nowMs);
-                       const auto &st = activeStyleEnv.targets[static_cast<u32>(MediaType::Path)];
-                       if (st.has_prop(text_reg::OPACITY)) ev.opacity *= st.template get_value<float, text_reg::OPACITY>();
-                   }
+                   mt.flags = static_cast<u16>(static_cast<i32>(totalRot));
+                   mt.filter = 0u;
                }
-               if constexpr (Traits::kIsImage || Traits::kIsVideo)
-               {
-                   const auto &st = activeStyleEnv.targets[static_cast<u32>(it.type)];
-                   if (st.has_prop(text_reg::OPACITY)) ev.opacity *= st.template get_value<float, text_reg::OPACITY>();
-               }
-               if constexpr (Traits::kIsImage)
-               {
-                   ev.filter = sl.maskFilter;
-               }
-               ev.isVisible = (ev.opacity > OPACITY_EPSILON) ? 1u : 0u;
+               vis = staticCssVis && (xf.y > OPACITY_EPSILON);
            }
            else if constexpr (Mode == TrackMode::Kinematic)
            {
-               const KeyframeTrack &hdr = tracks[slot];
-               Rect<float> box = sl.aabb;
-               float op = baseSlotBlocks[slot].template get_value<float, 4>(6);
-               float rot = it.rotateDeg;
-               u32 animFillPacked = 0u;
-               float animBlur = 0.0f;
+               const Track &hdr = tracks[slot];
+               TextBlock &ab = activeSlotBlocks[slot];
                bool isRamping = false;
-               const i32 relMs = static_cast<i32>(nowMs - it.startMs);
-               TimePoint plateauRelEnd = 0;
-               if (evaluate_unified_kinematic(slot, relMs, box, op, rot, animFillPacked, animBlur, isRamping, &plateauRelEnd))
+               bool evaluated = false;
+               if (hdr.has_frames())
                {
-                   if (isRamping) {
-                       rampingSlotsBB.set_bit(slot);
-                       kfPlateauBB.clear_bit(slot);
-                   } else {
-                       rampingSlotsBB.clear_bit(slot);
-                       const TimePoint absPlateauEnd = it.startMs + plateauRelEnd;
-                       kfPlateauEndMs[slot] = absPlateauEnd;
-                       if (absPlateauEnd > nowMs) {
-                           kfPlateauBB.set_bit(slot);
-                           if (absPlateauEnd < minKfPlateauEndMs) minKfPlateauEndMs = absPlateauEnd;
-                       } else {
-                           kfPlateauBB.clear_bit(slot);
+                   const i32 relMs = static_cast<i32>(nowMs - it.startMs);
+                   evaluated = hdr.eval_into(
+                       keyframeArena, relMs, ab, slotHorner[slot], slotHornerKey[slot],
+                       epoch, static_cast<u16>(slot), isRamping, nullptr);
+               }
+               rampingSlotsBB.set_bit(slot, evaluated & isRamping);
+               const bool cssVis = !ab.template get_value<bool, text_bit::CSS_HIDDEN, 1>();
+               const float op = hdr.has_frames()
+                   ? (ab.reg[text_reg::OPACITY] * activeStyleEnv.opacityMul[Traits::kTypeIdx])
+                   : sl.resolvedOpacity;
+               if (__builtin_expect((!cssVis || op <= OPACITY_EPSILON) && !hookedSlotsBB.test_bit(slot), 0)) {
+                   xf.y = cssVis ? 0.0f : op;
+                   evalVisibleBB.clear_bit(slot);
+                   evalInitializedBB.clear_bit(slot);
+                   return;
+               }
+               if (!alreadyInit || (dirtyPlanes & Plane::Box) != 0u) {
+                   bx = hdr.has_frames()
+                       ? Vec4f{ab.reg[0], ab.reg[1], ab.reg[2], ab.reg[3]}
+                       : Vec4f{sl.aabb.x0, sl.aabb.y0, sl.aabb.x1, sl.aabb.y1};
+               }
+               if (!alreadyInit || (dirtyPlanes & Plane::Opacity) != 0u) {
+                   xf.y = op;
+               }
+               const float rot = hdr.has_frames() ? ab.reg[text_reg::ROTATE_DEG] : it.rotateDeg;
+               if (!alreadyInit || (dirtyPlanes & Plane::Rot) != 0u) {
+                   xf.x = rot;
+                   evalNonZeroRotBB.set_bit(slot, rot != 0.0f);
+               }
+               if (!alreadyInit || (dirtyPlanes & Plane::Meta) != 0u || (dirtyPlanes & Plane::Rot) != 0u) {
+                   mt.resourceId = sl.resolvedResource;
+                   if constexpr (Traits::kIsText)
+                   {
+                       mt.shadowBlur = ab.reg[text_reg::SHADOW_BLUR];
+                       if (__builtin_expect(evaluated && ((hdr.animRegMaskLo & (1u << text_reg::COLOR)) != 0u), 0))
+                       {
+                           mt.resourceId = ab.template get_value<u32, text_reg::COLOR>();
+                       }
+                       else if constexpr (HasBass)
+                       {
+                           if (__builtin_expect(hasAnyBass_, 0)) mt.resourceId = resolve_text_color_or_res(slot, nowMs);
+                       }
+                       u16 progressPermille = PERMILLE_MAX_U16;
+                       u16 filterPacked = 0;
+                       evaluate_text_state(slot, nowMs, progressPermille, filterPacked);
+                       mt.opCode = CMD_DRAW_TEXT;
+                       mt.flags = progressPermille;
+                       mt.filter = filterPacked;
+                   }
+                   else
+                   {
+                       mt.opCode = Traits::kOpCode;
+                       if constexpr (Traits::kIsBackground)
+                       {
+                           if (__builtin_expect(evaluated && ((hdr.animRegMaskLo & (1u << text_reg::COLOR)) != 0u), 0))
+                           {
+                               mt.resourceId = ab.template get_value<u32, text_reg::COLOR>();
+                           }
+                           else if constexpr (HasBass)
+                           {
+                               if (__builtin_expect(hasAnyBass_, 0)) mt.resourceId = resolve_bass_bg_color(slot, nowMs);
+                           }
+                           mt.flags = hdr.has_frames() ? static_cast<u16>(static_cast<i32>(fast_fmod360(rot))) : 1u;
+                       }
+                       else
+                       {
+                           if constexpr (Traits::kIsPath)
+                           {
+                               if (__builtin_expect(evaluated && ((hdr.animRegMaskLo & (1u << text_reg::COLOR)) != 0u), 0))
+                               {
+                                   mt.resourceId = ab.template get_value<u32, text_reg::COLOR>();
+                               }
+                           }
+                           mt.flags = hdr.has_frames() ? static_cast<u16>(static_cast<i32>(fast_fmod360(rot))) : sl.rotateFlags;
+                           mt.filter = 0u;
                        }
                    }
                }
-               ev.aabb = box;
-               ev.opacity = op;
-               ev.rotateDeg = rot;
-               ev.resourceId = it.resourceId;
-               if (hdr.activeColorKfMask & 4u)
-               {
-                   ev.customParams[1] = animBlur;
-               }
-                if constexpr (Traits::kIsText)
-               {
-                   const auto &st = activeStyleEnv.targets[static_cast<u32>(MediaType::Text)];
-                   const auto &stL = activeStyleEnv.targets[static_cast<u32>(MediaType::Lyric)];
-                   if (hdr.activeColorKfMask & 1u)
-                       ev.resourceId = animFillPacked;
-                   else if (st.has_prop(text_reg::COLOR))
-                       ev.resourceId = st.template get_value<u32, text_reg::COLOR>();
-                   else if (stL.has_prop(text_reg::COLOR))
-                       ev.resourceId = stL.template get_value<u32, text_reg::COLOR>();
-                   else if (it.resourceId != 0)
-                       ev.resourceId = it.resourceId;
-                   else
-                       ev.resourceId = resolve_text_color(slot, nowMs);
-                   u16 progressPermille = PERMILLE_MAX_U16;
-                   u16 filterPacked = 0;
-                   evaluate_text_state(slot, nowMs, progressPermille, filterPacked);
-                   ev.opCode = CMD_DRAW_TEXT;
-                   ev.flags = progressPermille;
-                   ev.filter = filterPacked;
-                   if (st.has_prop(text_reg::OPACITY)) ev.opacity *= st.template get_value<float, text_reg::OPACITY>();
-               }
-               else
-               {
-                   ev.opCode = Traits::kOpCode;
-                   if constexpr (Traits::kIsBackground)
-                   {
-                       ev.resourceId = (hdr.activeColorKfMask & 1u)
-                                           ? animFillPacked
-                                           : resolve_bass_bg_color(slot, nowMs);
-                   }
-                   else if constexpr (Traits::kIsPath)
-                   {
-                       ev.resourceId = (hdr.activeColorKfMask & 1u)
-                                           ? animFillPacked
-                                           : resolve_path_fill_color(slot, nowMs);
-                       const auto &st = activeStyleEnv.targets[static_cast<u32>(MediaType::Path)];
-                       if (st.has_prop(text_reg::OPACITY)) ev.opacity *= st.template get_value<float, text_reg::OPACITY>();
-                   }
-                   ev.flags = static_cast<u16>(fast_fmod360(rot));
-                   if constexpr (Traits::kIsImage)
-                   {
-                       ev.filter = sl.maskFilter;
-                   }
-                   if constexpr (Traits::kIsImage || Traits::kIsVideo)
-                   {
-                       const auto &st = activeStyleEnv.targets[static_cast<u32>(it.type)];
-                       if (st.has_prop(text_reg::OPACITY)) ev.opacity *= st.template get_value<float, text_reg::OPACITY>();
-                   }
-               }
-               ev.isVisible = (op > OPACITY_EPSILON) ? 1u : 0u;
+               vis = cssVis;
            }
            else if constexpr (Mode == TrackMode::Procedural)
            {
+               bx = Vec4f{sl.aabb.x0, sl.aabb.y0, sl.aabb.x1, sl.aabb.y1};
+               xf.y = sl.resolvedOpacity;
+               mt.resourceId = sl.resolvedResource;
                if constexpr (Traits::kIsText)
                {
                    u16 progressPermille = PERMILLE_MAX_U16;
                    u16 filterPacked = 0;
                    evaluate_text_state(slot, nowMs, progressPermille, filterPacked);
-                   ev.aabb = sl.aabb;
-                   ev.opacity = 1.0f;
-                   ev.rotateDeg = it.rotateDeg;
-                   const auto &st = activeStyleEnv.targets[static_cast<u32>(MediaType::Text)];
-                   const auto &stL = activeStyleEnv.targets[static_cast<u32>(MediaType::Lyric)];
-                   if (st.has_prop(text_reg::COLOR))
-                       ev.resourceId = st.template get_value<u32, text_reg::COLOR>();
-                   else if (stL.has_prop(text_reg::COLOR))
-                       ev.resourceId = stL.template get_value<u32, text_reg::COLOR>();
-                   else if (it.resourceId != 0)
-                       ev.resourceId = it.resourceId;
-                   else
-                       ev.resourceId = resolve_text_color(slot, nowMs);
-                   if (st.has_prop(text_reg::OPACITY)) ev.opacity *= st.template get_value<float, text_reg::OPACITY>();
-                   ev.opCode = CMD_DRAW_TEXT;
-                   ev.flags = progressPermille;
-                   ev.filter = filterPacked;
-                   ev.isVisible = (ev.opacity > OPACITY_EPSILON) ? 1u : 0u;
+                   xf.x = it.rotateDeg;
+                   evalNonZeroRotBB.set_bit(slot, it.rotateDeg != 0.0f);
+                   if constexpr (HasBass) { if (__builtin_expect(hasAnyBass_, 0)) mt.resourceId = resolve_text_color_or_res(slot, nowMs); }
+                   mt.opCode = CMD_DRAW_TEXT;
+                   mt.flags = progressPermille;
+                   mt.filter = filterPacked;
+                   vis = staticCssVis && (xf.y > OPACITY_EPSILON);
                }
                else if constexpr (Traits::kIsBackground)
                {
-                   ev.aabb = sl.aabb;
-                   ev.opacity = 1.0f;
-                   ev.rotateDeg = 0.0f;
-                   ev.resourceId = resolve_bass_bg_color(slot, nowMs);
-                   ev.opCode = CMD_DRAW_RECT;
-                   ev.flags = 1;
-                   ev.filter = 0;
-                   ev.isVisible = 1;
+                   xf.x = 0.0f;
+                   evalNonZeroRotBB.clear_bit(slot);
+                   if constexpr (HasBass) { if (__builtin_expect(hasAnyBass_, 0)) mt.resourceId = resolve_bass_bg_color(slot, nowMs); }
+                   mt.opCode = CMD_DRAW_RECT;
+                   mt.flags = 1u;
+                   mt.filter = 0u;
+                   vis = staticCssVis && (xf.y > OPACITY_EPSILON);
                }
                else
                {
-                   ev.aabb = sl.aabb;
-                   ev.opacity = 1.0f;
-                   ev.rotateDeg = it.rotateDeg;
-                   ev.resourceId = it.resourceId;
-                   ev.opCode = Traits::kOpCode;
-                   ev.flags = sl.rotateFlags;
-                   if constexpr (Traits::kIsPath)
-                   {
-                       ev.resourceId = resolve_path_fill_color(slot, nowMs);
-                       const auto &st = activeStyleEnv.targets[static_cast<u32>(MediaType::Path)];
-                       if (st.has_prop(text_reg::OPACITY)) ev.opacity *= st.template get_value<float, text_reg::OPACITY>();
-                   }
-                   if constexpr (Traits::kIsImage || Traits::kIsVideo)
-                   {
-                       const auto &st = activeStyleEnv.targets[static_cast<u32>(it.type)];
-                       if (st.has_prop(text_reg::OPACITY)) ev.opacity *= st.template get_value<float, text_reg::OPACITY>();
-                   }
-                   if constexpr (Traits::kIsImage)
-                   {
-                       ev.filter = sl.maskFilter;
-                   }
-                   else
-                   {
-                       ev.filter = 0;
-                   }
-                   ev.isVisible = (ev.opacity > OPACITY_EPSILON) ? 1u : 0u;
+                   xf.x = it.rotateDeg;
+                   evalNonZeroRotBB.set_bit(slot, it.rotateDeg != 0.0f);
+                   mt.opCode = Traits::kOpCode;
+                   mt.flags = sl.rotateFlags;
+                   mt.filter = 0u;
+                   vis = staticCssVis && (xf.y > OPACITY_EPSILON);
                }
            }
-            evalVisibleBB.set_bit(slot, (ev.isVisible != 0u) & (ev.opacity > OPACITY_EPSILON));
+           if constexpr (Mode != TrackMode::Static)
+           {
+               if (vis && (!alreadyInit || (dirtyPlanes & Plane::Style) != 0u))
+               {
+                   eval_surface_at(slot, static_cast<i32>(nowMs - it.startMs));
+               }
+           }
+           evalVisibleBB.set_bit(slot, vis);
+           if (__builtin_expect(hookedSlotsBB.test_bit(slot), 0))
+           {
+               eval_ctrl_hook(slot, nowMs);
+               vis = evalVisibleBB.test_bit(slot) && (xf.y > OPACITY_EPSILON);
+               evalVisibleBB.set_bit(slot, vis);
+           }
+           if (vis && !hookedSlotsBB.test_bit(slot)) {
+               evalInitializedBB.set_bit(slot);
+           }
        }
-        template <TrackMode Mode, MediaType Type>
-       inline void evaluate_bucket_T(Mask mask, TimePoint nowMs)
+        template <TrackMode Mode, MediaType Type, typename MaskSrc>
+        inline void evaluate_varying_bucket_T(const MaskSrc& mask, TimePoint nowMs, StateInfo<Mask>& newSt) noexcept
+        {
+            Key dynXor = 0ULL;
+            mask.for_each_active([this, nowMs, &newSt, &dynXor](u32 slot) noexcept {
+                // Fused 16B Pure-AABB Vector-Plane Fast Path (4 slots/CL, 0 evalXform4_/evalMeta_ touch, 1 cold-baked bitboard check!)
+                if constexpr (Mode == TrackMode::Kinematic && (MediaTraits<Type>::kIsImage || MediaTraits<Type>::kIsVideo)) {
+                    if (__builtin_expect(pureBoxSlotsBB_.test_bit(slot) && evalInitializedBB.test_bit(slot), 1)) {
+                        const Track& hdr = tracks[slot];
+                        auto& sl = staticLayout[slot];
+                        bool isRamping = false;
+                        Vec4f& bx = evalBox4_[slot];
+                        const i32 relMs = static_cast<i32>(nowMs - items[slot].startMs);
+                        if (__builtin_expect(
+                                hdr.eval_aabb4_direct(
+                                    keyframeArena, relMs, baseSlotBlocks[slot].reg.data(),
+                                    slotPoly4[slot], epoch, bx.data(), isRamping), 1)) {
+                            evalVisibleBB.set_bit(slot);
+                            rampingSlotsBB.set_bit(slot, isRamping);
+#if defined(__wasm_simd128__)
+                            const u64 packed = hzobrist_pack_geom64_v128(wasm_v128_load(bx.data()));
+#else
+                            const u64 packed = hzobrist_pack_geom64(bx.x, bx.y, bx.z, bx.w);
+#endif
+                            const Key newDelta = hzobrist_bijective_zero_hi(slot, packed);
+                            if (newDelta != sl.dynamicZobristKey) {
+                                dynXor ^= (sl.dynamicZobristKey ^ newDelta);
+                                sl.dynamicZobristKey = newDelta;
+                            } else {
+                                newSt.dirtyBB.clear_bit(slot);
+                            }
+                            return;
+                        }
+                    }
+                }
+                if constexpr (Mode == TrackMode::Static) {
+                    if (!evalVisibleBB.test_bit(slot)) {
+                        evaluate_slot_T<TrackMode::Static, Type>(slot, nowMs);
+                    }
+                } else {
+                    evaluate_slot_T<Mode, Type>(slot, nowMs);
+                }
+                auto& sl = staticLayout[slot];
+                const Key newDelta = compute_slot_dynamic_key_T<Type>(slot, nowMs);
+                if (newDelta != sl.dynamicZobristKey) {
+                    dynXor ^= (sl.dynamicZobristKey ^ newDelta);
+                    sl.dynamicZobristKey = newDelta;
+                } else {
+                    newSt.dirtyBB.clear_bit(slot);
+                }
+            });
+            runningDynamicZobrist ^= dynXor;
+        }
+        template <bool SinglePair = false>
+        [[gnu::noinline]] void evaluate_varying_in_horizon(u32 pairMaskOrIdx, TimePoint nowMs, StateInfo<Mask>& newSt) noexcept
+        {
+            // 2-level compile-time bitmask fold over TrackMode x MediaType:
+            // ZERO call_indirect, ZERO switch, ZERO MaskT stack spill -> 100% specialized direct calls!
+            const u32 pairMask = SinglePair ? (1u << pairMaskOrIdx) : pairMaskOrIdx;
+            auto evalMode = [this, pairMask, nowMs, &newSt]<TrackMode M>() noexcept {
+                constexpr u32 mIdx = static_cast<u32>(M);
+                const u32 mBits = (pairMask >> (mIdx * 8u)) & 0x3Eu;
+                if (!mBits) return;
+                auto evalType = [this, mBits, nowMs, &newSt]<MediaType T>() noexcept {
+                    if (mBits & (1u << static_cast<u32>(T))) {
+                        if constexpr (SinglePair) {
+                            evaluate_varying_bucket_T<M, T>(newSt.dirtyBB, nowMs, newSt);
+                        } else {
+                            evaluate_varying_bucket_T<M, T>(newSt.dirtyBB & byModeBB[mIdx] & byTypeBB[static_cast<u32>(T)], nowMs, newSt);
+                        }
+                    }
+                };
+                evalType.template operator()<MediaType::Background>();
+                evalType.template operator()<MediaType::Video>();
+                evalType.template operator()<MediaType::Image>();
+                evalType.template operator()<MediaType::Path>();
+                evalType.template operator()<MediaType::Text>();
+            };
+            evalMode.template operator()<TrackMode::Static>();
+            evalMode.template operator()<TrackMode::Harmonic>();
+            evalMode.template operator()<TrackMode::Kinematic>();
+            evalMode.template operator()<TrackMode::Procedural>();
+        }
+        template <TrackMode Mode, MediaType Type, bool HasBass = true, typename MaskSrc>
+       inline void evaluate_bucket_T(const MaskSrc& mask, TimePoint nowMs)
        {
            mask.for_each_active([this, nowMs](u32 slot) {
-               evaluate_slot_T<Mode, Type>(slot, nowMs);
+               evaluate_slot_T<Mode, Type, HasBass>(slot, nowMs);
            });
        }
-        template <MediaType Type>
-        inline void evaluate_media_bucket_direct(Mask typeMask, TimePoint nowMs)
+        template <MediaType Type, bool HasBass, typename MaskSrc>
+        inline void evaluate_media_modes_T(const MaskSrc& typeMask, TimePoint nowMs)
         {
-            const Mask staticMask = typeMask & byModeBB[static_cast<u32>(TrackMode::Static)];
-            if (staticMask)
-                evaluate_bucket_T<TrackMode::Static, Type>(staticMask, nowMs);
-
-            const Mask harmonicMask = typeMask & byModeBB[static_cast<u32>(TrackMode::Harmonic)];
-            if (harmonicMask)
-                evaluate_bucket_T<TrackMode::Harmonic, Type>(harmonicMask, nowMs);
-
-            const Mask kinematicMask = typeMask & byModeBB[static_cast<u32>(TrackMode::Kinematic)];
-            if (kinematicMask)
-                evaluate_bucket_T<TrackMode::Kinematic, Type>(kinematicMask, nowMs);
-
-            const Mask proceduralMask = typeMask & byModeBB[static_cast<u32>(TrackMode::Procedural)];
-            if (proceduralMask)
-                evaluate_bucket_T<TrackMode::Procedural, Type>(proceduralMask, nowMs);
+            const u8 modes = presentModesMask_;
+            if (modes & (1u << static_cast<u32>(TrackMode::Static)))
+                evaluate_bucket_T<TrackMode::Static,     Type, HasBass>(typeMask & byModeBB[static_cast<u32>(TrackMode::Static)], nowMs);
+            if (modes & (1u << static_cast<u32>(TrackMode::Harmonic)))
+                evaluate_bucket_T<TrackMode::Harmonic,   Type, HasBass>(typeMask & byModeBB[static_cast<u32>(TrackMode::Harmonic)], nowMs);
+            if (modes & (1u << static_cast<u32>(TrackMode::Kinematic)))
+                evaluate_bucket_T<TrackMode::Kinematic,  Type, HasBass>(typeMask & byModeBB[static_cast<u32>(TrackMode::Kinematic)], nowMs);
+            if (modes & (1u << static_cast<u32>(TrackMode::Procedural)))
+                evaluate_bucket_T<TrackMode::Procedural, Type, HasBass>(typeMask & byModeBB[static_cast<u32>(TrackMode::Procedural)], nowMs);
         }
-        inline void dispatch_evaluate_media_bucket(u32 typeIdx, Mask typeMask, TimePoint nowMs)
+        template <MediaType Type, typename MaskSrc>
+        inline void evaluate_media_bucket_direct(const MaskSrc& typeMask, TimePoint nowMs)
         {
-            switch (typeIdx)
-            {
-                case static_cast<u32>(MediaType::Background): evaluate_media_bucket_direct<MediaType::Background>(typeMask, nowMs); break;
-                case static_cast<u32>(MediaType::Video):      evaluate_media_bucket_direct<MediaType::Video>(typeMask, nowMs); break;
-                case static_cast<u32>(MediaType::Image):      evaluate_media_bucket_direct<MediaType::Image>(typeMask, nowMs); break;
-                case static_cast<u32>(MediaType::Path):       evaluate_media_bucket_direct<MediaType::Path>(typeMask, nowMs); break;
-                case static_cast<u32>(MediaType::Lyric):      evaluate_media_bucket_direct<MediaType::Lyric>(typeMask, nowMs); break;
-                case static_cast<u32>(MediaType::Text):       evaluate_media_bucket_direct<MediaType::Text>(typeMask, nowMs); break;
-                default: break;
+            if constexpr (MediaTraits<Type>::kIsBackground || MediaTraits<Type>::kIsText) {
+                if (__builtin_expect(hasAnyBass_, 0)) {
+                    evaluate_media_modes_T<Type, true>(typeMask, nowMs);
+                } else {
+                    evaluate_media_modes_T<Type, false>(typeMask, nowMs);
+                }
+            } else {
+                evaluate_media_modes_T<Type, false>(typeMask, nowMs);
             }
         }
+        // Compile-Time Visual MediaType Fold (0 switch, 0 call_indirect, 0 runtime enum compare:
+        // tests presentTypesMask bit directly and emits inlined specialized machine code per present type!)
+        template <typename Fn>
+        [[gnu::always_inline]] inline void for_each_present_visual_type(Fn&& fn) const noexcept
+        {
+            const u16 pt = presentTypesMask;
+            auto visit = [pt, &fn]<MediaType T>() noexcept {
+                if (pt & (1u << static_cast<u32>(T))) {
+                    fn(std::integral_constant<MediaType, T>{});
+                }
+            };
+            visit.template operator()<MediaType::Background>();
+            visit.template operator()<MediaType::Video>();
+            visit.template operator()<MediaType::Image>();
+            visit.template operator()<MediaType::Path>();
+            visit.template operator()<MediaType::Text>();
+        }
         // Stockfish-Style Runtime Evaluation: Pre-evaluates active visual slots into Evaluated cachelines
+        // 100% Zero-Copy Lazy BitExpr (0 local Mask constructions/destructors per frame)
         inline void evaluate_runtime_slots(StateInfo<Mask>& targetSt, bool forceStaticEval = true)
         {
             const TimePoint nowMs = targetSt.timeMs;
-            // Clear visibility for exited or newly pseudo-culled slots in 1 single bitwise pass
-            const Mask hiddenSlots = targetSt.dirtyBB & (~targetSt.activeBB | targetSt.pseudoCulledBB);
+            // Pure Bit-Plane Clear: 1 bitwise ANDNOT clears visibility for ALL exited/culled slots (0 loop!)
+            const auto hiddenSlots = (targetSt.dirtyBB - targetSt.activeBB) | (targetSt.dirtyBB & targetSt.culledSlotsBB);
             if (__builtin_expect(hiddenSlots.any(), 0))
             {
-                hiddenSlots.for_each_active([this](u32 slot) {
-                    evaluatedSlots[slot].isVisible = 0;
+                evalVisibleBB -= hiddenSlots;
+            }
+            const auto runEval = [this, nowMs](const auto& slotsToEvaluate) {
+                if (!slotsToEvaluate.any())
+                    return;
+
+                for_each_present_visual_type([this, nowMs, &slotsToEvaluate](auto tag) noexcept {
+                    constexpr MediaType T = decltype(tag)::value;
+                    const auto typeMask = slotsToEvaluate & byTypeBB[static_cast<u32>(T)];
+                    if (typeMask.any()) {
+                        evaluate_media_bucket_direct<T>(typeMask, nowMs);
+                    }
                 });
-                evalVisibleBB &= ~hiddenSlots;
-            }
-            Mask slotsToEvaluate = (targetSt.dirtyBB & targetSt.activeBB & cachedVisualMask) & ~targetSt.pseudoCulledBB;
-            if (!forceStaticEval)
+            };
+            // Front-to-Back Alpha-Beta Cutoff cho Dynamic Opaque Blockers (0 bitboard ops khi không có Background!)
+            if (__builtin_expect(
+                    (presentTypesMask & (1u << static_cast<u32>(MediaType::Background))) != 0u &&
+                    targetSt.occludedBB.value != ~0ULL, 0))
             {
-                slotsToEvaluate &= ~(byModeBB[static_cast<u32>(TrackMode::Static)] & evalVisibleBB);
+                const auto dynOpaqueBg = (targetSt.dirtyBB & targetSt.activeBB &
+                                          byTypeBB[static_cast<u32>(MediaType::Background)] &
+                                          cachedContinuousTracksBB) - targetSt.culledSlotsBB;
+                if (dynOpaqueBg.any()) {
+                    evaluate_media_bucket_direct<MediaType::Background>(dynOpaqueBg, nowMs);
+                    for (i32 level = static_cast<i32>(zBucketCount) - 1; level >= 0; --level) {
+                        bool cutoffHit = false;
+                        (zBuckets[static_cast<u32>(level)] & dynOpaqueBg).for_each_active([&](u32 slot) {
+                            if (cutoffHit || nonOccluderSlotsBB_.test_bit(slot)) return;
+                            const Vec4f& bx = evalBox4_[slot];
+                            const Vec4f& xf = evalXform4_[slot];
+                            if (evalVisibleBB.test_bit(slot) && xf.y >= OPACITY_OPAQUE_MIN &&
+                                xf.x == 0.0f && evalMeta_[slot].filter == 0u &&
+                                ((evalMeta_[slot].resourceId >> 24) == INVALID_U8) &&
+                                bx.x <= 0.0f && bx.y <= 0.0f &&
+                                bx.z >= stageW && bx.w >= stageH) {
+                                targetSt.occludedBB = Bitboard(~0ULL);
+                                const auto shadow = z_shadow_view(slot);
+                                targetSt.occludedSlotsBB |= (targetSt.activeBB & shadow);
+                                targetSt.culledSlotsBB   |= (targetSt.activeBB & shadow);
+                                cutoffHit = true;
+                            }
+                        });
+                        if (cutoffHit) break;
+                    }
+                }
             }
-            if (!slotsToEvaluate)
-                return;
-
-            constexpr u16 VISUAL_TYPES_MASK =
-                (1u << static_cast<u32>(MediaType::Background)) |
-                (1u << static_cast<u32>(MediaType::Video)) |
-                (1u << static_cast<u32>(MediaType::Image)) |
-                (1u << static_cast<u32>(MediaType::Path)) |
-                (1u << static_cast<u32>(MediaType::Lyric)) |
-                (1u << static_cast<u32>(MediaType::Text));
-
-            u16 types = presentTypesMask & VISUAL_TYPES_MASK;
-            while (types)
+            const auto baseEval = (targetSt.dirtyBB & targetSt.activeBB & visualSlotsBB) - targetSt.culledSlotsBB;
+            if (forceStaticEval)
             {
-                const u32 typeIdx = static_cast<u32>(__builtin_ctz(types));
-                types &= static_cast<u16>(types - 1u);
-
-                const Mask typeMask = slotsToEvaluate & byTypeBB[typeIdx];
-                if (!typeMask)
-                    continue;
-
-                dispatch_evaluate_media_bucket(typeIdx, typeMask, nowMs);
+                runEval(baseEval);
+            }
+            else
+            {
+                // O(1) Bitboard OR Re-entry cho Static slots đã init (1 register op, 0 loop!)
+                if (__builtin_expect(!hasAnyBass_, 1)) {
+                    const auto staticReenter = (baseEval & byModeBB[static_cast<u32>(TrackMode::Static)] & evalInitializedBB) - evalVisibleBB;
+                    if (staticReenter.any()) {
+                        evalVisibleBB |= staticReenter;
+                    }
+                }
+                runEval(baseEval - (byModeBB[static_cast<u32>(TrackMode::Static)] & evalVisibleBB));
             }
         }
-        // Returns immutable evaluated runtime state for a slot.
-       inline const Evaluated &evaluated_slot(u32 slot) const
-       {
-           return evaluatedSlots[slot & (MAX_TIMELINE_SLOTS - 1u)];
+        // Pure Vector-Plane SoA Accessors (SSOT — ZERO AoS Evaluated[] array!)
+       [[nodiscard]] [[gnu::always_inline]] inline const Vec4f*    eval_box4_ptr() const noexcept   { return evalBox4_.data(); }
+       [[nodiscard]] [[gnu::always_inline]] inline const Vec4f*    eval_xform4_ptr() const noexcept { return evalXform4_.data(); }
+       [[nodiscard]] [[gnu::always_inline]] inline const EvalMeta* eval_meta_ptr() const noexcept   { return evalMeta_.data(); }
+       [[nodiscard]] [[gnu::always_inline]] inline const Vec4f&    eval_box4(u32 slot) const noexcept   { return evalBox4_[clamp_slot(slot)]; }
+       [[nodiscard]] [[gnu::always_inline]] inline const Vec4f&    eval_xform4(u32 slot) const noexcept { return evalXform4_[clamp_slot(slot)]; }
+       [[nodiscard]] [[gnu::always_inline]] inline const EvalMeta& eval_meta(u32 slot) const noexcept   { return evalMeta_[clamp_slot(slot)]; }
+       [[nodiscard]] [[gnu::always_inline]] inline bool            is_slot_visible(u32 slot) const noexcept { return evalVisibleBB.test_bit(clamp_slot(slot)); }
+       [[nodiscard]] inline EvalPlanesView eval_planes() const noexcept {
+           return EvalPlanesView{ evalBox4_.data(), evalXform4_.data(), evalMeta_.data(), slotCap_ };
        }
-        // Exposes the contiguous 4 KB Evaluated arena for zero-copy consumer reads.
-       inline const Evaluated *evaluated_slots_arena() const
-       {
-           return evaluatedSlots.data();
+       [[nodiscard]] inline const EvalPlanesAbi* eval_planes_abi() const noexcept {
+           ensure_z_shadows();
+           evalPlanesAbi_.box4Ptr     = static_cast<u32>(reinterpret_cast<usize>(evalBox4_.data()));
+           evalPlanesAbi_.xform4Ptr   = static_cast<u32>(reinterpret_cast<usize>(evalXform4_.data()));
+           evalPlanesAbi_.metaPtr     = static_cast<u32>(reinterpret_cast<usize>(evalMeta_.data()));
+           evalPlanesAbi_.slotCap     = slotCap_;
+           evalPlanesAbi_.visWordsPtr = static_cast<u32>(reinterpret_cast<usize>(evalVisibleBB.fixed_data()));
+           evalPlanesAbi_.dynWordsPtr = static_cast<u32>(reinterpret_cast<usize>(evalDynamicModeBB.fixed_data()));
+           evalPlanesAbi_.zRankPtr    = static_cast<u32>(reinterpret_cast<usize>(slotToZRank_.data()));
+           evalPlanesAbi_.visDepth    = static_cast<u32>(evalVisibleBB.word_count());
+           return &evalPlanesAbi_;
        }
-       // Truy xuất trực tiếp toán tử Monoid MathOp của slot trong O(1)
+       // Truy xuất trực tiếp toán tử Monoid MathOp của slot trong O(1) từ SoA planes
        inline MathOp slot_math_op(u32 slot) const noexcept
        {
-           return evaluatedSlots[slot & (MAX_TIMELINE_SLOTS - 1u)].to_math_op();
+           const u32 s = clamp_slot(slot);
+           const Vec4f& bx = evalBox4_[s];
+           const Vec4f& xf = evalXform4_[s];
+           const EvalMeta& mt = evalMeta_[s];
+           const float alpha = evalVisibleBB.test_bit(s) ? xf.y : 0.0f;
+           float r = 1.0f, g = 1.0f, b = 1.0f;
+           if (mt.opCode == CMD_DRAW_RECT && (mt.resourceId >> 24) != 0u) {
+               r = static_cast<float>((mt.resourceId >> 16) & INVALID_U8) * INV_255_F32;
+               g = static_cast<float>((mt.resourceId >> 8) & INVALID_U8) * INV_255_F32;
+               b = static_cast<float>(mt.resourceId & INVALID_U8) * INV_255_F32;
+           }
+           return MathOp::make_layer(
+               bx.x, bx.y, bx.z, bx.w,
+               r, g, b, alpha,
+               1.0f, 1.0f, 1.0f,
+               1.0f, xf.x * DEG_TO_RAD_F32, 0.0f, 0.0f
+           );
        }
 
-       [[nodiscard]] inline const SlotDifferential<CAPACITY>& diff_accumulator() const noexcept { return diffAccumulator; }
-       [[nodiscard]] inline SlotDifferential<CAPACITY>& diff_accumulator() noexcept { return diffAccumulator; }
+       [[nodiscard]] inline const SlotDiff<CAPACITY>& diff_accumulator() const noexcept { return diffAccumulator; }
+       [[nodiscard]] inline SlotDiff<CAPACITY>& diff_accumulator() noexcept { return diffAccumulator; }
     private:
-       u32 generate_history_display_list(StateInfo<Mask>* targetSt);
        [[nodiscard]] inline u32 lower_bound_z_bucket(i32 zIndex) const noexcept
        {
            u32 low = 0;
@@ -3537,8 +4855,8 @@ namespace stockcut
        }
        inline void remove_z_order_slot(u32 slot)
        {
-           if (!dirtyGenSlotsBB.test_bit(slot)) return;
-           const i32 zIndex = items[slot].zIndex;
+           if (!visualSlotsBB.test_bit(slot)) return;
+           const i32 zIndex = effective_order_key(slot);
            const u32 low = lower_bound_z_bucket(zIndex);
            if (low == zBucketCount || zBucketLevels[low] != zIndex) return;
            zBuckets[low].clear_bit(slot);
@@ -3549,20 +4867,20 @@ namespace stockcut
                zBuckets[next - 1u] = zBuckets[next];
            }
            --zBucketCount;
-           rebuild_z_shadows();
+           zShadowsDirty_ = true;
        }
         inline void insert_z_order_slot(u32 slot)
        {
-           if (!dirtyGenSlotsBB.test_bit(slot)) return;
-           const i32 zIndex = items[slot].zIndex;
+           if (!visualSlotsBB.test_bit(slot)) return;
+           const i32 zIndex = effective_order_key(slot);
            const u32 low = lower_bound_z_bucket(zIndex);
            if (low < zBucketCount && zBucketLevels[low] == zIndex)
            {
                zBuckets[low].set_bit(slot);
-               rebuild_z_shadows();
+               zShadowsDirty_ = true;
                return;
            }
-           if (zBucketCount == CAPACITY) return;
+           if (zBucketCount >= capacity_slots()) return;
            for (u32 index = zBucketCount; index > low; --index)
            {
                zBucketLevels[index] = zBucketLevels[index - 1u];
@@ -3571,100 +4889,122 @@ namespace stockcut
            zBucketLevels[low] = zIndex;
            zBuckets[low] = Mask::from_slot(slot);
            ++zBucketCount;
-           rebuild_z_shadows();
+           zShadowsDirty_ = true;
        }
-       MultiArray<TimelineItem, CAPACITY> items;
-       MultiArray<i32, CAPACITY> zBucketLevels;
-       MultiArray<Mask, CAPACITY> zBuckets;
-       MultiArray<Mask, CAPACITY> zShadowBB;
-       MultiArray<Bitboard, CAPACITY> slotVisibleTiles;
-       MultiArray<Rect<float>, CAPACITY> slotScissorBoxes;
-       MultiArray<u8, CAPACITY> zRankToSlot_;
-       MultiArray<u8, CAPACITY> slotToZRank_;
-       u8 zRankCount_ = 0;
-       u8 baseBgInsertRank_ = 0;
-       Mask staticOccludedSlotsBB{0ULL};
-       Mask staticOffscreenBB{0ULL};
-       Mask staticFullscreenBlockersBB{0ULL};
-       Mask lastQueriedChunkStaticOccludedBB{0ULL};
-       Bitboard lastQueriedChunkStaticOpaqueTiles = 0ULL;
+       u32 slotCap_ = static_cast<u32>(CAPACITY);
+       SlotStorage<TimelineItem> items;
+       SlotStorage<CtrlNode> ctrls;
+       CtrlNode rootCtrl_;
+       Mask hookedSlotsBB;
+       Mask timeHookBB;
+       Mask audioHookBB;
+       SlotStorage<i32> zBucketLevels;
+       stockcut::Mask<u64[]>::Bank zBuckets;
+       stockcut::Mask<u64[]>::Bank zPrefixBelow_;
+       SlotStorage<u16> slotZLevel_;
+       SlotStorage<i32> slotOrderKey_;
+       Mask explicitOrderKeyBB_;
+       Mask nonOccluderSlotsBB_;
+       SlotStorage<Bitboard> slotVisibleTiles;
+       SlotStorage<Rect<float>> slotScissorBoxes;
+       SlotStorage<SlotIdx> zRankToSlot_;
+       SlotStorage<SlotIdx> slotToZRank_;
+       SlotIdx zRankCount_ = 0;
+       SlotIdx baseBgInsertRank_ = 0;
+       mutable bool zShadowsDirty_ = false;
+       Mask staticOccludedSlotsBB;
+       Mask staticOffscreenBB;
+       Mask staticFullscreenBlockersBB;
+       Mask mediaOnlySlotsBB_;
+       MultiArray<Mask, 16> mediaPhaseBB_;
        u32 zBucketCount = 0;
 
-       MultiArray<SlotStaticLayout, CAPACITY> staticLayout;
-       MultiArray<KeyframeTrack, CAPACITY> tracks;
-       MultiArray<BassBeatParams, CAPACITY> bassParams;
+       SlotStorage<Slot> staticLayout;
+       SlotStorage<Track> tracks;
+       SlotStorage<prop::PropMask> slotDefProps;
+       SlotStorage<prop::PropMask> slotKfProps;
+       SlotStorage<prop::PropMask> slotImportantProps;
+       SlotStorage<u32> slotImportantReg_;
+       SlotStorage<u64> slotImportantBits_;
+       SlotStorage<u8> slotAnimPlaneMask_;
+       Sparse<Surface> surfaces_{};
+       Sparse<Track>   surfTracks_{};
+       Mask            surfAnimBB_;
+       surf::Slab      maskSlab_{};
+       SlotStorage<BassCfg> bassParams;
        ByTypeMask<Mask> byTypeBB;
        u16 presentTypesMask = 0;
        ByTierMask<Mask> byTierBB;
        ByModeMask<Mask> byModeBB;
        ByDynamicNatureMask<Mask> byNatureBB;
        ByDynamicAxisMask<Mask> byDynamicAxisBB;
-       Mask visualSlotsBB{0ULL};
-       Mask textSlotsBB{0ULL};
-       Mask audioSlotsBB{0ULL};
-       Mask dirtyGenSlotsBB{0ULL};
-       Mask continuousDynBB{0ULL};
-       Mask cachedVisualMask;
+       Mask visualSlotsBB;
+       Mask drawableVisualBB;
+       Mask textSlotsBB;
+       Mask continuousDynBB;
        Mask cachedIntrinsicDynAll;
        Mask cachedKfDynAll;
        Mask cachedAllDyn;
+       Mask cachedContinuousTracksBB;
        Mask cachedAllVaryingVisual;
-       Mask cachedTransformDynBB{0ULL};
-       Mask cachedOpacityDynBB{0ULL};
-       Mask cachedContentDynBB{0ULL};
-       Mask evalVisibleBB{0ULL};
-       Mask customOriginBB{0ULL};
-       MultiArray<Evaluated, CAPACITY> evaluatedSlots;
-       SlotDifferential<CAPACITY> diffAccumulator;
-       MultiArray<TextBlock, CAPACITY> baseSlotBlocks;
-       MultiArray<TextBlock, CAPACITY> activeSlotBlocks;
+       Mask cachedTransformDynBB;
+       Mask cachedOpacityDynBB;
+       Mask cachedContentDynBB;
+       Mask evalVisibleBB;
+       Mask evalInitializedBB;
+       Mask evalCustomPivotBB;
+       Mask evalNonZeroRotBB;
+       Mask evalDynamicModeBB;
+       Mask pureBoxSlotsBB_;
+       Mask bassActiveBB_;
+       alignas(64) StateInfo<Mask> rootState_;
+       SlotStorage<Vec4f> evalBox4_;
+       SlotStorage<Vec4f> evalXform4_;
+       SlotStorage<EvalMeta> evalMeta_;
+       mutable EvalPlanesAbi evalPlanesAbi_{};
+       SlotDiff<CAPACITY> diffAccumulator;
+       SlotStorage<TextBlock> baseSlotBlocks;
+       SlotStorage<TextBlock> activeSlotBlocks;
        alignas(64) TextBlock baseRootBlock;
        alignas(64) TextBlock activeRootBlock;
        Key runningDynamicZobrist = 0ULL;
-       Key lastQueriedChunkBaseZobrist = 0ULL;
-       Mask lastQueriedChunkKfActiveBB{0ULL};
-       Mask prevChunkKfActiveBB{0ULL};
-       TimePoint overflowValidFromMs = TIME_MAX_SENTINEL_I64;
-       TimePoint overflowValidUntilMs = -1;
-       Key overflowBaseZobrist = 0ULL;
-       Mask overflowActiveBB{0ULL};
-       Mask overflowKfActiveBB{0ULL};
-       Mask overflowStaticOccludedBB{0ULL};
-       Bitboard overflowStaticOpaqueTiles = 0ULL;
-       u16 overflowChunkTag = INVALID_U16;
-       u8 overflowActiveBgSlot = static_cast<u8>(CAPACITY);
-       mutable Mask rampingSlotsBB{0ULL};
-       mutable Mask kfPlateauBB{0ULL};
-       mutable TimePoint minKfPlateauEndMs = TIME_MAX_SENTINEL_I64;
-       MultiArray<TimePoint, CAPACITY> kfPlateauEndMs;       // KHONG CO {}
-       mutable MultiArray<HornerMicrocode<8>, CAPACITY> slotHorner; // KHONG CO {} (Pha 5 Live SIMD128 Horner ISA)
-       mutable MultiArray<u64, CAPACITY> slotHornerKey{};
-       TypedKeyframeArena keyframeArena{};
+       Mask prevChunkKfActiveBB;
+       mutable Mask rampingSlotsBB;
+       mutable SlotStorage<Horner<8>> slotHorner;
+       mutable SlotStorage<u64> slotHornerKey;
+       mutable SlotStorage<QuadPoly4> slotPoly4;
+       KfArena keyframeArena;
        u32 topLevelCount = 0;
-       alignas(64) ChunkTable<Mask> temporalTable;
-       StateInfo<Mask> *st;
+       alignas(64) TemporalRegimeTable<Mask> temporalTable;
+       alignas(64) StateInfo<Mask> *st;
        TimePoint currentTimeMs;
        TimePoint projectDurationMs;
-       float stageW;
-       float stageH;
-       u32 epoch = 0;
-       u32 topologyEpoch = 0;
-       u32 stepEpoch = INVALID_U32;
-       u16 lastQueriedChunkTag = INVALID_U16;
-       u8 lastQueriedChunkActiveBgSlot = static_cast<u8>(CAPACITY);
-       Mask warmDirtySlotsBB{0ULL};
+       TimePoint horizonStart_ = 1;
+       TimePoint horizonEnd_   = 0;
+       Key       staticFrameKey_ = 1ULL;
+       u64       regimeToken_    = 1ULL;
+       u32       lastRegimeId_   = 0u;
+       float     stageW;
+       float     stageH;
+       u32       epoch = 0;
+       u32       topologyEpoch = 0;
+       u32       stepEpoch = INVALID_U32;
+       u8        presentModesMask_   = 0u;
+       bool      hasIntrinsicVisual_ = false;
+       bool      hasContentDyn_      = false;
+       bool      hasVaryingVisual_   = false;
+       bool      hasAnyBass_         = false;
+       bool      hasWarmDirty_       = false;
+       Mask warmDirtySlotsBB;
    };
          // Returns the single native position instance shared by pipeline and Wasm exports.
       Position<> *timeline_position_get_instance();
    Position<> *position_get_instance();
    // Clears the singleton and resets its preallocated history ring.
    void timeline_position_reset();
+   u32 timeline_position_reset_epoch() noexcept;
    // Returns the next reusable record from the fixed state-history ring.
    StateInfo<> *timeline_position_alloc_state();
    // Advances the singleton state, reusing it when timestamp and epoch are unchanged.
    StateInfo<> *timeline_position_advance(TimePoint t);
-   // Returns or generates the display list for the supplied state record.
-   u32 timeline_position_display_list(StateInfo<> *st);
-   // Vô hiệu hóa bộ đệm DisplayList khi tua hoặc lặp để ép dựng lại DisplayList hoàn toàn
-   void timeline_position_display_list_invalidate();
 } // namespace stockcut

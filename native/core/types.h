@@ -5,8 +5,8 @@
 // - Phân chia chuyên ngành kiến trúc Stockfish:
 //   * types.h: Kiểu vô hướng nguyên thủy, hằng số, BitOps<T>, toán tử mặt nạ không rẽ nhánh.
 //   * memory.h: Quản lý bộ nhớ căn lề, MultiArray, SentinelArray, ValueList, LinearStream, Span.
-//   * history.h: RelaxedAtomic, StatsEntry, BoundedGravityReal, Envelopes, DynStats.
-//   * data_structures.h: MonoidComposer, Group<T>, FlatMonoidSequence, TrackBucket, ZRankArena.
+//   * history.h: RelaxedAtomic, StatsEntry, BoundVal, Envelopes, DynStats.
+//   * data_structures.h: MonoidComposer, Group<T>, MonoidSeq, TrackBucket, ZRankArena.
 //   * scientific_foundations.h: 5 trụ cột toán lý (Symplectic, Sheaf, Gibbs, Wavefront, Galois).
 // ============================================================================
 #pragma once
@@ -27,6 +27,7 @@
 #include <cmath>
 #include <algorithm>
 #include <utility>
+#include "ssot.h"
 
 namespace stockcut
 {
@@ -71,6 +72,15 @@ namespace stockcut
     using Large  = std::integral_constant<usize, tier::Large>;
     using Huge   = std::integral_constant<usize, tier::Huge>;
 
+    // Canonical 16-byte SIMD128 Vector-Plane element (4 elements / 64B L1 cacheline)
+    struct alignas(16) Vec4f {
+        float x, y, z, w;
+        [[nodiscard]] [[gnu::always_inline]] inline float* data() noexcept { return &x; }
+        [[nodiscard]] [[gnu::always_inline]] inline const float* data() const noexcept { return &x; }
+    };
+    static_assert(sizeof(Vec4f) == 16 && alignof(Vec4f) == 16 &&
+                  std::is_standard_layout_v<Vec4f> && std::is_trivially_copyable_v<Vec4f>);
+
     // ------------------------------------------------------------------------
     // 2. Single-Source Math & Numerical Constants
     // ------------------------------------------------------------------------
@@ -101,27 +111,27 @@ namespace stockcut
     constexpr i64    TIME_MIN_SENTINEL_I64 = -(1LL << 60);
     constexpr i64    TIME_MAX_SENTINEL_I64 = 0x7FFFFFFFFFFFFFFFLL;
 
-    constexpr float  OPACITY_EPSILON      = 0.001f;
+    constexpr float  OPACITY_EPSILON      = limits::Eps::ALPHA;
     constexpr float  OPACITY_OPAQUE_MIN   = 0.999f;
-    constexpr float  IDENTITY_EPSILON     = 0.0001f;
-    constexpr float  DELTA_EPSILON        = 0.002f;
+    constexpr float  IDENTITY_EPSILON     = limits::Eps::IDENTITY;
+    constexpr float  DELTA_EPSILON        = limits::Eps::DELTA;
     constexpr float  AABB_INF_BOUND       = 1.0e9f;
     constexpr float  RENDER_OFFSCREEN_BOUND = 3.0e38f;
     constexpr float  TEXT_UNCONSTRAINED_W = 100000.0f;
 
     // ------------------------------------------------------------------------
-    // 4. Single-Source Stage, Timeline & Engine Constants
+    // 4. Single-Source Stage, Timeline & Engine Constants (from core/limits.h)
     // ------------------------------------------------------------------------
-    constexpr double DEFAULT_STAGE_WIDTH      = 1920.0;
-    constexpr double DEFAULT_STAGE_HEIGHT     = 1080.0;
-    constexpr float  DEFAULT_STAGE_WIDTH_F32  = 1920.0f;
-    constexpr float  DEFAULT_STAGE_HEIGHT_F32 = 1080.0f;
-    constexpr u32    DEFAULT_STAGE_WIDTH_U32  = 1920u;
-    constexpr u32    DEFAULT_STAGE_HEIGHT_U32 = 1080u;
+    constexpr double DEFAULT_STAGE_WIDTH      = limits::Stage::DEFAULT_W_F64;
+    constexpr double DEFAULT_STAGE_HEIGHT     = limits::Stage::DEFAULT_H_F64;
+    constexpr float  DEFAULT_STAGE_WIDTH_F32  = limits::Stage::DEFAULT_W_F32;
+    constexpr float  DEFAULT_STAGE_HEIGHT_F32 = limits::Stage::DEFAULT_H_F32;
+    constexpr u32    DEFAULT_STAGE_WIDTH_U32  = limits::Stage::DEFAULT_W;
+    constexpr u32    DEFAULT_STAGE_HEIGHT_U32 = limits::Stage::DEFAULT_H;
 
-    constexpr u32    MAX_TIMELINE_SLOTS       = 64;
-    constexpr u32    MAX_KEYFRAMES_PER_SLOT   = 32;
-    constexpr double FALLBACK_DURATION_1H_MS  = 3600000.0;
+    constexpr u32    MAX_TIMELINE_SLOTS       = limits::Timeline::MAX_SLOTS;
+    constexpr u32    MAX_KEYFRAMES_PER_SLOT   = limits::Timeline::MAX_KEYFRAMES_PER_SLOT;
+    constexpr double DEFAULT_DURATION_1H_MS   = 3600000.0;
     constexpr double DEFAULT_ITEM_DURATION_MS = 1000.0;
     constexpr double PROJECT_TIME_SENTINEL_MS = 999999.0;
     constexpr double MAX_SAFE_Z_INDEX         = 9000000000000000.0;
@@ -132,8 +142,8 @@ namespace stockcut
     constexpr double DEFAULT_FONT_SIZE        = 32.0;
     constexpr double DEFAULT_LINE_HEIGHT      = 1.25;
     constexpr double DIRTY_AREA_FULL_RATIO    = 0.65;
-    constexpr int    DIRTY_TILE_FULL_THRESHOLD = 56;
-    constexpr double SEEK_DELTA_THRESHOLD_MS  = 50.0;
+    constexpr int    DIRTY_TILE_FULL_THRESHOLD = limits::Spatial::DIRTY_TILE_FULL_COUNT;
+    constexpr double SEEK_DELTA_THRESHOLD_MS  = limits::Timeline::SEEK_DELTA_MS;
 
     constexpr u32    RGBA_OPAQUE_BLACK        = 0xFF000000u;
     constexpr u32    RGBA_OPAQUE_WHITE        = 0xFFFFFFFFu;
@@ -145,15 +155,14 @@ namespace stockcut
     enum class MediaType : u16
     {
         Root           = 0, // Tầng -1 Root Stage Canvas (luôn hiện diện ở đáy)
-        None           = 0, // Sentinel / alias tương thích ngược
+        None           = 0, // Sentinel
         Background     = 1,
         Video          = 2,
         Image          = 3,
         Path           = 4,
-        Lyric          = 5,
-        Text           = 6,
-        Audio          = 7,
-        TypeNb         = 8  // Effect đã tách thành autonomous struct Effect riêng biệt
+        Text           = 5, // Unified 3-Tier Text Control (Flat Steps + Multi-Run Inlines + Per-Char Glyphs)
+        Audio          = 6,
+        TypeNb         = 7  // Effect là Fx Control (Block<4,1>) riêng biệt
     };
     constexpr u32 MEDIA_TYPE_NB = static_cast<u32>(MediaType::TypeNb);
     constexpr u32 ALL_ITEMS     = 0u; // Chuẩn Stockfish: byTypeBB[ALL_ITEMS] lưu toàn bộ occupied slots
@@ -163,115 +172,18 @@ namespace stockcut
     enum class EffectKind : u8
     {
         None         = 0,
-        GaussianBlur = 1,
-        Glow         = 2,
-        Flicker      = 3,
-        Zoom         = 4,
-        Shake        = 5,
-        Bloom        = 6,
-        Intro        = 7,
-        Outro        = 8,
-        Glitch       = 9,
-        Matrix       = 10,
-        RainDrop     = 11,
-        Turbulent    = 12,
-        Twirl        = 13,
-        Pinch        = 14,
-        Lens         = 15,
-        Chromatic    = 16,
-        ZoomBlur     = 17,
-        MotionBlur   = 18,
-        GlitchRgb    = 19,
-        CyberScan    = 20,
-        Fire         = 21,
-        RainBokeh    = 22,
-        FilmBurn     = 23,
-        Fxaa         = 24,
-        EffectNb     = 25
+        GaussianBlur = 1, // Multi-pass separable Gaussian blur (ABI_GEOM)
+        Glow         = 2, // Multi-pass glow composite (ABI_GEOM)
+        Flicker      = 3, // Tier-1 CPU Monoid AffineColor (ColorOp)
+        Zoom         = 4, // Tier-1 CPU Monoid Affine2D (Transform2D)
+        Shake        = 5, // Tier-1 CPU Monoid Affine2D (Transform2D)
+        Bloom        = 6, // Multi-pass 6-level HDR Bloom pyramid (ABI_GEOM)
+        Intro        = 7, // Analytical transition curve (engine.cpp)
+        Outro        = 8, // Analytical transition curve (engine.cpp)
+        External     = 9, // Anonymous EffectCenter .zip / .glsl Effect (Fast-Tier Fusion or Graph-Tier)
+        EffectNb     = 10
     };
     constexpr u32 EFFECT_KIND_NB = static_cast<u32>(EffectKind::EffectNb);
-
-    enum RainLayerFlag : u32 {
-        RAIN_LAYER_NONE       = 0u,
-        RAIN_LAYER_STATIC1    = 1u << 0,
-        RAIN_LAYER_STATIC2    = 1u << 1,
-        RAIN_LAYER_DYNAMIC    = 1u << 2,
-        RAIN_LAYER_TRAIL      = 1u << 3,
-        RAIN_LAYER_TRAIL2     = 1u << 4,
-        RAIN_LAYER_ALL        = 0x1Fu,
-        RAIN_FLAG_PREWARM     = 1u << 5,
-        RAIN_FLAG_CUSTOM_TINT = 1u << 6
-    };
-
-    // Zero-Allocation 256-byte POD Parameter Block for Unified NodeVideo _RaindropPro ("rain drop")
-    struct alignas(64) RainDropParams {
-        // --- Global (16B) ---
-        u32   layerMask          = RAIN_FLAG_PREWARM; // 0..3 (all 5 child layers default false unless enabled)
-        u32   blurType           = 1u;     // 4..7   (_blur_type: 1=_glass, 0=_gaussian)
-        float strength           = 1.0f;   // 8..11  (_strength)
-        float blur               = 0.0f;   // 12..15 (_blur)
-
-        // --- Layer 1: _static1 (20B) ---
-        float amount1            = 0.5f;   // 16..19
-        float intensity1         = 1.0f;   // 20..23
-        float scale1             = 4.0f;   // 24..27
-        float noise1             = 1.2f;   // 28..31
-        float speed1             = 0.2f;   // 32..35
-
-        // --- Layer 2: _static2 (20B) ---
-        float amount2            = 0.5f;   // 36..39
-        float intensity2         = 1.0f;   // 40..43
-        float scale2             = 1.5f;   // 44..47
-        float noise2             = 1.2f;   // 48..51
-        float speed2             = 0.1f;   // 52..55
-
-        // --- Layer 3: _dynamic (16B) ---
-        float amount3            = 0.6f;   // 56..59
-        float intensity3         = 1.0f;   // 60..63
-        float scale3             = 2.0f;   // 64..67
-        float speed3             = 0.2f;   // 68..71
-
-        // --- Layer 4: _trail / ViewRaindrop (64B) ---
-        i32   trailSeed          = 0;      // 72..75
-        float trailSpeed         = 1.0f;   // 76..79
-        float trailAmount        = 30.0f;  // 80..83
-        float trailIntensity     = 0.8f;   // 84..87
-        float trailScale         = 1.0f;   // 88..91
-        float trailStartSizeMin  = 0.3f;   // 92..95
-        float trailStartSizeMax  = 0.5f;   // 96..99
-        float trailSpread        = 0.45f;  // 100..103
-        float trailLifeMin       = 1.0f;   // 104..107
-        float trailLifeMax       = 10.0f;  // 108..111
-        float trailSpeedMin      = 0.0f;   // 112..115
-        float trailSpeedMax      = 5.0f;   // 116..119
-        float trailDirection     = 0.0f;   // 120..123
-        float trailRadial        = 0.2f;   // 124..127
-        float trailOffset        = 0.0f;   // 128..131
-        float trailNoise         = 0.2f;   // 132..135
-
-        // --- Layer 5: _trail2 / RainStreaks + layer_style_glass (64B) ---
-        i32   trail2Seed         = 0;      // 136..139
-        float trail2Strength     = 0.3f;   // 140..143
-        float trail2Amount       = 25.0f;  // 144..147
-        float trail2SpeedMin     = 5.0f;   // 148..151
-        float trail2SpeedMax     = 15.0f;  // 152..155
-        float trail2ScaleMin     = 2.0f;   // 156..159
-        float trail2ScaleMax     = 5.0f;   // 160..163
-        float trail2IntensityMin = 0.6f;   // 164..167
-        float trail2IntensityMax = 1.0f;   // 168..171
-        float trail2Rotation     = 0.0f;   // 172..175
-        float trail2RandRotation = 0.1f;   // 176..179
-        float trail2RandPos      = 1.0f;   // 180..183
-        float trail2TintR        = 0.0f;   // 184..187
-        float trail2TintG        = 0.0f;   // 188..191
-        float trail2TintB        = 0.0f;   // 192..195
-        float trail2TintA        = 1.0f;   // 196..199
-
-        // --- Hash & Cache Padding (56B) ---
-        u64   paramHash64        = 0ULL;   // 200..207
-        u64   reserved[6]        = {};     // 208..255
-    };
-    static_assert(sizeof(RainDropParams) == 256, "RainDropParams must be 256 bytes");
 
     enum class TrackMode : u8
     {
@@ -291,6 +203,27 @@ namespace stockcut
         TierNb     = 3
     };
     constexpr u32 MEDIA_TIER_NB = static_cast<u32>(MediaTier::TierNb);
+
+    using PackedMediaTag = u8;
+    inline constexpr PackedMediaTag make_media(MediaTier tier, MediaType type) noexcept {
+        return static_cast<PackedMediaTag>((static_cast<u8>(tier) << 4) | (static_cast<u8>(type) & 0x0F));
+    }
+    inline constexpr MediaType type_of(PackedMediaTag m) noexcept {
+        return static_cast<MediaType>(m & 0x0F);
+    }
+    inline constexpr MediaTier tier_of(PackedMediaTag m) noexcept {
+        return static_cast<MediaTier>((m >> 4) & 0x07);
+    }
+
+    // Unified QuadStream OpCodes (Single Rendering IR across Position -> QuadStream -> Renderer)
+    constexpr u16 CMD_NOP          = 0;
+    constexpr u16 CMD_DRAW_RECT    = 2;
+    constexpr u16 CMD_DRAW_TEXT    = 3;
+    constexpr u16 CMD_DRAW_IMAGE   = 4;
+    constexpr u16 CMD_DRAW_VIDEO   = 5;
+    constexpr u16 CMD_DRAW_PATH    = 10;
+    constexpr u16 CMD_SENTINEL_END = 0xFFu;
+    constexpr u32 MAX_DISPLAY_COMMANDS = limits::Timeline::MAX_DISPLAY_COMMANDS;
 
     enum class DynamicNature : u8
     {
@@ -313,8 +246,6 @@ namespace stockcut
     enum TimelineItemFlag : u32
     {
         ITEM_FLAG_NONE            = 0u,
-        ITEM_FLAG_MASK_HOLE       = 1u << 0,
-        ITEM_FLAG_MASK_CIRCLE     = 1u << 1,
         ITEM_FLAG_SPIN            = 1u << 2,
         ITEM_FLAG_EXPLICIT_WIDTH  = 1u << 3,
         ITEM_FLAG_EXPLICIT_HEIGHT = 1u << 4
@@ -322,11 +253,9 @@ namespace stockcut
 
     enum RenderQuadMode : u32
     {
-        QUAD_MODE_COLOR          = 0u,
-        QUAD_MODE_TEXTURE        = 1u,
-        QUAD_MODE_MASKED_TEXTURE = 2u,
-        QUAD_MODE_TEXT           = 3u,
-        QUAD_MODE_TEXT_REVEAL    = 4u
+        QUAD_MODE_COLOR   = 0u,
+        QUAD_MODE_TEXTURE = 1u,
+        QUAD_MODE_TEXT    = 3u
     };
 
     enum class TextTransformMode : u8
@@ -449,17 +378,35 @@ namespace stockcut
         return static_cast<U>(0) - static_cast<U>(cond);
     }
 
+    // ========================================================================
+    // Compile-Time Capacity Scaling Traits (Zero Hardcoded 64-Bit / u8 Walls)
+    // - SlotIdxOf<Cap>: Strictly < 256 uses u8 so Capacity itself stays a valid
+    //   sentinel & count (e.g. Capacity=256 uses u16 so static_cast(256) != 0).
+    // - kSlotBitsOf<Cap>: Minimum bits for [0..Cap-1] (64->6, 256->8, 512->9, 1024->10).
+    // ========================================================================
+    template <usize Capacity>
+    using SlotIdxOf = std::conditional_t<(Capacity < 256u), u8, u16>;
+
+    template <usize Capacity>
+    inline constexpr usize kMaskBlocksOf = (Capacity + 63u) / 64u;
+
+    template <usize Capacity>
+    inline constexpr u32 kSlotBitsOf = (Capacity <= 1u) ? 1u : (BitOps<u64>::msb(Capacity - 1u) + 1u);
+
+    using DefaultSlotIdx = SlotIdxOf<MAX_TIMELINE_SLOTS>;
+
 } // namespace stockcut
 
 // ============================================================================
 // Phân Tầng Chuyên Ngành Kỹ Thuật (Stockfish Architecture):
-// - memory.h: Continuous memory containers, MultiArray, SentinelArray, ValueList, Span.
+// - memory.h: Continuous memory containers, MultiArray, ValueList, Span.
 // - history.h: Heuristic decay, RelaxedAtomic, StatsEntry, BoundedGravity, Envelopes.
-// - data_structures.h: Monoid algebra, Group, FlatMonoidSequence, TrackBucket, ZRankArena.
-// - scientific_foundations.h: 5 scientific pillars (Hamiltonian, Sheaf, Gibbs, Wavefront, Galois).
+// - mark.h: Mask<Blocks> & Radix-64 Arena<T, Capacity> (Zero 64-slot limit).
+// - ds.h: Monoid algebra, Group, MonoidSeq, TrackBucket, BucketList, TypeMap.
+// - wave.h: 5 scientific pillars (Hamiltonian, Sheaf, Gibbs, Wavefront, Galois).
 // ============================================================================
 #include "memory.h"
 #include "history.h"
-#include "data_structures.h"
-#include "nested_mark.h"
-#include "scientific_foundations.h"
+#include "mark.h"
+#include "ds.h"
+#include "wave.h"

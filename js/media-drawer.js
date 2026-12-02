@@ -1,64 +1,133 @@
 // ============================================================================
-// js/media-drawer.js — Quản lý kho tài nguyên Media toàn cục (Global Asset Store)
-//
-// Đặc điểm kiến trúc:
-//   • DÙNG CHUNG CHO MỌI PROJECT: Lưu trữ trong IndexedDB (GlobalMediaStoreDB),
-//     tồn tại vĩnh viễn qua mọi phiên làm việc và không phụ thuộc project nào.
-//   • LINK TUYỆT ĐỐI (Absolute src): Tất cả file lưu vào /Asset/[video, image, audio]
-//     hoặc URL online (https://...), khi add vào JSON timeline sẽ có src tuyệt đối.
-//   • TEXT BOX INLINE NHẬP URL: Nhập link online (https://...) và nhấn Enter.
-//   • TAB NÚT TEXT: Style giống label bên export (font 500, #9ca3af, gạch chân trắng).
-//   • HOVER ITEM: Không viền đổi màu, không icon +, chỉ đơn giản là dịch lên trên (translateY).
-//   • THÊM FILE TIỆN LỢI: Click đúp vào vùng trống hoặc Drag & Drop thẳng vào tab.
-//   • OVERLAY DRAG & DROP: Lớp phủ mờ hiển thị "insert file ABC.." khi đang kéo thả.
+// js/media-drawer.js — Virtualized Global Media Store (10,000+ Media Scale)
+//   • O(viewport) DOM recycling via StockCutUI.VirtualGrid (Video, Image, Audio)
+//   • O(1) lookup Maps (zero O(N^2) .some() / querySelectorAll scans)
+//   • Deferred idle hydration for fast cold startup
+//   • Kind-agnostic missing-file reporting (console-only via ResourceSystem)
+//   • Static-web-first + C:/.stockcut unified link_map & IndexedDB user_vault
 // ============================================================================
 (function (global) {
     'use strict';
-    const DB_NAME = 'GlobalMediaStoreDB';
-    const DB_STORE = 'media_items';
-    const DB_VERSION = 1;
-    // Bộ nhớ đệm tài nguyên đang hiển thị
+
     const mediaStore = {
         video: [],
         image: [],
         audio: []
     };
+    const mediaByPath = {
+        video: new Map(),
+        image: new Map(),
+        audio: new Map()
+    };
+    const filteredStore = {
+        video: [],
+        image: [],
+        audio: []
+    };
+    const virtualGrids = {
+        video: null,
+        image: null,
+        audio: null
+    };
+
     let activeTab = 'video';
+    let mediaSearchQuery = '';
+    let audioGenreFilter = 'all';
+    let audioSearchQuery = '';
     let previewAudio = null;
+    let playingAudioPath = '';
     let playingAudioRow = null;
     let activeVideoPreview = null;
     let activeVideoPreviewCard = null;
     let isDbInitialized = false;
+    let initStorePromise = null;
+    let pendingRefreshRaf = 0;
+    const dirtyTabs = new Set();
+
+    const ASSET_EXTENSIONS = {
+        video: new Set(['mp4', 'webm', 'mov', 'mkv', 'avi', 'm4v']),
+        image: new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'bmp', 'avif']),
+        audio: new Set(['mp3', 'wav', 'm4a', 'ogg', 'flac', 'aac', 'wma', 'opus'])
+    };
+
+    const AUDIO_CARD_GRADIENTS = [
+        'linear-gradient(135deg, #1e3a8a, #06b6d4)',
+        'linear-gradient(135deg, #7c2d12, #f59e0b)',
+        'linear-gradient(135deg, #4c1d95, #ec4899)',
+        'linear-gradient(135deg, #064e3b, #10b981)',
+        'linear-gradient(135deg, #831843, #f43f5e)'
+    ];
+
+    function inferMediaType(item, fallback = 'video') {
+        const ext = String(item && (item.name || item.path || item.src) || '').split('?')[0].split('.').pop().toLowerCase();
+        if (ASSET_EXTENSIONS.audio.has(ext)) return 'audio';
+        if (ASSET_EXTENSIONS.image.has(ext)) return 'image';
+        if (ASSET_EXTENSIONS.video.has(ext)) return 'video';
+        const t = String(item && (item.type || item.kind) || '').toLowerCase();
+        if (t === 'video' || t === 'image' || t === 'audio') return t;
+        return fallback;
+    }
+
+    function normalizeMediaKey(p) {
+        return String(p || '').trim().replace(/\\/g, '/');
+    }
+
+    function prepareSearchFields(item) {
+        if (!item) return;
+        const name = item.name || '';
+        const title = item.title || '';
+        const artist = item.artist || '';
+        const genre = item.genre || item.audioGenre || '';
+        item._search = `${name} ${title} ${artist} ${genre}`.toLowerCase();
+        item._genreLower = String(genre || item.type || 'all').toLowerCase();
+        item._artistLower = String(artist || '').toLowerCase();
+    }
+
     function stopVideoPreview() {
         if (!activeVideoPreview) return;
-        activeVideoPreview.pause();
-        activeVideoPreview.removeAttribute('src');
-        activeVideoPreview.load();
+        try {
+            activeVideoPreview.pause();
+            activeVideoPreview.removeAttribute('src');
+            activeVideoPreview.load();
+        } catch (_) {}
         activeVideoPreview.style.display = 'none';
         activeVideoPreview = null;
         activeVideoPreviewCard = null;
     }
+
     // ========================================================================
-    // 1. PERSISTENCE TRỰC TIẾP VÀO ~/.stockcut (ZERO-RAM BLOB, LINK TUYỆT ĐỐI)
+    // 1. PERSISTENCE (.stockcut DiskBridge + Unified LinkMap + IndexedDB Vault)
     // ========================================================================
-    const LOCAL_LINKS_KEY = 'stockcut_user_media_links_v1';
-
-    function readFallbackLinks() {
-        try {
-            return JSON.parse(localStorage.getItem(LOCAL_LINKS_KEY) || '[]');
-        } catch (_) {
-            return [];
-        }
-    }
-
-    function writeFallbackLinks(list) {
-        try {
-            localStorage.setItem(LOCAL_LINKS_KEY, JSON.stringify(list));
-        } catch (_) {}
-    }
-
     async function dbSaveItem(item) {
-        if (!item || item.isAsset) return;
+        if (!item) return;
+        const isBuiltin = Boolean(item.isAsset) || (typeof window.isBuiltinServerAsset === 'function'
+            ? window.isBuiltinServerAsset(item.path)
+            : /^\/?Asset\//i.test(item.path || ''));
+        if (window.ResourceSystem && window.ResourceSystem.linkMap && item.path) {
+            window.ResourceSystem.linkMap.upsert({
+                key: item.path,
+                kind: item.type,
+                origin: item.isOnline ? 'url' : (isBuiltin ? 'builtin' : (item.fileHandle ? 'handle' : 'disk')),
+                target: (item.url && !item.url.startsWith('blob:')) ? item.url : '',
+                absPath: item.path,
+                name: item.name,
+                size: item.size || 0,
+                missing: false
+            }, !isBuiltin);
+        }
+        if (isBuiltin) return;
+        if (item.fileHandle && window.ResourceSystem && typeof window.ResourceSystem.persistUserVaultEntry === 'function') {
+            window.ResourceSystem.persistUserVaultEntry({
+                key: item.path,
+                path: item.path,
+                name: item.name,
+                type: item.type,
+                size: item.size || 0,
+                handle: item.fileHandle,
+                url: (item.url && !item.url.startsWith('blob:')) ? item.url : ''
+            }).catch(() => {});
+        }
+        if (!window.StockCutDiskBridge || !window.StockCutDiskBridge.isAvailable || !window.StockCutDiskBridge.isAvailable()) return;
         const record = {
             id: item.id,
             name: item.name,
@@ -74,37 +143,32 @@
             scope: 'local',
             addedAt: item.addedAt || Date.now()
         };
-        if (window.StockCutDiskBridge && typeof window.StockCutDiskBridge.addLinks === 'function') {
-            await window.StockCutDiskBridge.addLinks(record);
-        }
-        const list = readFallbackLinks().filter(x => x.path !== record.path && x.id !== record.id);
-        list.unshift(record);
-        writeFallbackLinks(list);
+        await window.StockCutDiskBridge.addLinks(record).catch(() => {});
     }
 
     async function dbGetAllItems() {
-        if (window.StockCutDiskBridge && typeof window.StockCutDiskBridge.bootstrap === 'function') {
-            const boot = await window.StockCutDiskBridge.bootstrap();
-            if (boot) {
-                const media = Array.isArray(boot.media) ? boot.media : [];
-                const audio = Array.isArray(boot.audio) ? boot.audio : [];
-                return [...media, ...audio];
-            }
+        if (!window.StockCutDiskBridge || typeof window.StockCutDiskBridge.bootstrap !== 'function') {
+            return [];
         }
-        return readFallbackLinks();
+        const boot = await window.StockCutDiskBridge.bootstrap();
+        if (!boot) return [];
+        const media = Array.isArray(boot.media) ? boot.media : [];
+        const audio = Array.isArray(boot.audio) ? boot.audio : [];
+        return [...media, ...audio];
     }
 
     async function dbDeleteItem(idOrPath) {
         if (!idOrPath) return;
-        if (window.StockCutDiskBridge && typeof window.StockCutDiskBridge.removeLink === 'function') {
-            await window.StockCutDiskBridge.removeLink(idOrPath);
+        if (window.ResourceSystem && window.ResourceSystem.linkMap) {
+            window.ResourceSystem.linkMap.remove(idOrPath);
         }
-        const list = readFallbackLinks().filter(x => x.id !== idOrPath && x.path !== idOrPath);
-        writeFallbackLinks(list);
+        if (window.StockCutDiskBridge && window.StockCutDiskBridge.isAvailable && window.StockCutDiskBridge.isAvailable()) {
+            await window.StockCutDiskBridge.removeLink(idOrPath).catch(() => {});
+        }
     }
-    // Đăng ký blob URL & Stream 1:1 Descriptor với TimelineEngine + C++ DemuxPipeline
-    function registerAssetWithEngine(path, name, blobUrl, descriptor = null) {
-        if (path && /\.(mp4|mov|m4v|webm|mkv)$/i.test(path) &&
+
+    function registerAssetWithEngine(path, name, blobUrl, descriptor = null, activateStream = false) {
+        if (activateStream && path && /\.(mp4|mov|m4v|webm|mkv)$/i.test(path) &&
             window.WasmBridge && window.WasmBridge.stream && typeof window.WasmBridge.stream.registerSource === 'function') {
             try {
                 const desc = descriptor || { url: blobUrl || path };
@@ -120,20 +184,119 @@
             window.TimelineEngine.registerAssetBlob(name, blobUrl, descriptor || undefined);
         }
     }
-    // Hủy đăng ký blob URL khi dọn dẹp tài nguyên project cũ
+
     function unregisterAssetWithEngine(path, name) {
         if (!window.TimelineEngine || typeof window.TimelineEngine.unregisterAssetBlob !== 'function') return;
         if (path) window.TimelineEngine.unregisterAssetBlob(path);
         if (name) window.TimelineEngine.unregisterAssetBlob(name);
-        if (path && path.startsWith('/')) {
-            window.TimelineEngine.unregisterAssetBlob(path.substring(1));
-        }
-        if (path && path.startsWith('/Asset/')) {
-            window.TimelineEngine.unregisterAssetBlob(path.replace(/^\/Asset\//, ''));
-        }
+        if (path && path.startsWith('/')) window.TimelineEngine.unregisterAssetBlob(path.substring(1));
+        if (path && path.startsWith('/Asset/')) window.TimelineEngine.unregisterAssetBlob(path.replace(/^\/Asset\//, ''));
     }
+
     // ========================================================================
-    // 2. TIỆN ÍCH METADATA & PARSER
+    // 2. O(1) STORE INSERTION & BATCHED VIRTUAL GRID REFRESH
+    // ========================================================================
+    function addItemToStore(item, prepend = false) {
+        if (!item || !item.path) return false;
+        const type = inferMediaType(item, item.type || 'video');
+        if (!mediaStore[type]) return false;
+        item.type = type;
+        const key = normalizeMediaKey(item.path);
+        if (!key) return false;
+        if (item.missingOnDisk) {
+            if (window.ResourceSystem && typeof window.ResourceSystem.reportMissingResource === 'function') {
+                window.ResourceSystem.reportMissingResource(item.path, item.url || item.path, 'deleted_on_disk', false, type);
+            }
+            return false;
+        }
+        prepareSearchFields(item);
+        const map = mediaByPath[type];
+        if (map.has(key)) {
+            if (!prepend) return false;
+            const existing = map.get(key);
+            const idx = mediaStore[type].indexOf(existing);
+            if (idx >= 0) mediaStore[type].splice(idx, 1);
+        }
+        map.set(key, item);
+        if (prepend) mediaStore[type].unshift(item);
+        else mediaStore[type].push(item);
+        scheduleTabRefresh(type);
+        return true;
+    }
+
+    function removeItemFromStore(type, pathOrId) {
+        if (!mediaStore[type] || !pathOrId) return false;
+        const key = normalizeMediaKey(pathOrId);
+        let target = mediaByPath[type].get(key);
+        if (!target) {
+            target = mediaStore[type].find(x => x.id === pathOrId || normalizeMediaKey(x.path) === key);
+        }
+        if (!target) return false;
+        mediaByPath[type].delete(normalizeMediaKey(target.path));
+        const idx = mediaStore[type].indexOf(target);
+        if (idx >= 0) mediaStore[type].splice(idx, 1);
+        scheduleTabRefresh(type);
+        return true;
+    }
+
+    function scheduleTabRefresh(type) {
+        dirtyTabs.add(type);
+        if (pendingRefreshRaf) return;
+        pendingRefreshRaf = requestAnimationFrame(() => {
+            pendingRefreshRaf = 0;
+            const list = Array.from(dirtyTabs);
+            dirtyTabs.clear();
+            for (let i = 0; i < list.length; i++) {
+                refreshVirtualTab(list[i], false);
+            }
+        });
+    }
+
+    function computeFilteredList(type) {
+        const src = mediaStore[type] || [];
+        if (type === 'audio') {
+            const g = audioGenreFilter;
+            const q = audioSearchQuery;
+            if ((!g || g === 'all' || g === 'recommend' || g === 'recommended') && !q) {
+                filteredStore.audio = src;
+                return src;
+            }
+            const out = [];
+            for (let i = 0; i < src.length; i++) {
+                const it = src[i];
+                const genreOk = (!g || g === 'all' || g === 'recommend' || g === 'recommended') ||
+                    it._genreLower === g ||
+                    it._genreLower.includes(g) ||
+                    it._artistLower.includes(g);
+                const queryOk = !q || it._search.includes(q);
+                if (genreOk && queryOk) out.push(it);
+            }
+            filteredStore.audio = out;
+            return out;
+        }
+        const q = mediaSearchQuery;
+        if (!q) {
+            filteredStore[type] = src;
+            return src;
+        }
+        const out = [];
+        for (let i = 0; i < src.length; i++) {
+            if (src[i]._search.includes(q)) out.push(src[i]);
+        }
+        filteredStore[type] = out;
+        return out;
+    }
+
+    function refreshItemInGrid(type, item) {
+        const vg = virtualGrids[type];
+        if (!vg || !item) return;
+        const list = filteredStore[type];
+        const idx = list.indexOf(item);
+        if (idx >= 0) vg.refreshItem(idx);
+    }
+
+    // ========================================================================
+    // 3. METADATA & PARSER HELPERS
     // ========================================================================
     function formatTime(sec) {
         if (!Number.isFinite(sec) || sec <= 0) return '--:--';
@@ -141,8 +304,9 @@
         const s = Math.floor(sec % 60);
         return `${m}:${s < 10 ? '0' : ''}${s}`;
     }
+
     function parseAudioMeta(fileName) {
-        const clean = String(fileName || '').replace(/\.[^/.]+$/, "").trim();
+        const clean = String(fileName || '').replace(/\.[^/.]+$/, '').trim();
         const sepMatch = clean.match(/\s+[-–—]\s+/);
         if (sepMatch) {
             const idx = sepMatch.index;
@@ -151,10 +315,11 @@
             if (artist && title) return { artist, title };
         }
         return {
-            artist: "Unknown Artist",
-            title: clean || "Unknown Audio"
+            artist: 'Unknown Artist',
+            title: clean || 'Unknown Audio'
         };
     }
+
     async function readId3v1(file) {
         if (!file || file.size < 128) return null;
         try {
@@ -166,44 +331,72 @@
                 const dec = new TextDecoder('utf-8');
                 const title = dec.decode(bytes.subarray(3, 33)).replace(/\0+$/, '').trim();
                 const artist = dec.decode(bytes.subarray(33, 63)).replace(/\0+$/, '').trim();
-                if (title) return { title, artist: artist || "Unknown Artist" };
+                if (title) return { title, artist: artist || 'Unknown Artist' };
             }
-        } catch (e) {}
+        } catch (_) {}
         return null;
     }
-    function getAudioDuration(url) {
+
+    function getAudioDuration(url, rawPath = '') {
         return new Promise((resolve) => {
+            const isFileObj = (url instanceof File || url instanceof Blob);
+            const resolvedUrl = isFileObj ? URL.createObjectURL(url) : url;
             const a = new Audio();
             a.preload = 'metadata';
             let done = false;
             const finish = (d) => {
                 if (done) return;
                 done = true;
+                clearTimeout(timer);
+                a.onloadedmetadata = null;
+                a.onerror = null;
+                a.removeAttribute('src');
+                a.load();
+                if (isFileObj) {
+                    try { URL.revokeObjectURL(resolvedUrl); } catch (_) {}
+                }
                 resolve(Number.isFinite(d) && d > 0 ? d : 0);
             };
             a.onloadedmetadata = () => finish(a.duration);
-            a.onerror = () => finish(0);
-            setTimeout(() => finish(0), 2000);
-            a.src = url;
+            a.onerror = () => {
+                if (!isFileObj && window.ResourceSystem && typeof window.ResourceSystem.reportMissingResource === 'function') {
+                    window.ResourceSystem.reportMissingResource(rawPath || resolvedUrl, resolvedUrl, 'audio_metadata_error', false, 'audio');
+                }
+                finish(0);
+            };
+            const timer = setTimeout(() => finish(0), 2500);
+            a.src = resolvedUrl;
         });
     }
-    function getVideoMeta(url) {
+
+    function getVideoMeta(url, rawPath = '') {
         return new Promise((resolve) => {
+            const isFileObj = (url instanceof File || url instanceof Blob);
+            const resolvedUrl = isFileObj ? URL.createObjectURL(url) : url;
             const v = document.createElement('video');
             v.preload = 'metadata';
             v.muted = true;
             v.playsInline = true;
-            if (url && (url.startsWith('http://') || url.startsWith('https://'))) {
+            if (!isFileObj && resolvedUrl && (resolvedUrl.startsWith('http://') || resolvedUrl.startsWith('https://'))) {
                 try {
-                    if (new URL(url).origin !== window.location.origin) {
+                    if (new URL(resolvedUrl).origin !== window.location.origin) {
                         v.crossOrigin = 'anonymous';
                     }
-                } catch (e) {}
+                } catch (_) {}
             }
             let done = false;
             const finish = (meta) => {
                 if (done) return;
                 done = true;
+                clearTimeout(timer);
+                v.onloadedmetadata = null;
+                v.onseeked = null;
+                v.onerror = null;
+                v.removeAttribute('src');
+                v.load();
+                if (isFileObj) {
+                    try { URL.revokeObjectURL(resolvedUrl); } catch (_) {}
+                }
                 resolve(meta);
             };
             v.onloadedmetadata = () => {
@@ -218,175 +411,36 @@
                     const ctx = cv.getContext('2d');
                     ctx.drawImage(v, 0, 0, cv.width, cv.height);
                     finish({ duration: v.duration || 0, thumb: cv.toDataURL('image/jpeg', 0.7) });
-                } catch (e) {
+                } catch (_) {
                     finish({ duration: v.duration || 0, thumb: null });
                 }
             };
-            v.onerror = () => finish({ duration: 0, thumb: null });
-            setTimeout(() => finish({ duration: 0, thumb: null }), 2500);
-            v.src = url;
+            v.onerror = () => {
+                if (!isFileObj && window.ResourceSystem && typeof window.ResourceSystem.reportMissingResource === 'function') {
+                    window.ResourceSystem.reportMissingResource(rawPath || resolvedUrl, resolvedUrl, 'video_metadata_error', false, 'video');
+                }
+                finish({ duration: 0, thumb: null });
+            };
+            const timer = setTimeout(() => finish({ duration: 0, thumb: null }), 3000);
+            v.src = resolvedUrl;
         });
     }
-    // Tiện ích cập nhật DOM tại chỗ mà không phải vẽ lại cả tab (tránh giật lag)
-    function findElementByPath(selector, path) {
-        if (!path) return null;
-        const items = document.querySelectorAll(selector);
-        for (let i = 0; i < items.length; i++) {
-            if (items[i].dataset && items[i].dataset.path === path) return items[i];
-        }
-        return null;
-    }
-    function updateVideoCard(item) {
-        const card = findElementByPath('.media-card', item.path);
-        if (!card) return;
-        const thumbWrap = card.querySelector('.media-card-thumb-wrap');
-        if (!thumbWrap) return;
-        if (item.thumb) {
-            const img = thumbWrap.querySelector('.media-card-thumb-img');
-            const icon = thumbWrap.querySelector('.media-placeholder-icon');
-            if (img) {
-                const resolvedThumb = (window.resolveFileUrl ? window.resolveFileUrl(item.thumb) : item.thumb) || item.thumb;
-                img.src = resolvedThumb;
-                img.style.display = 'block';
-            }
-            if (icon) {
-                icon.style.display = 'none';
-            }
-        }
-        if (item.duration) {
-            const badge = thumbWrap.querySelector('.media-card-badge');
-            if (badge) {
-                badge.innerText = formatTime(item.duration);
-                badge.style.display = 'block';
-            }
-            card.title = `${item.name} (${formatTime(item.duration)})\nClick to add to timeline`;
-        }
-    }
-    function updateAudioRow(item) {
-        const row = findElementByPath('.media-audio-item', item.path);
-        if (!row) return;
-        if (item.duration) {
-            const durEl = row.querySelector('.media-audio-col-duration');
-            if (durEl) durEl.innerText = formatTime(item.duration);
-        }
-        if (item.artist && item.artist !== 'Unknown Artist') {
-            const artistEl = row.querySelector('.media-audio-col-artist');
-            if (artistEl) {
-                artistEl.innerText = item.artist;
-                artistEl.title = `Tác giả: ${item.artist}`;
-            }
-        }
-    }
-    // Add trực tiếp từng item vào tab ngay khi load được, không đợi load xong toàn bộ
-    function appendSingleItemToCurrentTab(item, prepend = false) {
-        if (!item || item.type !== activeTab) return;
-        if (activeTab === 'video') {
-            const grid = document.getElementById('media-video-grid');
-            const empty = document.getElementById('media-video-empty');
-            if (!grid) return;
-            if (empty) empty.style.display = 'none';
-            if (findElementByPath('.media-card', item.path)) return;
-            const card = createVideoCard(item);
-            if (prepend && grid.firstChild) {
-                grid.insertBefore(card, grid.firstChild);
-            } else {
-                grid.appendChild(card);
-            }
-            renderedCounts.video++;
-        } else if (activeTab === 'image') {
-            const grid = document.getElementById('media-image-grid');
-            const empty = document.getElementById('media-image-empty');
-            if (!grid) return;
-            if (empty) empty.style.display = 'none';
-            if (findElementByPath('.media-card', item.path)) return;
-            const card = createImageCard(item);
-            if (prepend && grid.firstChild) {
-                grid.insertBefore(card, grid.firstChild);
-            } else {
-                grid.appendChild(card);
-            }
-            renderedCounts.image++;
-        } else if (activeTab === 'audio') {
-            const listEl = document.getElementById('media-audio-list');
-            const empty = document.getElementById('media-audio-empty');
-            if (!listEl) return;
-            if (empty) empty.style.display = 'none';
-            if (findElementByPath('.media-audio-item', item.path)) return;
-            const row = createAudioRow(item);
-            if (prepend && listEl.firstChild) {
-                listEl.insertBefore(row, listEl.firstChild);
-            } else {
-                listEl.appendChild(row);
-            }
-            renderedCounts.audio++;
-        }
-    }
-    // ========================================================================
-    // 3. KHỞI TẠO VÀ ĐỒNG BỘ DỮ LIỆU TOÀN CỤC (CHỈ LOAD 1 LẦN DUY NHẤT)
-    // ========================================================================
-    const ASSET_EXTENSIONS = {
-        video: new Set(['mp4', 'webm', 'mov', 'mkv', 'avi', 'm4v']),
-        image: new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'bmp']),
-        audio: new Set(['mp3', 'wav', 'm4a', 'ogg', 'flac', 'aac', 'wma'])
-    };
-    async function scanAssetDirectory(type, directoryUrl, rootPath) {
-        let response;
-        try {
-            response = await fetch(directoryUrl);
-        } catch (error) {
-            throw new Error(`Cannot read Asset/${type}/ directory listing at ${directoryUrl}: ${error.message}`);
-        }
-        if (!response.ok) {
-            throw new Error(`Cannot read Asset/${type}/ directory listing (${response.status}): ${directoryUrl}`);
-        }
-        const listing = new DOMParser().parseFromString(await response.text(), 'text/html');
-        const files = [];
-        const links = listing.querySelectorAll('a[href]');
-        for (const link of links) {
-            const href = link.getAttribute('href');
-            if (!href || href === '../' || href.startsWith('?')) continue;
-            const assetUrl = new URL(href, response.url || directoryUrl);
-            const currentDirectory = new URL(directoryUrl);
-            if (assetUrl.origin !== currentDirectory.origin ||
-                !assetUrl.pathname.startsWith(currentDirectory.pathname)) continue;
-            const encodedRelativePath = assetUrl.pathname.slice(currentDirectory.pathname.length);
-            const relativePath = decodeURIComponent(encodedRelativePath).replace(/\/+$/, '');
-            if (!relativePath || relativePath.split('/').some(part =>
-                !part || part === '.' || part === '..' || part.startsWith('.'))) continue;
-            if (assetUrl.pathname.endsWith('/')) {
-                files.push(...await scanAssetDirectory(type, assetUrl.href, `${rootPath}${relativePath}/`));
-                continue;
-            }
-            const extension = relativePath.split('.').pop().toLowerCase();
-            if (!ASSET_EXTENSIONS[type].has(extension)) continue;
-            files.push({
-                name: relativePath.split('/').pop(),
-                path: `/${rootPath}${relativePath}`,
-                url: assetUrl.href
-            });
-        }
-        return files;
-    }
-    
-    // ========================================================================
-    // ĐỌC THÔNG TIN & ẢNH BÌA DETAIL TRONG FILE .MP3 (ID3v2 APIC Frame)
-    // ========================================================================
+
     async function readId3MetaAndPicture(fileOrUrl) {
         if (!fileOrUrl) return null;
         try {
             let buffer;
             if (fileOrUrl instanceof File || fileOrUrl instanceof Blob) {
-                const slice = fileOrUrl.slice(0, 524288);
-                buffer = await slice.arrayBuffer();
+                buffer = await fileOrUrl.slice(0, 524288).arrayBuffer();
             } else if (typeof fileOrUrl === 'string') {
-                const resp = await fetch(fileOrUrl, { headers: { 'Range': 'bytes=0-262143' } });
+                const resp = await fetch(fileOrUrl, { headers: { Range: 'bytes=0-262143' } });
                 if (!resp.ok) return null;
                 buffer = await resp.arrayBuffer();
             } else {
                 return null;
             }
             const bytes = new Uint8Array(buffer);
-            if (bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) { // 'ID3'
+            if (bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) {
                 const version = bytes[3];
                 const tagSize = ((bytes[6] & 0x7F) << 21) | ((bytes[7] & 0x7F) << 14) | ((bytes[8] & 0x7F) << 7) | (bytes[9] & 0x7F);
                 let offset = 10;
@@ -395,13 +449,10 @@
                 let artist = null;
                 let coverUrl = null;
                 while (offset + 10 < maxOffset) {
-                    const frameId = String.fromCharCode(bytes[offset], bytes[offset+1], bytes[offset+2], bytes[offset+3]);
-                    let frameSize;
-                    if (version === 4) {
-                        frameSize = ((bytes[offset+4] & 0x7F) << 21) | ((bytes[offset+5] & 0x7F) << 14) | ((bytes[offset+6] & 0x7F) << 7) | (bytes[offset+7] & 0x7F);
-                    } else {
-                        frameSize = (bytes[offset+4] << 24) | (bytes[offset+5] << 16) | (bytes[offset+6] << 8) | bytes[offset+7];
-                    }
+                    const frameId = String.fromCharCode(bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]);
+                    let frameSize = version === 4
+                        ? ((bytes[offset + 4] & 0x7F) << 21) | ((bytes[offset + 5] & 0x7F) << 14) | ((bytes[offset + 6] & 0x7F) << 7) | (bytes[offset + 7] & 0x7F)
+                        : (bytes[offset + 4] << 24) | (bytes[offset + 5] << 16) | (bytes[offset + 6] << 8) | bytes[offset + 7];
                     offset += 10;
                     if (frameSize <= 0 || offset + frameSize > bytes.length) break;
                     if (frameId === 'APIC') {
@@ -410,18 +461,16 @@
                         let mimeEnd = p;
                         while (mimeEnd < offset + frameSize && bytes[mimeEnd] !== 0) mimeEnd++;
                         const mime = new TextDecoder('iso-8859-1').decode(bytes.subarray(p, mimeEnd)) || 'image/jpeg';
-                        p = mimeEnd + 1;
-                        p += 1; // picture type
+                        p = mimeEnd + 2;
                         if (enc === 1 || enc === 2) {
-                            while (p + 1 < offset + frameSize && !(bytes[p] === 0 && bytes[p+1] === 0)) p += 2;
+                            while (p + 1 < offset + frameSize && !(bytes[p] === 0 && bytes[p + 1] === 0)) p += 2;
                             p += 2;
                         } else {
                             while (p < offset + frameSize && bytes[p] !== 0) p++;
                             p += 1;
                         }
                         if (p < offset + frameSize) {
-                            const imgData = bytes.subarray(p, offset + frameSize);
-                            const blob = new Blob([imgData], { type: mime });
+                            const blob = new Blob([bytes.subarray(p, offset + frameSize)], { type: mime });
                             coverUrl = URL.createObjectURL(blob);
                         }
                     } else if (frameId === 'TIT2') {
@@ -433,195 +482,252 @@
                 }
                 return { title, artist, coverUrl };
             }
-        } catch (e) {}
+        } catch (_) {}
         return null;
     }
-    function ensureItemMetaLazy(item) {
-        if (!item || item._metaLoading || item._metaLoaded) return;
-        const rawSrc = item.blobUrl || item.path;
-        if (!rawSrc) return;
-        const src = (window.resolveFileUrl ? window.resolveFileUrl(rawSrc) : rawSrc) || rawSrc;
+
+    // ========================================================================
+    // 4. LAZY METADATA QUEUE (VISIBLE ONLY)
+    // ========================================================================
+    let mediaStartupSettled = false;
+    let mediaStartupTimer = null;
+    let mediaMetaTaskQueue = null;
+
+    function isElementVisibleInLayout(el) {
+        return Boolean(el && el.isConnected && el.offsetParent !== null);
+    }
+
+    function markMediaStartupSettled(delayMs = 450) {
+        if (mediaStartupSettled) return;
+        clearTimeout(mediaStartupTimer);
+        mediaStartupTimer = setTimeout(() => {
+            mediaStartupSettled = true;
+            flushVisibleMediaMeta();
+        }, delayMs);
+    }
+
+    if (typeof window !== 'undefined') {
+        window.addEventListener('project-loaded', () => markMediaStartupSettled(450), { once: true });
+        window.addEventListener('render-worker-ready', () => markMediaStartupSettled(900), { once: true });
+        mediaStartupTimer = setTimeout(() => {
+            mediaStartupSettled = true;
+            flushVisibleMediaMeta();
+        }, 2600);
+    }
+
+    function isItemMetaReady(item) {
+        if (!item || item._metaLoaded || item._synthetic) return true;
+        if (item.type === 'image') {
+            item._metaLoaded = true;
+            return true;
+        }
+        if ((item.type === 'video' && item.duration && item.thumb) ||
+            (item.type === 'audio' && item.duration && item.thumb)) {
+            item._metaLoaded = true;
+            return true;
+        }
+        return false;
+    }
+
+    function runItemMetaProbe(item) {
+        if (!item || item._metaLoading || isItemMetaReady(item)) return Promise.resolve();
+        if (window.ResourceSystem && typeof window.ResourceSystem.isResourceMissing === 'function' && window.ResourceSystem.isResourceMissing(item.path)) {
+            item._metaLoaded = true;
+            return Promise.resolve();
+        }
+        const rawSrc = item.file || item.blobUrl || item.path;
+        if (!rawSrc) return Promise.resolve();
+        const src = (rawSrc instanceof File || rawSrc instanceof Blob)
+            ? rawSrc
+            : ((window.resolveFileUrl ? window.resolveFileUrl(rawSrc) : rawSrc) || rawSrc);
+
         if (item.type === 'video' && (!item.duration || !item.thumb)) {
             item._metaLoading = true;
-            getVideoMeta(src).then(meta => {
+            return getVideoMeta(src, item.path).then(meta => {
                 item._metaLoading = false;
                 item._metaLoaded = true;
                 let updated = false;
                 if (meta.duration && !item.duration) { item.duration = meta.duration; updated = true; }
                 if (meta.thumb && !item.thumb) { item.thumb = meta.thumb; updated = true; }
                 if (updated) {
-                    if (!item.isAsset) dbSaveItem(item);
-                    updateVideoCard(item);
+                    refreshItemInGrid('video', item);
+                    return dbSaveItem(item);
                 }
-            }).catch(() => { item._metaLoading = false; });
-        } else if (item.type === 'audio') {
+            }, (err) => {
+                item._metaLoading = false;
+                console.warn('[MediaDrawer] Video meta probe failed:', src, err);
+            });
+        }
+        if (item.type === 'audio' && (!item.duration || !item.thumb)) {
             item._metaLoading = true;
-            getAudioDuration(src).then(dur => {
+            return getAudioDuration(src, item.path).then(dur => {
                 if (dur) item.duration = dur;
-                readId3MetaAndPicture(src).then(meta => {
+                return readId3MetaAndPicture(src).then(meta => {
                     item._metaLoading = false;
                     item._metaLoaded = true;
                     if (meta) {
                         if (meta.title && (!item.title || item.title === 'Unknown Audio')) item.title = meta.title;
                         if (meta.artist && (!item.artist || item.artist === 'Unknown Artist')) item.artist = meta.artist;
                         if (meta.coverUrl && !item.thumb) item.thumb = meta.coverUrl;
+                        prepareSearchFields(item);
                     }
-                    if (!item.isAsset) dbSaveItem(item);
-                    updateAudioRow(item);
-                }).catch(() => {
-                    item._metaLoading = false;
-                    item._metaLoaded = true;
-                    updateAudioRow(item);
+                    refreshItemInGrid('audio', item);
+                    return dbSaveItem(item);
                 });
-            }).catch(() => { item._metaLoading = false; });
-        }
-    }
-    async function loadRootAssetCatalog() {
-        if (window.ResourceSystem) {
-            await window.ResourceSystem.loadManifest('Asset/manifest.json');
-            ['video', 'image', 'audio'].forEach((type) => {
-                const list = window.ResourceSystem.list(type);
-                for (const asset of list) {
-                    const ext = (asset.name || asset.path || '').split('.').pop().toLowerCase();
-                    if (type === 'video' && ['mp3', 'wav', 'm4a', 'ogg', 'flac', 'aac', 'wma'].includes(ext)) continue;
-                    if (type === 'video' && ['png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'bmp'].includes(ext)) continue;
-                    if (type === 'image' && ['mp4', 'webm', 'mov', 'mkv', 'avi', 'm4v', 'mp3', 'wav', 'm4a'].includes(ext)) continue;
-                    if (type === 'audio' && ['mp4', 'webm', 'mov', 'mkv', 'avi', 'm4v', 'png', 'jpg', 'jpeg', 'webp', 'gif'].includes(ext)) continue;
-                    if (mediaStore[type].some(item => item.path === asset.path || item.id === asset.id || item.name === asset.name)) continue;
-                    mediaStore[type].push(asset);
-                    if (type === activeTab && renderedCounts[type] < PAGE_SIZE) {
-                        appendSingleItemToCurrentTab(asset, false);
-                    }
-                }
+            }, (err) => {
+                item._metaLoading = false;
+                console.warn('[MediaDrawer] Audio meta probe failed:', src, err);
             });
-            if (mediaStore[activeTab] && mediaStore[activeTab].length > 0 && renderedCounts[activeTab] === 0) {
-                renderCurrentTab(false);
-            }
-            return;
         }
-        // 2. Dự phòng: Quét qua thư mục HTTP nếu không nạp được manifest.json
-        const baseUrl = new URL('Asset/', document.baseURI);
-        const scanErrors = [];
-        // Quét song song độc lập cả 3 danh mục video, image, audio — không danh sách nào chờ danh sách nào
-        await Promise.all(['video', 'image', 'audio'].map(async (type) => {
-            const directoryUrl = new URL(`${type}/`, baseUrl);
-            let assets;
-            try {
-                assets = await scanAssetDirectory(type, directoryUrl.href, `Asset/${type}/`);
-            } catch (error) {
-                console.warn(`[MediaDrawer] Fallback scan Asset/${type}/ failed:`, error);
-                scanErrors.push(`Asset/${type}/`);
-                return;
-            }
-            for (const asset of assets) {
-                if (mediaStore[type].some(item => item.path === asset.path)) continue;
-                const item = {
-                    id: `asset_${type}_${asset.path.replace(/[^a-zA-Z0-9]/g, '_')}`,
-                    name: asset.name,
-                    path: asset.path,
-                    src: asset.path,
-                    type,
-                    size: 0,
-                    duration: 0,
-                    thumb: type === 'image' ? asset.url : null,
-                    title: parseAudioMeta(asset.name).title,
-                    artist: parseAudioMeta(asset.name).artist,
-                    blobUrl: asset.url,
-                    isOnline: false,
-                    isAsset: true,
-                    addedAt: 0
-                };
-                registerAssetWithEngine(item.path, item.name, item.blobUrl, { url: asset.url });
-                mediaStore[type].push(item);
-                // Tải lười theo chunk: chỉ append ngay vào cha nếu chưa vượt quá chunk hiện tại
-                if (type === activeTab && renderedCounts[type] < PAGE_SIZE) {
-                    appendSingleItemToCurrentTab(item, false);
-                }
-            }
-        }));
-        if (mediaStore[activeTab] && mediaStore[activeTab].length > 0 && renderedCounts[activeTab] === 0) {
-            renderCurrentTab(false);
-        }
-        if (scanErrors.length && UI.statusText) {
-            UI.statusText.textContent = `Không thể quét ${scanErrors.join(', ')}. Hãy chạy ứng dụng qua HTTP server cho phép liệt kê thư mục.`;
-        }
+        item._metaLoaded = true;
+        return Promise.resolve();
     }
-    async function initGlobalMediaStore(force = false) {
-        if (isDbInitialized && !force) {
-            return;
-        }
-        isDbInitialized = true;
-        mediaStore.video = [];
-        mediaStore.image = [];
-        mediaStore.audio = [];
-        // Khởi chạy song song: (1) Nạp link tuyệt đối từ ~/.stockcut và (2) Nạp danh mục cấp sẵn /Asset/
-        const dbTask = (async () => {
-            try {
-                const savedItems = await dbGetAllItems();
-                for (const item of savedItems) {
-                    if (!item || !item.path) continue;
-                    const ext = (item.name || item.path || '').split('.').pop().toLowerCase();
-                    let targetType = item.type;
-                    if (['mp3', 'wav', 'm4a', 'ogg', 'flac', 'aac', 'wma'].includes(ext)) targetType = 'audio';
-                    else if (['png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'bmp'].includes(ext)) targetType = 'image';
-                    else if (['mp4', 'webm', 'mov', 'mkv', 'avi', 'm4v'].includes(ext)) targetType = 'video';
-                    item.type = targetType;
-                    const streamUrl = (window.resolveFileUrl ? window.resolveFileUrl(item.path) : item.path) || item.path;
-                    item.blobUrl = streamUrl;
-                    item.url = streamUrl;
-                    if (item.type === 'image' && !item.thumb) {
-                        item.thumb = streamUrl;
-                    }
-                    registerAssetWithEngine(item.path, item.name, streamUrl, { url: streamUrl });
-                    if (mediaStore[item.type] && !mediaStore[item.type].some(x => x.path === item.path)) {
-                        mediaStore[item.type].push(item);
-                        if (item.type === activeTab && renderedCounts[item.type] < PAGE_SIZE) {
-                            appendSingleItemToCurrentTab(item, false);
-                        }
-                    }
-                }
-            } catch (e) {
-                console.warn('[MediaDrawer] Lỗi nạp store:', e);
-            }
-        })();
-        const assetTask = loadRootAssetCatalog();
-        await Promise.all([dbTask, assetTask]);
+
+    function ensureMediaMetaQueue() {
+        if (mediaMetaTaskQueue) return mediaMetaTaskQueue;
+        mediaMetaTaskQueue = (typeof window.createVisibleTaskQueue === 'function')
+            ? window.createVisibleTaskQueue({
+                concurrency: 2,
+                rootMargin: '120px 0px',
+                isVisible: (el) => mediaStartupSettled && (!el || isElementVisibleInLayout(el)),
+                isDone: (item) => isItemMetaReady(item),
+                runTask: (item) => runItemMetaProbe(item)
+            })
+            : null;
+        return mediaMetaTaskQueue;
     }
+
+    function flushVisibleMediaMeta() {
+        if (!mediaStartupSettled) return;
+        const q = ensureMediaMetaQueue();
+        if (q) q.flushDeferred();
+    }
+
+    function enqueueItemMeta(item, el, highPriority = false) {
+        if (isItemMetaReady(item) || item._metaLoading) return;
+        if (highPriority) mediaStartupSettled = true;
+        const q = ensureMediaMetaQueue();
+        if (q) q.enqueue(item, el, highPriority);
+        else runItemMetaProbe(item);
+    }
+
     // ========================================================================
-    // 4. XỬ LÝ NHẬP FILE (TRUY CẬP TRỰC TIẾP Ổ CỨNG & LƯU LINK TUYỆT ĐỐI VÀO ~/.stockcut)
+    // 5. DEFERRED HYDRATION (ZERO BLOCKING OF COLD STARTUP)
+    // ========================================================================
+    async function loadRootAssetCatalog() {
+        if (!window.ResourceSystem) return;
+        await window.ResourceSystem.loadManifest('Asset/manifest.json');
+        ['video', 'image', 'audio'].forEach((type) => {
+            const list = window.ResourceSystem.list(type);
+            for (let i = 0; i < list.length; i++) {
+                const asset = list[i];
+                if (!asset || !asset.path) continue;
+                const realType = inferMediaType(asset, type);
+                if (realType !== type) continue;
+                addItemToStore(asset, false);
+            }
+        });
+    }
+
+    async function initGlobalMediaStore(force = false) {
+        if (initStorePromise && !force) return initStorePromise;
+        if (isDbInitialized && !force) return Promise.resolve();
+        isDbInitialized = true;
+        if (force) {
+            mediaStore.video = [];
+            mediaStore.image = [];
+            mediaStore.audio = [];
+            mediaByPath.video.clear();
+            mediaByPath.image.clear();
+            mediaByPath.audio.clear();
+        }
+        initStorePromise = (async () => {
+            const dbTask = (async () => {
+                try {
+                    const savedItems = await dbGetAllItems();
+                    for (let i = 0; i < savedItems.length; i++) {
+                        const item = savedItems[i];
+                        if (!item || !item.path) continue;
+                        if (item.missingOnDisk) {
+                            if (window.ResourceSystem && typeof window.ResourceSystem.reportMissingResource === 'function') {
+                                window.ResourceSystem.reportMissingResource(item.path, item.url || item.path, 'deleted_on_disk', false, inferMediaType(item));
+                            }
+                            continue;
+                        }
+                        item.type = inferMediaType(item, item.type || 'video');
+                        const streamUrl = (window.resolveFileUrl ? window.resolveFileUrl(item.path) : item.path) || item.path;
+                        item.blobUrl = streamUrl;
+                        item.url = streamUrl;
+                        if (item.type === 'image' && !item.thumb) item.thumb = streamUrl;
+                        registerAssetWithEngine(item.path, item.name, streamUrl, { url: streamUrl, isProjectFile: false });
+                        addItemToStore(item, false);
+                    }
+                } catch (e) {
+                    console.warn('[MediaDrawer] Lỗi nạp store:', e);
+                }
+            })();
+            const assetTask = loadRootAssetCatalog();
+            await Promise.all([dbTask, assetTask]);
+            // Đồng bộ kho global URLs/Files sang RenderWorker ngay khi nạp xong
+            if (window.CanvasCompositor && typeof window.CanvasCompositor.syncAssetUrls === 'function' &&
+                window.ResourceSystem && typeof window.ResourceSystem.getAssetUrlMap === 'function') {
+                const pctx = (window.state && window.state.projectContext) || {};
+                window.CanvasCompositor.syncAssetUrls(
+                    window.ResourceSystem.getAssetUrlMap(),
+                    pctx.baseUrl || '',
+                    pctx.rootPath || '',
+                    window.ResourceSystem.getAssetFileMap()
+                );
+            }
+            refreshVirtualTab('video', false);
+            refreshVirtualTab('image', false);
+            refreshVirtualTab('audio', false);
+        })();
+        return initStorePromise;
+    }
+
+    function ensureLoaded() {
+        return initGlobalMediaStore(false);
+    }
+
+    // ========================================================================
+    // 6. IMPORT FILES / PROJECT SCAN / ONLINE URL
     // ========================================================================
     async function importFiles(files, isUserAction = true) {
         if (!files || !files.length) return;
+        await ensureLoaded();
         let lastType = activeTab;
         let count = 0;
         for (const file of Array.from(files)) {
-            const ext = file.name.split('.').pop().toLowerCase();
-            let type = activeTab;
-            if (['mp4', 'webm', 'mov', 'mkv', 'avi', 'm4v'].includes(ext)) type = 'video';
-            else if (['png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'bmp'].includes(ext)) type = 'image';
-            else if (['mp3', 'wav', 'm4a', 'ogg', 'flac', 'aac', 'wma'].includes(ext)) type = 'audio';
+            const type = inferMediaType({ name: file.name }, activeTab);
             lastType = type;
 
-            // Tìm đường dẫn tuyệt đối thật trên ổ cứng (C:/..., D:/...) qua StockCutDiskBridge
             let realDiskPath = file.path ? String(file.path).replace(/\\/g, '/') : '';
-            if (!realDiskPath && window.StockCutDiskBridge && typeof window.StockCutDiskBridge.resolveLocalFile === 'function') {
+            if (!realDiskPath && window.StockCutDiskBridge && window.StockCutDiskBridge.isAvailable && window.StockCutDiskBridge.isAvailable()) {
                 realDiskPath = await window.StockCutDiskBridge.resolveLocalFile(file.name, file.size || 0);
             }
-            const absPath = realDiskPath || `/Asset/${type}/${file.name}`;
+            const absPath = realDiskPath || `local/${type}/${file.name}`;
             const streamUrl = realDiskPath
                 ? (window.resolveFileUrl ? window.resolveFileUrl(realDiskPath) : `/@fs/${realDiskPath}`)
                 : URL.createObjectURL(file);
             if (!realDiskPath && window.registerUserFileUrl) {
                 window.registerUserFileUrl(absPath, streamUrl);
             }
-            registerAssetWithEngine(absPath, file.name, streamUrl, { url: streamUrl, size: file.size || 0 });
+            registerAssetWithEngine(absPath, file.name, streamUrl, {
+                url: streamUrl,
+                file,
+                blob: file,
+                size: file.size || 0,
+                isProjectFile: false
+            });
             const item = {
                 id: 'media_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
                 name: file.name,
-                path: absPath, // Link tuyệt đối thật trên ổ cứng người dùng!
+                path: absPath,
                 src: absPath,
                 type,
                 size: file.size,
+                file,
                 blobUrl: streamUrl,
                 url: streamUrl,
                 duration: 0,
@@ -638,27 +744,27 @@
                 readId3v1(file).then(id3 => {
                     if (id3 && id3.title) item.title = id3.title;
                     if (id3 && id3.artist) item.artist = id3.artist;
+                    prepareSearchFields(item);
                     dbSaveItem(item);
-                    updateAudioRow(item);
+                    refreshItemInGrid('audio', item);
                 }).catch(() => {});
             }
-            mediaStore[type] = mediaStore[type].filter(x => x.path !== absPath);
-            mediaStore[type].unshift(item);
+            addItemToStore(item, true);
             await dbSaveItem(item);
             count++;
         }
         if (lastType !== activeTab && files.length === 1) {
             switchTab(lastType);
         } else {
-            renderCurrentTab(true);
+            refreshVirtualTab(activeTab, true);
         }
         if (isUserAction && UI.statusText && count > 0) {
-            UI.statusText.innerText = `Đã lưu ${count} link tuyệt đối vào .stockcut`;
+            UI.statusText.innerText = `Đã lưu ${count} tài nguyên vào .stockcut`;
             UI.statusText.classList.add('is-success');
             setTimeout(() => UI.statusText.classList.remove('is-success'), 3000);
         }
     }
-    // Quét đệ quy thư mục dự án để tìm file media (gọi onFileFound ngay khi tìm thấy từng FileSystemFileHandle)
+
     async function scanProjectFiles(dirHandle, onFileFound) {
         if (!dirHandle) return;
         try {
@@ -668,108 +774,68 @@
                     await scanProjectFiles(handle, onFileFound);
                 } else if (handle.kind === 'file') {
                     const ext = name.split('.').pop().toLowerCase();
-                    if (['mp4', 'webm', 'mov', 'mkv', 'avi', 'm4v', 'png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'bmp', 'mp3', 'wav', 'm4a', 'ogg', 'flac', 'aac', 'wma'].includes(ext)) {
+                    if (ASSET_EXTENSIONS.video.has(ext) || ASSET_EXTENSIONS.image.has(ext) || ASSET_EXTENSIONS.audio.has(ext)) {
                         try {
                             const f = await handle.getFile();
-                            if (typeof onFileFound === 'function') {
-                                await onFileFound(f, handle);
+                            if (typeof onFileFound === 'function') await onFileFound(f, handle);
+                        } catch (err) {
+                            if (window.ResourceSystem && typeof window.ResourceSystem.reportMissingResource === 'function') {
+                                window.ResourceSystem.reportMissingResource(`${dirHandle.name}/${name}`, '', err && err.name ? err.name : 'file_read_error');
                             }
-                        } catch (e) {}
+                        }
                     }
                 }
             }
-        } catch (e) {}
+        } catch (_) {}
     }
-    // Xóa sạch toàn bộ media của project cũ khi nạp project mới
-    async function clearProjectMedia() {
-        for (const type of ['video', 'image', 'audio']) {
-            const removedItems = [];
-            mediaStore[type] = mediaStore[type].filter(item => {
-                if (item.isProjectFile) {
-                    removedItems.push(item);
-                    return false;
-                }
-                return true;
-            });
-            for (const item of removedItems) {
-                if (item.blobUrl && typeof item.blobUrl === 'string' && item.blobUrl.startsWith('blob:')) {
-                    try { URL.revokeObjectURL(item.blobUrl); } catch (e) {}
-                }
-                unregisterAssetWithEngine(item.path, item.name);
-                if (item.id) {
-                    await dbDeleteItem(item.id);
-                }
-            }
-        }
-    }
-    // Làm sạch DOM và reset bộ đếm lazy loading cho tất cả các tab
-    function resetAndRenderAllTabs() {
-        renderedCounts.video = 0;
-        renderedCounts.image = 0;
-        renderedCounts.audio = 0;
-        const vg = document.getElementById('media-video-grid');
-        if (vg) vg.innerHTML = '';
-        const ig = document.getElementById('media-image-grid');
-        if (ig) ig.innerHTML = '';
-        const al = document.getElementById('media-audio-list');
-        if (al) al.innerHTML = '';
-        renderCurrentTab(true);
-    }
-    let currentSyncDirName = null;
-    // Đồng bộ media từ thư mục dự án khi mở (Bảo toàn catalog toàn cục, chỉ thêm file mới, không xóa)
+
     async function syncProjectMedia(dirHandle) {
         if (!dirHandle) return;
         try {
-            currentSyncDirName = dirHandle.name;
             await scanProjectFiles(dirHandle, async (file, fileHandle) => {
-                const ext = file.name.split('.').pop().toLowerCase();
-                let type = 'video';
-                if (['png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'bmp'].includes(ext)) type = 'image';
-                else if (['mp3', 'wav', 'm4a', 'ogg', 'flac', 'aac', 'wma'].includes(ext)) type = 'audio';
-                else if (['mp4', 'webm', 'mov', 'mkv', 'avi', 'm4v'].includes(ext)) type = 'video';
-                else return;
-                const absPath = `/Asset/${type}/${file.name}`;
-                const alreadyExists = mediaStore[type].some(x => x.path === absPath || x.name === file.name);
-                if (alreadyExists) return;
+                const type = inferMediaType({ name: file.name }, '');
+                if (!type || !mediaStore[type]) return;
+                const logicalPath = `${dirHandle.name || 'project'}/${file.name}`;
+                if (mediaByPath[type].has(normalizeMediaKey(logicalPath))) return;
                 const blobUrl = URL.createObjectURL(file);
-                registerAssetWithEngine(absPath, file.name, blobUrl, {
+                registerAssetWithEngine(logicalPath, file.name, blobUrl, {
                     handle: fileHandle || null,
                     file,
+                    blob: file,
                     url: blobUrl,
-                    size: file.size
+                    size: file.size,
+                    isProjectFile: false
                 });
+                const parsed = type === 'audio' ? parseAudioMeta(file.name) : { title: file.name, artist: '' };
                 const record = {
                     id: 'proj_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
                     name: file.name,
-                    path: absPath,
-                    src: absPath,
+                    path: logicalPath,
+                    src: logicalPath,
                     type,
                     size: file.size,
-                    blob: file,
+                    file,
                     fileHandle: fileHandle || null,
                     blobUrl,
+                    url: blobUrl,
                     duration: 0,
                     thumb: type === 'image' ? blobUrl : null,
-                    title: parseAudioMeta(file.name).title,
-                    artist: parseAudioMeta(file.name).artist,
+                    title: parsed.title,
+                    artist: parsed.artist,
                     isOnline: false,
-                    isProjectFile: true,
+                    isProjectFile: false,
                     projectDir: dirHandle.name || 'project',
                     addedAt: Date.now()
                 };
-                mediaStore[type].push(record);
+                addItemToStore(record, false);
                 dbSaveItem(record);
-                // Tải lười theo chunk: chỉ append ngay vào DOM của tab đang xem nếu chưa vượt quá PAGE_SIZE
-                if (type === activeTab && renderedCounts[type] < PAGE_SIZE) {
-                    appendSingleItemToCurrentTab(record, false);
-                }
                 if (type === 'audio') {
-                    // Đọc ID3v1 cực nhẹ bằng file.slice(file.size - 128, file.size) (128 bytes)
                     readId3v1(file).then(id3 => {
                         if (id3 && id3.title) record.title = id3.title;
                         if (id3 && id3.artist) record.artist = id3.artist;
+                        prepareSearchFields(record);
                         dbSaveItem(record);
-                        updateAudioRow(record);
+                        refreshItemInGrid('audio', record);
                     }).catch(() => {});
                 }
             });
@@ -777,457 +843,457 @@
             console.warn('[MediaDrawer] syncProjectMedia error:', e);
         }
     }
-    // ========================================================================
-    // 5. XỬ LÝ NHẬP URL ONLINE (https://... -> src tuyệt đối)
-    // ========================================================================
+
     async function handleOnlineUrlInput(url) {
         if (!url || typeof url !== 'string') return;
         const clean = url.trim();
         if (!clean) return;
         if (!/^(https?:|data:|\/)/i.test(clean)) {
-            alert('Vui lòng nhập đường dẫn URL hợp lệ bắt đầu bằng https://, http:// hoặc /');
+            console.warn('[MediaDrawer] Đường dẫn URL không hợp lệ:', clean);
             return;
         }
-        let type = activeTab;
+        await ensureLoaded();
         const noQuery = clean.split('?')[0].split('#')[0];
-        const ext = noQuery.split('.').pop().toLowerCase();
-        if (['mp4', 'webm', 'mov', 'mkv', 'avi', 'm4v'].includes(ext)) type = 'video';
-        else if (['png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'bmp'].includes(ext)) type = 'image';
-        else if (['mp3', 'wav', 'm4a', 'ogg', 'flac', 'aac'].includes(ext)) type = 'audio';
+        const type = inferMediaType({ name: noQuery }, activeTab);
         let name = noQuery.split('/').filter(Boolean).pop() || `media_${Date.now()}`;
         if (!name.includes('.')) name += `_${type}`;
+        const parsed = parseAudioMeta(name);
         const item = {
             id: 'url_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
             name,
-            path: clean, // Link online tuyệt đối!
+            path: clean,
             src: clean,
             type,
             size: 0,
             duration: 0,
             thumb: type === 'image' ? clean : null,
-            title: parseAudioMeta(name).title,
-            artist: parseAudioMeta(name).artist,
+            title: parsed.title,
+            artist: parsed.artist,
             blobUrl: clean,
+            url: clean,
             isOnline: true,
             addedAt: Date.now()
         };
-        registerAssetWithEngine(clean, name, clean);
+        registerAssetWithEngine(clean, name, clean, { url: clean, isProjectFile: false });
+        addItemToStore(item, true);
+        await dbSaveItem(item);
         if (type === 'video') {
-            getVideoMeta(clean).then(meta => {
+            getVideoMeta(clean, clean).then(meta => {
                 item.duration = meta.duration;
                 if (meta.thumb) item.thumb = meta.thumb;
                 dbSaveItem(item);
-                renderCurrentTab();
+                refreshItemInGrid('video', item);
             }).catch(() => {});
         } else if (type === 'audio') {
-            getAudioDuration(clean).then(dur => {
+            getAudioDuration(clean, clean).then(dur => {
                 item.duration = dur;
                 dbSaveItem(item);
-                renderCurrentTab();
+                refreshItemInGrid('audio', item);
             }).catch(() => {});
         }
-        mediaStore[type] = mediaStore[type].filter(x => x.path !== clean);
-        mediaStore[type].unshift(item);
-        await dbSaveItem(item);
-        if (type !== activeTab) {
-            switchTab(type);
-        } else {
-            renderCurrentTab();
-        }
+        if (type !== activeTab) switchTab(type);
+        else refreshVirtualTab(type, true);
         if (UI.statusText) {
-            UI.statusText.innerText = `✓ Đã thêm link media online: "${name}"`;
+            UI.statusText.innerText = `Đã thêm link media online: "${name}"`;
             UI.statusText.classList.add('is-success');
             setTimeout(() => UI.statusText.classList.remove('is-success'), 3000);
         }
     }
+
     // ========================================================================
-    // 6. RENDER GIAO DIỆN CÁC TAB (LAZY LOADING - NẠP THEO ĐỢT KHI CUỘN)
+    // 7. ZERO-ALLOCATION VIRTUAL GRID POOL NODES (VIDEO / IMAGE / AUDIO)
     // ========================================================================
-    const PAGE_SIZE = 12;
-    const renderedCounts = {
-        video: 0,
-        image: 0,
-        audio: 0
-    };
-    function renderCurrentTab(reset = false) {
-        if (activeTab === 'video') renderVideoBatch(reset);
-        else if (activeTab === 'image') renderImageBatch(reset);
-        else if (activeTab === 'audio') renderAudioBatch(reset);
-        ensureEnoughContent();
-    }
-    function loadMoreCurrentTab() {
-        if (activeTab === 'video') renderVideoBatch(false);
-        else if (activeTab === 'image') renderImageBatch(false);
-        else if (activeTab === 'audio') renderAudioBatch(false);
-    }
-    let scrollRafId = null;
-    function onDrawerScroll(e) {
-        if (scrollRafId) return;
-        scrollRafId = requestAnimationFrame(() => {
-            scrollRafId = null;
-            const el = e.target;
-            if (el.scrollHeight - (el.scrollTop + el.clientHeight) <= 180) {
-                loadMoreCurrentTab();
+    function createPooledMediaCard(kind) {
+        const card = document.createElement('div');
+        card.className = 'media-card';
+        const thumbWrap = document.createElement('div');
+        thumbWrap.className = 'media-card-thumb-wrap';
+        const img = document.createElement('img');
+        img.className = 'media-card-thumb-img';
+        img.alt = '';
+        img.loading = 'lazy';
+        img.style.display = 'none';
+        thumbWrap.appendChild(img);
+
+        let badge = null;
+        if (kind === 'video') {
+            badge = document.createElement('span');
+            badge.className = 'media-card-badge';
+            badge.style.display = 'none';
+            thumbWrap.appendChild(badge);
+        }
+
+        const info = document.createElement('div');
+        info.className = 'media-card-info';
+        const nameEl = document.createElement('div');
+        nameEl.className = 'media-card-name';
+        info.appendChild(nameEl);
+
+        card.appendChild(thumbWrap);
+        card.appendChild(info);
+
+        card._kind = kind;
+        card._thumbWrap = thumbWrap;
+        card._img = img;
+        card._badge = badge;
+        card._nameEl = nameEl;
+        card._previewVideo = null;
+        card._boundItem = null;
+
+        img.onload = () => {
+            if (img.naturalWidth > 0) img.style.display = 'block';
+        };
+        img.onerror = () => {
+            img.style.display = 'none';
+            const it = card._boundItem;
+            if (it && !it._synthetic && img.src && window.ResourceSystem && typeof window.ResourceSystem.reportMissingResource === 'function') {
+                window.ResourceSystem.reportMissingResource(it.path, img.src, `${it.type}_thumb_error`, false, it.type);
             }
-        });
-    }
-    function ensureEnoughContent() {
-        const drawer = document.getElementById('media-drawer');
-        if (!drawer || !drawer.classList.contains('is-open')) return;
-        const drawerBody = document.querySelector('.media-drawer-body');
-        if (!drawerBody || drawerBody.clientHeight <= 40) return;
-        const list = mediaStore[activeTab] || [];
-        if (renderedCounts[activeTab] < list.length && drawerBody.scrollHeight <= drawerBody.clientHeight + 40) {
-            loadMoreCurrentTab();
-        }
-    }
-    function createVideoCard(v) {
-        ensureItemMetaLazy(v);
-        const hasThumb = Boolean(v.thumb);
-        const rawThumb = v.thumb || '';
-        const thumb = rawThumb ? ((window.resolveFileUrl ? window.resolveFileUrl(rawThumb) : rawThumb) || rawThumb) : '';
-        const durationText = v.duration ? formatTime(v.duration || 0) : '';
-        const card = (window.Templates && typeof window.Templates.renderElement === 'function')
-            ? Templates.renderElement('media-card', {
-                path: v.path,
-                name: v.name,
-                thumb,
-                hasThumb,
-                durationText,
-                isVideo: true
-            })
-            : document.createElement('div');
-        if (!window.Templates) {
-            card.className = 'media-card';
-            card.dataset.path = v.path;
-            card.title = `${v.name}${durationText ? ` (${durationText})` : ''}\nClick to add to timeline`;
-            card.innerHTML = `
-                <div class="media-card-thumb-wrap">
-                    <div class="media-placeholder-icon" style="${hasThumb ? 'display:none;' : ''}">
-                        <span class="media-placeholder-tag">VIDEO</span>
-                    </div>
-                    <img class="media-card-thumb-img" src="${hasThumb ? thumb : ''}" alt="${v.name}" loading="lazy" style="${hasThumb ? '' : 'display:none;'}">
-                    <span class="media-card-badge" style="${durationText ? '' : 'display:none;'}">${durationText}</span>
-                </div>
-                <div class="media-card-info">
-                    <div class="media-card-name" title="${v.name}">${v.name}</div>
-                </div>
-            `;
-        }
-        const thumbWrap = card.querySelector('.media-card-thumb-wrap');
-        const rawPreview = v.blobUrl || v.path;
-        const previewSrc = (window.resolveFileUrl ? window.resolveFileUrl(rawPreview) : rawPreview) || rawPreview;
-        if (thumbWrap && previewSrc) {
-            let previewVideo = null;
-            const stopPreview = () => {
-                if (activeVideoPreviewCard === card) stopVideoPreview();
-            };
-            const startPreview = () => {
+        };
+
+        if (kind === 'video') {
+            card.addEventListener('mouseenter', () => {
+                const v = card._boundItem;
+                if (!v || v._synthetic) return;
+                enqueueItemMeta(v, card, true);
                 if (activeVideoPreviewCard === card) return;
+                const rawPreview = v.blobUrl || v.url || v.path;
+                const previewSrc = (window.resolveFileUrl ? window.resolveFileUrl(rawPreview) : rawPreview) || rawPreview;
+                if (!previewSrc) return;
                 stopVideoPreview();
-                if (!previewVideo) {
-                    previewVideo = document.createElement('video');
-                    previewVideo.className = 'media-card-preview';
-                    previewVideo.muted = true;
-                    previewVideo.playsInline = true;
-                    previewVideo.loop = true;
-                    previewVideo.preload = 'none';
-                    const badge = thumbWrap.querySelector('.media-card-badge');
-                    thumbWrap.insertBefore(previewVideo, badge || null);
+                if (!card._previewVideo) {
+                    const pv = document.createElement('video');
+                    pv.className = 'media-card-preview';
+                    pv.muted = true;
+                    pv.playsInline = true;
+                    pv.loop = true;
+                    pv.preload = 'none';
+                    card._thumbWrap.insertBefore(pv, card._badge || null);
+                    card._previewVideo = pv;
                 }
-                previewVideo.src = previewSrc;
-                previewVideo.style.display = 'block';
-                activeVideoPreview = previewVideo;
+                const pv = card._previewVideo;
+                pv.src = previewSrc;
+                pv.style.display = 'block';
+                activeVideoPreview = pv;
                 activeVideoPreviewCard = card;
-                const playback = previewVideo.play();
+                const playback = pv.play();
                 if (playback && typeof playback.catch === 'function') {
-                    playback.catch((error) => {
-                        if (activeVideoPreview === previewVideo &&
-                            error.name !== 'AbortError') {
-                            console.warn('[MediaDrawer] Video thumbnail preview failed:', error);
-                            stopPreview();
+                    playback.catch((err) => {
+                        if (activeVideoPreview === pv && err && err.name !== 'AbortError') {
+                            if (window.ResourceSystem && typeof window.ResourceSystem.reportMissingResource === 'function') {
+                                window.ResourceSystem.reportMissingResource(v.path, previewSrc, 'video_preview_error', false, 'video');
+                            }
+                            stopVideoPreview();
                         }
                     });
                 }
-            };
-            card.addEventListener('mouseenter', startPreview);
-            card.addEventListener('mouseleave', stopPreview);
+            });
+            card.addEventListener('mouseleave', () => {
+                if (activeVideoPreviewCard === card) stopVideoPreview();
+            });
         }
+
         card.addEventListener('click', () => {
-            addMediaToTimeline(v, card);
+            if (card._boundItem) addMediaToTimeline(card._boundItem, card);
         });
         return card;
     }
-    function renderVideoBatch(reset = false) {
-        const grid = document.getElementById('media-video-grid');
-        const empty = document.getElementById('media-video-empty');
-        if (!grid) return;
-        const list = mediaStore.video;
-        if (!list.length) {
-            stopVideoPreview();
-            grid.innerHTML = '';
-            if (empty) empty.style.display = 'block';
-            renderedCounts.video = 0;
+
+    function bindMediaCard(card, item) {
+        if (!card || !item) return;
+        card._boundItem = item;
+        card.dataset.path = item.path || '';
+        card._nameEl.textContent = item.name || '';
+        card._nameEl.title = item.name || '';
+
+        const durText = (item.type === 'video' && item.duration > 0) ? formatTime(item.duration) : '';
+        card.title = `${item.name}${durText ? ' (' + durText + ')' : ''}\nClick để thêm vào Timeline`;
+
+        const rawThumb = item.type === 'video' ? (item.thumb || '') : (item.thumb || item.blobUrl || item.url || item.path || '');
+        const resolvedThumb = rawThumb ? ((window.resolveFileUrl ? window.resolveFileUrl(rawThumb) : rawThumb) || rawThumb) : '';
+        if (resolvedThumb && !item._synthetic) {
+            if (card._img.getAttribute('src') !== resolvedThumb) {
+                card._img.style.display = 'none';
+                card._img.src = resolvedThumb;
+            } else if (card._img.complete && card._img.naturalWidth > 0) {
+                card._img.style.display = 'block';
+            }
+        } else {
+            card._img.removeAttribute('src');
+            card._img.style.display = 'none';
+        }
+
+        if (card._badge) {
+            if (durText && durText !== '--:--') {
+                card._badge.textContent = durText;
+                card._badge.style.display = 'block';
+            } else {
+                card._badge.textContent = '';
+                card._badge.style.display = 'none';
+            }
+        }
+
+        if (item.type === 'video' && !isItemMetaReady(item)) {
+            enqueueItemMeta(item, card, false);
+        }
+    }
+
+    function unbindMediaCard(card) {
+        if (!card) return;
+        if (activeVideoPreviewCard === card) stopVideoPreview();
+        card._boundItem = null;
+    }
+
+    function setAudioCoverVisual(row, isPlaying) {
+        if (!row || !row._cover) return;
+        const item = row._boundItem;
+        if (isPlaying) {
+            row.classList.add('is-playing');
+            row._cover.innerHTML = `<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" stroke="none"><rect x="6" y="4" width="4" height="16"></rect><rect x="14" y="4" width="4" height="16"></rect></svg>`;
+            row._cover.style.background = 'rgba(16, 185, 129, 0.2)';
+            row._cover.style.color = '#10b981';
             return;
         }
-        if (empty) empty.style.display = 'none';
-        if (reset || renderedCounts.video === 0) {
-            stopVideoPreview();
-            grid.innerHTML = '';
-            renderedCounts.video = 0;
+        row.classList.remove('is-playing');
+        row._cover.style.color = '';
+        if (item && item.thumb) {
+            row._cover.style.background = '';
+            row._cover.innerHTML = `<img src="${item.thumb}" alt="" class="audio-track-img" onerror="this.style.display='none'">`;
+        } else {
+            const displayName = (item && (item.title || item.name)) || 'audio';
+            let hash = 0;
+            for (let i = 0; i < displayName.length; i++) hash += displayName.charCodeAt(i);
+            const bgGrad = AUDIO_CARD_GRADIENTS[Math.abs(hash) % AUDIO_CARD_GRADIENTS.length];
+            row._cover.style.background = bgGrad;
+            row._cover.innerHTML = `<svg class="audio-note-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"></path><circle cx="6" cy="18" r="3"></circle><circle cx="18" cy="16" r="3"></circle></svg>`;
         }
-        const startIdx = renderedCounts.video;
-        const endIdx = Math.min(list.length, startIdx + PAGE_SIZE);
-        if (startIdx >= endIdx) return;
-        let idx = startIdx;
-        function renderNext() {
-            if (activeTab !== 'video' || idx >= endIdx) return;
-            const item = list[idx];
-            if (!findElementByPath('.media-card', item.path)) {
-                grid.appendChild(createVideoCard(item));
-            }
-            idx++;
-            renderedCounts.video = idx;
-            if (idx < endIdx) {
-                requestAnimationFrame(renderNext);
-            } else {
-                ensureEnoughContent();
-            }
-        }
-        renderNext();
     }
-    function createImageCard(im) {
-        const rawSrc = im.thumb || im.blobUrl || im.path;
-        const src = (window.resolveFileUrl ? window.resolveFileUrl(rawSrc) : rawSrc) || rawSrc;
-        const card = (window.Templates && typeof window.Templates.renderElement === 'function')
-            ? Templates.renderElement('media-card', {
-                path: im.path,
-                name: im.name,
-                src,
-                isVideo: false
-            })
-            : document.createElement('div');
-        if (!window.Templates) {
-            card.className = 'media-card';
-            card.dataset.path = im.path;
-            card.title = `${im.name}\nClick to add to timeline`;
-            card.innerHTML = `
-                <div class="media-card-thumb-wrap">
-                    <img src="${src}" alt="${im.name}" loading="lazy">
-                </div>
-                <div class="media-card-info">
-                    <div class="media-card-name" title="${im.name}">${im.name}</div>
-                </div>
-            `;
-        }
-        card.addEventListener('click', () => {
-            addMediaToTimeline(im, card);
-        });
-        return card;
-    }
-    function renderImageBatch(reset = false) {
-        const grid = document.getElementById('media-image-grid');
-        const empty = document.getElementById('media-image-empty');
-        if (!grid) return;
-        const list = mediaStore.image;
-        if (!list.length) {
-            grid.innerHTML = '';
-            if (empty) empty.style.display = 'block';
-            renderedCounts.image = 0;
-            return;
-        }
-        if (empty) empty.style.display = 'none';
-        if (reset || renderedCounts.image === 0) {
-            grid.innerHTML = '';
-            renderedCounts.image = 0;
-        }
-        const startIdx = renderedCounts.image;
-        const endIdx = Math.min(list.length, startIdx + PAGE_SIZE);
-        if (startIdx >= endIdx) return;
-        let idx = startIdx;
-        function renderNext() {
-            if (activeTab !== 'image' || idx >= endIdx) return;
-            const item = list[idx];
-            if (!findElementByPath('.media-card', item.path)) {
-                grid.appendChild(createImageCard(item));
-            }
-            idx++;
-            renderedCounts.image = idx;
-            if (idx < endIdx) {
-                requestAnimationFrame(renderNext);
-            } else {
-                ensureEnoughContent();
-            }
-        }
-        renderNext();
-    }
-    function createAudioRow(aud) {
-        ensureItemMetaLazy(aud);
-        const displayName = aud.title || (aud.name ? aud.name.replace(/\.[^/.]+$/, "") : "audio");
-        const durationText = formatTime(aud.duration || 180);
-        const artist = aud.artist || 'BUNE Music';
+
+    function createPooledAudioRow() {
         const row = document.createElement('div');
         row.className = 'audio-track-item';
-        row.dataset.path = aud.path;
-        row.title = `Click to add "${displayName}" to timeline`;
-        // Tạo màu gradient đại diện nếu chưa có ảnh APIC
-        const gradients = [
-            'linear-gradient(135deg, #1e3a8a, #06b6d4)',
-            'linear-gradient(135deg, #7c2d12, #f59e0b)',
-            'linear-gradient(135deg, #4c1d95, #ec4899)',
-            'linear-gradient(135deg, #064e3b, #10b981)',
-            'linear-gradient(135deg, #831843, #f43f5e)'
-        ];
-        const hash = Math.abs(String(displayName).split('').reduce((acc, c) => acc + c.charCodeAt(0), 0));
-        const bgGrad = gradients[hash % gradients.length];
-        const coverHtml = aud.thumb
-            ? `<img src="${aud.thumb}" alt="${displayName}" class="audio-track-img">`
-            : `<div class="audio-track-cover-badge" style="background: ${bgGrad};">
-                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"></path><circle cx="6" cy="18" r="3"></circle><circle cx="18" cy="16" r="3"></circle></svg>
-               </div>`;
         row.innerHTML = `
-            <div class="audio-track-cover">${coverHtml}</div>
+            <div class="audio-track-cover" title="Click để nghe thử"></div>
             <div class="audio-track-meta">
-                <span class="audio-track-title">${displayName}</span>
-                <span class="audio-track-sub">${durationText} · ${artist}</span>
+                <span class="audio-track-title"></span>
+                <span class="audio-track-sub"></span>
             </div>
             <div class="audio-track-actions">
-                <button type="button" class="audio-track-btn audio-play-btn" title="Nghe thử">
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
-                </button>
-                <button type="button" class="audio-track-btn audio-add-btn" title="Thêm vào timeline">
+                <button type="button" class="audio-track-btn add-btn audio-add-btn" title="Thêm vào timeline">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
                 </button>
             </div>
         `;
-        const playBtn = row.querySelector('.audio-play-btn');
-        if (playBtn) {
-            playBtn.addEventListener('click', (e) => {
-                e.stopPropagation();
-                toggleAudioPreview(aud, row, playBtn);
-            });
-        }
-        const addBtn = row.querySelector('.audio-add-btn');
-        if (addBtn) {
-            addBtn.addEventListener('click', (e) => {
-                e.stopPropagation();
-                addMediaToTimeline(aud, row);
-            });
-        }
+        row._cover = row.querySelector('.audio-track-cover');
+        row._titleEl = row.querySelector('.audio-track-title');
+        row._subEl = row.querySelector('.audio-track-sub');
+        row._addBtn = row.querySelector('.add-btn');
+        row._boundItem = null;
+
+        row._cover.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (row._boundItem) toggleAudioPreview(row._boundItem, row);
+        });
+        row._addBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (row._boundItem) addMediaToTimeline(row._boundItem, row);
+        });
         row.addEventListener('click', () => {
-            addMediaToTimeline(aud, row);
+            if (row._boundItem) addMediaToTimeline(row._boundItem, row);
+        });
+        row.addEventListener('mouseenter', () => {
+            if (row._boundItem && !isItemMetaReady(row._boundItem)) {
+                enqueueItemMeta(row._boundItem, row, true);
+            }
         });
         return row;
     }
-    function renderAudioBatch(reset = false) {
-        const listEl = document.getElementById('media-audio-list');
-        const empty = document.getElementById('media-audio-empty');
-        if (!listEl) return;
-        const list = mediaStore.audio;
-        if (!list.length) {
-            listEl.innerHTML = '';
-            if (empty) empty.style.display = 'block';
-            renderedCounts.audio = 0;
-            return;
+
+    function bindAudioRow(row, item) {
+        if (!row || !item) return;
+        row._boundItem = item;
+        const displayName = item.title || (item.name ? item.name.replace(/\.[^/.]+$/, '') : 'audio');
+        const trackKey = item.path || item.src || item.name || '';
+        row.dataset.path = trackKey;
+        row.dataset.trackPath = trackKey;
+        row.dataset.genre = item._genreLower || 'all';
+        row.dataset.title = displayName.toLowerCase();
+        row.dataset.artist = item._artistLower || '';
+        row.title = `Click để thêm "${displayName}" vào timeline`;
+
+        row._titleEl.textContent = displayName;
+        let durStr = '';
+        if (typeof item.duration === 'number' && item.duration > 0) durStr = formatTime(item.duration);
+        else if (typeof item.duration === 'string' && item.duration !== '00:00' && item.duration !== '--:--') durStr = item.duration;
+        const rawArtist = item.artist || '';
+        const artistStr = (rawArtist && rawArtist !== 'Audio' && rawArtist !== 'Unknown Artist' && rawArtist !== 'BUNE Music') ? rawArtist : '';
+        const parts = [durStr, artistStr].filter(Boolean);
+        row._subEl.textContent = parts.join(' · ');
+        row._subEl.style.display = parts.length ? '' : 'none';
+
+        const isPlaying = Boolean(playingAudioPath && playingAudioPath === trackKey && previewAudio && !previewAudio.paused);
+        if (isPlaying) playingAudioRow = row;
+        setAudioCoverVisual(row, isPlaying);
+
+        if (!isItemMetaReady(item)) {
+            enqueueItemMeta(item, row, false);
         }
-        if (empty) empty.style.display = 'none';
-        if (reset || renderedCounts.audio === 0) {
-            listEl.innerHTML = '';
-            renderedCounts.audio = 0;
-        }
-        const startIdx = renderedCounts.audio;
-        const endIdx = Math.min(list.length, startIdx + PAGE_SIZE);
-        if (startIdx >= endIdx) return;
-        let idx = startIdx;
-        function renderNext() {
-            if (activeTab !== 'audio' || idx >= endIdx) return;
-            const item = list[idx];
-            if (!findElementByPath('.media-audio-item', item.path)) {
-                listEl.appendChild(createAudioRow(item));
-            }
-            idx++;
-            renderedCounts.audio = idx;
-            if (idx < endIdx) {
-                requestAnimationFrame(renderNext);
-            } else {
-                ensureEnoughContent();
-            }
-        }
-        renderNext();
     }
-    function toggleAudioPreview(aud, row, btn) {
-        if (previewAudio && playingAudioRow === row) {
+
+    function unbindAudioRow(row) {
+        if (!row) return;
+        if (playingAudioRow === row) playingAudioRow = null;
+        row.classList.remove('is-playing');
+        row._boundItem = null;
+    }
+
+    function ensureVirtualGrid(type) {
+        if (virtualGrids[type]) return virtualGrids[type];
+        const containerId = type === 'video' ? 'media-video-grid' : (type === 'image' ? 'media-image-grid' : 'media-audio-list');
+        const container = document.getElementById(containerId);
+        if (!container || !window.StockCutUI || !window.StockCutUI.VirtualGrid) return null;
+        const scrollEl = container.closest('.pane-scroll-area') || container.closest('.media-drawer-body') || container.parentElement;
+        if (!scrollEl) return null;
+
+        container.innerHTML = '';
+        if (type === 'audio') {
+            virtualGrids.audio = new window.StockCutUI.VirtualGrid({
+                scrollEl,
+                contentEl: container,
+                cols: 1,
+                gapX: 0,
+                gapY: 2,
+                rowHeight: 52,
+                overscanRows: 3,
+                createNode: createPooledAudioRow,
+                bindNode: (node, item) => bindAudioRow(node, item),
+                unbindNode: (node) => unbindAudioRow(node)
+            });
+        } else {
+            virtualGrids[type] = new window.StockCutUI.VirtualGrid({
+                scrollEl,
+                contentEl: container,
+                cols: 2,
+                gapX: 8,
+                gapY: 8,
+                rowHeight: 112,
+                getRowHeight: (cellW) => Math.ceil(cellW * 9 / 16) + 28,
+                overscanRows: 2,
+                createNode: () => createPooledMediaCard(type),
+                bindNode: (node, item) => bindMediaCard(node, item),
+                unbindNode: (node) => unbindMediaCard(node)
+            });
+        }
+        return virtualGrids[type];
+    }
+
+    function refreshVirtualTab(type, resetScroll = false) {
+        const list = computeFilteredList(type);
+        const emptyId = type === 'video' ? 'media-video-empty' : (type === 'image' ? 'media-image-empty' : 'media-audio-empty');
+        const emptyEl = document.getElementById(emptyId);
+        if (emptyEl) emptyEl.style.display = list.length === 0 ? 'block' : 'none';
+        const vg = ensureVirtualGrid(type);
+        if (vg) {
+            vg.setItems(list, resetScroll);
+        }
+    }
+
+    function renderVideoBatch(reset = false) {
+        ensureLoaded();
+        refreshVirtualTab('video', reset);
+    }
+
+    function renderImageBatch(reset = false) {
+        ensureLoaded();
+        refreshVirtualTab('image', reset);
+    }
+
+    function renderAudioBatch(reset = false) {
+        ensureLoaded();
+        refreshVirtualTab('audio', reset);
+    }
+
+    function renderCurrentTab(reset = false) {
+        if (activeTab === 'video') renderVideoBatch(reset);
+        else if (activeTab === 'image') renderImageBatch(reset);
+        else if (activeTab === 'audio') renderAudioBatch(reset);
+    }
+
+    function setMediaSearch(query) {
+        mediaSearchQuery = String(query || '').trim().toLowerCase();
+        refreshVirtualTab('video', true);
+        refreshVirtualTab('image', true);
+    }
+
+    function setAudioFilter(genre, query) {
+        if (genre !== undefined && genre !== null) {
+            audioGenreFilter = String(genre).trim().toLowerCase() || 'all';
+        }
+        if (query !== undefined && query !== null) {
+            audioSearchQuery = String(query).trim().toLowerCase();
+        }
+        ensureLoaded().then(() => refreshVirtualTab('audio', true));
+        refreshVirtualTab('audio', true);
+    }
+
+    function toggleAudioPreview(aud, row) {
+        const trackKey = aud.path || aud.src || aud.name || '';
+        if (previewAudio && playingAudioPath === trackKey) {
             stopAudioPreview();
             return;
         }
         stopAudioPreview();
-        const src = aud.blobUrl || aud.path;
+        const rawSrc = aud.blobUrl || aud.url || aud.path;
+        const src = (window.ResourceSystem ? window.ResourceSystem.resolveUrl(rawSrc) : (window.resolveFileUrl ? window.resolveFileUrl(rawSrc) : rawSrc)) || rawSrc;
         if (!src) return;
         previewAudio = new Audio(src);
+        playingAudioPath = trackKey;
         playingAudioRow = row;
-        btn.innerHTML = '⏸';
-        btn.classList.add('is-playing');
+        setAudioCoverVisual(row, true);
         previewAudio.onended = () => stopAudioPreview();
-        previewAudio.onerror = () => stopAudioPreview();
+        previewAudio.onerror = () => {
+            if (window.ResourceSystem && typeof window.ResourceSystem.reportMissingResource === 'function') {
+                window.ResourceSystem.reportMissingResource(trackKey, src, 'audio_preview_error', false, 'audio');
+            }
+            stopAudioPreview();
+        };
         previewAudio.play().catch(() => stopAudioPreview());
     }
+
     function stopAudioPreview() {
         if (previewAudio) {
-            previewAudio.pause();
-            previewAudio.currentTime = 0;
+            try {
+                previewAudio.pause();
+                previewAudio.currentTime = 0;
+            } catch (_) {}
             previewAudio = null;
         }
+        playingAudioPath = '';
         if (playingAudioRow) {
-            const btn = playingAudioRow.querySelector('.media-audio-play-btn');
-            if (btn) {
-                btn.innerHTML = '▶';
-                btn.classList.remove('is-playing');
-            }
+            setAudioCoverVisual(playingAudioRow, false);
             playingAudioRow = null;
         }
     }
+
     // ========================================================================
-    // 7. CHÈN VÀO TIMELINE JSON (LINK TUYỆT ĐỐI)
+    // 8. CHÈN VÀO TIMELINE JSON
     // ========================================================================
     function addMediaToTimeline(mediaItem, elItem) {
         const curMs = Math.max(0, Math.round(typeof getAccurateTimeMs === 'function' ? getAccurateTimeMs() : (state.currentTimeMs || 0)));
         const start = curMs;
         let end;
         let newItem;
-        const durMs = mediaItem.duration ? Math.round(mediaItem.duration * 1000) : 0;
-        const absSrc = mediaItem.path; // Link tuyệt đối (e.g. /Asset/video/Solo.mp4 hoặc https://...)
+        const durMs = (typeof mediaItem.duration === 'number' && mediaItem.duration > 0) ? Math.round(mediaItem.duration * 1000) : 0;
+        const absSrc = mediaItem.path;
         if (mediaItem.type === 'video') {
             end = start + (durMs > 0 ? durMs : 5000);
-            newItem = {
-                type: 'video',
-                src: absSrc,
-                start: start,
-                end: end,
-                width: '100%',
-                height: '100%',
-                objectFit: 'cover',
-                volume: 1
-            };
+            newItem = { type: 'video', src: absSrc, start, end, width: '100%', height: '100%', objectFit: 'cover', volume: 1 };
         } else if (mediaItem.type === 'image') {
             end = start + 5000;
-            newItem = {
-                type: 'image',
-                src: absSrc,
-                start: start,
-                end: end,
-                width: '100%',
-                height: '100%',
-                objectFit: 'cover'
-            };
+            newItem = { type: 'image', src: absSrc, start, end, width: '100%', height: '100%', objectFit: 'cover' };
         } else if (mediaItem.type === 'audio') {
             end = start + (durMs > 0 ? durMs : 30000);
-            newItem = {
-                type: 'audio',
-                src: absSrc,
-                start: start,
-                end: end,
-                volume: 1
-            };
+            newItem = { type: 'audio', src: absSrc, start, end, volume: 1 };
         }
         const rawTimeline = (typeof window.getProjectTabData === 'function')
             ? window.getProjectTabData('timeline')
@@ -1243,9 +1309,13 @@
             }
         }
         timelineList.splice(insertIdx, 0, newItem);
-        // Đăng ký ngay blob URL với TimelineEngine để live preview hiển thị tức thì
-        if (mediaItem.blobUrl) {
-            registerAssetWithEngine(mediaItem.path, mediaItem.name, mediaItem.blobUrl);
+        if (mediaItem.blobUrl || mediaItem.path) {
+            registerAssetWithEngine(mediaItem.path, mediaItem.name, mediaItem.blobUrl || mediaItem.path, {
+                url: mediaItem.blobUrl || mediaItem.path,
+                file: mediaItem.file || null,
+                size: mediaItem.size || 0,
+                isProjectFile: false
+            }, true);
         }
         const targetSnippet = `"src": "${mediaItem.path}"`;
         if (typeof window.updateProjectTabData === 'function') {
@@ -1262,13 +1332,14 @@
         if (UI.statusText) {
             const typeLabel = mediaItem.type === 'video' ? 'video' : (mediaItem.type === 'audio' ? 'âm thanh' : 'hình ảnh');
             const durSec = Math.round((end - start) / 1000);
-            UI.statusText.innerText = `✓ Đã thêm ${typeLabel} "${mediaItem.name}" (+${durSec}s tại ${start}ms)`;
+            UI.statusText.innerText = `Đã thêm ${typeLabel} "${mediaItem.name}" (+${durSec}s tại ${start}ms)`;
             UI.statusText.classList.add('is-success');
             setTimeout(() => UI.statusText.classList.remove('is-success'), 3000);
         }
     }
+
     // ========================================================================
-    // 8. CHUYỂN TAB & TOGGLE DRAWER
+    // 9. TAB SWITCHING & DRAWER EVENTS
     // ========================================================================
     function updateRailButtons(isOpen) {
         const railMedia = document.getElementById('act-media-btn');
@@ -1288,9 +1359,10 @@
         if (railText) railText.classList.toggle('active', activeTab === 'font');
         if (railEffect) railEffect.classList.toggle('active', activeTab === 'effect');
     }
+
     function switchTab(tab, force = false) {
         if (!tab) return;
-        if (tab === activeTab && !force && renderedCounts[activeTab] > 0) return;
+        ensureLoaded();
         const tabBtns = document.querySelectorAll('.media-tab-btn');
         tabBtns.forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
         const targetPaneId = (tab === 'font') ? 'media-tab-fonts' : (tab === 'effect') ? 'media-tab-effects' : `media-tab-${tab}`;
@@ -1301,13 +1373,11 @@
         stopAudioPreview();
         stopVideoPreview();
         if (tab === 'video' || tab === 'image' || tab === 'audio') {
-            if (renderedCounts[activeTab] === 0 || force) {
-                renderCurrentTab(false);
-            } else {
-                ensureEnoughContent();
-            }
+            refreshVirtualTab(tab, force);
+            if (virtualGrids[tab]) virtualGrids[tab].updateLayout();
         }
     }
+
     function toggleMediaDrawer() {
         const drawer = document.getElementById('media-drawer');
         const mediaBtn = document.getElementById('media-btn');
@@ -1329,6 +1399,7 @@
                 styleBtn.classList.remove('is-active');
                 styleBtn.setAttribute('aria-expanded', 'false');
             }
+            ensureLoaded();
         } else {
             stopAudioPreview();
             stopVideoPreview();
@@ -1336,17 +1407,12 @@
         drawer.classList.toggle('is-open', willOpen);
         if (mediaBtn) mediaBtn.classList.toggle('is-active', willOpen);
         updateRailButtons(willOpen);
-        if (willOpen) {
-            if (renderedCounts[activeTab] === 0) {
-                renderCurrentTab(false);
-            } else {
-                ensureEnoughContent();
-            }
-        }
+        if (willOpen) renderCurrentTab(false);
         setTimeout(() => {
             if (typeof refreshViewport === 'function') refreshViewport();
         }, 280);
     }
+
     function openTab(tab) {
         const drawer = document.getElementById('media-drawer');
         if (!drawer) return;
@@ -1354,66 +1420,45 @@
         if (isOpen && activeTab === tab) {
             toggleMediaDrawer();
         } else {
-            if (!isOpen) {
-                toggleMediaDrawer();
-            }
-            if (tab && tab !== activeTab) {
-                switchTab(tab);
-            } else {
-                updateRailButtons(true);
-            }
+            if (!isOpen) toggleMediaDrawer();
+            if (tab && tab !== activeTab) switchTab(tab);
+            else updateRailButtons(true);
         }
     }
-    // ========================================================================
-    // 9. EVENT LISTENERS: DOUBLE CLICK, DRAG & DROP, URL INPUT
-    // ========================================================================
+
     function initMediaDrawer() {
         const mediaBtn = document.getElementById('media-btn');
-        if (mediaBtn) {
-            mediaBtn.addEventListener('click', toggleMediaDrawer);
-        }
-        // 1. Chuyển Tab (video | image | audio)
-        const tabBtns = document.querySelectorAll('.media-tab-btn');
-        tabBtns.forEach(btn => {
-            btn.addEventListener('click', () => {
-                switchTab(btn.dataset.tab);
-            });
+        if (mediaBtn) mediaBtn.addEventListener('click', toggleMediaDrawer);
+
+        document.querySelectorAll('.media-tab-btn').forEach(btn => {
+            btn.addEventListener('click', () => switchTab(btn.dataset.tab));
         });
-        // 2. Text box nhập link URL media online
+
         const urlInput = document.getElementById('media-url-input');
         if (urlInput) {
             urlInput.addEventListener('keydown', (e) => {
                 if (e.key === 'Enter') {
                     e.preventDefault();
-                    const val = urlInput.value;
-                    handleOnlineUrlInput(val);
+                    handleOnlineUrlInput(urlInput.value);
                 }
             });
         }
-        // 3. File input ẩn khi double-click hoặc kéo thả
+
         const fileInput = document.getElementById('media-file-input');
         if (fileInput) {
             fileInput.addEventListener('change', () => {
                 const files = Array.from(fileInput.files || []);
-                if (files.length) {
-                    importFiles(files, true);
-                }
+                if (files.length) importFiles(files, true);
                 fileInput.value = '';
             });
         }
-        // 4. Double click vào vùng trống trong tab -> mở chọn file
+
         const drawerBody = document.querySelector('.media-drawer-body');
         if (drawerBody) {
             drawerBody.addEventListener('dblclick', (e) => {
-                if (e.target.closest('.media-card') ||
-                    e.target.closest('.media-audio-item') ||
-                    e.target.closest('button') ||
-                    e.target.closest('input')) {
-                    return;
-                }
+                if (e.target.closest('.media-card, .audio-track-item, .media-audio-item, button, input')) return;
                 if (fileInput) fileInput.click();
             });
-            // 5. Drag & Drop thẳng vào tab kèm lớp phủ mờ có chữ "insert file ABC.."
             let dragCounter = 0;
             const dragOverlay = document.getElementById('media-drag-overlay');
             const dragText = document.getElementById('media-drag-text');
@@ -1426,17 +1471,14 @@
                         for (const it of e.dataTransfer.items) {
                             if (it.kind === 'file') {
                                 const f = it.getAsFile ? it.getAsFile() : null;
-                                if (f && f.name) {
-                                    fileName = f.name;
-                                    break;
-                                }
+                                if (f && f.name) { fileName = f.name; break; }
                             }
                         }
                     }
                     if (!fileName && e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
                         fileName = e.dataTransfer.files[0].name;
                     }
-                    dragText.textContent = fileName ? `insert file ${fileName}..` : `insert file..`;
+                    if (dragText) dragText.textContent = fileName ? `insert file ${fileName}..` : 'insert file..';
                     dragOverlay.classList.add('is-active');
                 }
             });
@@ -1457,84 +1499,68 @@
                 dragCounter = 0;
                 if (dragOverlay) dragOverlay.classList.remove('is-active');
                 const files = Array.from(e.dataTransfer ? e.dataTransfer.files : []);
-                if (files.length) {
-                    await importFiles(files, true);
-                }
+                if (files.length) await importFiles(files, true);
             });
-            // 6. Cuộn lười biếng (Lazy loading): nạp thêm khi kéo xuống gần đáy
-            drawerBody.addEventListener('scroll', onDrawerScroll, { passive: true });
         }
-        // Khi load project: chỉ add thêm file mới ngầm, KHÔNG load toàn bộ, KHÔNG cướp statusText
+
         window.addEventListener('project-loaded', async (e) => {
             const handle = (e.detail && e.detail.dirHandle) || (state && state.dirHandle);
-            if (handle) {
-                await syncProjectMedia(handle);
-            }
+            if (handle) await syncProjectMedia(handle);
         });
-        // Tải sẵn dữ liệu toàn cục từ IndexedDB
-        initGlobalMediaStore();
 
-        // Lắng nghe sự kiện vi sai từ Trung tâm quản lý tài nguyên (StockCut Resource System)
+        // Deferred idle boot: không chặn WASM + RenderWorker + Active Project khi mở trang!
+        const scheduleIdleHydrate = () => {
+            if (typeof window.requestIdleCallback === 'function') {
+                window.requestIdleCallback(() => { initGlobalMediaStore(false); }, { timeout: 600 });
+            } else {
+                setTimeout(() => { initGlobalMediaStore(false); }, 150);
+            }
+        };
+        scheduleIdleHydrate();
+
         if (window.ResourceSystem) {
             window.ResourceSystem.on('add', (desc) => {
-                let type = desc.type;
-                const ext = (desc.name || desc.path || '').split('.').pop().toLowerCase();
-                if (['mp3', 'wav', 'm4a', 'ogg', 'flac', 'aac', 'wma'].includes(ext)) type = 'audio';
-                else if (['png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'bmp'].includes(ext)) type = 'image';
-                else if (['mp4', 'webm', 'mov', 'mkv', 'avi', 'm4v'].includes(ext)) type = 'video';
-                desc.type = type;
-                if (mediaStore[type] && !mediaStore[type].some(x => x.path === desc.path || x.id === desc.id)) {
-                    mediaStore[type].push(desc);
-                    if (type === activeTab && renderedCounts[type] < PAGE_SIZE) {
-                        appendSingleItemToCurrentTab(desc, false);
-                    }
+                if (!desc || !desc.path) return;
+                const type = inferMediaType(desc, '');
+                if (type === 'video' || type === 'image' || type === 'audio') {
+                    desc.type = type;
+                    addItemToStore(desc, false);
                 }
             });
             window.ResourceSystem.on('remove', (desc) => {
-                const type = desc.type;
-                if (mediaStore[type]) {
-                    const idx = mediaStore[type].findIndex(x => x.path === desc.path || x.id === desc.id);
-                    if (idx !== -1) mediaStore[type].splice(idx, 1);
-                    const gridId = type === 'video' ? 'media-video-grid' : (type === 'image' ? 'media-image-grid' : 'media-audio-list');
-                    const grid = document.getElementById(gridId);
-                    if (grid) {
-                        const el = grid.querySelector(`[data-id="${CSS.escape(desc.id)}"]`);
-                        if (el) el.remove();
-                    }
-                }
+                if (!desc) return;
+                const type = inferMediaType(desc, desc.type || '');
+                if (mediaStore[type]) removeItemFromStore(type, desc.path || desc.id);
             });
         }
     }
+
     if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', initMediaDrawer);
+        document.addEventListener('DOMContentLoaded', initMediaDrawer, { once: true });
     } else {
         initMediaDrawer();
     }
+
     const SFX_ITEMS = [
-        { name: "Swish", duration: 1.2, cat: "BCD Studio · Transition", iconColor: "#06b6d4", path: "/Asset/audio/swish.mp3" },
-        { name: "Vine Boom", duration: 1.5, cat: "Meme SFX · Impact", iconColor: "#f59e0b", path: "/Asset/audio/vine-boom.mp3" },
-        { name: "Magic Reveal", duration: 2.1, cat: "BCD Studio · Magic", iconColor: "#a855f7", path: "/Asset/audio/magic-reveal.mp3" },
-        { name: "Crowded People (Indoors)", duration: 104, cat: "Ai-tomo · Ambience", iconColor: "#10b981", path: "/Asset/audio/crowd.mp3" },
-        { name: "Whoosh Air Fast", duration: 0.8, cat: "Action · Whoosh", iconColor: "#3b82f6", path: "/Asset/audio/whoosh.mp3" },
-        { name: "Camera Shutter", duration: 1.1, cat: "Foley · Click", iconColor: "#ec4899", path: "/Asset/audio/shutter.mp3" },
-        { name: "Pop Bubble", duration: 0.5, cat: "Interface · Pop", iconColor: "#14b8a6", path: "/Asset/audio/pop.mp3" },
-        { name: "Sub Bass Drop", duration: 2.5, cat: "Impact · Bass", iconColor: "#6366f1", path: "/Asset/audio/bass-drop.mp3" }
+        { name: 'Swish', duration: 1.2, cat: 'BCD Studio · Transition', path: '/Asset/audio/swish.mp3' },
+        { name: 'Vine Boom', duration: 1.5, cat: 'Meme SFX · Impact', path: '/Asset/audio/vine-boom.mp3' },
+        { name: 'Magic Reveal', duration: 2.1, cat: 'BCD Studio · Magic', path: '/Asset/audio/magic-reveal.mp3' },
+        { name: 'Crowded People (Indoors)', duration: 104, cat: 'Ai-tomo · Ambience', path: '/Asset/audio/crowd.mp3' },
+        { name: 'Whoosh Air Fast', duration: 0.8, cat: 'Action · Whoosh', path: '/Asset/audio/whoosh.mp3' },
+        { name: 'Camera Shutter', duration: 1.1, cat: 'Foley · Click', path: '/Asset/audio/shutter.mp3' },
+        { name: 'Pop Bubble', duration: 0.5, cat: 'Interface · Pop', path: '/Asset/audio/pop.mp3' },
+        { name: 'Sub Bass Drop', duration: 2.5, cat: 'Impact · Bass', path: '/Asset/audio/bass-drop.mp3' }
     ];
+
     function renderSfxList() {
         const sfxContainer = document.getElementById('media-sfx-list');
         if (!sfxContainer || sfxContainer.children.length > 0) return;
+        const frag = document.createDocumentFragment();
         SFX_ITEMS.forEach(sfx => {
-            const item = {
-                type: 'audio',
-                name: sfx.name,
-                title: sfx.name,
-                artist: sfx.cat,
-                duration: sfx.duration,
-                path: sfx.path
-            };
+            const item = { type: 'audio', name: sfx.name, title: sfx.name, artist: sfx.cat, duration: sfx.duration, path: sfx.path };
             const row = document.createElement('div');
             row.className = 'audio-track-item';
-            row.title = `Click to add hiệu ứng âm thanh "${sfx.name}" vào video`;
+            row.title = `Click để thêm hiệu ứng âm thanh "${sfx.name}" vào video`;
             row.innerHTML = `
                 <div class="audio-track-cover" style="background: rgba(255, 255, 255, 0.06);">
                     <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#828294" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
@@ -1553,12 +1579,12 @@
                     </button>
                 </div>
             `;
-            row.addEventListener('click', () => {
-                addMediaToTimeline(item, row);
-            });
-            sfxContainer.appendChild(row);
+            row.addEventListener('click', () => addMediaToTimeline(item, row));
+            frag.appendChild(row);
         });
+        sfxContainer.appendChild(frag);
     }
+
     global.MediaDrawer = {
         importFiles,
         importUrl: handleOnlineUrlInput,
@@ -1568,8 +1594,38 @@
         switchTab,
         renderVideoBatch,
         renderImageBatch,
-        renderSfxList
+        renderAudioBatch,
+        renderSfxList,
+        flushVisibleMediaMeta,
+        setMediaSearch,
+        setAudioFilter,
+        ensureLoaded,
+        getCounts: () => ({
+            video: mediaStore.video.length,
+            image: mediaStore.image.length,
+            audio: mediaStore.audio.length
+        }),
+        getMountedCounts: () => ({
+            video: virtualGrids.video ? virtualGrids.video.mountedCount : 0,
+            image: virtualGrids.image ? virtualGrids.image.mountedCount : 0,
+            audio: virtualGrids.audio ? virtualGrids.audio.mountedCount : 0
+        }),
+        appendMediaItems(type, items) {
+            if (!mediaStore[type] || !Array.isArray(items)) return 0;
+            let added = 0;
+            for (let i = 0; i < items.length; i++) {
+                const it = items[i];
+                if (!it || !it.path) continue;
+                it.type = type;
+                const key = normalizeMediaKey(it.path);
+                if (mediaByPath[type].has(key)) continue;
+                prepareSearchFields(it);
+                mediaByPath[type].set(key, it);
+                mediaStore[type].push(it);
+                added++;
+            }
+            if (added > 0) refreshVirtualTab(type, false);
+            return added;
+        }
     };
 })(typeof window !== 'undefined' ? window : globalThis);
-    // ========================================================================
-    

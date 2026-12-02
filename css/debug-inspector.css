@@ -170,7 +170,6 @@ html {
     outline: none;
     user-select: none;
     box-sizing: border-box;
-    text-transform: uppercase !important;
     flex-shrink: 0;
     overflow: hidden;
     min-width: 0;
@@ -522,12 +521,12 @@ html {
 }
 
 .dbg-fx-grid-row {
-    grid-template-columns: 20px minmax(0, 6fr) minmax(0, 5fr) minmax(0, 5fr) minmax(0, 9fr) minmax(0, 7fr);
+    grid-template-columns: 20px minmax(0, 6fr) minmax(0, 6fr) minmax(0, 3fr) minmax(0, 10fr) minmax(0, 5fr);
 }
 
 /* Row cấu trúc Grid cho Layers: Cố định vị trí các cột # | ID | Loại | Z | Bounds | Trạng thái */
 .dbg-layers-grid-row {
-    grid-template-columns: 20px minmax(0, 6fr) minmax(0, 5fr) minmax(0, 5fr) minmax(0, 9fr) minmax(0, 7fr);
+    grid-template-columns: 20px minmax(0, 6fr) minmax(0, 6fr) minmax(0, 3fr) minmax(0, 10fr) minmax(0, 5fr);
 }
 
 .dbg-grid-header {
@@ -840,8 +839,7 @@ html {
     width: 100%;
     height: 25px;
     background: #141418 !important;
-    border-top: 1px solid var(--border-subtle, #24242c) !important;
-    border-bottom: none !important;
+    border: none !important;
     box-sizing: border-box;
     font-size: 0.72rem;
     line-height: 1 !important;

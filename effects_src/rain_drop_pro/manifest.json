@@ -1,0 +1,223 @@
+{
+  "id": "rain_drop_pro",
+  "name": "Rain Drop Pro",
+  "category": "Nature",
+  "aliases": ["rain_drop", "rain drop", "raindrop", "rain-drop", "raindrop_pro", "rain-drop-pro", "_raindroppro"],
+  "domains": ["D2", "D5"],
+  "assets": {
+    "noise":   { "file": "textures/noise.png",   "wrap": "repeat", "filter": "linear", "flip_y": true },
+    "streaks": { "file": "textures/streaks.png", "wrap": "clamp",  "filter": "linear", "flip_y": true },
+    "bump":    { "file": "textures/bump.png",    "wrap": "clamp",  "filter": "linear", "flip_y": true }
+  },
+  "options": [
+    { "key": "strength",  "uniform": "_strength",  "type": "float", "default": 1.0, "range": [0.0, 2.0], "keyframable": true },
+    { "key": "blur_type", "uniform": "_blur_type", "type": "enum",  "default": 1,   "aliases": ["blurType"], "affects_spec": true,
+      "values": [["gaussian", 0], ["_gaussian", 0], ["glass", 1], ["_glass", 1]] },
+    { "key": "blur",      "uniform": "_blur",      "type": "float", "default": 0.0, "range": [0.0, 2.0], "keyframable": true, "affects_spec": true },
+    {
+      "key": "static1", "uniform": "_enable_static1", "type": "group", "default": true, "legacy_toggle": true, "affects_spec": true,
+      "aliases": ["rain-static-1", "rain_static_1", "_static1"],
+      "children": [
+        { "key": "amount",    "uniform": "_amount1",    "type": "float", "default": 0.5, "range": [0.0, 3.0],  "aliases": ["amount1"] },
+        { "key": "intensity", "uniform": "_intensity1", "type": "float", "default": 1.0, "range": [0.0, 3.0],  "aliases": ["intensity1"] },
+        { "key": "scale",     "uniform": "_scale1",     "type": "float", "default": 4.0, "range": [0.05, 8.0], "aliases": ["scale1"] },
+        { "key": "noise",     "uniform": "_noise1",     "type": "float", "default": 1.2, "range": [0.0, 10.0], "aliases": ["noise1"] },
+        { "key": "speed",     "uniform": "_speed1",     "type": "float", "default": 0.2, "range": [0.0, 3.0],  "aliases": ["speed1"] }
+      ]
+    },
+    {
+      "key": "static2", "uniform": "_enable_static2", "type": "group", "default": true, "legacy_toggle": true, "affects_spec": true,
+      "aliases": ["rain-static-2", "rain_static_2", "_static2"],
+      "children": [
+        { "key": "amount",    "uniform": "_amount2",    "type": "float", "default": 0.5, "range": [0.0, 3.0],  "aliases": ["amount2"] },
+        { "key": "intensity", "uniform": "_intensity2", "type": "float", "default": 1.0, "range": [0.0, 3.0],  "aliases": ["intensity2"] },
+        { "key": "scale",     "uniform": "_scale2",     "type": "float", "default": 1.5, "range": [0.05, 8.0], "aliases": ["scale2"] },
+        { "key": "noise",     "uniform": "_noise2",     "type": "float", "default": 1.2, "range": [0.0, 10.0], "aliases": ["noise2"] },
+        { "key": "speed",     "uniform": "_speed2",     "type": "float", "default": 0.1, "range": [0.0, 3.0],  "aliases": ["speed2"] }
+      ]
+    },
+    {
+      "key": "dynamic", "uniform": "_enable_dynamic", "type": "group", "default": true, "legacy_toggle": true, "affects_spec": true,
+      "aliases": ["rain-dynamic", "rain_dynamic", "_dynamic"],
+      "children": [
+        { "key": "amount",    "uniform": "_amount3",    "type": "float", "default": 0.6, "range": [0.0, 1.0],  "aliases": ["amount3"] },
+        { "key": "intensity", "uniform": "_intensity3", "type": "float", "default": 1.0, "range": [0.0, 3.0],  "aliases": ["intensity3"] },
+        { "key": "scale",     "uniform": "_scale3",     "type": "float", "default": 2.0, "range": [0.05, 8.0], "aliases": ["scale3"] },
+        { "key": "speed",     "uniform": "_speed3",     "type": "float", "default": 0.2, "range": [0.0, 3.0],  "aliases": ["speed3"] }
+      ]
+    },
+    {
+      "key": "trail", "uniform": "_enable_trail", "type": "group", "default": true, "legacy_toggle": true, "affects_spec": true,
+      "aliases": ["rain-trail", "rain_trail", "_trail"],
+      "children": [
+        { "key": "seed",           "uniform": "_seed",           "type": "int",   "default": 0,           "range": [0, 1000] },
+        { "key": "speed",          "uniform": "_speed",          "type": "float", "default": 1.0,         "range": [0.0, 3.0], "aliases": ["_speed3"] },
+        { "key": "amount",         "uniform": "_amount",         "type": "float", "default": 30.0,        "range": [0.0, 100.0] },
+        { "key": "intensity",      "uniform": "_intensity",      "type": "float", "default": 0.8,         "range": [0.0, 3.0] },
+        { "key": "scale",          "uniform": "_scale",          "type": "float", "default": 1.0,         "range": [0.01, 5.0] },
+        { "key": "start_size",     "uniform": "_start_size",     "type": "vec2",  "default": [0.3, 0.5],  "range": [0.0, 2.0] },
+        { "key": "spread",         "uniform": "_spread",         "type": "float", "default": 0.45,        "range": [0.0, 1.0] },
+        { "key": "start_lifetime", "uniform": "_start_lifetime", "type": "vec2",  "default": [1.0, 10.0], "range": [0.1, 30.0] },
+        { "key": "start_speed",    "uniform": "_start_speed",    "type": "vec2",  "default": [0.0, 5.0],  "range": [0.0, 30.0] },
+        { "key": "direction",      "uniform": "_direction",      "type": "float", "default": 0.0,         "range": [-5.0, 5.0] },
+        { "key": "radial",         "uniform": "_radial",         "type": "float", "default": 0.2,         "range": [0.0, 2.0] },
+        { "key": "offset",         "uniform": "_offset",         "type": "float", "default": 0.0,         "range": [-5.0, 5.0] },
+        { "key": "noise",          "uniform": "_noise",          "type": "float", "default": 0.2,         "range": [0.0, 2.0] },
+        { "key": "prewarm",        "uniform": "_prewarm",        "type": "bool",  "default": true }
+      ]
+    },
+    {
+      "key": "trail2", "uniform": "_enable_trail2", "type": "group", "default": true, "legacy_toggle": true, "affects_spec": true,
+      "aliases": ["rain-trail-2", "rain_trail_2", "_trail2"],
+      "children": [
+        { "key": "seed",            "uniform": "_seed2",           "type": "int",   "default": 0,                 "range": [0, 1000] },
+        { "key": "strength",        "uniform": "_strength2",       "type": "float", "default": 0.3,               "range": [0.0, 2.0],  "aliases": ["strength2"] },
+        { "key": "amount",          "uniform": "_amount4",         "type": "float", "default": 25.0,              "range": [0.0, 100.0],"aliases": ["amount4"] },
+        { "key": "speed",           "uniform": "_speed4",          "type": "vec2",  "default": [5.0, 15.0],       "range": [0.0, 20.0], "aliases": ["speed4"] },
+        { "key": "scale",           "uniform": "_scale4",          "type": "vec2",  "default": [2.0, 5.0],        "range": [0.05, 8.0], "aliases": ["scale4"] },
+        { "key": "intensity",       "uniform": "_intensity4",      "type": "vec2",  "default": [0.6, 1.0],        "range": [0.0, 2.0],  "aliases": ["intensity4"] },
+        { "key": "rotation",        "uniform": "_rotation",        "type": "float", "default": 0.0,               "range": [0.0, 360.0] },
+        { "key": "random_rotation", "uniform": "_random_rotation", "type": "float", "default": 0.1,               "range": [0.0, 1.0] },
+        { "key": "random_pos",      "uniform": "_random_pos",      "type": "float", "default": 1.0,               "range": [0.0, 2.0] },
+        { "key": "tint",            "uniform": "_tint",            "type": "color", "default": [0.0, 0.0, 0.0, 1.0], "custom_flag": true }
+      ]
+    }
+  ],
+  "prepass": [
+    {
+      "out": ["uP[7]", "trailDistort"],
+      "expr": "let minDim = max(min(w, h), 1.0); let vpX = 1.0; let vpY = 1.0; let s1 = max(@opt.static1.scale, 0.05); let rx1 = w * s1; let ry1 = h * s1; let s2 = max(@opt.static2.scale, 0.05); let rx2 = w * s2; let ry2 = h * s2; let a3 = clamp((@opt.dynamic.amount - 0.25) / 0.5, 0.0, 1.0); let sm3 = a3 * a3 * (3.0 - 2.0 * a3); @out.uP[0] = w; @out.uP[1] = h; @out.uP[2] = vpX; @out.uP[3] = @opt.strength * env * 0.5; @out.uP[4] = rx1; @out.uP[5] = ry1; @out.uP[6] = 1.0 / max(rx1, 1.0); @out.uP[7] = 1.0 / max(ry1, 1.0); @out.uP[8] = @opt.static1.noise * 0.1; @out.uP[9] = @opt.static1.amount; @out.uP[10] = @opt.static1.intensity * 0.25; @out.uP[11] = t * @opt.static1.speed; @out.uP[12] = rx2; @out.uP[13] = ry2; @out.uP[14] = 1.0 / max(rx2, 1.0); @out.uP[15] = 1.0 / max(ry2, 1.0); @out.uP[16] = @opt.static2.noise * 0.1; @out.uP[17] = @opt.static2.amount; @out.uP[18] = @opt.static2.intensity * 0.25; @out.uP[19] = t * @opt.static2.speed; @out.uP[20] = @opt.dynamic.scale; @out.uP[21] = t * @opt.dynamic.speed; @out.uP[22] = sm3; @out.uP[23] = @opt.dynamic.intensity; @out.uP[24] = @opt.blur * env; @out.uP[25] = 1.0 / minDim; @out.uP[26] = vpY; @out.uP[27] = 0.0; @out.trailDistort = @opt.trail.intensity * @opt.strength * env;"
+    },
+    {
+      "cond_bit": "trail2",
+      "loop": 10,
+      "stride": 4,
+      "out": ["uS0[10]", "uS1[10]"],
+      "expr": "let iSeed = idx + @opt.trail2.seed; let hSpd = fract(sin_exact(iSeed * 12345.5645) * 7658.75977); let spd = @opt.trail2.speed.x + (@opt.trail2.speed.y - @opt.trail2.speed.x) * hSpd; let hOff = fract(sin_exact((iSeed + 1024.0) * 12345.5645) * 7658.75977); let tScaled = (hOff * 40.0 + spd * t) * 0.015625; let absF = fract(abs(tScaled)); let signedF = select(tScaled >= 0.0, absF, -absF); let frameIdx = floor(signedF * 64.0); let tileF = (frameIdx * 0.015625 - 2.0) * (-frameIdx); let cycIdx = floor(tScaled); let a0 = fract(cycIdx * 213.897003); let a1 = fract(iSeed * 653.453003); let a2 = fract(cycIdx * 253.098007); let dA = a0 * (a1 + 79.7600021) + a1 * (a2 + 79.7600021) + a2 * (a0 + 79.7600021); let hX = fract((a2 + dA) * (a1 + dA + a0 + dA)); let b1 = fract((iSeed + 1024.0) * 653.453003); let dB = a0 * (b1 + 79.7600021) + b1 * (a2 + 79.7600021) + a2 * (a0 + 79.7600021); let hY = fract((a2 + dB) * (b1 + dB + a0 + dB)); let invS0 = 1.0 / max(@opt.trail2.scale.x, 1e-4); let invS1 = 1.0 / max(@opt.trail2.scale.y, 1e-4); let invSc = invS0 + (invS1 - invS0) * hX; let ang = ((hX - 0.5) * @opt.trail2.random_rotation * 200.0 + @opt.trail2.rotation - 15.0) * 0.0174532942; let tSign = select(tileF >= 0.0, 1.0, -1.0); let colF = trunc(fract(tileF * (0.125 * tSign)) * (8.0 * tSign)); let rowF = trunc(tileF * 0.125); let fade = clamp(tileF - 50.0, 0.0, 64.0) * -0.0714285746 + 1.0; let hInt = fract(sin_exact((iSeed + 14.0) * 12345.5645) * 7658.75977); let inten = @opt.trail2.intensity.x + (@opt.trail2.intensity.y - @opt.trail2.intensity.x) * hInt; @out.uS0[0] = (hX - 0.5) * @opt.trail2.random_pos; @out.uS0[1] = (hY - 0.5) * @opt.trail2.random_pos; @out.uS0[2] = cos_exact(ang) * invSc; @out.uS0[3] = sin_exact(ang) * invSc; @out.uS1[0] = colF * 0.125; @out.uS1[1] = rowF * 0.125; @out.uS1[2] = fade * inten * @opt.strength * env; @out.uS1[3] = 0.0;"
+    },
+    {
+      "cond_bit": "trail2",
+      "out": ["glassX[1]", "glassP0[1]", "glassP1[1]", "glassP2[1]", "diffLin[1]"],
+      "expr": "let diag = sqrt(w * w + h * h); let rad = diag * 60.0 * 0.000690533954; let fb = diag * 60.0 * 0.00138106791; let gi = @opt.trail2.strength * 0.1 * env; let ut = @bit.trail2.tint; let dr = select(ut, @opt.trail2.tint.r, 1.0); let dg = select(ut, @opt.trail2.tint.g, 1.0); let db = select(ut, @opt.trail2.tint.b, 1.0); let da = select(ut, @opt.trail2.tint.a, 1.0); @out.glassX[0] = rad; @out.glassX[1] = fb; @out.glassX[2] = 1.0 / max(w, 1.0); @out.glassX[3] = 0.0; @out.glassP0[0] = rad; @out.glassP0[1] = 1.0 / max(h, 1.0); @out.glassP0[2] = gi; @out.glassP0[3] = 0.25; @out.glassP1[0] = 0.316227704; @out.glassP1[1] = -0.316227821; @out.glassP1[2] = -0.894427191; @out.glassP1[3] = 20.0; @out.glassP2[0] = -0.4 * gi; @out.glassP2[1] = 1.4 * gi; @out.glassP2[2] = 0.0; @out.glassP2[3] = 0.0; @out.diffLin[0] = dr * (dr * (dr * 0.305306017 + 0.682171106) + 0.0125228781); @out.diffLin[1] = dg * (dg * (dg * 0.305306017 + 0.682171106) + 0.0125228781); @out.diffLin[2] = db * (db * (db * 0.305306017 + 0.682171106) + 0.0125228781); @out.diffLin[3] = da;"
+    }
+  ],
+  "emitters": [
+    {
+      "id": "rain_trail",
+      "mode": "ribbon",
+      "hist_samples": 10,
+      "pre_steps": 8,
+      "max_particles": 160,
+      "taper_tip": true,
+      "prewarm": "trail.prewarm",
+      "rate": "trail.amount",
+      "speed_scale": "trail.speed",
+      "life": "trail.start_lifetime",
+      "size": "trail.start_size",
+      "speed": "trail.start_speed",
+      "spread": "trail.spread",
+      "scale": "trail.scale",
+      "dir_x": "trail.direction",
+      "radial": "trail.radial",
+      "offset_y": "trail.offset",
+      "noise_amp": "trail.noise",
+      "seed": "trail.seed"
+    }
+  ],
+  "rts": [
+    { "id": "trail_col",  "size": "full", "format": "rgba8", "filter": "linear",  "wrap": "clamp" },
+    { "id": "trail_mask", "size": "full", "format": "r8",    "filter": "linear",  "wrap": "clamp" },
+    { "id": "main_out",   "size": "full", "format": "rgba8", "filter": "linear",  "wrap": "clamp" },
+    { "id": "streaks",    "size": "full", "format": "rgba8", "filter": "linear",  "wrap": "clamp" },
+    { "id": "xdist",      "size": "full", "format": "rgba8", "filter": "nearest", "wrap": "clamp" }
+  ],
+  "passes": [
+    {
+      "exec": "emitter",
+      "emitter": "rain_trail",
+      "cond": "bit:trail",
+      "vs": "shaders/trail_vs.glsl",
+      "fs": "shaders/trail_bump.glsl",
+      "in": { "uSourceTex": "scene", "uBumpMap": "asset:bump" },
+      "out": "rt:trail_col",
+      "clear": "zero",
+      "blend": "none",
+      "uniforms": {
+        "uOrthoHalf": "builtin:ortho_half",
+        "uGrabTexelSize": "builtin:inv_ortho_half",
+        "uDistortion": "scr:trailDistort"
+      }
+    },
+    {
+      "exec": "emitter",
+      "emitter": "rain_trail",
+      "reuse_mesh": true,
+      "cond": "bit:trail",
+      "vs": "shaders/trail_vs.glsl",
+      "fs": "shaders/trail_mask.glsl",
+      "in": { "uBumpMap": "asset:bump" },
+      "out": "rt:trail_mask",
+      "clear": "zero",
+      "blend": "max",
+      "uniforms": {
+        "uOrthoHalf": "builtin:ortho_half"
+      }
+    },
+    {
+      "fs": "shaders/main.glsl",
+      "cond": "any_or_reg:static1,static2,dynamic,trail|blur|!trail2",
+      "in": {
+        "uSourceTex": "scene",
+        "uNoiseTex": "asset:noise",
+        "uTrailTex": "rt:trail_col",
+        "uTrailMaskTex": "rt:trail_mask"
+      },
+      "out": "select:trail2?rt:main_out:final",
+      "clear": "discard",
+      "spec": [
+        { "define": "SPEC_STATIC1",    "bit": "static1" },
+        { "define": "SPEC_STATIC2",    "bit": "static2" },
+        { "define": "SPEC_DYNAMIC",    "bit": "dynamic" },
+        { "define": "SPEC_TRAIL",      "bit": "trail" },
+        { "define": "SPEC_BLUR_GAUSS", "reg_gt": "blur", "val": 0.0001, "reg_eq0": "blur_type" }
+      ],
+      "uniforms": {
+        "uP": "scr_vec4_arr:uP:7"
+      }
+    },
+    {
+      "fs": "shaders/trail2_streaks.glsl",
+      "cond": "bit:trail2",
+      "in": { "_texture1": "asset:streaks" },
+      "out": "rt:streaks",
+      "clear": "discard",
+      "uniforms": {
+        "uS0": "scr_vec4_arr:uS0:10",
+        "uS1": "scr_vec4_arr:uS1:10"
+      }
+    },
+    {
+      "fs": "shaders/glass_xdist.glsl",
+      "cond": "bit:trail2",
+      "in": { "_input": "rt:streaks" },
+      "out": "rt:xdist",
+      "clear": "discard",
+      "uniforms": {
+        "_GlassXParams": "scr_vec4:glassX"
+      }
+    },
+    {
+      "fs": "shaders/glass_composite.glsl",
+      "cond": "bit:trail2",
+      "in": { "_xdist": "rt:xdist", "_input": "rt:streaks", "_comp": "rt:main_out" },
+      "out": "final",
+      "uniforms": {
+        "_GlassP0": "scr_vec4:glassP0",
+        "_GlassP1": "scr_vec4:glassP1",
+        "_GlassP2": "scr_vec4:glassP2",
+        "_DiffLin": "scr_vec4:diffLin",
+        "_SpecLin": "builtin:const_white"
+      }
+    }
+  ]
+}

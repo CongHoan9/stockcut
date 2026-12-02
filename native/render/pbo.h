@@ -16,7 +16,7 @@
 
 #include <cstring>
 #include "types.h"
-#include "data_structures.h"
+#include "ds.h"
 #include "memory.h"
 
 #if defined(__EMSCRIPTEN__)
@@ -111,6 +111,7 @@ public:
 
     // Nạp dữ liệu bất đồng bộ qua DMA: CPU nạp vào PBO hiện tại, sau đó
     // phát lệnh glTexSubImage2D với offset 0 để GPU tự sao chép qua phần cứng.
+    // Hợp đồng tất định: PBO đã init(), pixels != nullptr, 0 < byteSize <= capacity_.
     bool stream_sub_image_2d(
         GLuint targetTex,
         GLint xoffset, GLint yoffset,
@@ -118,50 +119,36 @@ public:
         GLenum format, GLenum type,
         const void* pixels, u32 byteSize
     ) noexcept {
-        if (!pixels || byteSize == 0 || byteSize > capacity_) {
-            return false;
-        }
+        assert(pixels != nullptr && byteSize > 0u && byteSize <= capacity_);
 #if defined(__EMSCRIPTEN__)
         const GLuint pbo = this->current();
-        if (pbo != 0) {
-            glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo);
-            // WebGL2 Buffer Orphaning: cắt đứt phụ thuộc khung hình trước
-            glBufferData(
-                GL_PIXEL_UNPACK_BUFFER,
-                static_cast<GLsizeiptr>(capacity_),
-                nullptr,
-                GL_STREAM_DRAW
-            );
-            glBufferSubData(
-                GL_PIXEL_UNPACK_BUFFER,
-                0,
-                static_cast<GLsizeiptr>(byteSize),
-                pixels
-            );
+        assert(pbo != 0u);
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo);
+        // WebGL2 Buffer Orphaning: cắt đứt phụ thuộc khung hình trước
+        glBufferData(
+            GL_PIXEL_UNPACK_BUFFER,
+            static_cast<GLsizeiptr>(capacity_),
+            nullptr,
+            GL_STREAM_DRAW
+        );
+        glBufferSubData(
+            GL_PIXEL_UNPACK_BUFFER,
+            0,
+            static_cast<GLsizeiptr>(byteSize),
+            pixels
+        );
 
-            glBindTexture(GL_TEXTURE_2D, targetTex);
-            // Offset 0 trong PBO thay vì con trỏ CPU client memory (Zero CPU Stall!)
-            glTexSubImage2D(
-                GL_TEXTURE_2D, 0,
-                xoffset, yoffset,
-                width, height,
-                format, type,
-                reinterpret_cast<const void*>(0)
-            );
-            glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-            return true;
-        } else {
-            // Fallback khi chạy headless / không có ngữ cảnh WebGL phần cứng
-            glBindTexture(GL_TEXTURE_2D, targetTex);
-            glTexSubImage2D(
-                GL_TEXTURE_2D, 0,
-                xoffset, yoffset,
-                width, height,
-                format, type,
-                pixels
-            );
-            return true;
-        }
+        glBindTexture(GL_TEXTURE_2D, targetTex);
+        // Offset 0 trong PBO thay vì con trỏ CPU client memory (Zero CPU Stall!)
+        glTexSubImage2D(
+            GL_TEXTURE_2D, 0,
+            xoffset, yoffset,
+            width, height,
+            format, type,
+            reinterpret_cast<const void*>(0)
+        );
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+        return true;
 #else
         (void)targetTex; (void)xoffset; (void)yoffset;
         (void)width; (void)height; (void)format; (void)type;
@@ -235,7 +222,7 @@ public:
         return this->offset_index(RingDepth - (delay % RingDepth));
     }
 
-    // Phát lệnh đọc bất đồng bộ vào PBO hiện tại qua GPU DMA (Zero CPU Stall)
+    // Phát lệnh đọc bất đồng bộ vào PBO hiện tại qua GPU DMA (Zero CPU Stall, Contract: init() đã chạy)
     bool request_async_readback(
         GLint x, GLint y,
         GLsizei width, GLsizei height,
@@ -243,44 +230,42 @@ public:
     ) noexcept {
 #if defined(__EMSCRIPTEN__)
         const GLuint pbo = this->current();
-        if (pbo != 0) {
-            glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
-            glReadPixels(x, y, width, height, format, type, reinterpret_cast<void*>(0));
-            glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-            return true;
-        }
+        assert(pbo != 0u);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
+        glReadPixels(x, y, width, height, format, type, reinterpret_cast<void*>(0));
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        return true;
 #else
         (void)x; (void)y; (void)width; (void)height; (void)format; (void)type;
-#endif
         return false;
+#endif
     }
 
-    // Thu hồi dữ liệu từ khung hình đã hoàn tất (cách 2 frames)
+    // Thu hồi dữ liệu từ khung hình đã hoàn tất (cách 2 frames, Contract: outBuffer != nullptr && 0 < byteSize <= capacity_)
     bool read_completed_pixels(
         void* outBuffer,
         u32 byteSize,
         u32 delayFrames = 2
     ) noexcept {
-        if (!outBuffer || byteSize == 0 || byteSize > capacity_) return false;
+        assert(outBuffer != nullptr && byteSize > 0u && byteSize <= capacity_);
 #if defined(__EMSCRIPTEN__)
         const u32 readIdx = completed_ring_index(delayFrames);
         const GLuint pbo = (*this)[readIdx];
-        if (pbo != 0) {
-            glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
-            const void* src = glMapBufferRange(
-                GL_PIXEL_PACK_BUFFER, 0, static_cast<GLsizeiptr>(byteSize), GL_MAP_READ_BIT
-            );
-            if (src) {
-                std::memcpy(outBuffer, src, byteSize);
-                glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
-            }
-            glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-            return src != nullptr;
+        assert(pbo != 0u);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
+        const void* src = glMapBufferRange(
+            GL_PIXEL_PACK_BUFFER, 0, static_cast<GLsizeiptr>(byteSize), GL_MAP_READ_BIT
+        );
+        if (src) {
+            std::memcpy(outBuffer, src, byteSize);
+            glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
         }
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        return src != nullptr;
 #else
         (void)outBuffer; (void)byteSize; (void)delayFrames;
-#endif
         return false;
+#endif
     }
 
     void destroy() noexcept {

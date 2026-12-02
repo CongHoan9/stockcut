@@ -1,535 +1,1034 @@
 // ============================================================================
-// CoreEngine - Ultra-Thin Browser Resource Adapter for C++ Native OpenGL ES 3.0
+// CoreEngine - Ultra-Thin Main-Thread Presenter for Dedicated RenderWorker
 // ----------------------------------------------------------------------------
-// 100% logic nghiep vu (Timeline evaluation, Keyframe interpolation, Text shaping,
-// UTF-8 case transform, HarfBuzz/FreeType glyph caching, VBO batching, Effect DAG,
-// Dirty-Rect glScissor, NNUE_Cut do_edit_move) nam tron ven trong C++ Core Engine.
-// File nay chi lam nhiem vu nap tai nguyen tho (HTMLImageElement, HTMLVideoElement,
-// Font Bytes) va trao GLuint textureId / font bytes cho C++ Render.
+// Architecture 2 — Unified Single-Surface Zero-Copy ImageBitmap Pipeline:
+//   - SabTransport     (Lock-Free Seqlock SAB + Futex Wake Flag when COOP/COEP active)
+//   - MessageTransport (1-Slot Coalescing Mailbox when SAB unavailable)
+//   - Dedicated RenderWorker renders into a private standalone OffscreenCanvas
+//     back buffer and detaches zero-copy GPU SharedImage + SyncToken via
+//     `offscreenCanvas.transferToImageBitmap()` (~0.036 ms @ 1080p).
+//   - Main Thread binds `#engine-canvas` to `getContext('bitmaprenderer')` and
+//     commits `bitmapCtx.transferFromImageBitmap()` (~0.052 ms) inside ONE SOLE
+//     `window.requestAnimationFrame` alongside all UI -> 1 unified Viz SurfaceId,
+//     locked 1:1 to hardware DWM VSync -> mathematically tear-free!
+//   - Dedicated Offscreen Export: exportFrameBitmap() renders into s_sceneFbo
+//     without touching live preview canvas.
 // ============================================================================
 (function(global) {
     'use strict';
-    function isSanitizedImage(img) {
-        if (!img) return false;
-        if (img.complete !== undefined) {
-            return !!(img.complete && img.naturalWidth > 0 && img.naturalHeight > 0);
-        }
-        return !!(img.width > 0 && img.height > 0);
-    }
-    function isSanitizedVideo(vid) {
-        return !!(vid && vid.readyState >= 2 && vid.videoWidth > 0 && vid.videoHeight > 0);
-    }
-    // Fast zero-allocation FNV-1a 32-bit hash in JavaScript (zero WASM boundary crossing)
-    const _resIdCache = new Map();
-    function computeResIdFast(str) {
-        if (typeof str !== 'string' || !str.length) return 0;
-        let id = _resIdCache.get(str);
-        if (id !== undefined) return id;
-        let hash = 2166136261 >>> 0;
-        for (let i = 0; i < str.length; i++) {
-            hash ^= (str.charCodeAt(i) & 0xFF);
-            hash = Math.imul(hash, 16777619) >>> 0;
-        }
-        _resIdCache.set(str, hash);
-        return hash;
-    }
 
-    let sharedSurface = null;
+    const WORKER_SCRIPT_URL = 'js/render-worker.js?v=20261202_v2';
 
-    // Kiểm tra năng lực phần cứng & trình duyệt DUY NHẤT 1 LẦN (Cold-Path Probe Invariant)
     let _workerCapabilityChecked = false;
-    let _supportsWorkerWithSAB = false;
+    let _supportsWorkerSurface = false;
     function checkWorkerCapabilityOnce() {
-        if (_workerCapabilityChecked) return _supportsWorkerWithSAB;
+        if (_workerCapabilityChecked) return _supportsWorkerSurface;
         _workerCapabilityChecked = true;
-        _supportsWorkerWithSAB = (
+        _supportsWorkerSurface = (
             typeof Worker !== 'undefined' &&
-            typeof HTMLCanvasElement !== 'undefined' &&
-            typeof HTMLCanvasElement.prototype.transferControlToOffscreen === 'function' &&
-            typeof SharedArrayBuffer !== 'undefined' &&
-            typeof Atomics !== 'undefined' &&
-            typeof global !== 'undefined' &&
-            !!global.SharedChannel
+            typeof OffscreenCanvas !== 'undefined' &&
+            typeof ImageBitmapRenderingContext !== 'undefined' &&
+            typeof HTMLCanvasElement !== 'undefined'
         );
-        return _supportsWorkerWithSAB;
+        return _supportsWorkerSurface;
     }
+
+    function nowAbsWallMs() {
+        const sc = global.SharedChannel;
+        if (sc && typeof sc.nowAbsWallMs === 'function') return sc.nowAbsWallMs();
+        if (typeof performance !== 'undefined') return (performance.timeOrigin || 0) + performance.now();
+        return Date.now();
+    }
+
+    function applyTelemetrySnapshot(snap, target) {
+        const sc = global.SharedChannel;
+        const modeNames = (sc && sc.MODE_NAMES) || ['DIRTY', 'FULL', 'ZOBRIST_SKIP', 'TT_HIT', 'NONE'];
+        const armNames  = (sc && sc.JIT_ARM_NAMES) || ['DIRECT_PAINTER', 'DIRECT_EARLY_Z', 'UFE_PULL', 'DIRTY_256', 'L2_TILED', 'PREFIX_TT'];
+        const fmtHex = (sc && sc.formatHashHex)
+            ? sc.formatHashHex
+            : (lo, hi) => (hi >>> 0).toString(16).padStart(8, '0') + (lo >>> 0).toString(16).padStart(8, '0');
+        target.frameIndex        = snap.frameIndex >>> 0;
+        target.fps               = snap.fps;
+        target.frameTimeMs       = snap.frameTimeMs;
+        target.cpuTimeMs         = snap.cpuTimeMs;
+        target.mode              = snap.mode >>> 0;
+        target.renderMode        = modeNames[target.mode] || 'DIRTY';
+        target.hashHex           = fmtHex(snap.hashLow, snap.hashHigh);
+        target.currentHashHex    = '0x' + target.hashHex;
+        target.dirtyN            = snap.dirtyN >>> 0;
+        target.activeLayers      = snap.activeLayers >>> 0;
+        target.activeLayersCount = target.activeLayers;
+        target.activeFxCount     = snap.activeFxCount >>> 0;
+        target.drawnCount        = snap.drawnCount >>> 0;
+        target.ackSeq            = snap.seq >>> 0;
+        target.nowMs             = snap.nowMs;
+        target.ttHits            = snap.ttHits >>> 0;
+        target.ttMisses          = snap.ttMisses >>> 0;
+        target.zobristBreakers   = snap.zobristBreakers >>> 0;
+        target.fullCount         = snap.fullCount >>> 0;
+        target.dirtyCount        = snap.dirtyCount >>> 0;
+        target.noneCount         = snap.noneCount >>> 0;
+        target.dirtyAreaPx       = snap.dirtyAreaPx >>> 0;
+        target.baseW             = snap.baseW >>> 0;
+        target.baseH             = snap.baseH >>> 0;
+        target.gpuTimeMs         = snap.gpuTimeMs || 0;
+        target.presentFps        = snap.presentFps || 0;
+        target.lateLatchMs       = snap.lateLatchMs || 0;
+        target.vsyncPeriodMs     = snap.vsyncPeriodMs || 16.6667;
+        target.jitActiveArm      = snap.jitActiveArm >>> 0;
+        target.jitArmName        = armNames[target.jitActiveArm] || 'DIRECT_PAINTER';
+        target.jitTierState      = snap.jitTierState >>> 0;
+        target.jitArmSwitches    = snap.jitArmSwitches >>> 0;
+        target.gpuInFlight       = snap.gpuInFlight >>> 0;
+        target.nonRafRenders     = snap.nonRafRenders >>> 0;
+        target.backpressureSkips = snap.backpressureSkips >>> 0;
+        return target;
+    }
+
+    // Polymorphic Transport #1: Zero-Allocation Lock-Free Seqlock SAB Mailbox + Futex Wake
+    function createSabTransport(producer, worker) {
+        producer.setWakeCallback(() => {
+            worker.postMessage({ type: 'WAKE' });
+        });
+        return {
+            kind: 'sab',
+            submitRender(nowMs, width, height, sceneValid, bgR, bgG, bgB, bgA, isPlaying, isInteractive) {
+                return producer.submitRender(nowMs, width, height, sceneValid, bgR, bgG, bgB, bgA, isPlaying, isInteractive);
+            },
+            setPlaybackAnchor(playing, baseTimelineMs, rate, durMs, width, height, driftMs, bgR, bgG, bgB, bgA, invalidate) {
+                return producer.setPlaybackAnchor(playing, baseTimelineMs, rate, durMs, width, height, driftMs, bgR, bgG, bgB, bgA, invalidate);
+            },
+            markInvalid() {
+                producer.markInvalid();
+            },
+            waitForAck(targetSeq, timeoutMs = 2000) {
+                return producer.waitForAck(targetSeq, timeoutMs);
+            },
+            readTelemetry(target) {
+                return producer.readTelemetry(target);
+            },
+            onFrameDone() {},
+            reset() {
+                producer.markInvalid();
+            }
+        };
+    }
+
+    // Polymorphic Transport #2: 1-Slot Coalesced Message Mailbox + Playback Anchor (when SAB unavailable)
+    function createMessageTransport(worker) {
+        let seq = 0;
+        let ackSeq = 0;
+        let inFlight = false;
+        let hasPending = false;
+        let stickyInvalid = false;
+        let lastTelem = null;
+        const ackWaiters = [];
+        const pending = {
+            type: 'RENDER_FRAME',
+            seq: 0,
+            nowMs: 0,
+            width: 0,
+            height: 0,
+            sceneValid: 1,
+            bgR: 0,
+            bgG: 0,
+            bgB: 0,
+            bgA: 1,
+            isPlaying: false,
+            isInteractive: false
+        };
+
+        function resolveWaiters() {
+            for (let i = ackWaiters.length - 1; i >= 0; i--) {
+                if (ackWaiters[i].targetSeq <= ackSeq) {
+                    const w = ackWaiters[i];
+                    ackWaiters.splice(i, 1);
+                    clearTimeout(w.timer);
+                    w.resolve(true);
+                }
+            }
+        }
+
+        return {
+            kind: 'message',
+            markInvalid() {
+                stickyInvalid = true;
+            },
+            setPlaybackAnchor(playing, baseTimelineMs, rate, durMs, width, height, driftMs, bgR, bgG, bgB, bgA, invalidate) {
+                const nextSeq = ++seq;
+                const inv = !!(invalidate || stickyInvalid);
+                stickyInvalid = false;
+                worker.postMessage({
+                    type: 'SET_PLAYBACK_ANCHOR',
+                    playing: !!playing,
+                    baseTlMs: Number(baseTimelineMs) || 0,
+                    absOriginMs: nowAbsWallMs(),
+                    rate: Number(rate) || 1.0,
+                    durMs: Math.max(0, Math.round(durMs || 0)),
+                    driftMs: Number(driftMs) || 0,
+                    width: width | 0,
+                    height: height | 0,
+                    bgR: Number(bgR) || 0,
+                    bgG: Number(bgG) || 0,
+                    bgB: Number(bgB) || 0,
+                    bgA: bgA !== undefined ? Number(bgA) : 1,
+                    seq: nextSeq,
+                    invalidate: inv
+                });
+                return nextSeq;
+            },
+            submitRender(nowMs, width, height, sceneValid, bgR, bgG, bgB, bgA, isPlaying, isInteractive) {
+                const nextSeq = ++seq;
+                const validFlag = (sceneValid && !stickyInvalid) ? 1 : 0;
+                stickyInvalid = false;
+                const playingFlag = !!isPlaying;
+                const interactiveFlag = !!isInteractive;
+                if (!inFlight) {
+                    inFlight = true;
+                    worker.postMessage({
+                        type: 'RENDER_FRAME',
+                        seq: nextSeq,
+                        nowMs,
+                        width,
+                        height,
+                        sceneValid: validFlag,
+                        bgR,
+                        bgG,
+                        bgB,
+                        bgA,
+                        isPlaying: playingFlag,
+                        isInteractive: interactiveFlag
+                    });
+                    return nextSeq;
+                }
+                pending.seq = nextSeq;
+                pending.nowMs = nowMs;
+                pending.width = width;
+                pending.height = height;
+                pending.sceneValid = (hasPending && pending.sceneValid === 0) ? 0 : validFlag;
+                pending.bgR = bgR;
+                pending.bgG = bgG;
+                pending.bgB = bgB;
+                pending.bgA = bgA;
+                pending.isPlaying = playingFlag;
+                pending.isInteractive = interactiveFlag;
+                hasPending = true;
+                return nextSeq;
+            },
+            onFrameDone(msg) {
+                const doneSeq = (msg && msg.seq) >>> 0;
+                if (doneSeq > ackSeq) ackSeq = doneSeq;
+                if (msg && msg.telemetry) lastTelem = msg.telemetry;
+                if (ackWaiters.length > 0) resolveWaiters();
+                if (!msg || msg.fromRequest !== false) {
+                    if (hasPending) {
+                        hasPending = false;
+                        worker.postMessage(pending);
+                    } else {
+                        inFlight = false;
+                    }
+                }
+            },
+            waitForAck(targetSeq, timeoutMs = 2000) {
+                if (ackSeq >= targetSeq) return Promise.resolve(true);
+                return new Promise((resolve) => {
+                    const entry = {
+                        targetSeq,
+                        resolve,
+                        timer: setTimeout(() => {
+                            const idx = ackWaiters.indexOf(entry);
+                            if (idx >= 0) ackWaiters.splice(idx, 1);
+                            resolve(true);
+                        }, timeoutMs)
+                    };
+                    ackWaiters.push(entry);
+                });
+            },
+            readTelemetry(target) {
+                if (!lastTelem) return null;
+                return applyTelemetrySnapshot(lastTelem, target);
+            },
+            reset() {
+                hasPending = false;
+                inFlight = false;
+                stickyInvalid = true;
+                lastTelem = null;
+            }
+        };
+    }
+
+    let _exportReqCounter = 0;
 
     const WorkerPresenter = {
         worker: null,
         ready: false,
         enabled: false,
         failed: false,
-        producer: null,
-        sharedBuffer: null,
+        transport: null,
+        canvasEl: null,
+        bitmapCtx: null,
+        lastW: 0,
+        lastH: 0,
+        _exportWaiters: new Map(),
+        _seqWaiters: [],
+        _pendingAnchor: null,
+        _pendingSelection: null,
+        // Architecture 2: Single-Surface Latest-Frame Mailbox + Zero-Alloc In-Flight & Real VSync FPS Tracker
+        _latestBitmap: null,
+        _presentRafId: 0,
+        _playbackLoopOwnsPresent: false,
+        _inFlightSeq0: 0,
+        _inFlightSeq1: 0,
+        _lastCompletedSeq: 0,
+        _lastSubmitWallMs: 0,
+        _presentRing: new Float64Array(32),
+        _presentHead: 0,
+        _presentCount: 0,
+        _presentSumMs: 0,
+        _lastPresentSwapTs: 0,
+        _lastRafTs: 0,
+        _rafRing: new Float64Array(16),
+        _rafHead: 0,
+        _rafCount: 0,
+        _rafSumMs: 0,
+        _displayPresentFps: 60.0,
+        _displayVsyncMs: 16.6667,
+        _framesPresentedCount: 0,
+        _bitmapsDroppedCount: 0,
         canUseWorker() {
             return checkWorkerCapabilityOnce();
         },
-        init(canvasElement) {
+        isActive() {
+            return !!(this.enabled && this.worker);
+        },
+        setPlaybackLoopActive(active) {
+            this._playbackLoopOwnsPresent = !!active;
+            if (!active) {
+                this._lastPresentSwapTs = 0;
+                this._lastRafTs = 0;
+                if (this._latestBitmap) {
+                    this._schedulePresentRaf();
+                }
+            }
+        },
+        getPresentFps() {
+            if (this._presentCount >= 2 && this._displayPresentFps > 0.5 && this._displayPresentFps <= 1000.0) {
+                return this._displayPresentFps;
+            }
+            return 1000.0 / this._displayVsyncMs;
+        },
+        getVsyncPeriodMs() {
+            return this._displayVsyncMs;
+        },
+        _recordInFlightSeq(seq) {
+            const s = seq >>> 0;
+            if (!s) return;
+            this._lastSubmitWallMs = (typeof performance !== 'undefined') ? performance.now() : Date.now();
+            if (this._inFlightSeq0 === 0) {
+                this._inFlightSeq0 = s;
+            } else if (this._inFlightSeq1 === 0) {
+                this._inFlightSeq1 = s;
+            } else {
+                // Coalesced latest submission supersedes the newer queued slot
+                this._inFlightSeq1 = s;
+            }
+        },
+        _markSeqCompleted(seq) {
+            const s = seq >>> 0;
+            if (!s) return;
+            if (s > this._lastCompletedSeq) this._lastCompletedSeq = s;
+            if (this._inFlightSeq0 !== 0 && this._inFlightSeq0 <= s) this._inFlightSeq0 = 0;
+            if (this._inFlightSeq1 !== 0 && this._inFlightSeq1 <= s) this._inFlightSeq1 = 0;
+            if (this._inFlightSeq0 === 0 && this._inFlightSeq1 !== 0) {
+                this._inFlightSeq0 = this._inFlightSeq1;
+                this._inFlightSeq1 = 0;
+            }
+            if (this._seqWaiters.length > 0) {
+                for (let i = this._seqWaiters.length - 1; i >= 0; i--) {
+                    if (this._seqWaiters[i].targetSeq <= this._lastCompletedSeq) {
+                        const w = this._seqWaiters[i];
+                        this._seqWaiters.splice(i, 1);
+                        clearTimeout(w.timer);
+                        w.resolve(true);
+                    }
+                }
+            }
+        },
+        getInFlightCount() {
+            let n = (this._inFlightSeq0 !== 0 ? 1 : 0) + (this._inFlightSeq1 !== 0 ? 1 : 0);
+            if (n > 0 && this._lastSubmitWallMs > 0) {
+                const now = (typeof performance !== 'undefined') ? performance.now() : Date.now();
+                if (now - this._lastSubmitWallMs > 1500) {
+                    this._inFlightSeq0 = 0;
+                    this._inFlightSeq1 = 0;
+                    n = 0;
+                }
+            }
+            return n;
+        },
+        _schedulePresentRaf() {
+            if (this._presentRafId !== 0) return;
+            if (typeof requestAnimationFrame !== 'function') {
+                this.presentLatestFrame((typeof performance !== 'undefined') ? performance.now() : Date.now(), false);
+                return;
+            }
+            this._presentRafId = requestAnimationFrame((ts) => {
+                this._presentRafId = 0;
+                this.presentLatestFrame(ts, false);
+            });
+        },
+        presentLatestFrame(vsyncTs, isContinuousPlayback = false) {
+            const ts = (typeof vsyncTs === 'number' && vsyncTs > 0)
+                ? vsyncTs
+                : ((typeof performance !== 'undefined') ? performance.now() : Date.now());
+
+            // Track hardware monitor VSync cadence from raw Main window.rAF timestamps during playback
+            if (isContinuousPlayback) {
+                if (this._lastRafTs > 0 && ts > this._lastRafTs) {
+                    const rafDt = ts - this._lastRafTs;
+                    if (rafDt >= 2.0 && rafDt <= 60.0) {
+                        const oldR = this._rafRing[this._rafHead];
+                        this._rafSumMs -= oldR;
+                        this._rafRing[this._rafHead] = rafDt;
+                        this._rafSumMs += rafDt;
+                        this._rafHead = (this._rafHead + 1) & 15;
+                        if (this._rafCount < 16) this._rafCount++;
+                        if (this._rafCount >= 3 && this._rafSumMs > 0) {
+                            const avgRaf = this._rafSumMs / this._rafCount;
+                            if (Math.abs(avgRaf - 16.6667) < 0.8) this._displayVsyncMs = 16.6667;
+                            else if (Math.abs(avgRaf - 8.3333) < 0.5) this._displayVsyncMs = 8.3333;
+                            else if (Math.abs(avgRaf - 6.9444) < 0.4) this._displayVsyncMs = 6.9444;
+                            else if (Math.abs(avgRaf - 11.1111) < 0.5) this._displayVsyncMs = 11.1111;
+                            else if (Math.abs(avgRaf - 4.1667) < 0.3) this._displayVsyncMs = 4.1667;
+                            else this._displayVsyncMs = Math.max(3.0, Math.min(33.4, avgRaf));
+                        }
+                    }
+                }
+                this._lastRafTs = ts;
+            } else {
+                this._lastRafTs = 0;
+                this._lastPresentSwapTs = 0;
+            }
+
+            const bmp = this._latestBitmap;
+            if (!bmp || !this.bitmapCtx) return false;
+            this._latestBitmap = null;
+            let swapped = false;
+            try {
+                if (this.canvasEl && bmp.width > 0 && bmp.height > 0) {
+                    if (this.canvasEl.width !== bmp.width) this.canvasEl.width = bmp.width;
+                    if (this.canvasEl.height !== bmp.height) this.canvasEl.height = bmp.height;
+                }
+                this.bitmapCtx.transferFromImageBitmap(bmp);
+                this._framesPresentedCount++;
+                swapped = true;
+            } catch (err) {
+                if (typeof bmp.close === 'function') bmp.close();
+                console.warn('[WorkerPresenter] transferFromImageBitmap failed:', err);
+            }
+
+            // Record true video-frame presented FPS ONLY on real GPU bitmap swaps during playback
+            if (swapped && isContinuousPlayback) {
+                if (this._lastPresentSwapTs > 0 && ts > this._lastPresentSwapTs) {
+                    const dt = ts - this._lastPresentSwapTs;
+                    if (dt >= 2.0 && dt <= 250.0) {
+                        const old = this._presentRing[this._presentHead];
+                        this._presentSumMs -= old;
+                        this._presentRing[this._presentHead] = dt;
+                        this._presentSumMs += dt;
+                        this._presentHead = (this._presentHead + 1) & 31;
+                        if (this._presentCount < 32) this._presentCount++;
+                        if (this._presentSumMs > 0) {
+                            this._displayPresentFps = (1000.0 * this._presentCount) / this._presentSumMs;
+                        }
+                    }
+                }
+                this._lastPresentSwapTs = ts;
+            }
+            return swapped;
+        },
+        pumpPlaybackFrame(nowMs, rate = 1.0, durMs = 0) {
+            if (!this.ready || !this.transport) return 0;
+            if (this.getInFlightCount() >= 2) return 0;
+            const rc = (global.state && global.state.renderConfig) || {};
+            const w = this.lastW || rc.baseW || 1920;
+            const h = this.lastH || rc.baseH || 1080;
+            const stepMs = this._displayVsyncMs * (Number(rate) || 1.0);
+            let targetMs = (Number(nowMs) || 0) + stepMs;
+            if (durMs > 0 && targetMs >= durMs) {
+                targetMs = targetMs % durMs;
+            }
+            if (targetMs < 0) targetMs = 0;
+            const sceneValid = NativeResourceAdapter.sceneValid ? 1 : 0;
+            NativeResourceAdapter.sceneValid = true;
+            NativeResourceAdapter.sceneInvalidReason = '';
+            NativeResourceAdapter.lastNowMs = targetMs;
+            return this.renderFrame(targetMs, w, h, sceneValid, 0, 0, 0, 1, true, false);
+        },
+        init(canvasElement, initW = 0, initH = 0) {
             if (!this.canUseWorker() || !canvasElement || this.worker || this.failed) return false;
             try {
-                const offscreen = canvasElement.transferControlToOffscreen();
-                this.worker = new Worker('js/render-worker.js');
-
-                if (typeof SharedArrayBuffer !== 'undefined' && global.SharedChannel) {
-                    this.sharedBuffer = global.SharedChannel.SharedChannelProducer.createBuffer();
-                    if (this.sharedBuffer) {
-                        this.producer = new global.SharedChannel.SharedChannelProducer(this.sharedBuffer);
-                        console.log('[WorkerPresenter] Lock-Free SharedChannelProducer created on SharedArrayBuffer');
-                    }
+                const w = (initW > 0 ? initW : canvasElement.width) || 1920;
+                const h = (initH > 0 ? initH : canvasElement.height) || 1080;
+                const bitmapCtx = canvasElement.getContext('bitmaprenderer', { alpha: true });
+                if (!bitmapCtx) {
+                    console.warn('[WorkerPresenter] ImageBitmapRenderingContext (bitmaprenderer) unavailable.');
+                    this.failed = true;
+                    return false;
                 }
+                canvasElement.width = w;
+                canvasElement.height = h;
+                this.canvasEl = canvasElement;
+                this.bitmapCtx = bitmapCtx;
+                this.worker = new Worker(WORKER_SCRIPT_URL);
+                this.lastW = w;
+                this.lastH = h;
+
+                const sc = global.SharedChannel;
+                const sab = (sc && sc.SharedChannelProducer) ? sc.SharedChannelProducer.createBuffer() : null;
+                if (sab) {
+                    const producer = new sc.SharedChannelProducer(sab);
+                    this.transport = createSabTransport(producer, this.worker);
+                    console.log('[WorkerPresenter] Transport bound: Lock-Free Atomic Seqlock SAB Mailbox + Unified ImageBitmap Surface');
+                } else {
+                    this.transport = createMessageTransport(this.worker);
+                    console.log('[WorkerPresenter] Transport bound: 1-Slot Coalesced Message Mailbox + Unified ImageBitmap Surface');
+                }
+
+                this.worker.onerror = (err) => {
+                    console.error('[WorkerPresenter] RenderWorker runtime error:', err && err.message ? err.message : err);
+                    this.failed = true;
+                    this.ready = false;
+                    for (const [id, waiter] of this._exportWaiters.entries()) {
+                        clearTimeout(waiter.timer);
+                        waiter.resolve(null);
+                        this._exportWaiters.delete(id);
+                    }
+                    while (this._seqWaiters.length > 0) {
+                        const w = this._seqWaiters.pop();
+                        clearTimeout(w.timer);
+                        w.resolve(false);
+                    }
+                    if (typeof global.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+                        global.dispatchEvent(new CustomEvent('render-worker-error', { detail: { message: err && err.message ? err.message : String(err) } }));
+                    }
+                };
+                this.worker.onmessageerror = (err) => {
+                    console.error('[WorkerPresenter] RenderWorker message deserialization error:', err);
+                    if (typeof global.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+                        global.dispatchEvent(new CustomEvent('render-worker-error', { detail: { message: 'Worker messageerror' } }));
+                    }
+                };
 
                 this.worker.onmessage = (e) => {
-                    if (e.data && e.data.type === 'READY') {
+                    const msg = e.data;
+                    if (!msg) return;
+                    if (msg.type === 'FRAME_BITMAP' || msg.type === 'FRAME_DONE') {
+                        if (msg.fromRequest !== false && msg.seq) {
+                            this._markSeqCompleted(msg.seq);
+                        }
+                        this.transport.onFrameDone(msg);
+                        if (msg.bitmap) {
+                            if (this._latestBitmap && typeof this._latestBitmap.close === 'function') {
+                                this._latestBitmap.close();
+                                this._bitmapsDroppedCount++;
+                            }
+                            this._latestBitmap = msg.bitmap;
+                            if (!this._playbackLoopOwnsPresent) {
+                                this._schedulePresentRaf();
+                            }
+                        }
+                        return;
+                    }
+                    if (msg.type === 'RESOURCE_MISSING') {
+                        if (global.ResourceSystem && typeof global.ResourceSystem.reportMissingResource === 'function') {
+                            global.ResourceSystem.reportMissingResource(msg.src, msg.url, msg.reason, true, msg.kind || '');
+                        }
+                        return;
+                    }
+                    if (msg.type === 'EXPORT_BITMAP_READY') {
+                        const waiter = this._exportWaiters.get(msg.frameIdx);
+                        if (waiter) {
+                            this._exportWaiters.delete(msg.frameIdx);
+                            clearTimeout(waiter.timer);
+                            waiter.resolve(msg.bitmap || null);
+                        } else if (msg.bitmap && typeof msg.bitmap.close === 'function') {
+                            msg.bitmap.close();
+                        }
+                        return;
+                    }
+                    if (msg.type === 'READY') {
                         this.ready = true;
                         console.log('[WorkerPresenter] RenderWorker initialized and ready!');
+                        if (this._pendingFontManifest && !this._sentFontManifestInInit) {
+                            this.worker.postMessage({ type: 'LOAD_FONT_MANIFEST', jsonText: this._pendingFontManifest });
+                        }
+                        if (this._pendingFontFiles && this._pendingFontFiles.size > 0) {
+                            for (const [fPath, fBytes] of this._pendingFontFiles.entries()) {
+                                this.worker.postMessage({ type: 'REGISTER_FONT_FILE', path: fPath, bytes: fBytes });
+                            }
+                        }
+                        if (this._pendingFxGlsl && this._pendingFxGlsl.length > 0) {
+                            for (const fx of this._pendingFxGlsl) {
+                                this.worker.postMessage({ type: 'REGISTER_FX_GLSL', ...fx });
+                            }
+                            this._pendingFxGlsl.length = 0;
+                        }
+                        if (this._pendingFxZip && this._pendingFxZip.length > 0) {
+                            for (const fx of this._pendingFxZip) {
+                                this.worker.postMessage({ type: 'REGISTER_FX_ZIP', ...fx });
+                            }
+                            this._pendingFxZip.length = 0;
+                        }
+                        if (this._pendingAssetUrls) {
+                            this.worker.postMessage({ type: 'SYNC_ASSET_URLS', ...this._pendingAssetUrls });
+                        }
+                        if (this._pendingProjectJson) {
+                            const pj = this._pendingProjectJson;
+                            this._pendingProjectJson = null;
+                            this.worker.postMessage({ type: 'SET_PROJECT_JSON', ...pj });
+                            if (!this._pendingRender) {
+                                const playing = !!(global.state && global.state.isPlaying);
+                                this.renderFrame(
+                                    NativeResourceAdapter.lastNowMs || 0,
+                                    this.lastW || pj.stageW || 1920,
+                                    this.lastH || pj.stageH || 1080,
+                                    0, 0, 0, 0, 1, playing, false
+                                );
+                            }
+                        }
+                        if (this._pendingRender) {
+                            const pr = this._pendingRender;
+                            this._pendingRender = null;
+                            const seq = this.renderFrame(
+                                pr.nowMs, pr.width, pr.height, 0,
+                                pr.bgR, pr.bgG, pr.bgB, pr.bgA, pr.isPlaying, pr.isInteractive
+                            );
+                            if (seq > 0) {
+                                NativeResourceAdapter.sceneValid = true;
+                                NativeResourceAdapter.sceneInvalidReason = '';
+                            }
+                        }
+                        if (this._pendingMusicScript) {
+                            const ms = this._pendingMusicScript;
+                            this._pendingMusicScript = null;
+                            const lvlCopy = new Float32Array(ms.levels);
+                            const hitCopy = new Uint16Array(ms.hits);
+                            this.worker.postMessage({
+                                type: 'SET_MUSIC_SCRIPT',
+                                levels: lvlCopy,
+                                hits: hitCopy,
+                                sampleCount: ms.sampleCount,
+                                hopSec: ms.hopSec,
+                                durationMs: ms.durationMs
+                            }, [lvlCopy.buffer, hitCopy.buffer]);
+                        }
+                        if (this._pendingSelection) {
+                            this.worker.postMessage({ type: 'SET_SELECTION', ...this._pendingSelection });
+                        }
+                        if (this._pendingAnchor) {
+                            const a = this._pendingAnchor;
+                            this._pendingAnchor = null;
+                            this.setPlaybackAnchor(a.playing, a.baseTimelineMs, a.rate, a.durMs, a.driftMs, a.invalidate);
+                        }
+                        if (typeof global.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+                            global.dispatchEvent(new CustomEvent('render-worker-ready'));
+                        }
                     }
                 };
 
+                const wsRoot = (global.ResourceSystem && typeof global.ResourceSystem.getWorkspaceRoot === 'function')
+                    ? global.ResourceSystem.getWorkspaceRoot()
+                    : ((typeof global.getWorkspaceRoot === 'function') ? global.getWorkspaceRoot() : '');
                 const initPayload = {
                     type: 'INIT',
-                    canvas: offscreen,
-                    width: canvasElement.width || 1920,
-                    height: canvasElement.height || 1080
+                    width: w,
+                    height: h,
+                    workspaceRoot: wsRoot
                 };
-                if (this.sharedBuffer) {
-                    initPayload.sab = this.sharedBuffer;
+                if (this._pendingFontManifest) {
+                    initPayload.fontManifest = this._pendingFontManifest;
+                    this._sentFontManifestInInit = true;
+                } else {
+                    this._sentFontManifestInInit = false;
+                }
+                if (sab) {
+                    initPayload.sab = sab;
                 }
 
-                this.worker.postMessage(initPayload, [offscreen]);
+                this.worker.postMessage(initPayload);
                 this.enabled = true;
                 return true;
             } catch (err) {
-                console.warn('[WorkerPresenter] Failed to transfer canvas to Worker:', err);
+                console.error('[WorkerPresenter] Failed to initialize Unified ImageBitmap RenderWorker:', err);
                 this.enabled = false;
                 this.failed = true;
                 return false;
             }
         },
-        setProjectJson(jsonString, stageW = 1920, stageH = 1080) {
-            if (!this.enabled || !this.worker) return;
+        _pendingFontManifest: null,
+        _pendingFontFiles: new Map(),
+        _pendingFxGlsl: [],
+        _pendingFxZip: [],
+        _pendingAssetUrls: null,
+        _pendingProjectJson: null,
+        _pendingMusicScript: null,
+        _pendingRender: null,
+        loadFontManifest(jsonText) {
+            if (!jsonText) return;
+            this._pendingFontManifest = jsonText;
+            if (!this.enabled || !this.worker || !this.ready) return;
+            this.worker.postMessage({ type: 'LOAD_FONT_MANIFEST', jsonText });
+        },
+        registerFontFile(path, bytes) {
+            if (!path || !(bytes instanceof Uint8Array) || bytes.length === 0) return;
+            this._pendingFontFiles.set(path, bytes);
+            if (!this.enabled || !this.worker || !this.ready) return;
+            this.worker.postMessage({ type: 'REGISTER_FONT_FILE', path, bytes });
+        },
+        registerExternalEffect(canonicalName, aliasName, glslText, defaultsList = []) {
+            const msg = { canonicalName, aliasName, glslText, defaultsList };
+            if (!this.enabled || !this.worker || !this.ready) {
+                this._pendingFxGlsl.push(msg);
+                return;
+            }
+            this.worker.postMessage({ type: 'REGISTER_FX_GLSL', ...msg });
+        },
+        registerExternalEffectZip(canonicalName, aliasName, zipBytes) {
+            const bytes = (zipBytes instanceof Uint8Array) ? zipBytes : new Uint8Array(zipBytes);
+            const msg = { canonicalName, aliasName, bytes };
+            if (!this.enabled || !this.worker || !this.ready) {
+                this._pendingFxZip.push(msg);
+                return;
+            }
+            this.worker.postMessage({ type: 'REGISTER_FX_ZIP', ...msg });
+        },
+        syncAssetUrls(assetMap, baseUrl = '', rootPath = '', assetFiles = null) {
+            const merged = Object.assign(
+                {},
+                this._pendingAssetUrls && this._pendingAssetUrls.assetMap ? this._pendingAssetUrls.assetMap : {},
+                assetMap || {}
+            );
+            const mergedFiles = Object.assign(
+                {},
+                this._pendingAssetUrls && this._pendingAssetUrls.assetFiles ? this._pendingAssetUrls.assetFiles : {},
+                assetFiles || {}
+            );
+            const effBase = baseUrl || (this._pendingAssetUrls && this._pendingAssetUrls.baseUrl) || '';
+            const effRoot = rootPath || (this._pendingAssetUrls && this._pendingAssetUrls.rootPath) || '';
+            const workspaceRoot = (global.ResourceSystem && typeof global.ResourceSystem.getWorkspaceRoot === 'function')
+                ? global.ResourceSystem.getWorkspaceRoot()
+                : ((typeof global.getWorkspaceRoot === 'function') ? global.getWorkspaceRoot() : '');
+            this._pendingAssetUrls = { assetMap: merged, baseUrl: effBase, rootPath: effRoot, assetFiles: mergedFiles, workspaceRoot };
+            if (!this.enabled || !this.worker || !this.ready) return;
+            this.worker.postMessage({ type: 'SYNC_ASSET_URLS', ...this._pendingAssetUrls });
+        },
+        setProjectJson(jsonString, stageW = 1920, stageH = 1080, projectCtx = null) {
+            if (!jsonString) return;
+            const baseUrl = (projectCtx && projectCtx.baseUrl) || (this._pendingAssetUrls && this._pendingAssetUrls.baseUrl) || '';
+            const rootPath = (projectCtx && projectCtx.rootPath) || (this._pendingAssetUrls && this._pendingAssetUrls.rootPath) || '';
+            const workspaceRoot = (global.ResourceSystem && typeof global.ResourceSystem.getWorkspaceRoot === 'function')
+                ? global.ResourceSystem.getWorkspaceRoot()
+                : ((typeof global.getWorkspaceRoot === 'function') ? global.getWorkspaceRoot() : '');
+            const assetMap = Object.assign(
+                {},
+                this._pendingAssetUrls && this._pendingAssetUrls.assetMap ? this._pendingAssetUrls.assetMap : {},
+                projectCtx && projectCtx.assetMap ? projectCtx.assetMap : {}
+            );
+            const assetFiles = Object.assign(
+                {},
+                this._pendingAssetUrls && this._pendingAssetUrls.assetFiles ? this._pendingAssetUrls.assetFiles : {},
+                projectCtx && projectCtx.assetFiles ? projectCtx.assetFiles : {}
+            );
+            const payload = { jsonString, stageW, stageH, baseUrl, rootPath, workspaceRoot, assetMap, assetFiles };
+            if (!this.enabled || !this.worker || !this.ready) {
+                this._pendingProjectJson = payload;
+                return;
+            }
+            this._pendingProjectJson = null;
             this.worker.postMessage({
                 type: 'SET_PROJECT_JSON',
-                jsonString, stageW, stageH
+                ...payload
             });
         },
+        updateVideoBitmap(slot, resId, bitmap) {
+            if (!bitmap || !this.enabled || !this.worker || !this.ready) {
+                if (bitmap && typeof bitmap.close === 'function') bitmap.close();
+                return false;
+            }
+            this.worker.postMessage({
+                type: 'UPDATE_VIDEO_BITMAP',
+                slot: slot >>> 0,
+                resId: resId >>> 0,
+                bitmap
+            }, [bitmap]);
+            return true;
+        },
+        setPlaybackAnchor(playing, baseTimelineMs, rate = 1.0, durMs = 0, driftMs = 0, invalidate = false) {
+            const isPlay = !!playing;
+            const rc = (global.state && global.state.renderConfig) || {};
+            const w = this.lastW || rc.baseW || 1920;
+            const h = this.lastH || rc.baseH || 1080;
+            this._lastPresentSwapTs = 0;
+            this._lastRafTs = 0;
+            if (!isPlay) {
+                this._playbackLoopOwnsPresent = false;
+            }
+            if (!this.enabled || !this.worker || !this.ready || !this.transport) {
+                this._pendingAnchor = { playing: isPlay, baseTimelineMs, rate, durMs, driftMs, invalidate: !!invalidate };
+                return 0;
+            }
+            this._pendingAnchor = null;
+            this.worker.postMessage({ type: 'SET_PLAYBACK_STATE', playing: isPlay, invalidate: !!invalidate });
+            if (isPlay) {
+                this._inFlightSeq0 = 0;
+                this._inFlightSeq1 = 0;
+                return this.renderFrame(
+                    Number(baseTimelineMs) || 0, w, h, invalidate ? 0 : 1, 0, 0, 0, 1, true, false
+                );
+            }
+            return 0;
+        },
+        setSelection(indices, stageW = 1920, stageH = 1080, lineThick = 2.0) {
+            const payload = {
+                indices: Array.isArray(indices) ? indices.slice() : [],
+                stageW: Number(stageW) || 1920,
+                stageH: Number(stageH) || 1080,
+                lineThick: Number(lineThick) || 2.0
+            };
+            this._pendingSelection = payload;
+            if (!this.enabled || !this.worker || !this.ready) return;
+            this.worker.postMessage({ type: 'SET_SELECTION', ...payload });
+        },
+        _awaitWorkerBitmap(messagePayload, timeoutMs = 4000) {
+            if (!this.enabled || !this.worker || !this.ready) return Promise.resolve(null);
+            const reqId = ++_exportReqCounter;
+            return new Promise((resolve) => {
+                const timer = setTimeout(() => {
+                    this._exportWaiters.delete(reqId);
+                    resolve(null);
+                }, timeoutMs);
+                this._exportWaiters.set(reqId, { resolve, timer });
+                this.worker.postMessage({
+                    ...messagePayload,
+                    frameIdx: reqId
+                });
+            });
+        },
+        exportFrameBitmap(nowMs, width, height, timeoutMs = 4000) {
+            return this._awaitWorkerBitmap({
+                type: 'EXPORT_FRAME_BITMAP',
+                nowMs: Number(nowMs) || 0,
+                width: width | 0,
+                height: height | 0
+            }, timeoutMs);
+        },
+        renderEffectPreview(effectId, srcUrl, nowMs, durMs, width, height, timeoutMs = 4000) {
+            return this._awaitWorkerBitmap({
+                type: 'RENDER_EFFECT_PREVIEW',
+                effectId: String(effectId || ''),
+                srcUrl: String(srcUrl || 'Asset/image/hoannaoh.png'),
+                nowMs: Number(nowMs) || 0,
+                durMs: Number(durMs) || 1000,
+                width: width | 0,
+                height: height | 0
+            }, timeoutMs);
+        },
+        setMusicScript(levels, hits, sampleCount, hopSec, durationMs) {
+            const count = (sampleCount >>> 0);
+            if (!levels || !hits || count === 0 || !(hopSec > 0)) return;
+            const lvlCopy = (levels instanceof Float32Array && levels.length === count)
+                ? new Float32Array(levels)
+                : new Float32Array(levels.subarray ? levels.subarray(0, count) : levels.slice(0, count));
+            const hitCopy = (hits instanceof Uint16Array && hits.length === count)
+                ? new Uint16Array(hits)
+                : new Uint16Array(hits.subarray ? hits.subarray(0, count) : hits.slice(0, count));
+            const payload = {
+                levels: lvlCopy,
+                hits: hitCopy,
+                sampleCount: count,
+                hopSec: Number(hopSec),
+                durationMs: Number(durationMs) || 0
+            };
+            if (!this.enabled || !this.worker || !this.ready) {
+                this._pendingMusicScript = payload;
+                return;
+            }
+            this._pendingMusicScript = null;
+            this.worker.postMessage({
+                type: 'SET_MUSIC_SCRIPT',
+                ...payload
+            }, [lvlCopy.buffer, hitCopy.buffer]);
+        },
         resetProject() {
-            if (!this.enabled || !this.worker) return;
+            this._pendingProjectJson = null;
+            this._pendingMusicScript = null;
+            this._pendingAssetUrls = null;
+            this._pendingAnchor = null;
+            this._pendingSelection = null;
+            this._pendingRender = null;
+            this._inFlightSeq0 = 0;
+            this._inFlightSeq1 = 0;
+            this._lastPresentSwapTs = 0;
+            this._lastRafTs = 0;
+            this._playbackLoopOwnsPresent = false;
+            if (this._latestBitmap && typeof this._latestBitmap.close === 'function') {
+                this._latestBitmap.close();
+            }
+            this._latestBitmap = null;
+            if (this.transport) this.transport.reset();
+            if (!this.enabled || !this.worker || !this.ready) return;
             this.worker.postMessage({ type: 'RESET_PROJECT' });
         },
         async waitForAck(targetSeq, timeoutMs = 2000) {
-            if (this.producer && typeof this.producer.waitForAck === 'function') {
-                return await this.producer.waitForAck(targetSeq, timeoutMs);
+            const seqU = targetSeq >>> 0;
+            if (!seqU || this._lastCompletedSeq >= seqU) {
+                if (this._latestBitmap && !this._playbackLoopOwnsPresent) {
+                    this.presentLatestFrame((typeof performance !== 'undefined') ? performance.now() : Date.now(), false);
+                }
+                return true;
+            }
+            await new Promise((resolve) => {
+                const entry = {
+                    targetSeq: seqU,
+                    resolve,
+                    timer: setTimeout(() => {
+                        const idx = this._seqWaiters.indexOf(entry);
+                        if (idx >= 0) this._seqWaiters.splice(idx, 1);
+                        resolve(true);
+                    }, timeoutMs)
+                };
+                this._seqWaiters.push(entry);
+            });
+            if (this._latestBitmap && !this._playbackLoopOwnsPresent) {
+                this.presentLatestFrame((typeof performance !== 'undefined') ? performance.now() : Date.now(), false);
             }
             return true;
         },
-        renderFrame(nowMs, width, height, sceneValid = 1, bgR = 0, bgG = 0, bgB = 0, bgA = 1) {
-            if (!this.enabled || !this.worker || !this.ready) return 0;
-            if (this.producer) {
-                // Hot Path: Lock-Free SharedArrayBuffer (< 30 ns, 0 GC, 0 serialization)
-                return this.producer.submitRender(nowMs, width, height, sceneValid, bgR, bgG, bgB, bgA);
+        renderFrame(nowMs, width, height, sceneValid = 1, bgR = 0, bgG = 0, bgB = 0, bgA = 1, isPlaying = false, isInteractive = false) {
+            if (!this.ready || !this.transport) {
+                this._pendingRender = {
+                    nowMs, width, height, sceneValid: 0,
+                    bgR, bgG, bgB, bgA, isPlaying, isInteractive
+                };
+                return 0;
             }
-            // Fallback: postMessage
-            this.worker.postMessage({
-                type: 'RENDER_FRAME',
-                nowMs, width, height, sceneValid, bgR, bgG, bgB, bgA
-            });
-            return 1;
+            this._pendingRender = null;
+            const seq = this.transport.submitRender(nowMs, width, height, sceneValid, bgR, bgG, bgB, bgA, isPlaying, isInteractive);
+            if (seq) this._recordInFlightSeq(seq);
+            return seq;
         },
         getTelemetry(target = {}) {
-            if (this.producer) {
-                return this.producer.readTelemetry(target);
-            }
-            return null;
+            if (!this.transport) return null;
+            const t = this.transport.readTelemetry(target);
+            if (!t) return null;
+            t.presentFps = this.getPresentFps();
+            t.vsyncPeriodMs = this._displayVsyncMs;
+            t.framesPresented = this._framesPresentedCount;
+            t.bitmapsDropped = this._bitmapsDroppedCount;
+            return t;
         }
     };
 
-    // Rule 10: Strict Zero-2D-Canvas. Live presentation binds 100% directly to HTML5 WebGL2 #engine-canvas.
-    function getSharedGL() {
-        const engineCanvas = (typeof document !== 'undefined') && document.getElementById('engine-canvas');
-        if (!engineCanvas) return null;
-
-        // Ưu tiên 100% Dedicated Render Worker nếu trình duyệt hỗ trợ transferControlToOffscreen & SharedArrayBuffer (chỉ kiểm tra 1 lần duy nhất)
-        if (checkWorkerCapabilityOnce()) {
-            if (!WorkerPresenter.worker && !WorkerPresenter.failed) {
-                const ok = WorkerPresenter.init(engineCanvas);
-                if (ok) {
-                    sharedSurface = { cv: engineCanvas, gl: null, isWorker: true };
-                }
-            }
-            if (WorkerPresenter.enabled) {
-                return { cv: engineCanvas, gl: null, isWorker: true };
-            }
-        }
-
-        if (sharedSurface && !sharedSurface.gl.isContextLost()) return sharedSurface;
-        const opt = {
-            alpha: true,
-            premultipliedAlpha: true,
-            antialias: false,
-            depth: false,
-            stencil: false,
-            preserveDrawingBuffer: true
+    function getEngineLimits() {
+        const L = global.WasmBridge && global.WasmBridge.LIMITS;
+        return L || {
+            defaultStageW: 1920,
+            defaultStageH: 1080,
+            seekDeltaThresholdMs: 250
         };
-        const gl = engineCanvas.getContext('webgl2', opt) || engineCanvas.getContext('webgl', opt);
-        sharedSurface = gl && !gl.isContextLost() ? { cv: engineCanvas, gl, isWorker: false } : null;
-        return sharedSurface;
     }
+
+    function ensureWorkerCanvas(width = 0, height = 0) {
+        const engineCanvas = (typeof document !== 'undefined') && document.getElementById('engine-canvas');
+        if (!engineCanvas || !checkWorkerCapabilityOnce()) return null;
+        if (!WorkerPresenter.worker && !WorkerPresenter.failed) {
+            WorkerPresenter.init(engineCanvas, width, height);
+        }
+        return WorkerPresenter.enabled ? engineCanvas : null;
+    }
+
     function requestNativeFontAsset(renderer, fontPath) {
         const path = String(fontPath || '').trim();
+        if (!path) return null;
         const localFonts = global.NativeFontAssets;
-        if (!localFonts) return null;
-        if (!localFonts.loaded) {
-            if (localFonts.ready && typeof localFonts.ready.then === 'function') {
-                return localFonts.ready.then(() => requestNativeFontAsset(renderer, path));
+        let canonicalPath = path;
+        let fetchUrl = '';
+        if (/\.(ttf|otf|woff2?)$/i.test(path)) {
+            fetchUrl = (global.resolveFileUrl ? global.resolveFileUrl(path) : '') ||
+                (typeof document !== 'undefined' ? new URL(path.replace(/^\/+/, ''), document.baseURI).href : path);
+        } else if (localFonts) {
+            if (!localFonts.loaded) {
+                if (localFonts.ready && typeof localFonts.ready.then === 'function') {
+                    return localFonts.ready.then(() => requestNativeFontAsset(renderer, path));
+                }
+                return null;
             }
+            const asset = localFonts.findByFontPath(path);
+            if (!asset) return null;
+            canonicalPath = asset.src;
+            fetchUrl = asset.url;
+        }
+        if (!fetchUrl) return null;
+        const cleanFontPath = canonicalPath.replace(/^\/+/, '');
+        if (localFonts && typeof localFonts.ensureSingleBinaryFile === 'function' && /^Asset\/font\//i.test(cleanFontPath)) {
+            const sharedReq = localFonts.ensureSingleBinaryFile(cleanFontPath);
+            renderer.nativeFontRequests.set(canonicalPath, sharedReq);
+            return sharedReq;
+        }
+        if (renderer.nativeFontBytes.has(canonicalPath)) {
+            return renderer.nativeFontBytes.get(canonicalPath);
+        }
+        if (renderer.nativeFontFailures.has(canonicalPath)) {
             return null;
         }
-        const asset = localFonts.findByFontPath(path);
-        if (!asset) return null;
-        if (renderer.nativeFontBytes.has(asset.src)) {
-            return renderer.nativeFontBytes.get(asset.src);
+        if (renderer.nativeFontRequests.has(canonicalPath)) {
+            return renderer.nativeFontRequests.get(canonicalPath);
         }
-        if (renderer.nativeFontFailures.has(asset.src)) {
-            return null;
-        }
-        if (renderer.nativeFontRequests.has(asset.src)) {
-            return renderer.nativeFontRequests.get(asset.src);
-        }
-        const request = global.fetch(asset.url)
+        const request = global.fetch(fetchUrl)
             .then(response => {
                 if (!response.ok) throw new Error(`Native font asset request failed: ${response.status}`);
                 return response.arrayBuffer();
             })
             .then(buffer => {
                 const bytes = new Uint8Array(buffer);
-                renderer.nativeFontBytes.set(asset.src, bytes);
+                renderer.nativeFontBytes.set(canonicalPath, bytes);
                 const bridge = global.WasmBridge;
                 if (bridge && bridge.fontMap && typeof bridge.fontMap.registerFile === 'function') {
-                    bridge.fontMap.registerFile(asset.src, bytes);
+                    bridge.fontMap.registerFile(canonicalPath, bytes);
                 }
                 if (typeof updateFrame === 'function') {
                     updateFrame();
                 }
                 return bytes;
             })
-            .catch(() => {
-                renderer.nativeFontFailures.add(asset.src);
+            .catch((err) => {
+                if (global.ResourceSystem && typeof global.ResourceSystem.reportMissingResource === 'function') {
+                    global.ResourceSystem.reportMissingResource(canonicalPath, fetchUrl, err && err.message ? err.message : 'font_load_error', false, 'font');
+                } else {
+                    console.warn('[CanvasCompositor] Failed to load font asset:', canonicalPath, err);
+                }
+                renderer.nativeFontFailures.add(canonicalPath);
                 return null;
             })
             .finally(() => {
-                renderer.nativeFontRequests.delete(asset.src);
+                renderer.nativeFontRequests.delete(canonicalPath);
                 renderer.sceneValid = false;
                 if (typeof updateFrame === 'function') {
                     updateFrame();
                 }
             });
-        renderer.nativeFontRequests.set(asset.src, request);
+        renderer.nativeFontRequests.set(canonicalPath, request);
         return request;
     }
-    // ========================================================================
-    // NATIVE RESOURCE ADAPTER (Binds Browser Media Handles -> C++ GLuint)
-    // ========================================================================
-    let _curPixelFlipY = -1;
-    let _curPixelPremul = -1;
+
     const NativeResourceAdapter = {
-        gl: null,
-        initialized: false,
-        texCache: new WeakMap(),
-        imgCache: new Map(),
         sceneValid: false,
         sceneInvalidReason: 'SCENE INVALID',
-        lastW: 0,
-        lastH: 0,
-        frameTick: 0,
-        slotTexMap: new Uint32Array(64).fill(0),
-        resTexMap: new Map(),
-        activeVideoBindings: [],
-        directSlotTexturesView: null,
+        lastNowMs: undefined,
         nativeFontBytes: new Map(),
         nativeFontRequests: new Map(),
         nativeFontFailures: new Set(),
-        initDirectView() {
-            const bridge = global.WasmBridge;
-            if (bridge && bridge.nativeRenderer && typeof bridge.nativeRenderer.getSlotTexturesView === 'function') {
-                try {
-                    this.directSlotTexturesView = bridge.nativeRenderer.getSlotTexturesView();
-                } catch (e) {
-                    this.directSlotTexturesView = null;
-                }
-            }
-        },
-        setSlotTextureCached(slot, texId) {
-            if (slot !== undefined && slot >= 0 && slot < 64) {
-                if (!this.directSlotTexturesView || this.directSlotTexturesView.byteLength === 0) {
-                    this.initDirectView();
-                }
-                const currentDirect = this.directSlotTexturesView ? this.directSlotTexturesView[slot] : this.slotTexMap[slot];
-                if (this.slotTexMap[slot] !== texId || currentDirect !== texId) {
-                    this.slotTexMap[slot] = texId;
-                    if (this.directSlotTexturesView && this.directSlotTexturesView.byteLength > 0) {
-                        this.directSlotTexturesView[slot] = texId;
-                    } else {
-                        const bridge = global.WasmBridge;
-                        if (bridge && bridge.nativeRenderer && bridge.nativeRenderer.setSlotTexture) {
-                            bridge.nativeRenderer.setSlotTexture(slot, texId);
-                        }
-                    }
-                }
-            }
-        },
-        setResourceTextureCached(resId, texId) {
-            if (!resId) return;
-            if (this.resTexMap.get(resId) === texId) return;
-            this.resTexMap.set(resId, texId);
-            const bridge = global.WasmBridge;
-            if (bridge && bridge.nativeRenderer && bridge.nativeRenderer.setResourceTexture) {
-                bridge.nativeRenderer.setResourceTexture(resId, texId);
-            }
-        },
-        _staticTexturesStarted: false,
-        preloadStaticEffectTextures() {
-            if (this._staticTexturesStarted) return;
-            const gl = this.gl;
-            const bridge = global.WasmBridge;
-            if (!gl || !bridge || !bridge.nativeRenderer || !bridge.nativeRenderer.registerStaticTexture) return;
-            if (typeof global.fetch !== 'function' || typeof global.createImageBitmap !== 'function') return;
-            this._staticTexturesStarted = true;
-            const specs = [
-                { slot: 0, url: 'Asset/texture/raindrop-pro/noise.png' },
-                { slot: 1, url: 'Asset/texture/raindrop-pro/RainStreaksTextureSheet.png' },
-                { slot: 2, url: 'Asset/texture/raindrop-pro/RainMap_Camera_Small_Medium.png' },
-                { slot: 3, url: 'Asset/texture/raindrop-pro/RainMap_Camera_Trail.png' }
-            ];
-            for (let i = 0; i < specs.length; i++) {
-                const s = specs[i];
-                global.fetch(s.url)
-                    .then(res => res.ok ? res.blob() : null)
-                    .then(blob => blob ? global.createImageBitmap(blob, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' }) : null)
-                    .then(bmp => {
-                        if (!bmp || !this.gl) {
-                            if (bmp && typeof bmp.close === 'function') bmp.close();
-                            return;
-                        }
-                        const texId = bridge.nativeRenderer.allocTexture();
-                        if (texId) {
-                            bridge.nativeRenderer.bindTexture(texId);
-                            this.setPixelStore(this.gl, true, false);
-                            this.gl.texImage2D(this.gl.TEXTURE_2D, 0, this.gl.RGBA, this.gl.RGBA, this.gl.UNSIGNED_BYTE, bmp);
-                            bridge.nativeRenderer.registerStaticTexture(s.slot, texId, bmp.width, bmp.height);
-                            this.sceneValid = false;
-                            if (typeof global.updateFrame === 'function') global.updateFrame();
-                        }
-                        if (typeof bmp.close === 'function') bmp.close();
-                    })
-                    .catch(() => {});
-            }
-        },
-        init(gl) {
-            const bridge = global.WasmBridge;
-            if (!bridge || !bridge.vboBatcher || !bridge.nativeRenderer) {
-                throw new Error('[CanvasCompositor] Native C++ renderer bridge is unavailable.');
-            }
-            this.gl = gl;
-            if (!bridge.nativeRenderer.init()) {
-                throw new Error('[CanvasCompositor] Failed to initialize C++ Render OpenGL ES 3.0 context.');
-            }
-            this.texCache = new WeakMap();
-            if (bridge.slotTracker) bridge.slotTracker.reset();
-            this.sceneValid = false;
-            this.initialized = true;
-            this.initDirectView();
-            this.preloadStaticEffectTextures();
-            return true;
-        },
-        getOrLoadImage(src) {
-            if (!src) return null;
-            if (global.ResourceSystem && typeof global.ResourceSystem.getCachedImage === 'function') {
-                const cached = global.ResourceSystem.getCachedImage(src);
-                if (cached && isSanitizedImage(cached)) {
-                    this.imgCache.set(src, cached);
-                    return cached;
-                }
-            }
-            const resolved = (global.TimelineEngine && global.TimelineEngine.resolveSrc)
-                ? global.TimelineEngine.resolveSrc(src)
-                : src;
-            if (!resolved) return null;
-            let im = this.imgCache.get(resolved) || this.imgCache.get(src);
-            if (!im) {
-                if (global.ResourceSystem && typeof global.ResourceSystem.loadDecodedImage === 'function') {
-                    global.ResourceSystem.loadDecodedImage(src, (loadedImg) => {
-                        if (loadedImg) {
-                            this.imgCache.set(resolved, loadedImg);
-                            this.imgCache.set(src, loadedImg);
-                        }
-                        NativeResourceAdapter.sceneValid = false;
-                        if (global.updateFrame) global.updateFrame();
-                    });
-                    const immediate = global.ResourceSystem.getCachedImage(src);
-                    return (immediate && isSanitizedImage(immediate)) ? immediate : null;
-                }
-                im = new Image();
-                im.crossOrigin = 'anonymous';
-                im.onload = () => {
-                    NativeResourceAdapter.sceneValid = false;
-                    if (global.updateFrame) global.updateFrame();
-                };
-                im.src = resolved;
-                this.imgCache.set(resolved, im);
-            }
-            return isSanitizedImage(im) ? im : null;
-        },
-        pathCache: new Map(),
-        getOrRasterizePath(it) {
-            const d = it.d || it.path || (it.style && (it.style.d || it.style.path)) || '';
-            if (!d) return null;
-            const style = it.style || it.css || {};
-            const overrides = it._nativeOverrides || {};
-            const fill = overrides.fill || overrides.color || style.fill || style.color || it.fill || it.color || '#ffffff';
-            const fillRule = (overrides['fill-rule'] || overrides.fillRule || style['fill-rule'] || style.fillRule || it['fill-rule'] || it.fillRule || 'nonzero');
-            const stroke = overrides.stroke || overrides['stroke-color'] || overrides.strokeColor || style.stroke || it.stroke || 'none';
-            const strokeWidth = parseFloat(overrides['stroke-width'] || overrides.strokeWidth || style['stroke-width'] || style.strokeWidth || it['stroke-width'] || it.strokeWidth || 0) || 0;
-            const lineCap = overrides['stroke-linecap'] || overrides.strokeLinecap || style['stroke-linecap'] || style.strokeLinecap || it['stroke-linecap'] || it.strokeLinecap || 'butt';
-            const lineJoin = overrides['stroke-linejoin'] || overrides.strokeLinejoin || style['stroke-linejoin'] || style.strokeLinejoin || it['stroke-linejoin'] || it.strokeLinejoin || 'miter';
-            const viewBox = it.viewBox || (style && style.viewBox) || '';
-            const key = `${d}|${fill}|${fillRule}|${stroke}|${strokeWidth}|${lineCap}|${lineJoin}|${viewBox}`;
-            if (this.pathCache.has(key)) return this.pathCache.get(key);
-
-            let cv = null;
-            if (typeof OffscreenCanvas !== 'undefined') {
-                cv = new OffscreenCanvas(512, 512);
-            } else if (typeof document !== 'undefined' && document.createElement) {
-                cv = document.createElement('canvas');
-                cv.width = 512;
-                cv.height = 512;
-            } else {
-                return null;
-            }
-
-            const ctx = cv.getContext('2d');
-            if (!ctx) return null;
-
-            if (typeof Path2D !== 'undefined') {
-                const pathObj = new Path2D(d);
-                let x0 = 0, y0 = 0, w = 512, h = 512;
-                let hasBounds = false;
-                if (viewBox) {
-                    const parts = String(viewBox).trim().split(/[\s,]+/).map(Number);
-                    if (parts.length >= 4 && parts[2] > 0 && parts[3] > 0) {
-                        [x0, y0, w, h] = parts;
-                        hasBounds = true;
-                    }
-                }
-                if (!hasBounds) {
-                    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-                    const numRegex = /[-+]?(?:\d*\.\d+|\d+)(?:[eE][-+]?\d+)?/g;
-                    let match;
-                    let isX = true;
-                    while ((match = numRegex.exec(d)) !== null) {
-                        const val = parseFloat(match[0]);
-                        if (Number.isFinite(val)) {
-                            if (isX) {
-                                if (val < minX) minX = val;
-                                if (val > maxX) maxX = val;
-                            } else {
-                                if (val < minY) minY = val;
-                                if (val > maxY) maxY = val;
-                            }
-                            isX = !isX;
-                        }
-                    }
-                    if (Number.isFinite(minX) && Number.isFinite(maxX) && maxX > minX && maxY > minY) {
-                        x0 = minX; y0 = minY; w = maxX - minX; h = maxY - minY;
-                        hasBounds = true;
-                    }
-                }
-
-                ctx.save();
-                if (hasBounds) {
-                    const pad = strokeWidth > 0 ? Math.min(32, Math.max(16, strokeWidth * 2)) : 16;
-                    const scale = Math.min((512 - pad * 2) / Math.max(w, 1), (512 - pad * 2) / Math.max(h, 1));
-                    const tx = pad + ((512 - pad * 2) - w * scale) / 2 - x0 * scale;
-                    const ty = pad + ((512 - pad * 2) - h * scale) / 2 - y0 * scale;
-                    ctx.translate(tx, ty);
-                    ctx.scale(scale, scale);
-                }
-
-                const hasStroke = (stroke && stroke !== 'none' && strokeWidth > 0);
-                if (fill && fill !== 'none') {
-                    ctx.fillStyle = hasStroke ? fill : '#ffffff';
-                    ctx.fill(pathObj, fillRule);
-                }
-                if (stroke && stroke !== 'none' && strokeWidth > 0) {
-                    ctx.strokeStyle = stroke;
-                    ctx.lineWidth = strokeWidth;
-                    ctx.lineCap = lineCap;
-                    ctx.lineJoin = lineJoin;
-                    ctx.stroke(pathObj);
-                }
-                ctx.restore();
-            }
-            this.pathCache.set(key, cv);
-            return cv;
-        },
-        setPixelStore(gl, flipY, premul) {
-            const fy = flipY ? 1 : 0;
-            const pr = premul ? 1 : 0;
-            if (_curPixelFlipY !== fy) {
-                gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, fy);
-                _curPixelFlipY = fy;
-            }
-            if (_curPixelPremul !== pr) {
-                gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, pr);
-                _curPixelPremul = pr;
-            }
-        },
-        getTextureId(gl, mediaEl) {
-            if (!isSanitizedImage(mediaEl)) return 0;
-            let rec = this.texCache.get(mediaEl);
-            if (rec && rec.id) return rec.id;
-            const bridge = global.WasmBridge;
-            const texId = bridge.nativeRenderer.allocTexture();
-            if (!texId) return 0;
-            bridge.nativeRenderer.bindTexture(texId);
-            this.setPixelStore(gl, true, true);
-            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, mediaEl);
-            rec = { id: texId };
-            this.texCache.set(mediaEl, rec);
-            return texId;
-        },
-        allocVideoTexture(gl, vidEl) {
-            if (!isSanitizedVideo(vidEl)) return 0;
-            const bridge = global.WasmBridge;
-            const texId = bridge.nativeRenderer.allocTexture();
-            if (!texId) return 0;
-            bridge.nativeRenderer.bindTexture(texId);
-            this.setPixelStore(gl, true, true);
-            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, vidEl);
-            return texId;
-        },
-        updateVideoTextureId(gl, vidEl) {
-            if (!isSanitizedVideo(vidEl)) return 0;
-            const bridge = global.WasmBridge;
-            let rec = this.texCache.get(vidEl);
-            const curTime = vidEl.currentTime || 0;
-            const vw = vidEl.videoWidth;
-            const vh = vidEl.videoHeight;
-            if (!rec || !rec.id || rec.w !== vw || rec.h !== vh) {
-                const texId = (rec && rec.id) ? rec.id : bridge.nativeRenderer.allocTexture();
-                if (!texId) return 0;
-                bridge.nativeRenderer.bindTexture(texId);
-                this.setPixelStore(gl, true, true);
-                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, vidEl);
-                rec = { id: texId, w: vw, h: vh, lastTime: curTime };
-                this.texCache.set(vidEl, rec);
-            } else if (Math.abs(rec.lastTime - curTime) > 0.001) {
-                bridge.nativeRenderer.bindTexture(rec.id);
-                this.setPixelStore(gl, true, true);
-                gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, vidEl);
-                rec.lastTime = curTime;
-            }
-            return rec.id;
-        },
         ensureFontBytesUploaded(it) {
             const bridge = global.WasmBridge;
             if (!bridge || !bridge.fontMap || !it) return;
@@ -548,215 +1047,127 @@
             }
         }
     };
+
     const CanvasCompositor = {
-        async compositeTimelineFrame(stage, ctx, nowMs, width, height, baseW, baseH, activeList) {
-            if (width <= 0) width = (baseW > 0 ? baseW : 1920);
-            if (height <= 0) height = (baseH > 0 ? baseH : 1080);
+        async compositeTimelineFrame(stage, ctx, nowMs, width, height, baseW, baseH, activeList, opts) {
+            const lim = getEngineLimits();
+            if (width <= 0) width = (baseW > 0 ? baseW : lim.defaultStageW);
+            if (height <= 0) height = (baseH > 0 ? baseH : lim.defaultStageH);
 
             const bridge = global.WasmBridge;
-            if (!bridge || !bridge.isReady()) {
-                return 0;
+            if (!bridge || !bridge.isReady()) return 0;
+
+            const cv = ensureWorkerCanvas(width, height);
+            if (!cv) return 0;
+
+            // Dedicated Export Path: render cleanly into s_sceneFbo -> ImageBitmap WITHOUT touching preview SwapChain!
+            if (ctx && typeof ctx.drawImage === 'function' && ctx.canvas !== cv) {
+                if (!WorkerPresenter.ready && !WorkerPresenter.failed && typeof global.addEventListener === 'function') {
+                    await new Promise((resolve) => {
+                        const timer = setTimeout(() => {
+                            global.removeEventListener('render-worker-ready', onReady);
+                            global.removeEventListener('render-worker-error', onReady);
+                            resolve();
+                        }, 4000);
+                        function onReady() {
+                            clearTimeout(timer);
+                            global.removeEventListener('render-worker-ready', onReady);
+                            global.removeEventListener('render-worker-error', onReady);
+                            resolve();
+                        }
+                        global.addEventListener('render-worker-ready', onReady, { once: true });
+                        global.addEventListener('render-worker-error', onReady, { once: true });
+                    });
+                }
+                const bmp = await WorkerPresenter.exportFrameBitmap(nowMs, width, height);
+                if (!bmp) {
+                    console.error('[CanvasCompositor] Export frame failed: RenderWorker did not produce ImageBitmap at', nowMs, 'ms');
+                    return 0;
+                }
+                ctx.clearRect(0, 0, width, height);
+                ctx.drawImage(bmp, 0, 0, width, height);
+                if (typeof bmp.close === 'function') bmp.close();
+                return 1;
             }
 
-            const sharedGL = getSharedGL();
-            if (!sharedGL) {
-                return 0;
+            const dimChanged = (WorkerPresenter.lastW !== width || WorkerPresenter.lastH !== height);
+            if (dimChanged) {
+                WorkerPresenter.lastW = width;
+                WorkerPresenter.lastH = height;
             }
-            const { gl, cv, isWorker } = sharedGL;
 
-            // ----------------------------------------------------------------
-            // NHÁNH 1: 100% DEDICATED RENDER WORKER QUA SHAREDARRAYBUFFER
-            // Khi trình duyệt hỗ trợ transferControlToOffscreen & SharedArrayBuffer,
-            // toàn bộ vòng lặp render đồ họa chuyển 100% sang Worker độc lập.
-            // Triệt tiêu hoàn toàn gánh nặng WebGL và DOM reflows trên Main Thread!
-            // ----------------------------------------------------------------
-            if (isWorker && WorkerPresenter.enabled) {
-                if (cv && (cv.width !== width || cv.height !== height)) {
-                    cv.width = width;
-                    cv.height = height;
-                    if (WorkerPresenter.worker) {
-                        WorkerPresenter.worker.postMessage({ type: 'RESIZE', width, height });
+            const R = NativeResourceAdapter;
+            const isSeekJump = (R.lastNowMs !== undefined && (nowMs < R.lastNowMs || Math.abs(nowMs - R.lastNowMs) > lim.seekDeltaThresholdMs));
+            R.lastNowMs = nowMs;
+            if (dimChanged || isSeekJump || (stage && stage.dirty) || !R.sceneValid) {
+                R.sceneValid = false;
+                R.sceneInvalidReason = dimChanged ? 'RESIZE' : isSeekJump ? 'SEEK JUMP' : (stage && stage.dirty) ? 'STAGE CHANGE' : 'SCENE INVALID';
+                const list = Array.isArray(activeList) ? activeList : (global.state && Array.isArray(global.state.timeline) ? global.state.timeline : []);
+                const scanFonts = (arr) => {
+                    for (let i = 0; i < arr.length; i++) {
+                        const it = arr[i];
+                        if (!it) continue;
+                        if (it.type === 'text' || it.fontFamily || it['font-family']) R.ensureFontBytesUploaded(it);
+                        if (Array.isArray(it.spans)) scanFonts(it.spans);
+                        if (Array.isArray(it.inlines)) scanFonts(it.inlines);
                     }
-                }
-                const R = NativeResourceAdapter;
-                const isSeekJump = (R.lastNowMs !== undefined && (nowMs < R.lastNowMs || Math.abs(nowMs - R.lastNowMs) > 50.0));
-                R.lastNowMs = nowMs;
-                if (isSeekJump || (stage && stage.dirty) || !R.sceneValid) {
-                    R.sceneValid = false;
-                    R.sceneInvalidReason = isSeekJump ? 'SEEK JUMP' : (stage && stage.dirty) ? 'STAGE CHANGE' : 'SCENE INVALID';
-                }
+                };
+                if (list.length > 0) scanFonts(list);
+            }
 
-                // Hot Path: Gửi lệnh render qua SharedArrayBuffer (< 30 ns)
-                const seq = WorkerPresenter.renderFrame(nowMs, width, height, R.sceneValid ? 1 : 0);
+            const isPlaying = !!(global.state && global.state.isPlaying);
+            const isInteractive = !!(opts && opts.interactive) || !!(global.state && global.state.isScrubbing);
+            const seq = WorkerPresenter.renderFrame(
+                nowMs, width, height, R.sceneValid ? 1 : 0, 0, 0, 0, 1, isPlaying, isInteractive
+            );
+            if (seq > 0) {
                 R.sceneValid = true;
                 R.sceneInvalidReason = '';
-
-                // KHÂU XUẤT VIDEO (Export 100% theo Worker với Full Frame Synchronization):
-                // Chờ Worker hoàn tất render frame này, sao chép sang export context để Mediabunny mã hoá
-                if (ctx && typeof ctx.drawImage === 'function' && ctx.canvas !== cv) {
-                    if (WorkerPresenter.producer && seq) {
-                        await WorkerPresenter.waitForAck(seq);
-                    }
-                    ctx.clearRect(0, 0, width, height);
-                    ctx.drawImage(cv, 0, 0, width, height);
-                }
-                return seq || 1;
-            }
-
-            // ----------------------------------------------------------------
-            // NHÁNH 2: MAIN THREAD FALLBACK (Khi môi trường thiếu Offscreen/SAB)
-            // ----------------------------------------------------------------
-            if (cv && (cv.width !== width || cv.height !== height)) {
-                cv.width = width;
-                cv.height = height;
-            }
-            const R = NativeResourceAdapter;
-            if (!R.initialized || R.gl !== gl) R.init(gl);
-            const frameTick = ++R.frameTick;
-            const isSeekJump = (R.lastNowMs !== undefined && (nowMs < R.lastNowMs || Math.abs(nowMs - R.lastNowMs) > 50.0));
-            R.lastNowMs = nowMs;
-            const sceneInvalidationReason = isSeekJump ? 'SEEK JUMP' :
-                (R.lastW !== width || R.lastH !== height) ? 'SIZE CHANGE' :
-                        (stage && stage.dirty) ? 'STAGE CHANGE' : '';
-            if (sceneInvalidationReason || !R.sceneValid) {
+            } else {
                 R.sceneValid = false;
-                R.sceneInvalidReason = sceneInvalidationReason || 'SCENE INVALID';
-                R.lastW = width;
-                R.lastH = height;
+                R.sceneInvalidReason = WorkerPresenter.failed ? 'WORKER FAILED' : 'WORKER INIT';
             }
-            // 1. Zero-Overhead Media Synchronization (Bottleneck 5 Solution):
-            // - Re-index video bindings and static assets ONLY when scene is invalid or stage is dirty.
-            // - During normal playback, iterate ONLY active video tracks (0 iterations if no video).
-            // - When video frame advances, subimage upload is performed without WASM slot re-registration.
-            const needsFullMediaSync = (!R.sceneValid) || (stage && stage.dirty);
-            if (needsFullMediaSync) {
-                R.activeVideoBindings.length = 0;
-                function syncFullSlotItem(it, slotIdx) {
-                    if (!it) return;
-                    const slot = it._nativeSlot !== undefined ? it._nativeSlot : (it.slot !== undefined ? it.slot : slotIdx);
-                    const rec = (stage && stage.items) ? stage.items.get(it.uid) : null;
-                    const srcKey = it.src || it.id || '';
-                    const resId = srcKey ? computeResIdFast(srcKey) : 0;
-                    if (it.type === 'video') {
-                        const rawVid = rec ? (rec.video || rec.el) : null;
-                        const cleanVid = isSanitizedVideo(rawVid) ? rawVid : null;
-                        if (cleanVid) {
-                            R.activeVideoBindings.push({ slot, el: cleanVid, resId });
-                            const texId = R.updateVideoTextureId(gl, cleanVid);
-                            if (texId) {
-                                R.setSlotTextureCached(slot, texId);
-                                if (resId) R.setResourceTextureCached(resId, texId);
-                            }
-                        }
-                    } else if (it.type === 'image') {
-                        let rawImg = rec ? (rec.image || rec.el) : null;
-                        if (!rawImg && it.src) rawImg = R.getOrLoadImage(it.src);
-                        if (rawImg) {
-                            const texId = R.getTextureId(gl, rawImg);
-                            if (texId) {
-                                R.setSlotTextureCached(slot, texId);
-                                if (resId) R.setResourceTextureCached(resId, texId);
-                            }
-                        }
-                    } else if (it.type === 'path') {
-                        const pathCanvas = R.getOrRasterizePath(it);
-                        if (pathCanvas) {
-                            const texId = R.getTextureId(gl, pathCanvas);
-                            if (texId) {
-                                R.setSlotTextureCached(slot, texId);
-                                if (resId) R.setResourceTextureCached(resId, texId);
-                            }
-                        }
-                    } else if (it.type === 'text' || it.type === 'lyric') {
-                        R.ensureFontBytesUploaded(it);
-                    }
-                    const ch = it.childs || it.children || it.childrent;
-                    if (Array.isArray(ch)) {
-                        for (let c = 0; c < ch.length; c++) {
-                            const childSlot = ch[c]._nativeSlot !== undefined ? ch[c]._nativeSlot : (ch[c].slot !== undefined ? ch[c].slot : (slot !== undefined ? slot + 1 + c : undefined));
-                            syncFullSlotItem(ch[c], childSlot);
-                        }
-                    }
-                }
-                const activeCount = (activeList && activeList.length) || (global.state && global.state.timeline && global.state.timeline.length) || 0;
-                for (let i = 0; i < activeCount; i++) {
-                    const it = (activeList && activeList[i]) ||
-                        (global.TimelineEngine && global.TimelineEngine.getTimelineItem ? global.TimelineEngine.getTimelineItem(i) : null) ||
-                        (global.state && global.state.timeline && global.state.timeline[i]);
-                    if (it) syncFullSlotItem(it, i);
-                }
-            } else if (R.activeVideoBindings.length > 0) {
-                // High-performance hot path: 0 non-video loops, 0 string hash calculations, 0 WASM jumps
-                const vList = R.activeVideoBindings;
-                for (let v = 0; v < vList.length; v++) {
-                    const b = vList[v];
-                    const vid = b.el;
-                    if (!isSanitizedVideo(vid)) continue;
-                    const curTime = vid.currentTime || 0;
-                    let rec = R.texCache.get(vid);
-                    if (!rec || !rec.id) {
-                        const texId = R.updateVideoTextureId(gl, vid);
-                        if (texId) {
-                            R.setSlotTextureCached(b.slot, texId);
-                            if (b.resId) R.setResourceTextureCached(b.resId, texId);
-                        }
-                    } else if (Math.abs(rec.lastTime - curTime) > 0.001) {
-                        // Subimage update only: Texture ID does NOT change, so slot texture is already bound!
-                        bridge.nativeRenderer.bindTexture(rec.id);
-                        R.setPixelStore(gl, true, true);
-                        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, vid);
-                        rec.lastTime = curTime;
-                    }
-                }
-            }
-            // 2. Single C++ Master Render Command (100% C++ Core Engine: Timeline + Shaping + VBO + Shaders)
-            const drawnCount = bridge.nativeRenderer.renderTimelineFrame(
-                nowMs, width, height, frameTick, R.sceneValid ? 1 : 0,
-                0, 0, 0, 1,
-                1
-            );
-            R.sceneValid = true;
-            R.sceneInvalidReason = '';
-            if (ctx && typeof ctx.drawImage === 'function' && ctx.canvas !== cv) {
-                ctx.clearRect(0, 0, width, height);
-                ctx.drawImage(cv, 0, 0, width, height);
-            }
-            // Rule 10 & Bottleneck 6: Direct 100% WebGL2 presentation to #engine-canvas.
-            // Synchronous 2D fallback blits (ctx.drawImage) are completely eradicated to eliminate GPU-CPU pipeline stalls.
-            return drawnCount;
+            return seq;
         },
         resetProject() {
             const bridge = global.WasmBridge;
-            _curPixelFlipY = -1;
-            _curPixelPremul = -1;
-            NativeResourceAdapter.texCache = new WeakMap();
-            NativeResourceAdapter.imgCache.clear();
-            NativeResourceAdapter.pathCache.clear();
-            NativeResourceAdapter.slotTexMap.fill(0);
-            NativeResourceAdapter.resTexMap.clear();
-            NativeResourceAdapter.activeVideoBindings.length = 0;
-            _resIdCache.clear();
             NativeResourceAdapter.sceneValid = false;
             NativeResourceAdapter.sceneInvalidReason = 'PROJECT RESET';
-            NativeResourceAdapter.lastW = 0;
-            NativeResourceAdapter.lastH = 0;
-            NativeResourceAdapter.frameTick = 0;
+            NativeResourceAdapter.lastNowMs = undefined;
             if (bridge && bridge.slotTracker) bridge.slotTracker.reset();
             if (bridge && bridge.manager && bridge.manager.resetProjectState) {
                 bridge.manager.resetProjectState();
             }
-            if (WorkerPresenter && WorkerPresenter.enabled) {
-                WorkerPresenter.resetProject();
-            }
+            WorkerPresenter.resetProject();
         },
-        setProjectJson(jsonString, stageW = 1920, stageH = 1080) {
-            if (WorkerPresenter && WorkerPresenter.enabled) {
-                WorkerPresenter.setProjectJson(jsonString, stageW, stageH);
-            }
+        registerExternalEffect(canonicalName, aliasName, glslText, defaultsList = []) {
+            WorkerPresenter.registerExternalEffect(canonicalName, aliasName, glslText, defaultsList);
+        },
+        registerExternalEffectZip(canonicalName, aliasName, zipBytes) {
+            WorkerPresenter.registerExternalEffectZip(canonicalName, aliasName, zipBytes);
+        },
+        setProjectJson(jsonString, stageW = 1920, stageH = 1080, projectCtx = null) {
+            WorkerPresenter.setProjectJson(jsonString, stageW, stageH, projectCtx);
+        },
+        setMusicScript(levels, hits, sampleCount, hopSec, durationMs) {
+            WorkerPresenter.setMusicScript(levels, hits, sampleCount, hopSec, durationMs);
+        },
+        syncAssetUrls(assetMap, baseUrl = '', rootPath = '', assetFiles = null) {
+            WorkerPresenter.syncAssetUrls(assetMap, baseUrl, rootPath, assetFiles);
+        },
+        updateVideoBitmap(slot, resId, bitmap) {
+            return WorkerPresenter.updateVideoBitmap(slot, resId, bitmap);
         },
         invalidateScene(reason = 'MANUAL INVALIDATE') {
             NativeResourceAdapter.sceneValid = false;
             NativeResourceAdapter.sceneInvalidReason = reason;
+            if (WorkerPresenter.transport) WorkerPresenter.transport.markInvalid();
+        },
+        exportFrameBitmap(nowMs, width, height, timeoutMs = 4000) {
+            return WorkerPresenter.exportFrameBitmap(nowMs, width, height, timeoutMs);
+        },
+        renderEffectPreview(effectId, srcUrl, nowMs, durMs, width, height, timeoutMs = 4000) {
+            return WorkerPresenter.renderEffectPreview(effectId, srcUrl, nowMs, durMs, width, height, timeoutMs);
         },
         WorkerPresenter: WorkerPresenter
     };
@@ -766,5 +1177,14 @@
     if (typeof window !== 'undefined') {
         window.CanvasCompositor = CanvasCompositor;
         window.NativeResourceAdapter = NativeResourceAdapter;
+        // Pre-warm RenderWorker immediately alongside Main WASM & bootstrap (eliminates serial cold-start wait!)
+        if (typeof document !== 'undefined') {
+            const prewarm = () => ensureWorkerCanvas(1920, 1080);
+            if (document.getElementById('engine-canvas')) {
+                prewarm();
+            } else if (document.readyState === 'loading') {
+                document.addEventListener('DOMContentLoaded', prewarm, { once: true });
+            }
+        }
     }
 })(typeof window !== 'undefined' ? window : this);

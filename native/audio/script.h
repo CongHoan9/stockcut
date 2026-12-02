@@ -4,13 +4,13 @@
 #pragma once
 
 #include "types.h"
-#include "data_structures.h"
-#include "quantum/quantum_wave.h"
+#include "ds.h"
+#include "core/qwave.h"
 #include <cmath>
 
 namespace stockcut {
 
-constexpr u32    MUSIC_CHUNK_SHIFT_MS          = 8u;                         // 256ms = 1 << 8
+constexpr u32    MUSIC_CHUNK_SHIFT_MS          = limits::Timeline::TIME_CHUNK_SHIFT; // 256ms = 1 << 8
 constexpr u32    MUSIC_CHUNK_SIZE_MS           = 1u << MUSIC_CHUNK_SHIFT_MS; // 256ms
 constexpr u32    MUSIC_BIT_RESOLUTION_MS       = 4u;                         // 256ms / 64 = 4ms
 constexpr u32    MUSIC_BITS_PER_CHUNK          = 64u;
@@ -20,6 +20,7 @@ constexpr double DEFAULT_MUSIC_HOP_SEC         = 0.010;
 constexpr double MIN_MUSIC_HOP_SEC             = 0.0001;
 constexpr double MUSIC_MS_PER_SEC              = 1000.0;
 constexpr u8     MUSIC_BASS_ENERGY_MIN_U8      = 12u;
+constexpr u32    AUDIO_FFT_BANDS               = 32u;
 
 struct alignas(16) MusicChunk {
     u64 hitBitboard;
@@ -34,17 +35,55 @@ struct alignas(16) MusicChunk {
 };
 static_assert(sizeof(MusicChunk) == 16, "MusicChunk must be exactly 16 bytes");
 
-class alignas(64) MusicAnalysisScript {
+class alignas(64) AudioMap {
 public:
     double durationMs   = 0.0;
     double hopSec       = DEFAULT_MUSIC_HOP_SEC;
+    double maxMs        = 1e18;   // Nướng 1 lần ở bake() (Edit-Time)
+    double invHopMs     = 0.0;    // 1.0 / (hopSec * 1000.0); 0.0 khi rỗng -> idx = 0 (0 if!)
+    double chunkMaxMs   = 1e18;
     u32    totalSamples = 0;
+    u32    safeSampleMod = 1u;    // max(1, totalSamples) -> không bao giờ chia 0
     u32    totalHits    = 0;
+    u32    safeTotalHits = 1u;    // max(1, totalHits)
     u32    chunkCount   = 0;
 
-    alignas(16) MultiArray<float, MAX_SCRIPT_SAMPLES>     levels;
-    alignas(16) MultiArray<u16, MAX_SCRIPT_SAMPLES>       hitIndices;
-    alignas(64) MultiArray<MusicChunk, MAX_MUSIC_CHUNKS>  chunks;
+    // Quantum-Entangled Zero Sentinel: when idle (0B heap), levelsPtr_ -> emptyLevels_[2] = {0,0},
+    // hitsPtr_ -> emptyHits_[1] = {0}, spectrumPtr_ -> emptySpectrum_[64] = {0} (100% 0-if hot path!)
+    const float* levelsPtr_   = emptyLevels_;
+    const u16*   hitsPtr_     = emptyHits_;
+    const u8*    spectrumPtr_ = emptySpectrum_;
+    float        emptyLevels_[2] = { 0.0f, 0.0f };
+    u16          emptyHits_[1]   = { 0u };
+    u16          spectrumActive_ = 0u;
+    u8           emptySpectrum_[AUDIO_FFT_BANDS * 2u] = {};
+
+    // Lazy heap buffers (0 bytes BSS; allocated only when bake() / JS staging runs!)
+    AlignedPtr<float[]>      levelsBuf_;
+    AlignedPtr<u16[]>        hitsBuf_;
+    AlignedPtr<MusicChunk[]> chunksBuf_;
+    AlignedPtr<u8[]>         spectrumBuf_;
+    u32                      sampleCap_       = 0u;
+    u32                      chunkCap_        = 0u;
+    u32                      spectrumCap_     = 0u;
+    u32                      spectrumSamples_ = 0u;
+    u32                      safeSpectrumMod_ = 1u;
+
+    void ensure_sample_buffers(u32 needed) noexcept;
+    void ensure_chunk_buffer(u32 needed) noexcept;
+    void ensure_spectrum_buffer(u32 needed) noexcept;
+    [[nodiscard]] float* levels_mut(u32 needed = MAX_SCRIPT_SAMPLES) noexcept {
+        ensure_sample_buffers(needed);
+        return levelsBuf_.get();
+    }
+    [[nodiscard]] u16* hits_mut(u32 needed = MAX_SCRIPT_SAMPLES) noexcept {
+        ensure_sample_buffers(needed);
+        return hitsBuf_.get();
+    }
+    [[nodiscard]] u8* spectrum_mut(u32 needed = MAX_SCRIPT_SAMPLES) noexcept {
+        ensure_spectrum_buffer(needed);
+        return spectrumBuf_.get();
+    }
 
     void reset() noexcept;
 
@@ -56,45 +95,52 @@ public:
         double inDurationMs
     ) noexcept;
 
+    bool bake_spectrum(
+        const u8* inBands32,
+        u32 sampleCount,
+        double inHopSec = 0.0,
+        double inDurationMs = 0.0
+    ) noexcept;
+
+    [[nodiscard]] inline bool has_spectrum() const noexcept { return spectrumActive_ != 0u; }
+
     [[nodiscard]] [[gnu::always_inline]] static inline double wrap_loop_time_ms(
-        double nowMs, double maxMs, u32* outLoopCount = nullptr
+        double nowMs, double maxMsVal, u32* outLoopCount = nullptr
     ) noexcept {
         if (outLoopCount) {
-            *outLoopCount = (maxMs > 0.0) ? static_cast<u32>(nowMs / maxMs) : 0u;
+            *outLoopCount = static_cast<u32>(nowMs / maxMsVal);
         }
-        return (maxMs > 0.0 && nowMs >= maxMs) ? std::fmod(nowMs, maxMs) : nowMs;
+        return (nowMs >= maxMsVal) ? std::fmod(nowMs, maxMsVal) : nowMs;
     }
 
+    // Straight-Line 0-if Sampling (Edit-Time Baked invHopMs + Sentinel Wrap Slot!)
     [[nodiscard]] [[gnu::always_inline]] inline float sample_level(double nowMs) const noexcept {
-        if (totalSamples == 0 || nowMs < 0.0 || hopSec <= MIN_MUSIC_HOP_SEC) return 0.0f;
-        const double maxMs = static_cast<double>(totalSamples) * hopSec * MUSIC_MS_PER_SEC;
-        const double effectiveMs = wrap_loop_time_ms(nowMs, maxMs);
-        const double samplePos = (effectiveMs / MUSIC_MS_PER_SEC) / hopSec;
-        const u32 idx = static_cast<u32>(samplePos) % totalSamples;
-        const u32 nextIdx = (idx + 1u) % totalSamples;
-        const float fr = static_cast<float>(samplePos - static_cast<double>(static_cast<u32>(samplePos)));
-        return levels[idx] + (levels[nextIdx] - levels[idx]) * fr;
+        assert(nowMs >= 0.0);
+        const double effectiveMs = (nowMs >= maxMs) ? std::fmod(nowMs, maxMs) : nowMs;
+        const double samplePos = effectiveMs * invHopMs;
+        const u32 posInt = static_cast<u32>(samplePos);
+        const u32 idx = posInt % safeSampleMod;
+        const float fr = static_cast<float>(samplePos - static_cast<double>(posInt));
+        return levelsPtr_[idx] + (levelsPtr_[idx + 1u] - levelsPtr_[idx]) * fr;
     }
 
     [[nodiscard]] [[gnu::always_inline]] inline u32 sample_hit_index(double nowMs) const noexcept {
-        if (totalSamples == 0 || nowMs < 0.0 || hopSec <= MIN_MUSIC_HOP_SEC) return 0u;
-        const double maxMs = static_cast<double>(totalSamples) * hopSec * MUSIC_MS_PER_SEC;
+        assert(nowMs >= 0.0);
         u32 loopCount = 0u;
         const double effectiveMs = wrap_loop_time_ms(nowMs, maxMs, &loopCount);
-        const u32 idx = static_cast<u32>((effectiveMs / MUSIC_MS_PER_SEC) / hopSec) % totalSamples;
-        return (loopCount * (totalHits > 0u ? totalHits : 1u)) + hitIndices[idx];
+        const u32 idx = static_cast<u32>(effectiveMs * invHopMs) % safeSampleMod;
+        return (loopCount * safeTotalHits) + hitsPtr_[idx];
     }
 
     [[nodiscard]] [[gnu::always_inline]] inline bool has_hit_at(double nowMs) const noexcept {
-        if (chunkCount == 0 || nowMs < 0.0) return false;
-        const double maxMs = static_cast<double>(chunkCount * MUSIC_CHUNK_SIZE_MS);
-        const double effectiveMs = wrap_loop_time_ms(nowMs, maxMs);
+        assert(nowMs >= 0.0);
+        if (chunkCount == 0u) return false;
+        const double effectiveMs = (nowMs >= chunkMaxMs) ? std::fmod(nowMs, chunkMaxMs) : nowMs;
         const u32 chunkIdx = static_cast<u32>(effectiveMs) >> MUSIC_CHUNK_SHIFT_MS;
-        if (chunkIdx >= chunkCount) return false;
-        const MusicChunk& chunk = chunks[chunkIdx];
-        if (chunk.peakEnergyU8 == 0u) return false;
+        assert(chunkIdx < chunkCount && chunksBuf_);
+        const MusicChunk& chunk = chunksBuf_[chunkIdx];
         const u32 localMs = static_cast<u32>(effectiveMs) & (MUSIC_CHUNK_SIZE_MS - 1u);
-        const u32 bitIdx = localMs / MUSIC_BIT_RESOLUTION_MS;
+        const u32 bitIdx = localMs >> 2u; // MUSIC_BIT_RESOLUTION_MS == 4
         return (chunk.hitBitboard & (1ULL << bitIdx)) != 0ULL;
     }
 
@@ -111,6 +157,37 @@ public:
         return static_cast<u8>(hit & 3u);
     }
 
+    // Straight-Line 0-if 32-Band FFT Spectrum Sampling (Play == Seek bit-exact!)
+    [[nodiscard]] [[gnu::always_inline]] inline float sample_band(double nowMs, u32 band) const noexcept {
+        assert(nowMs >= 0.0);
+        const u32 b = (band < AUDIO_FFT_BANDS) ? band : (AUDIO_FFT_BANDS - 1u);
+        const double effectiveMs = (nowMs >= maxMs) ? std::fmod(nowMs, maxMs) : nowMs;
+        const double samplePos = effectiveMs * invHopMs;
+        const u32 posInt = static_cast<u32>(samplePos);
+        const u32 idx = posInt % safeSpectrumMod_;
+        const float fr = static_cast<float>(samplePos - static_cast<double>(posInt));
+        const float v0 = static_cast<float>(spectrumPtr_[idx * AUDIO_FFT_BANDS + b]);
+        const float v1 = static_cast<float>(spectrumPtr_[(idx + 1u) * AUDIO_FFT_BANDS + b]);
+        return (v0 + (v1 - v0) * fr) * (1.0f / 255.0f);
+    }
+
+    inline void sample_spectrum_32(double nowMs, float out32[AUDIO_FFT_BANDS]) const noexcept {
+        const double clampedMs = (nowMs >= 0.0) ? nowMs : 0.0;
+        const double effectiveMs = (clampedMs >= maxMs) ? std::fmod(clampedMs, maxMs) : clampedMs;
+        const double samplePos = effectiveMs * invHopMs;
+        const u32 posInt = static_cast<u32>(samplePos);
+        const u32 idx = posInt % safeSpectrumMod_;
+        const float fr = static_cast<float>(samplePos - static_cast<double>(posInt));
+        const u8* r0 = spectrumPtr_ + static_cast<usize>(idx) * AUDIO_FFT_BANDS;
+        const u8* r1 = r0 + AUDIO_FFT_BANDS;
+        constexpr float kInv255 = 1.0f / 255.0f;
+        for (u32 b = 0u; b < AUDIO_FFT_BANDS; ++b) {
+            const float v0 = static_cast<float>(r0[b]);
+            const float v1 = static_cast<float>(r1[b]);
+            out32[b] = (v0 + (v1 - v0) * fr) * kInv255;
+        }
+    }
+
     [[nodiscard]] inline float sample_pulse(double nowMs, float, float) const noexcept {
         const float lvl = sample_level(nowMs);
         if (lvl <= OPACITY_EPSILON) return 0.0f;
@@ -118,6 +195,9 @@ public:
     }
 };
 
-MusicAnalysisScript* get_active_music_script() noexcept;
+AudioMap* get_active_music_script() noexcept;
+[[nodiscard]] [[gnu::always_inline]] inline AudioMap& active_audio_map() noexcept {
+    return *get_active_music_script();
+}
 
 } // namespace stockcut

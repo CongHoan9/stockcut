@@ -7,16 +7,16 @@
 // ============================================================================
 #pragma once
 #include "types.h"
-#include "math_utils.h"
-#include "data_structures.h"
+#include "calc.h"
+#include "ds.h"
 
 namespace stockcut {
 
-struct alignas(16) IntroOutroGLState {
+struct alignas(16) IntroState {
     float m;
     float flip;
     float tau;
-    float pad;
+    float progress;
     MultiArray<float, 4> warpX;
     MultiArray<float, 4> warpY;
     MultiArray<float, 4> ring1;
@@ -30,8 +30,8 @@ struct alignas(16) IntroOutroGLState {
 
 void effect_engine_init();
 
-// Compile-time specialized analytical transition evaluator
+// Compile-time specialized analytical transition evaluator (Reference Contract: 0 null fallback)
 template<bool IsOutro>
-bool effect_compute_intro_outro_state(float u, IntroOutroGLState* outState);
+bool effect_compute_intro_outro_state(float u, IntroState& outState);
 
 } // namespace stockcut

@@ -1,0 +1,25 @@
+[
+ {
+  "type": "text",
+  "text-align": "left",
+  "left": "30cqw",
+  "width": "700px",
+  "background-color": "transparent",
+  "font-size": 140,
+  "line-height": 1.25,
+  "z-index": 1,
+  "font-weight": 400,
+  "font-style": "normal",
+  "font-family": "Roboto Condensed",
+  "onAdd": {
+   "flowBefore": 1,
+   "logic": "opacity = clamp(tMs / 500, 0, 1); flow = 1;"
+  },
+  "class": "lyric"
+ },
+ {
+  "type": "effect",
+  "start": 0,
+  "end": "100%"
+ }
+]

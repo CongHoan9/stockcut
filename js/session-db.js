@@ -11,10 +11,13 @@
 //   - window.ResourceSystem (Resolver, Cache, Loader, BackgroundLoader)
 // ============================================================================
 const dbName = "LyricAppDB";
-const DB_VERSION = 3;
+const DB_VERSION = 6;
 const storeName = "handles";
 const snapshotStoreName = "snapshots";
 const assetStoreName = "project_assets";
+const audioCacheStoreName = "audio_cache";
+const userVaultStoreName = "user_vault";
+const profileStoreName = "stockcut_profile";
 let _dbInstance = null;
 let _dbOpenPromise = null;
 function openDB() {
@@ -32,6 +35,15 @@ function openDB() {
             }
             if (!db.objectStoreNames.contains(assetStoreName)) {
                 db.createObjectStore(assetStoreName, { keyPath: 'key' });
+            }
+            if (!db.objectStoreNames.contains(audioCacheStoreName)) {
+                db.createObjectStore(audioCacheStoreName, { keyPath: 'key' });
+            }
+            if (!db.objectStoreNames.contains(userVaultStoreName)) {
+                db.createObjectStore(userVaultStoreName, { keyPath: 'key' });
+            }
+            if (!db.objectStoreNames.contains(profileStoreName)) {
+                db.createObjectStore(profileStoreName);
             }
         };
         request.onsuccess = () => {
@@ -155,6 +167,117 @@ async function clearSessionAssets() {
         tx.onerror = () => reject(tx.error);
     });
 }
+async function getAudioArtifactCache(key) {
+    if (!key) return null;
+    try {
+        const db = await openDB();
+        return await new Promise((resolve) => {
+            const tx = db.transaction(audioCacheStoreName, 'readonly');
+            const req = tx.objectStore(audioCacheStoreName).get(key);
+            req.onsuccess = () => resolve(req.result || null);
+            req.onerror = () => resolve(null);
+        });
+    } catch (_) {
+        return null;
+    }
+}
+async function saveAudioArtifactCache(entry) {
+    if (!entry || !entry.key) return;
+    try {
+        const db = await openDB();
+        await new Promise((resolve) => {
+            const tx = db.transaction(audioCacheStoreName, 'readwrite');
+            tx.objectStore(audioCacheStoreName).put({ ...entry, updatedAt: Date.now() });
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => resolve();
+        });
+    } catch (_) {}
+}
+async function saveVaultEntries(entries) {
+    const list = Array.isArray(entries) ? entries : [entries];
+    if (list.length === 0) return;
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction(userVaultStoreName, 'readwrite');
+        const store = tx.objectStore(userVaultStoreName);
+        const now = Date.now();
+        for (let i = 0; i < list.length; i++) {
+            const e = list[i];
+            if (!e || !e.key) continue;
+            store.put({
+                key: String(e.key),
+                path: String(e.path || e.key),
+                name: String(e.name || String(e.key).split('/').pop() || ''),
+                folderName: String(e.folderName || ''),
+                type: String(e.type || 'image'),
+                size: Number(e.size) || 0,
+                lastModified: Number(e.lastModified) || 0,
+                handle: e.handle || null,
+                url: typeof e.url === 'string' && !e.url.startsWith('blob:') ? e.url : '',
+                updatedAt: now
+            });
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+    });
+}
+async function getVaultEntries() {
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction(userVaultStoreName, 'readonly');
+        const req = tx.objectStore(userVaultStoreName).getAll();
+        req.onsuccess = () => resolve(req.result || []);
+        req.onerror = () => reject(req.error);
+    });
+}
+async function removeVaultEntry(key) {
+    if (!key) return;
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction(userVaultStoreName, 'readwrite');
+        tx.objectStore(userVaultStoreName).delete(String(key));
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+    });
+}
+async function getProfileItem(key) {
+    if (!key) return null;
+    try {
+        const db = await openDB();
+        return await new Promise((resolve) => {
+            const tx = db.transaction(profileStoreName, 'readonly');
+            const req = tx.objectStore(profileStoreName).get(String(key));
+            req.onsuccess = () => resolve(req.result !== undefined ? req.result : null);
+            req.onerror = () => resolve(null);
+        });
+    } catch (_) {
+        return null;
+    }
+}
+async function saveProfileItem(key, value) {
+    if (!key) return;
+    try {
+        const db = await openDB();
+        await new Promise((resolve) => {
+            const tx = db.transaction(profileStoreName, 'readwrite');
+            tx.objectStore(profileStoreName).put(value, String(key));
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => resolve();
+        });
+    } catch (_) {}
+}
+async function removeProfileItem(key) {
+    if (!key) return;
+    try {
+        const db = await openDB();
+        await new Promise((resolve) => {
+            const tx = db.transaction(profileStoreName, 'readwrite');
+            tx.objectStore(profileStoreName).delete(String(key));
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => resolve();
+        });
+    } catch (_) {}
+}
 if (typeof window !== 'undefined') {
     window.openDB = openDB;
     window.saveSessionHandle = saveSessionHandle;
@@ -165,4 +288,12 @@ if (typeof window !== 'undefined') {
     window.saveSessionAssets = saveSessionAssets;
     window.getSessionAssets = getSessionAssets;
     window.clearSessionAssets = clearSessionAssets;
+    window.getAudioArtifactCache = getAudioArtifactCache;
+    window.saveAudioArtifactCache = saveAudioArtifactCache;
+    window.saveVaultEntries = saveVaultEntries;
+    window.getVaultEntries = getVaultEntries;
+    window.removeVaultEntry = removeVaultEntry;
+    window.getProfileItem = getProfileItem;
+    window.saveProfileItem = saveProfileItem;
+    window.removeProfileItem = removeProfileItem;
 }

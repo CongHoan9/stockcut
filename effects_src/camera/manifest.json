@@ -1,0 +1,60 @@
+{
+  "id": "camera",
+  "name": "Camera",
+  "category": "Frame",
+  "aliases": [
+    "_camera",
+    "may_anh",
+    "handheld"
+  ],
+  "domains": [
+    "D5"
+  ],
+  "shader": "shaders/camera.glsl",
+  "options": [
+    {
+      "key": "speed",
+      "uniform": "_speed",
+      "type": "float",
+      "default": 10.0,
+      "range": [
+        0.0,
+        100.0
+      ],
+      "aliases": [
+        "toc_do"
+      ]
+    },
+    {
+      "key": "intensity",
+      "uniform": "_intensity",
+      "type": "float",
+      "default": 20.0,
+      "range": [
+        0.0,
+        100.0
+      ],
+      "aliases": [
+        "twist",
+        "swirl",
+        "xoay",
+        "amount",
+        "cuong_do"
+      ]
+    },
+    {
+      "key": "keep_edge",
+      "uniform": "_keep_edge",
+      "type": "int",
+      "default": 1,
+      "range": [
+        0,
+        1
+      ],
+      "aliases": [
+        "mirror",
+        "mirror_edges"
+      ]
+    }
+  ]
+}
