@@ -157,12 +157,7 @@ static bool ioComputeWarp(float tau, MultiArray<float, 7>& outWarp7) noexcept {
     return dev >= 0.004f;
 }
 
-static IntroState g_introOutroState{};
-
 void effect_engine_init() {
-    g_introOutroState = {};
-    g_introOutroState.m = 1.0f;
-    g_introOutroState.active = 0;
 }
 
 template<bool IsOutro>

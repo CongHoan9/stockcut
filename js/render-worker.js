@@ -15,16 +15,14 @@
 
 const WORKER_CACHE_VER = '20261202_v3';
 
+function resolveWorkerScriptUrl(filename) {
+    const pathname = (typeof self !== 'undefined' && self.location && self.location.pathname) ? self.location.pathname : '';
+    const prefix = /\/js\/[^/]+$/i.test(pathname) ? '' : 'js/';
+    return `${prefix}${filename}?v=${WORKER_CACHE_VER}`;
+}
+
 if (typeof self !== 'undefined' && typeof self.EngineKernel === 'undefined' && typeof importScripts === 'function') {
-    try {
-        importScripts(`engine-kernel.js?v=${WORKER_CACHE_VER}`);
-    } catch (_) {
-        try {
-            importScripts(`../js/engine-kernel.js?v=${WORKER_CACHE_VER}`);
-        } catch (__) {
-            // Optional in bare VM unit test harnesses
-        }
-    }
+    importScripts(resolveWorkerScriptUrl('engine-kernel.js'));
 }
 
 let gl = null;
@@ -139,21 +137,19 @@ async function copyRgbaScratchToImageBitmap(ptr, w, h) {
     const needed = (w * h * 4) >>> 0;
     const copy = new Uint8ClampedArray(needed);
     copy.set(wasmModule.HEAPU8.subarray(ptr, ptr + needed));
-    try {
-        return await createImageBitmap(new ImageData(copy, w, h), { imageOrientation: 'flipY' });
-    } catch (_) {
-        return null;
-    }
+    return createImageBitmap(new ImageData(copy, w, h), { imageOrientation: 'flipY' });
 }
 
-async function decodeWorkerBitmap(blobOrFile, flipY = true) {
+async function decodeWorkerBitmap(blobOrFile, flipY = true, resizeW = 0, resizeH = 0) {
     if (!blobOrFile || typeof createImageBitmap !== 'function') return null;
-    const opts = flipY
-        ? { premultiplyAlpha: 'premultiply', imageOrientation: 'flipY' }
-        : { premultiplyAlpha: 'premultiply' };
-    return createImageBitmap(blobOrFile, opts)
-        .catch(() => createImageBitmap(blobOrFile, { premultiplyAlpha: 'premultiply' }))
-        .catch(() => createImageBitmap(blobOrFile));
+    const opts = { premultiplyAlpha: 'premultiply' };
+    if (flipY) opts.imageOrientation = 'flipY';
+    if (resizeW > 0 && resizeH > 0) {
+        opts.resizeWidth = resizeW | 0;
+        opts.resizeHeight = resizeH | 0;
+        opts.resizeQuality = 'high';
+    }
+    return createImageBitmap(blobOrFile, opts);
 }
 
 async function resolveWorkerDiskOrFetchBlob(rawSrc, url) {
@@ -191,20 +187,17 @@ async function ensurePreviewSourceTexture(srcUrl, w, h) {
     const p = (async () => {
         try {
             const blob = await resolveWorkerDiskOrFetchBlob(srcUrl, url);
-            const rawBmp = await decodeWorkerBitmap(blob, false);
-            if (!rawBmp) return 0;
-            const fitCanvas = new OffscreenCanvas(w, h);
-            const fctx = fitCanvas.getContext('2d');
-            if (!fctx) {
-                if (typeof rawBmp.close === 'function') rawBmp.close();
+            // Zero-2D-Canvas GPU-native decode & resize directly into ImageBitmap!
+            const resizedBmp = await decodeWorkerBitmap(blob, true, w, h);
+            if (!resizedBmp) return 0;
+            const texId = wasmModule._wasm_render_alloc_texture();
+            if (!texId) {
+                if (typeof resizedBmp.close === 'function') resizedBmp.close();
                 return 0;
             }
-            fctx.drawImage(rawBmp, 0, 0, w, h);
-            if (typeof rawBmp.close === 'function') rawBmp.close();
-            const texId = wasmModule._wasm_render_alloc_texture();
-            if (!texId) return 0;
-            prepareTextureUpload(texId, true, false);
-            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, fitCanvas);
+            prepareTextureUpload(texId, false, false);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, resizedBmp);
+            if (typeof resizedBmp.close === 'function') resizedBmp.close();
             previewSrcTexCache.set(key, texId);
             return texId;
         } catch (err) {
@@ -365,19 +358,13 @@ function reloadWorkerProjectAfterFxReg() {
 // 1. Initialize WebAssembly Module in Worker
 async function initWasmInWorker(wasmBinary = null, fontManifest = null) {
     try {
-        importScripts(`native-abi.js?v=${WORKER_CACHE_VER}`);
-        if (typeof self.EngineKernel === 'undefined') {
-            importScripts(`engine-kernel.js?v=${WORKER_CACHE_VER}`);
-        }
         if (typeof importScripts === 'function') {
-            try {
-                importScripts(`stockcut_runtime.js?v=${WORKER_CACHE_VER}`);
-            } catch (e) {
-                try {
-                    importScripts(`../stockcut_runtime.js?v=${WORKER_CACHE_VER}`);
-                } catch (e2) {
-                    console.warn('[RenderWorker] importScripts stockcut_runtime.js fallback:', e2);
-                }
+            importScripts(resolveWorkerScriptUrl('native-abi.js'));
+            if (typeof self.EngineKernel === 'undefined') {
+                importScripts(resolveWorkerScriptUrl('engine-kernel.js'));
+            }
+            if (typeof self.createStockcutModule !== 'function') {
+                importScripts(resolveWorkerScriptUrl('stockcut_runtime.js'));
             }
         }
         if (typeof self.createStockcutModule !== 'function') {
@@ -892,7 +879,7 @@ function executeWorkerStep() {
     workerForceInvalidate = false;
     workerSelectionDirty = false;
 
-    // 1. Poll real hardware EXT_disjoint_timer_query_webgl2 GPU timings & drive FrameJit (0ns CPU stall).
+    // 1. Poll real hardware EXT_disjoint_timer_query_webgl2 GPU timings & drive Jit (0ns CPU stall).
     //    Main Thread's 1..2 in-flight token window governs backpressure cleanly without dropping frames here.
     if (wasmModule._wasm_render_vsync_begin) {
         wasmModule._wasm_render_vsync_begin(performance.now(), isInteractive ? 1 : 0);
@@ -956,24 +943,56 @@ function executeWorkerStep() {
     }
 }
 
-// 6. Path Rasterizer & Compiled Asset Sync
-function rasterizeWorkerPath(it, slot) {
+// 6. Native C++ Path Rasterizer & Compiled Asset Sync (Zero 2D Canvas, Zero Path2D)
+function parseCssColorRgbaU32(raw, fallbackRgba = 0xFFFFFFFF) {
+    if (!raw || raw === 'none' || raw === 'transparent') return 0;
+    const s = String(raw).trim().toLowerCase();
+    if (s === 'white') return 0xFFFFFFFF;
+    if (s === 'black') return 0xFF000000;
+    if (s[0] === '#') {
+        const hex = s.slice(1);
+        if (hex.length === 3 || hex.length === 4) {
+            const r = parseInt(hex[0] + hex[0], 16) & 0xFF;
+            const g = parseInt(hex[1] + hex[1], 16) & 0xFF;
+            const b = parseInt(hex[2] + hex[2], 16) & 0xFF;
+            const a = hex.length === 4 ? (parseInt(hex[3] + hex[3], 16) & 0xFF) : 255;
+            return ((a << 24) | (b << 16) | (g << 8) | r) >>> 0;
+        }
+        if (hex.length === 6 || hex.length === 8) {
+            const r = parseInt(hex.slice(0, 2), 16) & 0xFF;
+            const g = parseInt(hex.slice(2, 4), 16) & 0xFF;
+            const b = parseInt(hex.slice(4, 6), 16) & 0xFF;
+            const a = hex.length === 8 ? (parseInt(hex.slice(6, 8), 16) & 0xFF) : 255;
+            return ((a << 24) | (b << 16) | (g << 8) | r) >>> 0;
+        }
+    }
+    const m = s.match(/^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/);
+    if (m) {
+        const r = Math.max(0, Math.min(255, Math.round(Number(m[1]))));
+        const g = Math.max(0, Math.min(255, Math.round(Number(m[2]))));
+        const b = Math.max(0, Math.min(255, Math.round(Number(m[3]))));
+        const a = m[4] !== undefined ? Math.max(0, Math.min(255, Math.round(Number(m[4]) * 255))) : 255;
+        return ((a << 24) | (b << 16) | (g << 8) | r) >>> 0;
+    }
+    return fallbackRgba >>> 0;
+}
+
+function rasterizeWorkerPathNative(it, slot) {
+    if (!wasmModule || !wasmModule._wasm_render_rasterize_path_slot) return 0;
     const d = it.d || it.path || (it.style && (it.style.d || it.style.path)) || '';
-    if (!d) return null;
+    if (!d) return 0;
     const style = it.style || it.css || {};
     const overrides = it._nativeOverrides || {};
     const fill = overrides.fill || overrides.color || style.fill || style.color || it.fill || it.color || '#ffffff';
-    const fillRule = (overrides['fill-rule'] || overrides.fillRule || style['fill-rule'] || style.fillRule || it['fill-rule'] || it.fillRule || 'nonzero');
+    const fillRuleStr = (overrides['fill-rule'] || overrides.fillRule || style['fill-rule'] || style.fillRule || it['fill-rule'] || it.fillRule || 'nonzero');
     const stroke = overrides.stroke || overrides['stroke-color'] || overrides.strokeColor || style.stroke || it.stroke || 'none';
     const strokeWidth = parseFloat(overrides['stroke-width'] || overrides.strokeWidth || style['stroke-width'] || style.strokeWidth || it['stroke-width'] || it.strokeWidth || 0) || 0;
-    const lineCap = overrides['stroke-linecap'] || overrides.strokeLinecap || style['stroke-linecap'] || style.strokeLinecap || it['stroke-linecap'] || it.strokeLinecap || 'butt';
-    const lineJoin = overrides['stroke-linejoin'] || overrides.strokeLinejoin || style['stroke-linejoin'] || style.strokeLinejoin || it['stroke-linejoin'] || it.strokeLinejoin || 'miter';
+    const lineCapStr = overrides['stroke-linecap'] || overrides.strokeLinecap || style['stroke-linecap'] || style.strokeLinecap || it['stroke-linecap'] || it.strokeLinecap || 'butt';
     const viewBox = it.viewBox || (style && style.viewBox) || '';
 
-    let x0 = 0, y0 = 0, w = 512, h = 512;
+    let x0 = 0, y0 = 0, w = 0, h = 0;
     let targetW = 0, targetH = 0;
-    let hasBounds = false;
-    if (wasmModule && wasmModule._wasm_pos_get_path_params_ptr && slot !== undefined) {
+    if (wasmModule._wasm_pos_get_path_params_ptr && slot !== undefined) {
         const ptr = wasmModule._wasm_pos_get_path_params_ptr();
         const slotOffset = ptr + (slot >>> 0) * 112;
         if (ptr && slotOffset + 112 <= wasmModule.HEAPU8.buffer.byteLength) {
@@ -984,56 +1003,41 @@ function rasterizeWorkerPath(it, slot) {
                 x0 = regF32[19]; y0 = regF32[20];
                 w = regF32[21] - regF32[19];
                 h = regF32[22] - regF32[20];
-                hasBounds = true;
             }
         }
     }
-    if (!hasBounds && viewBox) {
+    if (!(w > 0 && h > 0) && viewBox) {
         const parts = String(viewBox).trim().split(/[\s,]+/).map(Number);
         if (parts.length >= 4 && parts[2] > 0 && parts[3] > 0) {
             [x0, y0, w, h] = parts;
-            hasBounds = true;
         }
     }
-    if (!(targetW > 1)) targetW = Math.max(w, 1);
-    if (!(targetH > 1)) targetH = Math.max(h, 1);
+    if (!(targetW > 1)) targetW = Math.max(w, 512);
+    if (!(targetH > 1)) targetH = Math.max(h, 512);
     const longest = Math.max(targetW, targetH);
     const resScale = Math.min(1024, Math.max(512, Math.ceil(longest))) / longest;
     const cw = Math.max(4, Math.min(1024, Math.round(targetW * resScale)));
     const ch = Math.max(4, Math.min(1024, Math.round(targetH * resScale)));
 
-    if (typeof OffscreenCanvas === 'undefined') return null;
-    const cv = new OffscreenCanvas(cw, ch);
-    const ctx = cv.getContext('2d');
-    if (!ctx) return null;
+    const hasStroke = !!(stroke && stroke !== 'none' && strokeWidth > 0);
+    const fillRgba = (fill && fill !== 'none')
+        ? parseCssColorRgbaU32(hasStroke ? fill : '#ffffff', 0xFFFFFFFF)
+        : 0;
+    const strokeRgba = hasStroke ? parseCssColorRgbaU32(stroke, 0xFFFFFFFF) : 0;
+    const fillRule = (String(fillRuleStr).toLowerCase() === 'evenodd') ? 1 : 0;
+    const lineCap = (lineCapStr === 'round') ? 1 : ((lineCapStr === 'square') ? 2 : 0);
 
-    if (typeof Path2D !== 'undefined') {
-        const pathObj = new Path2D(d);
-        const hasStroke = !!(stroke && stroke !== 'none' && strokeWidth > 0);
-        ctx.save();
-        if (hasBounds) {
-            const rawScale = Math.min(cw / Math.max(w, 1), ch / Math.max(h, 1));
-            const pad = hasStroke ? Math.min(Math.min(cw, ch) * 0.25, Math.ceil(strokeWidth * 0.5 * rawScale + 2)) : 2;
-            const scale = Math.min((cw - pad * 2) / Math.max(w, 1), (ch - pad * 2) / Math.max(h, 1));
-            const tx = (cw - w * scale) * 0.5 - x0 * scale;
-            const ty = (ch - h * scale) * 0.5 - y0 * scale;
-            ctx.translate(tx, ty);
-            ctx.scale(scale, scale);
-        }
-        if (fill && fill !== 'none') {
-            ctx.fillStyle = hasStroke ? fill : '#ffffff';
-            ctx.fill(pathObj, fillRule);
-        }
-        if (hasStroke) {
-            ctx.strokeStyle = stroke;
-            ctx.lineWidth = strokeWidth;
-            ctx.lineCap = lineCap;
-            ctx.lineJoin = lineJoin;
-            ctx.stroke(pathObj);
-        }
-        ctx.restore();
+    const texId = wasmModule._wasm_render_rasterize_path_slot(
+        slot >>> 0, cw >>> 0, ch >>> 0,
+        x0, y0, w, h,
+        fillRgba >>> 0, strokeRgba >>> 0, strokeWidth,
+        fillRule >>> 0, lineCap >>> 0
+    ) >>> 0;
+    if (texId) {
+        ensureSlotTexCap(slot);
+        slotTexMap[slot] = texId;
     }
-    return cv;
+    return texId;
 }
 
 function syncWorkerCompiledAssets() {
@@ -1078,22 +1082,7 @@ function syncWorkerCompiledAssets() {
             } else if (it.type === 'image') {
                 ensureWorkerImageForItem(it, slot);
             } else if (it.type === 'path') {
-                const pathCanvas = rasterizeWorkerPath(it, slot);
-                if (pathCanvas) {
-                    ensureSlotTexCap(slot);
-                    let texId = slotTexMap[slot];
-                    if (!texId && wasmModule._wasm_render_alloc_texture) {
-                        texId = wasmModule._wasm_render_alloc_texture();
-                        slotTexMap[slot] = texId;
-                    }
-                    if (texId) {
-                        prepareTextureUpload(texId, true, true);
-                        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, pathCanvas);
-                        if (wasmModule._wasm_render_set_slot_texture) {
-                            wasmModule._wasm_render_set_slot_texture(slot, texId);
-                        }
-                    }
-                }
+                rasterizeWorkerPathNative(it, slot);
             }
         }
         // SSOT C++ CSS mask-image: url(...) texture preloading (0 JS CSS parsing!)
@@ -1156,15 +1145,7 @@ self.onmessage = async function (e) {
             initCanvas(data.width || 1920, data.height || 1080);
             if (data.sab) {
                 if (typeof SharedChannel === 'undefined' && typeof importScripts === 'function') {
-                    try {
-                        importScripts(`shared-channel.js?v=${WORKER_CACHE_VER}`);
-                    } catch (e1) {
-                        try {
-                            importScripts(`../js/shared-channel.js?v=${WORKER_CACHE_VER}`);
-                        } catch (e2) {
-                            console.warn('[RenderWorker] SharedChannel importScripts failed; falling back to MessageTransport:', e2);
-                        }
-                    }
+                    importScripts(resolveWorkerScriptUrl('shared-channel.js'));
                 }
                 if (typeof SharedChannel !== 'undefined' && SharedChannel.SharedChannelConsumer) {
                     consumer = new SharedChannel.SharedChannelConsumer(data.sab);
@@ -1220,12 +1201,16 @@ self.onmessage = async function (e) {
                     postWorkerMessage('ENGINE_RESULT', { reqId, ok: true, result });
                 }
             } catch (err) {
+                const errMsg = err && err.message ? err.message : String(err);
+                console.error(`[RenderWorker] ENGINE_CALL "${data.op}" failed:`, err);
                 if (reqId > 0) {
                     postWorkerMessage('ENGINE_RESULT', {
                         reqId,
                         ok: false,
-                        error: err && err.message ? err.message : String(err)
+                        error: errMsg
                     });
+                } else {
+                    postWorkerMessage('ERROR', { message: `ENGINE_CALL(${data.op}): ${errMsg}` });
                 }
             }
             break;
@@ -1267,13 +1252,19 @@ self.onmessage = async function (e) {
                     }
                 }
                 if (texId) {
-                    prepareTextureUpload(texId, false, true);
                     const prev = workerVideoDims.get(texId);
-                    const bw = bitmap.width >>> 0;
-                    const bh = bitmap.height >>> 0;
+                    const bw = (bitmap.displayWidth || bitmap.codedWidth || bitmap.width) >>> 0;
+                    const bh = (bitmap.displayHeight || bitmap.codedHeight || bitmap.height) >>> 0;
+                    const frameTs = (data.timestamp !== undefined) ? data.timestamp : bitmap.timestamp;
+                    // Phase 3 VideoFrame Timestamp Deduplication: skip duplicate GPU upload on identical frame ts
+                    if (frameTs !== undefined && prev && prev.ts === frameTs && prev.w === bw && prev.h === bh) {
+                        if (typeof bitmap.close === 'function') bitmap.close();
+                        break;
+                    }
+                    prepareTextureUpload(texId, false, true);
                     if (!prev || prev.w !== bw || prev.h !== bh) {
                         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
-                        workerVideoDims.set(texId, { w: bw, h: bh });
+                        workerVideoDims.set(texId, { w: bw, h: bh, ts: frameTs });
                         if (wasmModule && wasmModule._wasm_render_register_texture_dims && bw && bh) {
                             wasmModule._wasm_render_register_texture_dims(texId, bw, bh);
                         }
@@ -1282,6 +1273,7 @@ self.onmessage = async function (e) {
                         }
                     } else {
                         gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
+                        prev.ts = frameTs;
                     }
                     if (wasmModule && wasmModule._wasm_render_notify_slot_media_updated) {
                         wasmModule._wasm_render_notify_slot_media_updated(slot >>> 0);

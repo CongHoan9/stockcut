@@ -104,30 +104,35 @@
             try {
                 let runtimeFactory = global.createStockcutModule;
                 if (typeof runtimeFactory !== 'function') {
-                    const runtimeUrls = [`js/stockcut_runtime.js?v=${ABI_BUILD_VERSION}`];
-                    let runtimeLoadError = null;
-                    for (const url of runtimeUrls) {
-                        try {
-                            await new Promise((resolve, reject) => {
-                                const script = document.createElement('script');
-                                script.src = url;
-                                script.async = true;
-                                script.onload = resolve;
-                                script.onerror = () => reject(new Error(`Unable to load Emscripten runtime: ${url}`));
-                                (document.head || document.documentElement).appendChild(script);
-                            });
-                            runtimeFactory = global.createStockcutModule;
-                            if (typeof runtimeFactory === 'function') break;
-                        } catch (error) {
-                            runtimeLoadError = error;
-                        }
-                    }
+                    const url = `js/stockcut_runtime.js?v=${ABI_BUILD_VERSION}`;
+                    await new Promise((resolve, reject) => {
+                        const script = document.createElement('script');
+                        script.src = url;
+                        script.async = true;
+                        script.onload = resolve;
+                        script.onerror = () => reject(new Error(`Unable to load Emscripten runtime: ${url}`));
+                        (document.head || document.documentElement).appendChild(script);
+                    });
+                    runtimeFactory = global.createStockcutModule;
                     if (typeof runtimeFactory !== 'function') {
-                        const detail = runtimeLoadError ? ` ${runtimeLoadError.message}` : '';
-                        throw new Error(`Emscripten runtime factory is unavailable.${detail}`);
+                        throw new Error(`Emscripten runtime factory is unavailable after loading ${url}.`);
                     }
                 }
                 const candidateUrls = [wasmUrl];
+                let capturedWasmMemory = null;
+                const extractMemory = (instance, imports) => {
+                    if (instance && instance.exports) {
+                        for (const v of Object.values(instance.exports)) {
+                            if (v instanceof WebAssembly.Memory) return v;
+                        }
+                    }
+                    if (imports && imports.env) {
+                        for (const v of Object.values(imports.env)) {
+                            if (v instanceof WebAssembly.Memory) return v;
+                        }
+                    }
+                    return null;
+                };
                 const module = await runtimeFactory({
                     noInitialRun: true,
                     instantiateWasm(imports, successCallback) {
@@ -140,6 +145,7 @@
                                     if (typeof WebAssembly.instantiateStreaming === 'function') {
                                         try {
                                             const streamed = await WebAssembly.instantiateStreaming(Promise.resolve(resp.clone()), imports);
+                                            capturedWasmMemory = extractMemory(streamed.instance, imports);
                                             successCallback(streamed.instance, streamed.module);
                                             return;
                                         } catch (streamErr) {
@@ -148,6 +154,7 @@
                                     }
                                     const buf = await resp.arrayBuffer();
                                     const inst = await WebAssembly.instantiate(buf, imports);
+                                    capturedWasmMemory = extractMemory(inst.instance, imports);
                                     successCallback(inst.instance, inst.module);
                                     return;
                                 } catch (fetchErr) {
@@ -164,16 +171,9 @@
                 }
                 STATE.instance = module;
                 STATE.exports = module;
-                if (!module.wasmMemory && (!module.HEAPU8 || !module.HEAPU8.buffer)) {
-                    throw new Error('Emscripten runtime did not expose linear memory.');
-                }
-                STATE.memory = module.wasmMemory || {
-                    get buffer() {
-                        return module.HEAPU8.buffer;
-                    }
-                };
+                STATE.memory = capturedWasmMemory || module.wasmMemory;
                 if (!STATE.memory) {
-                    throw new Error('Module WebAssembly khÃ´ng cung cáº¥p linear memory.');
+                    throw new Error('Emscripten runtime did not expose WebAssembly.Memory.');
                 }
                 STATE.abi = global.StockcutAbi.bind(module);
                 STATE.limits = STATE.abi.limits;
@@ -308,12 +308,7 @@
     };
     const RENDER_MODE_NAMES = ['DIRTY', 'FULL', 'ZOBRIST_SKIP', 'TT_HIT', 'NONE'];
     function isBufferDetached(buf) {
-        if (!buf) return true;
-        try {
-            return buf.byteLength === 0;
-        } catch (_) {
-            return true;
-        }
+        return !buf || buf.detached === true || buf.byteLength === 0;
     }
     function ensureValidMemory() {
         if (!STATE.ready || !STATE.memory) {
@@ -851,6 +846,42 @@
                 ensureValidMemory();
                 const fn = getExport('wasm_text_font_get_baseline_offset');
                 return fn ? fn() : 0;
+            },
+            renderPreviewRgba(familyName, weight, isItalic, text, w, h, pxSize, textRgba, bgRgba) {
+                if (!STATE.ready) return null;
+                const renderFn = getOptionalExport('wasm_text_font_render_preview_rgba');
+                const ptrFn = getOptionalExport('wasm_text_font_get_preview_rgba_ptr');
+                const utf8Fn = getOptionalExport('wasm_text_font_get_utf8_buffer_ptr');
+                const utf8CapFn = getOptionalExport('wasm_text_font_get_utf8_capacity');
+                const scratchFn = getOptionalExport('wasm_fx_get_shader_scratch_ptr');
+                if (!renderFn || !ptrFn || !utf8Fn || !utf8CapFn || !scratchFn) return null;
+                ensureValidMemory();
+                const utf8Ptr = utf8Fn();
+                const utf8Cap = utf8CapFn();
+                const textBytes = projectJsonEncoder.encode(String(text || ''));
+                const n = Math.min(textBytes.length, utf8Cap);
+                STATE.views.u8.set(textBytes.subarray(0, n), utf8Ptr);
+                const famPtr = scratchFn();
+                const famBytes = projectJsonEncoder.encode(String(familyName || ''));
+                const fnLen = Math.min(famBytes.length, 250);
+                STATE.views.u8.set(famBytes.subarray(0, fnLen), famPtr);
+                STATE.views.u8[famPtr + fnLen] = 0;
+                const ok = renderFn(
+                    famPtr,
+                    (weight | 0) || 400,
+                    isItalic ? 1 : 0,
+                    n >>> 0,
+                    w >>> 0,
+                    h >>> 0,
+                    Number(pxSize) || 24.0,
+                    textRgba >>> 0,
+                    bgRgba >>> 0
+                );
+                if (!ok) return null;
+                ensureValidMemory();
+                const rgbaPtr = ptrFn();
+                if (!rgbaPtr) return null;
+                return STATE.views.u8.subarray(rgbaPtr, rgbaPtr + (w * h * 4));
             },
             getViews() {
                 ensureValidMemory();
@@ -2107,6 +2138,14 @@
                 const v = getSharedStateViews();
                 return v.u32[sharedLayout.playbackState]; // 0=Stopped, 1=Playing, 2=Paused
             },
+            getRate() {
+                const v = getSharedStateViews();
+                return v.dataView.getFloat32(36, true) || 1.0;
+            },
+            getMasterClockPtr() {
+                const fn = getOptionalExport('wasm_get_master_clock_ptr');
+                return fn ? fn() : 0;
+            },
             getActiveCount() {
                 const v = getSharedStateViews();
                 return v.u32[sharedLayout.activeItemsCount];
@@ -2363,7 +2402,7 @@
                 const catalog = this.getDefaultsCatalog();
                 const idx = WasmBridge.fxRegistry && WasmBridge.fxRegistry.getCachedIndex ? WasmBridge.fxRegistry.getCachedIndex() : null;
                 const canonId = (WasmBridge.fxRegistry && WasmBridge.fxRegistry.canonKey) ? WasmBridge.fxRegistry.canonKey(presetId) : String(presetId || '').toLowerCase().replace(/[- ]/g, '_');
-                const aliasId = (idx && idx.aliases && idx.aliases[canonId]) || (canonId === 'rain_drop' ? 'rain_drop_pro' : '');
+                const aliasId = (idx && idx.aliases && idx.aliases[canonId]) || '';
                 const spec = catalog && (catalog[presetId] || catalog[canonId] || (aliasId && catalog[aliasId]));
                 let item = null;
                 if (spec) {
@@ -2403,7 +2442,7 @@
                             }
                         }
                     } else {
-                        item.effect = 'rain_drop_pro';
+                        item.effect = (canonId === 'rain_drop') ? 'rain_drop' : 'rain_drop_pro';
                         item.strength = item.strength !== undefined ? item.strength : 1.0;
                         item.blur_type = item.blur_type !== undefined ? item.blur_type : 'glass';
                         item.blur = item.blur !== undefined ? item.blur : 0.0;
@@ -2645,16 +2684,13 @@
             getSlotTexturesView() {
                 const fn = getOptionalExport('wasm_render_get_slot_textures_ptr');
                 if (!fn) return null;
-                try {
-                    const ptr = fn();
-                    if (!ptr) return null;
-                    const buf = (STATE.memory && STATE.memory.buffer) || (STATE.instance && STATE.instance.HEAPU32 && STATE.instance.HEAPU32.buffer);
-                    if (!buf) return null;
-                    const slotsLen = (STATE.limits && STATE.limits.maxTimelineSlots) ? STATE.limits.maxTimelineSlots : 256;
-                    return new Uint32Array(buf, ptr, slotsLen);
-                } catch (e) {
-                    return null;
-                }
+                const ptr = fn() >>> 0;
+                if (!ptr) return null;
+                const buf = (STATE.memory && STATE.memory.buffer) || (STATE.instance && STATE.instance.HEAPU32 && STATE.instance.HEAPU32.buffer);
+                if (!buf || buf.detached) return null;
+                const slotsLen = (STATE.limits && STATE.limits.maxTimelineSlots) ? STATE.limits.maxTimelineSlots : 256;
+                if (ptr + slotsLen * 4 > buf.byteLength) return null;
+                return new Uint32Array(buf, ptr, slotsLen);
             },
             setResourceTexture(resourceId, texId) {
                 const fn = getExport('wasm_render_set_resource_texture');
@@ -3068,7 +3104,10 @@
                 const tryUrl = (url, cacheMode = 'default') => fetch(url, { cache: cacheMode })
                     .then(r => (r && r.ok) ? r.json() : null)
                     .then(d => (d && d.ok && (d.effects || Array.isArray(d.shards))) ? d : null)
-                    .catch(() => null);
+                    .catch((err) => {
+                        console.warn(`[EffectIndex] Index fetch failed (${url}):`, err && err.message ? err.message : err);
+                        return null;
+                    });
                 _indexPromise = (async () => {
                     // Static-Web-First: only hit live serve.py endpoint if DiskBridge is confirmed active;
                     // static hosts (GitHub Pages / Cloudflare / Live Server) go straight to effects/index.json (0 404s!).
@@ -3239,8 +3278,10 @@
                                 return isZip ? r.arrayBuffer().then(b => new Uint8Array(b)) : r.text();
                             })
                             .catch((err) => {
+                                const msg = err && err.message ? err.message : 'effect_fetch_error';
+                                console.warn(`[EffectIndex] Effect fetch failed (${meta.url}):`, msg);
                                 if (global.ResourceSystem && typeof global.ResourceSystem.reportMissingResource === 'function') {
-                                    global.ResourceSystem.reportMissingResource(meta.url, meta.url, err && err.message ? err.message : 'effect_fetch_error', false, 'effect');
+                                    global.ResourceSystem.reportMissingResource(meta.url, meta.url, msg, false, 'effect');
                                 }
                                 return null;
                             })
@@ -3355,6 +3396,45 @@
         get effects() {
             return this.effectMath;
         },
+        // Tier-2 Native WASM SIMD128 Micro-JIT (Zero-Copy Shared WebAssembly.Memory, Fail-Fast)
+        jit: (() => {
+            const _compiledCache = new Map();
+            return {
+                async compileExpr(exprSource) {
+                    if (!STATE.ready || !STATE.memory) {
+                        throw new Error('[Wasm] Host WASM linear memory is not initialized.');
+                    }
+                    const compileFn = getExport('wasm_jit_compile_expr');
+                    const ptrFn = getExport('wasm_jit_get_binary_ptr');
+                    const lenFn = getExport('wasm_jit_get_binary_len');
+                    const scratchFn = getExport('wasm_fx_get_shader_scratch_ptr');
+                    ensureValidMemory();
+                    const bytes = projectJsonEncoder.encode(String(exprSource || ''));
+                    const srcPtr = scratchFn();
+                    STATE.views.u8.set(bytes, srcPtr);
+                    STATE.views.u8[srcPtr + bytes.length] = 0;
+                    const status = compileFn(srcPtr, bytes.length >>> 0) >>> 0;
+                    if (status !== 0) {
+                        throw new Error(`[Wasm] C++ emitter rejected expression (status=${status}).`);
+                    }
+                    ensureValidMemory();
+                    const binPtr = ptrFn() >>> 0;
+                    const binLen = lenFn() >>> 0;
+                    if (!binPtr || binLen < 8) {
+                        throw new Error(`[Wasm] Invalid emitted WASM binary (len=${binLen}).`);
+                    }
+                    const key = String(exprSource);
+                    if (_compiledCache.has(key)) return _compiledCache.get(key);
+                    const wasmBytes = STATE.views.u8.slice(binPtr, binPtr + binLen);
+                    const mod = await WebAssembly.compile(wasmBytes);
+                    const inst = await WebAssembly.instantiate(mod, { env: { mem: STATE.memory } });
+                    const kernel = { evalSimd4: inst.exports.eval_simd4, binaryBytes: binLen };
+                    _compiledCache.set(key, kernel);
+                    return kernel;
+                },
+                getCacheSize() { return _compiledCache.size; }
+            };
+        })(),
         getPathParams(slot) {
             return this.position ? this.position.getPathParams(slot) : null;
         },

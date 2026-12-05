@@ -6,17 +6,8 @@
 
 namespace stockcut {
 
-TemplateArena& TemplateArena::instance() noexcept {
-    static TemplateArena* s_instance = nullptr;
-    if (!s_instance) [[unlikely]] {
-        void* raw = std_aligned_alloc(alignof(TemplateArena), sizeof(TemplateArena));
-        s_instance = new (raw) TemplateArena();
-    }
-    return *s_instance;
-}
-
 void TemplateArena::reset() noexcept {
-    templates_[0].clear(&templates_[0]);
+    templates_[0].clear(&templates_[0], this);
     count_ = 0;
     topoCount_ = 0;
     if (!propPool_) {
@@ -84,7 +75,7 @@ TemplateNode* TemplateArena::allocate_template(const char* name, const char* typ
     if (count_ >= MAX_TEMPLATES) return nullptr;
     const u32 slotIdx = ++count_;
     TemplateNode* node = &templates_[slotIdx];
-    node->clear(&templates_[0]);
+    node->clear(&templates_[0], this);
     node->uid = slotIdx;
     copy_cstr_bounded(node->id.data(), node->id.size(), name);
     copy_cstr_bounded(node->type.data(), node->type.size(), type);

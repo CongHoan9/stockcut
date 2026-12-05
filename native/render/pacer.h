@@ -2,12 +2,12 @@
 // native/render/pacer.h
 // SMART REFLEX VSYNC PACER & HARDWARE GPU TIMER SENSOR (STOCKFISH C++20)
 // ----------------------------------------------------------------------------
-// 1. GpuTimerRing<RingDepth>:
+// 1. Timer<RingDepth>:
 //    - Non-blocking hardware GPU execution timer via EXT_disjoint_timer_query_webgl2
 //      (0 CPU stall, nanosecond precision) with automatic glFenceSync wall-clock fallback.
 //    - Probes KHR_parallel_shader_compile ONCE at init for async background shader linking.
 //    - Issues glFenceSync + explicit glFlush() at end of every presented frame.
-// 2. ReflexVSyncPacer:
+// 2. Pacer:
 //    - Auto-detects true display refresh period T_vsync via Median-5 filter (60/120/144/240Hz).
 //    - Adaptive Zero-Queue Reflex In-Flight Controller (targetInFlight = 1 on light scenes,
 //      2 on heavy scenes -> cuts 16.67-33.33ms GPU queue latency while preventing starvation).
@@ -18,6 +18,7 @@
 
 #include "types.h"
 #include "ds.h"
+#include "concepts.h"
 #include "calc.h"
 #include "history.h"
 #include "state.h"
@@ -25,34 +26,36 @@
 namespace stockcut {
 namespace render {
 
+struct alignas(8) Probe {
+    Key    regimeSig   = 0ULL;
+    double submitCpuMs = 0.0;
+    double cpuDurMs    = 0.0;
+#if defined(STOCKCUT_HAS_GLES3)
+    GLsync fence       = nullptr;
+#else
+    void*  fence       = nullptr;
+#endif
+    u8     armId       = 0u;
+    u8     tierLevel   = 0u;
+    u8     querySlot   = 0xFFu;
+    bool   active      = false;
+};
+static_assert(sizeof(Probe) == (sizeof(void*) == 8 ? 40 : 32),
+              "Probe packed descending by alignment (0 wasted internal padding on wasm32)");
+
 // ============================================================================
-// 1. GpuTimerRing<RingDepth>: Non-Blocking Hardware GPU Timer & Fence Pool
+// 1. Timer<RingDepth>: Direct Flat Inheritance from Ring<Probe, RingDepth>
 // ============================================================================
 template <u32 RingDepth = 4u>
-struct alignas(64) GpuTimerRing {
+struct alignas(64) Timer : public Ring<Probe, RingDepth> {
     static_assert(RingDepth >= 2u && (RingDepth & (RingDepth - 1u)) == 0u,
-                  "GpuTimerRing depth must be power-of-2 >= 2");
+                  "Timer depth must be power-of-2 >= 2");
     static constexpr u32 kMask = RingDepth - 1u;
+    using Base = Ring<Probe, RingDepth>;
+    using Slot = Probe;
+    using Base::slices;
 
-    struct alignas(8) Slot {
-        Key    regimeSig   = 0ULL;
-        double submitCpuMs = 0.0;
-        double cpuDurMs    = 0.0;
-#if defined(STOCKCUT_HAS_GLES3)
-        GLsync fence       = nullptr;
-#else
-        void*  fence       = nullptr;
-#endif
-        u8     armId       = 0u;
-        u8     tierLevel   = 0u;
-        u8     querySlot   = 0xFFu;
-        bool   active      = false;
-    };
-    static_assert(sizeof(Slot) == (sizeof(void*) == 8 ? 40 : 32),
-                  "GpuTimerRing::Slot packed descending by alignment (0 wasted internal padding on wasm32)");
-
-    // Hot ring pointers clustered together ahead of cold calibration telemetry
-    MultiArray<Slot, RingDepth> slots{};
+    // Hot ring cursors clustered together ahead of cold calibration telemetry
     u32    head               = 0u;
     u32    tail               = 0u;
     u32    inFlightCount      = 0u;
@@ -103,12 +106,12 @@ struct alignas(64) GpuTimerRing {
     inline void reset() noexcept {
 #if defined(__EMSCRIPTEN__)
         for (u32 i = 0u; i < RingDepth; ++i) {
-            if (slots[i].fence != nullptr) {
-                glDeleteSync(slots[i].fence);
-                slots[i].fence = nullptr;
+            if (slices[i].fence != nullptr) {
+                glDeleteSync(slices[i].fence);
+                slices[i].fence = nullptr;
             }
-            slots[i].active = false;
-            slots[i].querySlot = 0xFFu;
+            slices[i].active = false;
+            slices[i].querySlot = 0xFFu;
         }
         if (probeOpen && hasDisjointTimer) {
             EM_ASM({
@@ -126,11 +129,12 @@ struct alignas(64) GpuTimerRing {
         }
 #else
         for (u32 i = 0u; i < RingDepth; ++i) {
-            slots[i].fence = nullptr;
-            slots[i].active = false;
-            slots[i].querySlot = 0xFFu;
+            slices[i].fence = nullptr;
+            slices[i].active = false;
+            slices[i].querySlot = 0xFFu;
         }
 #endif
+        Base::reset();
         head = 0u;
         tail = 0u;
         inFlightCount = 0u;
@@ -158,8 +162,8 @@ struct alignas(64) GpuTimerRing {
     inline void begin_frame_probe(Key sig, u8 armId, u8 tierLevel, double tStartMs) noexcept {
         if (!inited) init();
         if (inFlightCount >= RingDepth) {
-            // Ring full (should be prevented by ReflexVSyncPacer, fail-safe drop oldest tracking cleanly)
-            Slot& old = slots[head];
+            // Ring full (should be prevented by Pacer, fail-safe drop oldest tracking cleanly)
+            Slot& old = slices[head];
 #if defined(__EMSCRIPTEN__)
             if (old.fence != nullptr) {
                 glDeleteSync(old.fence);
@@ -171,7 +175,7 @@ struct alignas(64) GpuTimerRing {
             --inFlightCount;
         }
         const u32 idx = tail;
-        Slot& s = slots[idx];
+        Slot& s = slices[idx];
         s.fence       = nullptr;
         s.regimeSig   = sig;
         s.armId       = armId;
@@ -207,7 +211,7 @@ struct alignas(64) GpuTimerRing {
     inline void end_frame_probe(double tEndMs) noexcept {
         if (!probeOpen) return;
         probeOpen = false;
-        Slot& s = slots[openSlotIdx];
+        Slot& s = slices[openSlotIdx];
         s.cpuDurMs = max(0.01, tEndMs - s.submitCpuMs);
 #if defined(__EMSCRIPTEN__)
         if (hasDisjointTimer && s.querySlot != 0xFFu) {
@@ -230,7 +234,7 @@ struct alignas(64) GpuTimerRing {
     inline u32 poll_completed(double nowMs, FeedbackFn&& onSample) noexcept {
         u32 reclaimed = 0u;
         while (inFlightCount > 0u) {
-            Slot& s = slots[head];
+            Slot& s = slices[head];
             if (!s.active) {
                 head = (head + 1u) & kMask;
                 --inFlightCount;
@@ -317,11 +321,12 @@ struct alignas(64) GpuTimerRing {
         onSample(sig, armId, tierLevel, gpuMs, cpuMs);
     }
 };
+static_assert(law::Ring<Timer<4u>>, "Timer must satisfy Ring concept");
 
 // ============================================================================
-// 2. ReflexVSyncPacer: Low-Latency VSync Deadline & In-Flight Controller
+// 2. Pacer: Low-Latency VSync Deadline & In-Flight Controller
 // ============================================================================
-struct alignas(64) ReflexVSyncPacer {
+struct alignas(64) Pacer {
     static constexpr u32   kMedianWin        = 5u;
     static constexpr float kCompositorMargin = 2.2f; // Chromium Viz submit headroom (ms)
     static constexpr float kMaxLatchRatio    = 0.60f;

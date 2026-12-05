@@ -360,8 +360,6 @@ struct alignas(64) StateManager {
     }
 };
 
-extern StateManager g_gpuState;
-
 #endif // defined(STOCKCUT_HAS_GLES3)
 
 } // namespace render

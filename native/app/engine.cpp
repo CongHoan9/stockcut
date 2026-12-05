@@ -46,6 +46,7 @@
 #include "hash.h"
 #include "ds.h"
 #include "abi.h"
+#include "jit/wasm.h"
 using namespace stockcut;
 static const AbiContractValues& abi_contract() noexcept;
 // The adapter validates this contract once, before reading native memory.
@@ -167,37 +168,57 @@ WASM_EXPORT(wasm_text_layout_hash) u64 wasm_text_layout_hash(
     return text_layout_hash(charCount, fontSize, maxWidth, letterSpacing, lineHeight, textAlign);
 }
 // 11. Effect Engine & Physical Transitions (Natron RoI & Analytical State)
-static IntroState g_wasmIntroOutroState;
-alignas(16) static MultiArray<float, EFFECT_SCRATCH_FLOATS> g_wasmEffectScratch;
-alignas(16) static MultiArray<u32, COMPUTATION_CACHE_INFO_WORDS> g_wasmComputationCacheInfo;
+namespace {
+struct alignas(64) WasmEngineShell {
+    IntroState introOutroState{};
+    alignas(16) MultiArray<float, EFFECT_SCRATCH_FLOATS> effectScratch{};
+    alignas(16) MultiArray<u32, COMPUTATION_CACHE_INFO_WORDS> computationCacheInfo{};
+    RoiPlan natronPlan{};
+    MatrixStack matrixStack{};
+    AlignedPtr<u64[]> batchHashes{};
+
+    u64* ensure_batch_hashes() noexcept {
+        if (!batchHashes) [[unlikely]] {
+            batchHashes = make_unique_aligned_uninit<u64[]>(BATCH_EVAL_MAX_FRAMES);
+        }
+        return batchHashes.get();
+    }
+};
+
+inline WasmEngineShell& wasm_engine_shell() noexcept {
+    static WasmEngineShell shell{};
+    return shell;
+}
+} // namespace
 WASM_EXPORT(wasm_effect_engine_init) void wasm_effect_engine_init() {
     effect_engine_init();
 }
 WASM_EXPORT(wasm_get_intro_outro_state_buf) IntroState* wasm_get_intro_outro_state_buf() {
-    return &g_wasmIntroOutroState;
+    return &wasm_engine_shell().introOutroState;
 }
 // Returns dedicated aligned storage for small effect results, never the dirty-area scalar.
 WASM_EXPORT(wasm_get_effect_scratch_ptr) float* wasm_get_effect_scratch_ptr() {
-    return g_wasmEffectScratch.data();
+    return wasm_engine_shell().effectScratch.data();
 }
 // Returns dedicated shared storage for the complete computation-cache status record.
 WASM_EXPORT(wasm_get_computation_cache_info_buf) u32* wasm_get_computation_cache_info_buf() {
-    return g_wasmComputationCacheInfo.data();
+    return wasm_engine_shell().computationCacheInfo.data();
 }
 // Reuses the deterministic transition-state POD and publishes its cold-cache metadata.
 WASM_EXPORT(wasm_compute_intro_outro_state) u32 wasm_compute_intro_outro_state(u32 isOutro, float u) {
+    IntroState& introOutro = wasm_engine_shell().introOutroState;
     const MultiArray<u64, 2> inputs{ { isOutro ? 1ULL : 0ULL, effectFloatBits(u) } };
     computation_cache_eval_T<ComputationCacheDomain::IntroOutroState>(
-        inputs.data(), 2u, &g_wasmIntroOutroState,
+        inputs.data(), 2u, &introOutro,
         [&]() noexcept {
             if (isOutro) {
-                effect_compute_intro_outro_state<true>(u, g_wasmIntroOutroState);
+                effect_compute_intro_outro_state<true>(u, introOutro);
             } else {
-                effect_compute_intro_outro_state<false>(u, g_wasmIntroOutroState);
+                effect_compute_intro_outro_state<false>(u, introOutro);
             }
         }
     );
-    return g_wasmIntroOutroState.active ? 1u : 0u;
+    return introOutro.active ? 1u : 0u;
 }
 WASM_EXPORT(wasm_effect_resolve_algebra_word) u64 wasm_effect_resolve_algebra_word(u32 effectHash) {
     return effect_algebra::fx_word_by_hash(effectHash);
@@ -371,16 +392,17 @@ WASM_EXPORT(wasm_flicker_evaluate_periodic) float wasm_flicker_evaluate_periodic
 // Exposes the latest effect-cache record metadata without crossing 64-bit ABI boundaries.
 WASM_EXPORT(wasm_computation_cache_last_info) void wasm_computation_cache_last_info(u32* outInfo) {
     const CacheStat& status = computation_cache_last_status();
-    g_wasmComputationCacheInfo[0] = static_cast<u32>(status.key);
-    g_wasmComputationCacheInfo[1] = static_cast<u32>(status.key >> 32);
-    g_wasmComputationCacheInfo[2] = status.domain;
-    g_wasmComputationCacheInfo[3] = status.size;
-    g_wasmComputationCacheInfo[4] = status.checksum;
-    g_wasmComputationCacheInfo[5] = status.hit;
-    g_wasmComputationCacheInfo[6] = status.persist;
+    auto& info = wasm_engine_shell().computationCacheInfo;
+    info[0] = static_cast<u32>(status.key);
+    info[1] = static_cast<u32>(status.key >> 32);
+    info[2] = status.domain;
+    info[3] = status.size;
+    info[4] = status.checksum;
+    info[5] = status.hit;
+    info[6] = status.persist;
     if (!outInfo) return;
     for (u32 index = 0; index < COMPUTATION_CACHE_INFO_WORDS; ++index) {
-        outInfo[index] = g_wasmComputationCacheInfo[index];
+        outInfo[index] = info[index];
     }
 }
 // Imports a validated cold-cache record into the fixed native hot cache.
@@ -413,7 +435,7 @@ WASM_EXPORT(wasm_computation_cache_last_payload) const u8* wasm_computation_cach
 WASM_EXPORT(wasm_computation_cache_memory_bytes) u32 wasm_computation_cache_memory_bytes() {
     return static_cast<u32>(
         computation_cache_memory_bytes() +
-        sizeof(g_wasmEffectScratch) + sizeof(g_wasmComputationCacheInfo)
+        sizeof(WasmEngineShell::effectScratch) + sizeof(WasmEngineShell::computationCacheInfo)
     );
 }
 // Clears only computation records; display-list and timeline state remain unchanged.
@@ -441,27 +463,27 @@ WASM_EXPORT(wasm_effect_render_intro_field) u32 wasm_effect_render_intro_field(
         outPixelsRGBA
     );
 }
-// 15. OBS Studio Matrix Pipeline & Stack
+// 15. OBS Studio Matrix Pipeline & Stack (WASM C-API shell local adapter)
 WASM_EXPORT(wasm_matrix_stack_reset) void wasm_matrix_stack_reset() {
-    g_matrixStack.reset();
+    wasm_engine_shell().matrixStack.reset();
 }
 WASM_EXPORT(wasm_matrix_stack_push) void wasm_matrix_stack_push() {
-    g_matrixStack.push();
+    wasm_engine_shell().matrixStack.push();
 }
 WASM_EXPORT(wasm_matrix_stack_pop) void wasm_matrix_stack_pop() {
-    g_matrixStack.pop();
+    wasm_engine_shell().matrixStack.pop();
 }
 WASM_EXPORT(wasm_matrix_stack_translate) void wasm_matrix_stack_translate(float tx, float ty, float tz) {
-    g_matrixStack.translate(tx, ty, tz);
+    wasm_engine_shell().matrixStack.translate(tx, ty, tz);
 }
 WASM_EXPORT(wasm_matrix_stack_scale) void wasm_matrix_stack_scale(float sx, float sy, float sz) {
-    g_matrixStack.scale(sx, sy, sz);
+    wasm_engine_shell().matrixStack.scale(sx, sy, sz);
 }
 WASM_EXPORT(wasm_matrix_stack_rotate_z) void wasm_matrix_stack_rotate_z(float rad) {
-    g_matrixStack.rotate_z(rad);
+    wasm_engine_shell().matrixStack.rotate_z(rad);
 }
 WASM_EXPORT(wasm_matrix_stack_get_current) const float* wasm_matrix_stack_get_current() {
-    return reinterpret_cast<const float*>(&g_matrixStack.current());
+    return reinterpret_cast<const float*>(&wasm_engine_shell().matrixStack.current());
 }
 WASM_EXPORT(wasm_matrix4_ortho) void wasm_matrix4_ortho(
     float left, float right, float bottom, float top, float zNear, float zFar,
@@ -486,7 +508,6 @@ WASM_EXPORT(wasm_matrix4_perspective) void wasm_matrix4_perspective(
     }
 }
 // 16. Natron Reverse-DAG RoD / RoI Optimization Engine
-static RoiPlan g_wasmNatronPlan;
 WASM_EXPORT(wasm_natron_optimize_render_plan) const RoiPlan* wasm_natron_optimize_render_plan(
     u64 algebraWord,
     float reqX1, float reqY1, float reqX2, float reqY2,
@@ -495,6 +516,7 @@ WASM_EXPORT(wasm_natron_optimize_render_plan) const RoiPlan* wasm_natron_optimiz
     float param0, float param1,
     float W, float H
 ) {
+    RoiPlan& plan = wasm_engine_shell().natronPlan;
     Rect<float> req(reqX1, reqY1, reqX2, reqY2);
     Rect<float> rod(rodX1, rodY1, rodX2, rodY2);
     eval_roi_plan(
@@ -503,9 +525,9 @@ WASM_EXPORT(wasm_natron_optimize_render_plan) const RoiPlan* wasm_natron_optimiz
         nowMs, startMs, endMs,
         param0, param1,
         W, H,
-        g_wasmNatronPlan
+        plan
     );
-    return &g_wasmNatronPlan;
+    return &plan;
 }
 WASM_EXPORT(wasm_get_tier_enum) u32 wasm_get_tier_enum()
 {
@@ -513,44 +535,45 @@ WASM_EXPORT(wasm_get_tier_enum) u32 wasm_get_tier_enum()
 }
 // 17. Native OpenGL ES 3.0 / WebGL2 Direct Renderer & GPU Transfer Queue
 WASM_EXPORT(wasm_render_init) u32 wasm_render_init() {
-    if (Render::init("#engine-canvas")) return 1u;
-    return Render::init("#native-gl-canvas") ? 1u : 0u;
+    auto& r = default_render();
+    if (r.init("#engine-canvas")) return 1u;
+    return r.init("#native-gl-canvas") ? 1u : 0u;
 }
 WASM_EXPORT(wasm_render_has_context) u32 wasm_render_has_context() {
-    return Render::has_context() ? 1u : 0u;
+    return default_render().has_context() ? 1u : 0u;
 }
 WASM_EXPORT(wasm_render_sync_glyph_atlas) void wasm_render_sync_glyph_atlas() {
-    Render::sync_glyph_atlas();
+    default_render().sync_glyph_atlas();
 }
 WASM_EXPORT(wasm_render_alloc_texture) u32 wasm_render_alloc_texture() {
-    return Render::alloc_texture();
+    return default_render().alloc_texture();
 }
 WASM_EXPORT(wasm_render_bind_texture) void wasm_render_bind_texture(u32 texId) {
-    Render::bind_texture(texId);
+    default_render().bind_texture(texId);
 }
 WASM_EXPORT(wasm_render_free_texture) void wasm_render_free_texture(u32 texId) {
-    Render::free_texture(texId);
+    default_render().free_texture(texId);
 }
 WASM_EXPORT(wasm_render_prepare_upload) void wasm_render_prepare_upload(u32 texId, u32 flipY, u32 premulAlpha) {
-    Render::prepare_texture_upload(texId, flipY != 0u, premulAlpha != 0u);
+    default_render().prepare_texture_upload(texId, flipY != 0u, premulAlpha != 0u);
 }
 WASM_EXPORT(wasm_render_notify_slot_media_updated) void wasm_render_notify_slot_media_updated(u32 slot) {
-    Render::notify_slot_media_updated(slot);
+    default_render().notify_slot_media_updated(slot);
 }
 WASM_EXPORT(wasm_render_vsync_begin) u32 wasm_render_vsync_begin(double vsyncTs, u32 isInteractive) {
-    return Render::on_vsync_begin(vsyncTs, isInteractive);
+    return default_render().on_vsync_begin(vsyncTs, isInteractive);
 }
 WASM_EXPORT(wasm_render_get_late_latch_ms) float wasm_render_get_late_latch_ms() {
-    return Render::get_late_latch_ms();
+    return default_render().get_late_latch_ms();
 }
 WASM_EXPORT(wasm_render_get_vsync_period_ms) float wasm_render_get_vsync_period_ms() {
-    return Render::get_vsync_period_ms();
+    return default_render().get_vsync_period_ms();
 }
 WASM_EXPORT(wasm_render_jit_step_lookahead) u32 wasm_render_jit_step_lookahead(double nowMs, double horizonMs) {
-    return Render::step_jit_lookahead(nowMs, horizonMs);
+    return default_render().step_jit_lookahead(nowMs, horizonMs);
 }
 WASM_EXPORT(wasm_render_read_scene_rgba) u32 wasm_render_read_scene_rgba(u8* dstRgba, u32 width, u32 height) {
-    return Render::read_scene_rgba(dstRgba, width, height);
+    return default_render().read_scene_rgba(dstRgba, width, height);
 }
 WASM_EXPORT(wasm_render_effect_preview) u32 wasm_render_effect_preview(
     const char* effectId,
@@ -563,37 +586,33 @@ WASM_EXPORT(wasm_render_effect_preview) u32 wasm_render_effect_preview(
     i32 bassHitOverride,
     u8* dstRgba
 ) {
-    return Render::render_effect_preview(
+    return default_render().render_effect_preview(
         effectId, srcTexId, width, height, nowMs, durMs,
         bassLevelOverride, bassHitOverride, dstRgba);
 }
 WASM_EXPORT(wasm_render_set_texture_opaque) void wasm_render_set_texture_opaque(u32 texId, u32 isOpaque) {
-    Render::set_texture_opaque(texId, isOpaque != 0u);
+    default_render().set_texture_opaque(texId, isOpaque != 0u);
 }
 WASM_EXPORT(wasm_render_register_texture_dims) u32 wasm_render_register_texture_dims(u32 texId, u32 width, u32 height) {
-    return Render::register_texture_dims(texId, width, height) ? 1u : 0u;
+    return default_render().register_texture_dims(texId, width, height) ? 1u : 0u;
 }
 WASM_EXPORT(wasm_fx_register_static_texture) void wasm_fx_register_static_texture(u32 slot, u32 texId, u32 width, u32 height) {
-#if defined(__EMSCRIPTEN__)
-    effect::fuse_bind_tex(slot, texId, width, height);
-#else
-    (void)slot; (void)texId; (void)width; (void)height;
-#endif
+    default_render().bind_static_texture(slot, texId, width, height);
 }
 WASM_EXPORT(wasm_render_get_glyph_atlas_tex_id) u32 wasm_render_get_glyph_atlas_tex_id() {
-    return Render::get_glyph_atlas_tex_id();
+    return default_render().get_glyph_atlas_tex_id();
 }
 WASM_EXPORT(wasm_render_get_scene_fbo_id) u32 wasm_render_get_scene_fbo_id() {
-    return Render::get_scene_fbo_id();
+    return default_render().get_scene_fbo_id();
 }
 WASM_EXPORT(wasm_render_get_scene_tex_id) u32 wasm_render_get_scene_tex_id() {
-    return Render::get_scene_tex_id();
+    return default_render().get_scene_tex_id();
 }
 WASM_EXPORT(wasm_render_get_glyph_upload_scratch) float* wasm_render_get_glyph_upload_scratch() {
-    return Render::get_glyph_upload_scratch();
+    return default_render().get_glyph_upload_scratch();
 }
 WASM_EXPORT(wasm_render_get_line_widths_scratch) float* wasm_render_get_line_widths_scratch() {
-    return Render::get_line_widths_scratch();
+    return default_render().get_line_widths_scratch();
 }
 WASM_EXPORT(wasm_render_store_glyph_cache) void wasm_render_store_glyph_cache(
     u32 cacheSlot,
@@ -603,11 +622,12 @@ WASM_EXPORT(wasm_render_store_glyph_cache) void wasm_render_store_glyph_cache(
     u32 alignCode,
     float baselineOffset
 ) {
-    Render::store_glyph_cache(
+    auto& r = default_render();
+    r.store_glyph_cache(
         cacheSlot,
-        Render::get_glyph_upload_scratch(),
+        r.get_glyph_upload_scratch(),
         glyphCount,
-        Render::get_line_widths_scratch(),
+        r.get_line_widths_scratch(),
         lineCount,
         lineHeight,
         alignCode,
@@ -625,7 +645,7 @@ WASM_EXPORT(wasm_render_execute_frame) u32 wasm_render_execute_frame(
     float bgR, float bgG, float bgB, float bgA,
     u32 blitToScreen
 ) {
-    return Render::execute_frame(
+    return default_render().execute_frame(
         width, height,
         compositeMode,
         useNativeRenderPlan,
@@ -645,7 +665,7 @@ WASM_EXPORT(wasm_render_timeline_frame) u32 wasm_render_timeline_frame(
     float bgR, float bgG, float bgB, float bgA,
     u32 blitToScreen
 ) {
-    return Render::render_timeline_frame(
+    return default_render().render_timeline_frame(
         nowMs, width, height,
         frameTick, sceneValid,
         bgR, bgG, bgB, bgA,
@@ -653,46 +673,98 @@ WASM_EXPORT(wasm_render_timeline_frame) u32 wasm_render_timeline_frame(
     );
 }
 WASM_EXPORT(wasm_render_set_slot_texture) void wasm_render_set_slot_texture(u32 slot, u32 texId) {
-    Render::set_slot_texture(slot, texId);
+    default_render().set_slot_texture(slot, texId);
+}
+WASM_EXPORT(wasm_render_rasterize_path_slot) u32 wasm_render_rasterize_path_slot(
+    u32 slot, u32 cw, u32 ch,
+    float vbX, float vbY, float vbW, float vbH,
+    u32 fillRgba, u32 strokeRgba, float strokeWidth,
+    u32 fillRule, u32 lineCap)
+{
+    return default_render().rasterize_path_slot(slot, cw, ch, vbX, vbY, vbW, vbH, fillRgba, strokeRgba, strokeWidth, fillRule, lineCap);
 }
 WASM_EXPORT(wasm_render_get_slot_textures_ptr) u32* wasm_render_get_slot_textures_ptr() {
-    return Render::get_slot_textures_ptr();
+    return default_render().get_slot_textures_ptr();
 }
 WASM_EXPORT(wasm_render_set_resource_texture) void wasm_render_set_resource_texture(u32 resourceId, u32 texId) {
-    Render::set_resource_texture(resourceId, texId);
+    default_render().set_resource_texture(resourceId, texId);
 }
 WASM_EXPORT(wasm_render_calculate_resource_id) u32 wasm_render_calculate_resource_id(const char* src) {
     return hash31_str(src);
 }
 WASM_EXPORT(wasm_render_set_slot_glyph_cache) void wasm_render_set_slot_glyph_cache(u32 slot, u32 cacheSlot) {
-    Render::set_slot_glyph_cache(slot, cacheSlot);
+    default_render().set_slot_glyph_cache(slot, cacheSlot);
 }
 WASM_EXPORT(wasm_render_get_glyph_cache_count) u32 wasm_render_get_glyph_cache_count(u32 cacheSlot) {
-    return Render::get_glyph_cache_count(cacheSlot);
+    return default_render().get_glyph_cache_count(cacheSlot);
 }
 WASM_EXPORT(wasm_render_reset_project_state) void wasm_render_reset_project_state() {
-    Render::reset_project_state();
+    default_render().reset_project_state();
 }
 WASM_EXPORT(wasm_flush_gpu_transfer_queue) void wasm_flush_gpu_transfer_queue() {
-    flush_gpu_transfer_queue();
+    engineManager().gpu_queue().flush(default_render().has_context());
 }
 WASM_EXPORT(wasm_get_transfer_queue_count) u32 wasm_get_transfer_queue_count() {
-    return g_gpuQueue.count;
-}
-static AlignedPtr<u64[]> s_batchHashes{};
-static inline u64* ensure_batch_hashes() noexcept {
-    if (!s_batchHashes) [[unlikely]] {
-        s_batchHashes = make_unique_aligned_uninit<u64[]>(BATCH_EVAL_MAX_FRAMES);
-    }
-    return s_batchHashes.get();
+    return engineManager().gpu_queue().count;
 }
 WASM_EXPORT(wasm_render_get_batch_buffer_ptr) u64* wasm_render_get_batch_buffer_ptr() {
-    return ensure_batch_hashes();
+    return wasm_engine_shell().ensure_batch_hashes();
+}
+WASM_EXPORT(wasm_pos_css_planes_ensure) void wasm_pos_css_planes_ensure(u32 minCount) {
+    auto& pl = timeline_position().planes();
+    pl.ensure_capacity(minCount);
+    if (minCount > pl.count) pl.count = std::min(minCount, limits::Timeline::MAX_HIER_SLOTS);
+}
+WASM_EXPORT(wasm_pos_get_css_plane_ptr) void* wasm_pos_get_css_plane_ptr(u32 planeId) {
+    if (planeId >= static_cast<u32>(css::Plane::Count)) return nullptr;
+    return timeline_position().planes().plane_ptr(static_cast<css::Plane>(planeId));
+}
+WASM_EXPORT(wasm_pos_css_planes_apply_layout_clamps) void wasm_pos_css_planes_apply_layout_clamps() {
+    timeline_position().planes().apply_layout_clamps();
+}
+WASM_EXPORT(wasm_pos_css_planes_eval_time_windows) u32 wasm_pos_css_planes_eval_time_windows(float nowMs, float* outProgress, u32 n) {
+    return timeline_position().planes().eval_time_windows_simd(nowMs, outProgress, n);
+}
+WASM_EXPORT(wasm_pos_planes_eval_slice) u32 wasm_pos_planes_eval_slice(
+    u32 workerIdx, u32 workerCount, float nowMs, float* outProgress, u32 n
+) {
+    return timeline_position().planes().eval_time_slice_simd(workerIdx, workerCount, nowMs, outProgress, n);
+}
+// Tier-2 Native WASM 2.0 + SIMD128 Micro-JIT Compiler Exports
+WASM_EXPORT(wasm_jit_compile_expr) u32 wasm_jit_compile_expr(const char* src, u32 len) {
+    if (!src || len == 0u) return static_cast<u32>(jit::Status::InvalidTape);
+    const u16 tapeId = vm::VM::get().compile(src, len);
+    if (tapeId == 0u) return static_cast<u32>(jit::Status::InvalidTape);
+    return static_cast<u32>(jit::Wasm::instance().compile_tape(tapeId));
+}
+WASM_EXPORT(wasm_jit_compile_tape) u32 wasm_jit_compile_tape(u32 tapeId) {
+    return static_cast<u32>(jit::Wasm::instance().compile_tape(static_cast<u16>(tapeId)));
+}
+WASM_EXPORT(wasm_jit_get_binary_ptr) const u8* wasm_jit_get_binary_ptr() {
+    return jit::Wasm::instance().binary_ptr();
+}
+WASM_EXPORT(wasm_jit_get_binary_len) u32 wasm_jit_get_binary_len() {
+    return jit::Wasm::instance().binary_len();
+}
+WASM_EXPORT(wasm_jit_get_binary_hash) u64 wasm_jit_get_binary_hash() {
+    return jit::Wasm::instance().binary_hash();
+}
+WASM_EXPORT(wasm_jit_eval_vm_scalar_ref) u32 wasm_jit_eval_vm_scalar_ref(const char* src, u32 len, const float* inVec4Chunk, float* outVec4Chunk) {
+    if (!src || len == 0u || !inVec4Chunk || !outVec4Chunk) return 0u;
+    const u16 tapeId = vm::VM::get().compile(src, len);
+    if (tapeId == 0u) return 0u;
+    for (u32 lane = 0u; lane < 4u; ++lane) {
+        vm::Env env{};
+        for (u32 i = 0u; i < vm::IN_NB; ++i) env.in[i] = inVec4Chunk[i * 4u + lane];
+        vm::VM::get().exec(tapeId, env);
+        for (u32 o = 0u; o < jit::Wasm::kOutCount; ++o) outVec4Chunk[o * 4u + lane] = env.out[o];
+    }
+    return 1u;
 }
 WASM_EXPORT(wasm_render_batch_evaluate)
 u32 wasm_render_batch_evaluate(double startMs, double endMs, double stepMs, u32 maxFrames) {
     assert(stepMs > 0.0 && startMs <= endMs && maxFrames > 0u);
-    u64* dst = ensure_batch_hashes();
+    u64* dst = wasm_engine_shell().ensure_batch_hashes();
     if (!dst) return 0u;
     const u32 limit = (maxFrames < BATCH_EVAL_MAX_FRAMES) ? maxFrames : BATCH_EVAL_MAX_FRAMES;
     u32 frameCount = 0u;

@@ -4,6 +4,7 @@
 #include "dsp.h"
 #include "calc.h"
 #include "script.h"
+#include "timeline/position.h"
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -22,7 +23,7 @@ constexpr u32    MAX_FILTER_WEIGHTS              = 128u;
 constexpr u32    MAX_FREQ_SCRATCH                = 128u;
 
 template <usize FFT_SIZE = FFT_FRAME_SIZE>
-class FastFFT2048Internal {
+class FastFFT2048 {
 public:
     alignas(16) MultiArray<float, FFT_SIZE / 2> cosTable{};
     alignas(16) MultiArray<float, FFT_SIZE / 2> sinTable{};
@@ -87,24 +88,134 @@ public:
     }
 };
 
-alignas(64) static FastFFT2048Internal<FFT_FRAME_SIZE> g_fft;
-alignas(16) static MultiArray<float, AUDIO_MAG_BUF_SIZE> g_magBuf{};
-alignas(16) static MultiArray<float, FFT_FRAME_SIZE>     g_sampleBuf{};
+struct AudioDsp {
+    alignas(64) FastFFT2048<FFT_FRAME_SIZE> fft{};
+    alignas(16) MultiArray<float, AUDIO_MAG_BUF_SIZE> magBuf{};
+    alignas(16) MultiArray<float, FFT_FRAME_SIZE>     sampleBuf{};
+    alignas(64) MultiArray<AudioSlot, MAX_AUDIO_TRACKS> tracks{};
+    alignas(16) SyncInfo                                syncResult{};
+    alignas(16) MultiArray<VolEnv, MAX_AUDIO_TRACKS>    volumeEnvelopes{};
+
+    inline AudioSlot& track_slot(u32 slot) noexcept {
+        return tracks[slot & (MAX_AUDIO_TRACKS - 1u)];
+    }
+
+    static void bake_volume_sentinels(AudioSlot& tr) noexcept {
+        const u32 n = (tr.volKfCount <= MAX_AUDIO_VOL_KF) ? tr.volKfCount : MAX_AUDIO_VOL_KF;
+        if (n == 0u) {
+            tr.bakedOffsetMs.left_sentinel()   = KF_GATEKEEPER_MIN_I32;
+            tr.bakedOffsetMs.right_sentinel(0) = KF_GATEKEEPER_MAX_I32;
+            tr.bakedVal.left_sentinel()        = tr.baseVolume;
+            tr.bakedVal.right_sentinel(0)      = tr.baseVolume;
+            tr.bakedInvSpan.left_sentinel()    = 0.0f;
+            tr.bakedInvSpan.right_sentinel(0)  = 0.0f;
+            tr.lastKfCursor                    = 0u;
+            return;
+        }
+        const i32* srcOff   = tr.volKfOffsetMs.data();
+        const float* srcVal = tr.volKfVal.data();
+        i32* dstOff         = tr.bakedOffsetMs.data();
+        float* dstVal       = tr.bakedVal.data();
+        float* dstInv       = tr.bakedInvSpan.data();
+        for (u32 k = 0; k < n; ++k) {
+            dstOff[k] = srcOff[k];
+            dstVal[k] = srcVal[k] * tr.baseVolume;
+            if (k + 1u < n) {
+                const i32 span = srcOff[k + 1u] - srcOff[k];
+                dstInv[k] = (span > 0) ? (1.0f / static_cast<float>(span)) : 0.0f;
+            } else {
+                dstInv[k] = 0.0f;
+            }
+        }
+        tr.bakedOffsetMs.left_sentinel()   = KF_GATEKEEPER_MIN_I32;
+        tr.bakedVal.left_sentinel()        = dstVal[0];
+        tr.bakedInvSpan.left_sentinel()    = 0.0f;
+        tr.bakedOffsetMs.right_sentinel(n) = KF_GATEKEEPER_MAX_I32;
+        tr.bakedVal.right_sentinel(n)      = dstVal[n - 1u];
+        tr.bakedInvSpan.right_sentinel(n)  = 0.0f;
+        if (tr.lastKfCursor > n) tr.lastKfCursor = 0u;
+    }
+
+    void update_volume_envelope(u32 slot) noexcept {
+        AudioSlot& track = tracks[slot];
+        bake_volume_sentinels(track);
+        VolEnv& envelope = volumeEnvelopes[slot];
+        if (!track.activeFlag) {
+            envelope.initialVolume = 0.0f;
+            envelope.count = 0u;
+            return;
+        }
+        const bool hasKf = (track.volKfCount > 0u);
+        if (track.mediaType == static_cast<u16>(MediaType::Audio)) {
+            hasKf ? timeline_build_audio_volume_envelope<MediaType::Audio, true>(track, envelope)
+                  : timeline_build_audio_volume_envelope<MediaType::Audio, false>(track, envelope);
+        } else if (track.mediaType == static_cast<u16>(MediaType::Video)) {
+            hasKf ? timeline_build_audio_volume_envelope<MediaType::Video, true>(track, envelope)
+                  : timeline_build_audio_volume_envelope<MediaType::Video, false>(track, envelope);
+        } else {
+            envelope.initialVolume = 0.0f;
+            envelope.count = 0u;
+        }
+    }
+
+    void reset_tracks() noexcept {
+        tracks.clear();
+        std::memset(&syncResult, 0, sizeof(syncResult));
+        volumeEnvelopes.clear();
+        for (AudioSlot* tr = tracks.begin(), *const trEnd = tracks.end(); tr < trEnd; ++tr) {
+            tr->baseVolume     = 1.0f;
+            tr->lastAppliedVol = -1.0f;
+            tr->lastSeekWallMs = AUDIO_INITIAL_SEEK_WALL_MS;
+            bake_volume_sentinels(*tr);
+        }
+    }
+
+    template <MediaType Type>
+    void configure_track(u32 slot, i64 startMs, i64 endMs, float trimOffsetSec, float baseVolume, u32 volKfCount) noexcept {
+        static_assert(Type == MediaType::Audio || Type == MediaType::Video);
+        AudioSlot& tr = track_slot(slot);
+        tr.mediaType      = static_cast<u16>(Type);
+        tr.startMs        = startMs;
+        tr.endMs          = endMs;
+        tr.trimOffsetSec  = trimOffsetSec;
+        tr.baseVolume     = baseVolume;
+        tr.volKfCount     = (volKfCount > MAX_AUDIO_VOL_KF) ? MAX_AUDIO_VOL_KF : volKfCount;
+        tr.activeFlag     = 1u;
+        tr.lastAppliedVol = -1.0f;
+        update_volume_envelope(slot & (MAX_AUDIO_TRACKS - 1u));
+    }
+
+    void set_vol_kf(u32 slot, u32 kfIdx, i32 offsetMs, float volume) noexcept {
+        AudioSlot& tr = track_slot(slot);
+        const u32 safeKf = kfIdx & (MAX_AUDIO_VOL_KF - 1u);
+        tr.volKfOffsetMs[safeKf] = offsetMs;
+        tr.volKfVal[safeKf]      = volume;
+        update_volume_envelope(slot & (MAX_AUDIO_TRACKS - 1u));
+    }
+};
+
+namespace {
+inline AudioDsp& default_audio_dsp() noexcept {
+    static AudioDsp dsp{};
+    return dsp;
+}
+} // namespace
 
 void audio_fft_init() {
-    g_fft.init();
+    default_audio_dsp().fft.init();
 }
 
 float* audio_get_sample_buf() {
-    return g_sampleBuf.data();
+    return default_audio_dsp().sampleBuf.data();
 }
 
 float* audio_get_mag_buf() {
-    return g_magBuf.data();
+    return default_audio_dsp().magBuf.data();
 }
 
 void audio_fft_transform_frame(u32 validCount) {
-    g_fft.transform(g_sampleBuf.data(), validCount, g_magBuf.data());
+    auto& dsp = default_audio_dsp();
+    dsp.fft.transform(dsp.sampleBuf.data(), validCount, dsp.magBuf.data());
 }
 
 [[nodiscard]] static inline float compute_superflux_sum(const float* currBands, const float* prevBands, u32 numBands) noexcept {
@@ -126,119 +237,28 @@ void audio_compute_superflux(const float* currBands, const float* prevBands, u32
     if (outDiff) *outDiff = diffSum;
 }
 
-// ============================================================================
-// C++ NATIVE AUDIO TRACK MANAGER & <T> TEMPLATE DRIFT SYNCHRONIZER
-// ============================================================================
-alignas(64) static MultiArray<AudioSlot, MAX_AUDIO_TRACKS>      g_audioTracks{};
-alignas(16) static SyncInfo                                    g_audioSyncResult{};
-alignas(16) static MultiArray<VolEnv, MAX_AUDIO_TRACKS> g_audioVolumeEnvelopes{};
-
-static void bake_audio_volume_sentinels(AudioSlot& tr) noexcept {
-    const u32 n = (tr.volKfCount <= MAX_AUDIO_VOL_KF) ? tr.volKfCount : MAX_AUDIO_VOL_KF;
-    if (n == 0u) {
-        tr.bakedOffsetMs.left_sentinel()   = KF_GATEKEEPER_MIN_I32;
-        tr.bakedOffsetMs.right_sentinel(0) = KF_GATEKEEPER_MAX_I32;
-        tr.bakedVal.left_sentinel()        = tr.baseVolume;
-        tr.bakedVal.right_sentinel(0)      = tr.baseVolume;
-        tr.bakedInvSpan.left_sentinel()    = 0.0f;
-        tr.bakedInvSpan.right_sentinel(0)  = 0.0f;
-        tr.lastKfCursor                    = 0u;
-        return;
-    }
-    const i32* srcOff   = tr.volKfOffsetMs.data();
-    const float* srcVal = tr.volKfVal.data();
-    i32* dstOff         = tr.bakedOffsetMs.data();
-    float* dstVal       = tr.bakedVal.data();
-    float* dstInv       = tr.bakedInvSpan.data();
-    for (u32 k = 0; k < n; ++k) {
-        dstOff[k] = srcOff[k];
-        dstVal[k] = srcVal[k] * tr.baseVolume;
-        if (k + 1u < n) {
-            const i32 span = srcOff[k + 1u] - srcOff[k];
-            dstInv[k] = (span > 0) ? (1.0f / static_cast<float>(span)) : 0.0f;
-        } else {
-            dstInv[k] = 0.0f;
-        }
-    }
-    tr.bakedOffsetMs.left_sentinel()   = KF_GATEKEEPER_MIN_I32;
-    tr.bakedVal.left_sentinel()        = dstVal[0];
-    tr.bakedInvSpan.left_sentinel()    = 0.0f;
-    tr.bakedOffsetMs.right_sentinel(n) = KF_GATEKEEPER_MAX_I32;
-    tr.bakedVal.right_sentinel(n)      = dstVal[n - 1u];
-    tr.bakedInvSpan.right_sentinel(n)  = 0.0f;
-    if (tr.lastKfCursor > n) tr.lastKfCursor = 0u;
-}
-
-static void update_audio_volume_envelope(u32 slot) {
-    AudioSlot& track = g_audioTracks[slot];
-    bake_audio_volume_sentinels(track);
-    VolEnv& envelope = g_audioVolumeEnvelopes[slot];
-    if (!track.activeFlag) {
-        envelope.initialVolume = 0.0f;
-        envelope.count = 0u;
-        return;
-    }
-    const bool hasKf = (track.volKfCount > 0u);
-    if (track.mediaType == static_cast<u16>(MediaType::Audio)) {
-        hasKf ? timeline_build_audio_volume_envelope<MediaType::Audio, true>(track, envelope)
-              : timeline_build_audio_volume_envelope<MediaType::Audio, false>(track, envelope);
-    } else if (track.mediaType == static_cast<u16>(MediaType::Video)) {
-        hasKf ? timeline_build_audio_volume_envelope<MediaType::Video, true>(track, envelope)
-              : timeline_build_audio_volume_envelope<MediaType::Video, false>(track, envelope);
-    } else {
-        envelope.initialVolume = 0.0f;
-        envelope.count = 0u;
-    }
-}
-
 void audio_tracks_reset() {
-    g_audioTracks.clear();
-    std::memset(&g_audioSyncResult, 0, sizeof(g_audioSyncResult));
-    g_audioVolumeEnvelopes.clear();
-    for (AudioSlot* tr = g_audioTracks.begin(), *const trEnd = g_audioTracks.end(); tr < trEnd; ++tr) {
-        tr->baseVolume     = 1.0f;
-        tr->lastAppliedVol = -1.0f;
-        tr->lastSeekWallMs = AUDIO_INITIAL_SEEK_WALL_MS;
-        bake_audio_volume_sentinels(*tr);
-    }
-}
-
-inline AudioSlot& audio_track_slot(u32 slot) noexcept {
-    return g_audioTracks[slot & (MAX_AUDIO_TRACKS - 1u)];
+    default_audio_dsp().reset_tracks();
 }
 
 template <MediaType Type>
 void audio_track_configure(u32 slot, i64 startMs, i64 endMs, float trimOffsetSec, float baseVolume, u32 volKfCount) {
-    static_assert(Type == MediaType::Audio || Type == MediaType::Video);
-    AudioSlot& tr = audio_track_slot(slot);
-    tr.mediaType      = static_cast<u16>(Type);
-    tr.startMs        = startMs;
-    tr.endMs          = endMs;
-    tr.trimOffsetSec  = trimOffsetSec;
-    tr.baseVolume     = baseVolume;
-    tr.volKfCount     = (volKfCount > MAX_AUDIO_VOL_KF) ? MAX_AUDIO_VOL_KF : volKfCount;
-    tr.activeFlag     = 1u;
-    tr.lastAppliedVol = -1.0f;
-    update_audio_volume_envelope(slot & (MAX_AUDIO_TRACKS - 1u));
+    default_audio_dsp().configure_track<Type>(slot, startMs, endMs, trimOffsetSec, baseVolume, volKfCount);
 }
 
 template void audio_track_configure<MediaType::Audio>(u32, i64, i64, float, float, u32);
 template void audio_track_configure<MediaType::Video>(u32, i64, i64, float, float, u32);
 
 void audio_track_set_vol_kf(u32 slot, u32 kfIdx, i32 offsetMs, float volume) {
-    AudioSlot& tr = audio_track_slot(slot);
-    const u32 safeKf = kfIdx & (MAX_AUDIO_VOL_KF - 1u);
-    tr.volKfOffsetMs[safeKf] = offsetMs;
-    tr.volKfVal[safeKf]      = volume;
-    update_audio_volume_envelope(slot & (MAX_AUDIO_TRACKS - 1u));
+    default_audio_dsp().set_vol_kf(slot, kfIdx, offsetMs, volume);
 }
 
 SyncInfo* audio_get_sync_result_ptr() {
-    return &g_audioSyncResult;
+    return &default_audio_dsp().syncResult;
 }
 
 VolEnv* audio_get_volume_envelopes_ptr() {
-    return g_audioVolumeEnvelopes.data();
+    return default_audio_dsp().volumeEnvelopes.data();
 }
 
 inline float evaluate_audio_volume(AudioSlot& tr, double timelineNowMs) noexcept {
@@ -252,11 +272,13 @@ inline float evaluate_audio_volume(AudioSlot& tr, double timelineNowMs) noexcept
 template <bool PlayMode, bool IsPaused, bool IsSeeking>
 inline u32 audio_sync_slot_T(
     AudioSlot& tr,
+    SyncInfo& outSync,
     double timelineNowMs,
     double mediaCurrentSec,
     double wallNowMs
 ) {
-    u32 mask = AUDIO_ACT_NONE;
+    u32 mask = (PlayMode && IsPaused) ? AUDIO_ACT_PLAY
+             : ((!PlayMode && !IsPaused) ? AUDIO_ACT_PAUSE : AUDIO_ACT_NONE);
     const double relSec = (timelineNowMs - static_cast<double>(tr.startMs)) * 0.001;
     const float targetSec = static_cast<float>((relSec > 0.0 ? relSec : 0.0) + static_cast<double>(tr.trimOffsetSec));
     const float targetVol = evaluate_audio_volume(tr, timelineNowMs);
@@ -264,45 +286,39 @@ inline u32 audio_sync_slot_T(
         tr.lastAppliedVol = targetVol;
         mask |= AUDIO_ACT_SET_VOLUME;
     }
-    const float rawDrift = targetSec - static_cast<float>(mediaCurrentSec);
-    if constexpr (PlayMode) {
-        const i32 driftDeltaMs = static_cast<i32>(rawDrift * 1000.0f);
-        tr.driftGravity << driftDeltaMs;
-        tr.driftEma = static_cast<float>(static_cast<i32>(tr.driftGravity)) * 0.001f;
+    if constexpr (PlayMode || !IsSeeking) {
+        const float rawDrift = targetSec - static_cast<float>(mediaCurrentSec);
+        if constexpr (PlayMode) {
+            tr.driftGravity << static_cast<i32>(rawDrift * 1000.0f);
+            tr.driftEma = static_cast<float>(static_cast<i32>(tr.driftGravity)) * 0.001f;
+        } else {
+            tr.driftGravity = 0;
+            tr.driftEma = 0.0f;
+        }
         if constexpr (!IsSeeking) {
-            if (abs_val(rawDrift) > AUDIO_PLAY_DRIFT_THRESHOLD_SEC &&
-                (wallNowMs - tr.lastSeekWallMs) > AUDIO_PLAY_SEEK_COOLDOWN_MS) {
+            constexpr float  kDriftThr = PlayMode ? AUDIO_PLAY_DRIFT_THRESHOLD_SEC : AUDIO_SCRUB_DRIFT_THRESHOLD_SEC;
+            constexpr double kCooldown = PlayMode ? AUDIO_PLAY_SEEK_COOLDOWN_MS    : AUDIO_SCRUB_SEEK_COOLDOWN_MS;
+            if (abs_val(rawDrift) > kDriftThr && (wallNowMs - tr.lastSeekWallMs) > kCooldown) {
                 tr.lastSeekWallMs = wallNowMs;
-                tr.driftGravity = 0;
-                tr.driftEma = 0.0f;
+                if constexpr (PlayMode) {
+                    tr.driftGravity = 0;
+                    tr.driftEma = 0.0f;
+                }
                 mask |= AUDIO_ACT_SEEK;
             }
-        }
-        if constexpr (IsPaused) {
-            mask |= AUDIO_ACT_PLAY;
         }
     } else {
         tr.driftGravity = 0;
         tr.driftEma = 0.0f;
-        if constexpr (!IsPaused) {
-            mask |= AUDIO_ACT_PAUSE;
-        }
-        if constexpr (!IsSeeking) {
-            if (abs_val(rawDrift) > AUDIO_SCRUB_DRIFT_THRESHOLD_SEC &&
-                (wallNowMs - tr.lastSeekWallMs) > AUDIO_SCRUB_SEEK_COOLDOWN_MS) {
-                tr.lastSeekWallMs = wallNowMs;
-                mask |= AUDIO_ACT_SEEK;
-            }
-        }
     }
-    g_audioSyncResult.actionMask   = mask;
-    g_audioSyncResult.targetSec    = targetSec;
-    g_audioSyncResult.targetVolume = targetVol;
-    g_audioSyncResult.driftEma     = tr.driftEma;
+    outSync.actionMask   = mask;
+    outSync.targetSec    = targetSec;
+    outSync.targetVolume = targetVol;
+    outSync.driftEma     = tr.driftEma;
     return mask;
 }
 
-using AudioSyncFn = u32 (*)(AudioSlot&, double, double, double);
+using AudioSyncFn = u32 (*)(AudioSlot&, SyncInfo&, double, double, double);
 static constexpr MultiArray<AudioSyncFn, 8> kAudioSyncTable = {{
     &audio_sync_slot_T<false, false, false>,
     &audio_sync_slot_T<false, false, true>,
@@ -318,7 +334,8 @@ u32 audio_track_sync(u32 slot, double timelineNowMs, double mediaCurrentSec, dou
     const u32 modeIdx = ((isPlaying != 0u) ? 4u : 0u) |
                         ((isPaused != 0u)  ? 2u : 0u) |
                         ((isSeeking != 0u) ? 1u : 0u);
-    return kAudioSyncTable[modeIdx](audio_track_slot(slot), timelineNowMs, mediaCurrentSec, wallNowMs);
+    auto& dsp = default_audio_dsp();
+    return kAudioSyncTable[modeIdx](dsp.track_slot(slot), dsp.syncResult, timelineNowMs, mediaCurrentSec, wallNowMs);
 }
 
 // ============================================================================
@@ -396,14 +413,18 @@ struct LogFilterbank {
     }
 };
 
-u32 audio_analyze_pcm_and_bake(
+u32 audio_analyze_pcm_into(
+    AudioMap& script,
     const float* pcmSamples,
     u32 numSamples,
     u32 sampleRate,
     const SuperFluxParams& params
 ) {
     if (!pcmSamples || numSamples == 0u || sampleRate == 0u) return 0u;
-    audio_fft_init();
+    auto localFft = make_unique_aligned<FastFFT2048<FFT_FRAME_SIZE>>();
+    localFft->init();
+    MultiArray<float, AUDIO_MAG_BUF_SIZE> localMagBuf{};
+
     const u32 hopSize = max(1u, static_cast<u32>(std::round(static_cast<float>(sampleRate) / static_cast<float>(SUPERFLUX_ANALYSIS_FPS))));
     const u32 numFrames = min(MAX_SCRIPT_SAMPLES, static_cast<u32>(numSamples / hopSize));
     if (numFrames == 0u) return 0u;
@@ -419,53 +440,53 @@ u32 audio_analyze_pcm_and_bake(
     const u32 numMidBands = midFilterbank.count;
 
     // Transient analysis scratch sized strictly to numFrames (0 bytes permanent BSS!)
-    AlignedPtr<float[]> s_superflux = make_unique_aligned_uninit<float[]>(numFrames);
-    AlignedPtr<float[]> s_midFlux   = make_unique_aligned_uninit<float[]>(numFrames);
-    AlignedPtr<float[]> s_midLog    = make_unique_aligned_uninit<float[]>(numFrames);
-    AlignedPtr<u8[]>    s_isHit     = make_unique_aligned_uninit<u8[]>(numFrames);
-    MultiArray<float, MAX_LOG_BANDS> s_currBands{};
-    MultiArray<float, MAX_LOG_BANDS> s_prevBands{};
-    if (!s_superflux || !s_midFlux || !s_midLog || !s_isHit) return 0u;
+    AlignedPtr<float[]> superflux = make_unique_aligned_uninit<float[]>(numFrames);
+    AlignedPtr<float[]> midFlux   = make_unique_aligned_uninit<float[]>(numFrames);
+    AlignedPtr<float[]> midLog    = make_unique_aligned_uninit<float[]>(numFrames);
+    AlignedPtr<u8[]>    isHit     = make_unique_aligned_uninit<u8[]>(numFrames);
+    MultiArray<float, MAX_LOG_BANDS> currBands{};
+    MultiArray<float, MAX_LOG_BANDS> prevBands{};
+    if (!superflux || !midFlux || !midLog || !isHit) return 0u;
 
-    std::memset(s_superflux.get(), 0, sizeof(float) * numFrames);
-    std::memset(s_midFlux.get(), 0, sizeof(float) * numFrames);
-    std::memset(s_midLog.get(), 0, sizeof(float) * numFrames);
-    s_prevBands.clear();
-    std::memset(s_isHit.get(), 0, sizeof(u8) * numFrames);
+    std::memset(superflux.get(), 0, sizeof(float) * numFrames);
+    std::memset(midFlux.get(), 0, sizeof(float) * numFrames);
+    std::memset(midLog.get(), 0, sizeof(float) * numFrames);
+    prevBands.clear();
+    std::memset(isHit.get(), 0, sizeof(u8) * numFrames);
 
     float maxFlux = 1.0f;
     for (u32 t = 0; t < numFrames; ++t) {
         const u32 sampleOffset = t * hopSize;
         const u32 remain = (sampleOffset < numSamples) ? (numSamples - sampleOffset) : 0u;
         const u32 valid  = min(static_cast<u32>(FFT_FRAME_SIZE), remain);
-        g_fft.transform(pcmSamples + sampleOffset, valid, g_magBuf.data());
+        localFft->transform(pcmSamples + sampleOffset, valid, localMagBuf.data());
 
         for (u32 b = 0; b < numBands; ++b) {
             const LogFilter& filt = bassFilterbank.filters[b];
             float sum = 0.0f;
             for (u32 k = 0; k < filt.numBins; ++k) {
-                sum += g_magBuf[filt.startBin + k] * filt.weights[k];
+                sum += localMagBuf[filt.startBin + k] * filt.weights[k];
             }
-            s_currBands[b] = std::log10(1.0f + sum * 10.0f);
+            currBands[b] = std::log10(1.0f + sum * 10.0f);
         }
 
         float midSum = 0.0f;
         for (u32 b = 0; b < numMidBands; ++b) {
             const LogFilter& filt = midFilterbank.filters[b];
             for (u32 k = 0; k < filt.numBins; ++k) {
-                midSum += g_magBuf[filt.startBin + k] * filt.weights[k];
+                midSum += localMagBuf[filt.startBin + k] * filt.weights[k];
             }
         }
-        s_midLog[t] = std::log10(1.0f + midSum * 5.0f);
+        midLog[t] = std::log10(1.0f + midSum * 5.0f);
 
         if (t > 0u) {
-            const float diffSum = compute_superflux_sum(s_currBands.data(), s_prevBands.data(), numBands);
-            s_superflux[t] = diffSum;
+            const float diffSum = compute_superflux_sum(currBands.data(), prevBands.data(), numBands);
+            superflux[t] = diffSum;
             if (diffSum > maxFlux) maxFlux = diffSum;
-            const float md = s_midLog[t] - s_midLog[t - 1u];
-            s_midFlux[t] = max(0.0f, md);
+            const float md = midLog[t] - midLog[t - 1u];
+            midFlux[t] = max(0.0f, md);
         }
-        std::memcpy(s_prevBands.data(), s_currBands.data(), sizeof(float) * numBands);
+        std::memcpy(prevBands.data(), currBands.data(), sizeof(float) * numBands);
     }
 
     const float sens      = clamp(params.sensitivity, 0.1f, 10.0f);
@@ -477,7 +498,6 @@ u32 audio_analyze_pcm_and_bake(
     const i32 postMax     = static_cast<i32>(std::round(0.03f * static_cast<float>(SUPERFLUX_ANALYSIS_FPS)));
     const i32 combine     = max(5, static_cast<i32>(std::round(0.06f * static_cast<float>(SUPERFLUX_ANALYSIS_FPS))));
 
-    auto& script = *get_active_music_script();
     float* lvlDst = script.levels_mut(numFrames);
     u16*   hitDst = script.hits_mut(numFrames);
     if (!lvlDst || !hitDst) return 0u;
@@ -489,24 +509,24 @@ u32 audio_analyze_pcm_and_bake(
         const i32 tHi = min(static_cast<i32>(numFrames - 1u), static_cast<i32>(t) + postAvg);
         float sumAvg = 0.0f;
         for (i32 j = tLo; j <= tHi; ++j) {
-            sumAvg += s_superflux[static_cast<u32>(j)];
+            sumAvg += superflux[static_cast<u32>(j)];
         }
         const float avg = sumAvg / static_cast<float>(tHi - tLo + 1);
-        if (s_superflux[t] >= avg + threshold) {
+        if (superflux[t] >= avg + threshold) {
             const i32 mLo = max(0, static_cast<i32>(t) - preMax);
             const i32 mHi = min(static_cast<i32>(numFrames - 1u), static_cast<i32>(t) + postMax);
             bool isMax = true;
             for (i32 j = mLo; j <= mHi; ++j) {
-                if (s_superflux[static_cast<u32>(j)] > s_superflux[t]) {
+                if (superflux[static_cast<u32>(j)] > superflux[t]) {
                     isMax = false;
                     break;
                 }
             }
-            const bool passesVocal = (s_superflux[t] > s_midFlux[t] * 0.85f) || (s_midFlux[t] < 0.50f);
+            const bool passesVocal = (superflux[t] > midFlux[t] * 0.85f) || (midFlux[t] < 0.50f);
             if (isMax && passesVocal && (static_cast<i32>(t) - lastHit >= combine)) {
                 ++count;
                 lastHit = static_cast<i32>(t);
-                s_isHit[t] = 1u;
+                isHit[t] = 1u;
             }
         }
         hitDst[t] = static_cast<u16>(count & INVALID_U16);
@@ -518,14 +538,23 @@ u32 audio_analyze_pcm_and_bake(
     const float decayCoeff = std::exp(-hopSec * 1000.0f / decayMs);
     float pulse = 0.0f;
     for (u32 t = 0; t < numFrames; ++t) {
-        pulse = s_isHit[t] ? 1.0f : (pulse * decayCoeff);
-        const float continuous = s_superflux[t] / (maxFlux > 0.0f ? maxFlux : 1.0f);
+        pulse = isHit[t] ? 1.0f : (pulse * decayCoeff);
+        const float continuous = superflux[t] / (maxFlux > 0.0f ? maxFlux : 1.0f);
         lvlDst[t] = min(1.0f, pulse * 0.85f + continuous * 0.15f);
     }
 
     const double finalDurationMs = params.durationMs > 0.0 ? params.durationMs : (numFrames * hopSec * 1000.0);
     script.bake(lvlDst, hitDst, numFrames, hopSec, finalDurationMs);
     return numFrames;
+}
+
+u32 audio_analyze_pcm_and_bake(
+    const float* pcmSamples,
+    u32 numSamples,
+    u32 sampleRate,
+    const SuperFluxParams& params
+) {
+    return audio_analyze_pcm_into(timeline_position().music_script(), pcmSamples, numSamples, sampleRate, params);
 }
 
 template <MediaType Type, bool HasKeyframes>

@@ -328,7 +328,6 @@ class StockCutDiskRegistry:
         alias_candidates = {
             **auto_aliases,
             "heat_water": "heat_wave",
-            "rain_drop": "rain_drop_pro",
             "raindroppro": "rain_drop_pro",
             "glitch": "glitch1",
             "turbulent": "turbulent_distortion",

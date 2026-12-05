@@ -1,11 +1,16 @@
 // ============================================================================
-// CoreEngine - Unified CSS Schema & Cascade Bag (Single Source of Truth)
+// native/property/props.h
+// Unified CSS Schema, Logical Shorthand Law & Custom-Property Cascade Bag
 // ----------------------------------------------------------------------------
-// 1. kSchemas is the SINGLE declarative registry for all CSS properties:
-//    - Auto-generates O(1) FNV-1a + exact-match compile-time lookup table kTable
-//    - Auto-projects Masks -> Block / Surface registers & bits (0 manual if chains)
-//    - Auto-drives generic scalar/color keyframe compilation (1,000-prop ready)
-// 2. CSS Cascade Bag merges Origins + Specificities + !important in O(popcount)
+// 1. kSchemas is the SINGLE declarative registry for all 182 CSS properties:
+//    - Auto-generates O(1) FNV-1a compile-time lookup table kTable (incl. 22
+//      CSS Logical single-axis aliases with 0 runtime code).
+//    - Auto-projects Masks -> Block / Surface registers & bits (0 manual if chains).
+//    - Auto-drives generic scalar/color keyframe compilation.
+// 2. Declarative PairRule table auto-expands 2-axis logical shorthands
+//    (padding/margin/inset-inline & -block) directly inside Bag::set().
+// 3. CSS Custom Properties (--var & nested var(--name, fallback)) live in
+//    prop::Bag with exact CSS Cascade precedence (!important / origin / order).
 // ============================================================================
 #pragma once
 #include "types.h"
@@ -22,18 +27,17 @@ namespace stockcut {
 namespace prop {
 
 using Id = u32;
-using PropertyId = Id;
-constexpr Id INVALID_PROPERTY_ID       = INVALID_U32;
+constexpr Id  INVALID_PROPERTY_ID       = INVALID_U32;
 constexpr u32 MAX_REGISTERED_PROPERTIES = 256;
 constexpr u32 PROPERTY_NAME_MAX_LEN     = 64;
 
 // Zero-Translation Anonymous Address Bands:
-//   Band 0 ( 0..23): 1:1 physical identity with Block<24,1>::reg[0..23] (id == reg addr!)
-//   Band 1 (24..36): 1:1 physical identity with Surface::reg[0..12]     (id - kSurfPropBase == surf::reg addr!)
-//   Band 2+(37..139): Compound / shorthand / layout / SVG / mask properties (0 dead holes!)
+//   Band 0 (  0.. 23): 1:1 physical identity with Block<24,1>::reg[0..23]
+//   Band 1 ( 24.. 36): 1:1 physical identity with Surface::reg[0..12]
+//   Band 2+( 37..181): Compound / shorthand / layout / SVG / mask / grading / logical
 inline constexpr u32 kSurfPropBase = 24u;
 
-enum StandardPropId : Id {
+enum Key : Id {
     // Band 0 (0..23): Direct Physical Block<24,1>::reg[0..23] Identity Addresses
     PROP_LEFT               = 0,  // reg::X0
     PROP_TOP                = 1,  // reg::Y0
@@ -47,20 +51,20 @@ enum StandardPropId : Id {
     PROP_FONT_SIZE          = 9,  // text_reg::FONT_SIZE
     PROP_LINE_HEIGHT        = 10, // text_reg::LINE_HEIGHT
     PROP_LETTER_SPACING     = 11, // text_reg::LETTER_SPACING
-    PROP_STROKE_WIDTH       = 12, // reg::STROKE_WIDTH (unified Text & Path)
+    PROP_STROKE_WIDTH       = 12, // reg::STROKE_WIDTH
     PROP_BLUR               = 13, // text_reg::SHADOW_BLUR
     PROP_TEXT_SHADOW        = 14, // text_reg::SHADOW_OFFSET_X/Y
     PROP_CONTENT            = 15, // Meta (text content)
-    PROP_COLOR              = 16, // reg::COLOR (unified Bg, Text & Path)
-    PROP_STROKE_COLOR       = 17, // reg::STROKE_COLOR (unified Text & Path)
-    PROP_BACKGROUND_COLOR   = 18, // reg::BG_COLOR (unified Bg/Text)
+    PROP_COLOR              = 16, // reg::COLOR
+    PROP_STROKE_COLOR       = 17, // reg::STROKE_COLOR
+    PROP_BACKGROUND_COLOR   = 18, // reg::BG_COLOR
     PROP_FONT_FAMILY        = 19, // text_reg::FONT_HASH | RESOLVED_FONT_ID
     PROP_FONT_WEIGHT        = 20, // text_reg::FONT_WEIGHT
-    PROP_WORD_GAP           = 21, // text_reg::WORD_GAP
+    PROP_WORD_GAP           = 21, // text_reg::WORD_GAP (also word-spacing)
     PROP_FLOW_WEIGHT        = 22, // text_reg::FLOW_WEIGHT
-    PROP_FILTER             = 23, // text_reg::RESOLVED_FONT_ID (eliminates dead slot 23!)
+    PROP_FILTER             = 23, // text_reg::RESOLVED_FONT_ID
 
-    // Band 1 (24..36): Direct Physical Surface::reg[0..12] Identity Addresses (id - 24 == surf::reg)
+    // Band 1 (24..36): Direct Physical Surface::reg[0..12] Identity Addresses
     PROP_BORDER_TOP_LEFT_RADIUS     = 24, // surf::reg::RADIUS_TL (0)
     PROP_BORDER_TOP_RIGHT_RADIUS    = 25, // surf::reg::RADIUS_TR (1)
     PROP_BORDER_BOTTOM_RIGHT_RADIUS = 26, // surf::reg::RADIUS_BR (2)
@@ -178,7 +182,7 @@ enum StandardPropId : Id {
     PROP_GRID_ROW           = 126,
     PROP_GRID_AREA          = 127,
 
-    // Band 8 (128..139): Visibility, Transform Splits, Text Decoration & Mask Ext (word[2])
+    // Band 8 (128..139): Visibility, Transform Splits, Text Decoration & Mask Ext
     PROP_VISIBILITY          = 128,
     PROP_BACKGROUND_SIZE     = 129,
     PROP_BACKGROUND_POSITION = 130,
@@ -191,16 +195,61 @@ enum StandardPropId : Id {
     PROP_MASK_SIZE           = 137,
     PROP_MASK_POSITION       = 138,
     PROP_MASK_REPEAT         = 139,
-    STANDARD_PROP_COUNT      = 140
+
+    // Band 9 (140..181): Logical Pair Shorthands, Color Grading, Border Sides, Outline, Text & 3D
+    PROP_PADDING_INLINE      = 140,
+    PROP_PADDING_BLOCK       = 141,
+    PROP_MARGIN_INLINE       = 142,
+    PROP_MARGIN_BLOCK        = 143,
+    PROP_INSET_INLINE        = 144,
+    PROP_INSET_BLOCK         = 145,
+    PROP_BRIGHTNESS          = 146,
+    PROP_CONTRAST            = 147,
+    PROP_SATURATE            = 148,
+    PROP_GRAYSCALE           = 149,
+    PROP_SEPIA               = 150,
+    PROP_INVERT              = 151,
+    PROP_HUE_ROTATE          = 152,
+    PROP_BACKDROP_FILTER     = 153,
+    PROP_BORDER_TOP          = 154,
+    PROP_BORDER_RIGHT        = 155,
+    PROP_BORDER_BOTTOM       = 156,
+    PROP_BORDER_LEFT         = 157,
+    PROP_BORDER_TOP_WIDTH    = 158,
+    PROP_BORDER_RIGHT_WIDTH  = 159,
+    PROP_BORDER_BOTTOM_WIDTH = 160,
+    PROP_BORDER_LEFT_WIDTH   = 161,
+    PROP_OUTLINE             = 162,
+    PROP_OUTLINE_WIDTH       = 163,
+    PROP_OUTLINE_STYLE       = 164,
+    PROP_OUTLINE_COLOR       = 165,
+    PROP_OUTLINE_OFFSET      = 166,
+    PROP_TEXT_STROKE         = 167,
+    PROP_TEXT_INDENT         = 168,
+    PROP_TEXT_DECORATION_COLOR = 169,
+    PROP_WRITING_MODE        = 170,
+    PROP_DIRECTION           = 171,
+    PROP_SKEW_X              = 172,
+    PROP_SKEW_Y              = 173,
+    PROP_PERSPECTIVE         = 174,
+    PROP_ISOLATION           = 175,
+    PROP_OVERFLOW_X          = 176,
+    PROP_OVERFLOW_Y          = 177,
+    PROP_BACKGROUND_IMAGE    = 178,
+    PROP_BACKGROUND_REPEAT   = 179,
+    PROP_BACKGROUND_CLIP     = 180,
+    PROP_POINTER_EVENTS      = 181,
+
+    STANDARD_PROP_COUNT      = 182
 };
 
-[[nodiscard]] constexpr u32 block_reg_addr(StandardPropId id) noexcept { return static_cast<u32>(id); }
-[[nodiscard]] constexpr u32 surf_reg_addr(StandardPropId id) noexcept  { return static_cast<u32>(id) - kSurfPropBase; }
+[[nodiscard]] constexpr u32 block_reg_addr(Key id) noexcept { return static_cast<u32>(id); }
+[[nodiscard]] constexpr u32 surf_reg_addr(Key id) noexcept  { return static_cast<u32>(id) - kSurfPropBase; }
 
 inline constexpr u32 kPropWords = (static_cast<u32>(STANDARD_PROP_COUNT) + 63u) / 64u;
 inline constexpr u32 kPropSlots = (static_cast<u32>(STANDARD_PROP_COUNT) + 7u) & ~7u;
-using Bits     = Mask<u64[kPropWords]>;
-using PropMask = Bits;
+static_assert(kPropWords == 3u, "182 properties fit cleanly in 3x64-bit Mask words (0 extra memory)");
+using Bits = Mask<u64[kPropWords]>;
 
 [[nodiscard]] constexpr bool is_custom_property_id(Id id) noexcept {
     return id >= STANDARD_PROP_COUNT && id != INVALID_PROPERTY_ID;
@@ -212,47 +261,45 @@ enum Flags : u16 {
     PROP_FLAG_KEYFRAMABLE = 1u << 1,
     PROP_FLAG_STYLE_RULE  = 1u << 2,
     PROP_FLAG_ARRAY       = 1u << 3,
-    PROP_FLAG_SURFACE     = 1u << 4, // Drives Surface Block<20, 1>
-    PROP_FLAG_POS_GT0     = 1u << 5, // Clamp scalar keyframes > minimum (e.g. font-size)
-    PROP_FLAG_NON_NEG     = 1u << 6, // Clamp scalar >= 0
+    PROP_FLAG_SURFACE     = 1u << 4,
+    PROP_FLAG_POS_GT0     = 1u << 5,
+    PROP_FLAG_NON_NEG     = 1u << 6,
 };
-using PropSchemaFlags = Flags;
 
 enum class Channel : u8 {
     None      = 0u,
     Meta      = 1u,
     Geom      = 2u,
     Transform = 3u,
-    Scalar    = 4u, // Block float register at `slot`
-    Color     = 5u, // Primary Fill/Text RGBA at text_reg::COLOR
-    Bg        = 6u, // Background RGBA (Bg item -> COLOR, Text item -> BG_COLOR)
-    Stroke    = 7u, // Stroke RGBA at text_reg::STROKE_COLOR
-    Bit       = 8u, // Block::bits bitfield at `bitMask`
-    SurfReg   = 9u, // Surface float register at `slot`
-    SurfColor = 10u // Surface u32 RGBA register at `slot`
+    Scalar    = 4u,
+    Color     = 5u,
+    Bg        = 6u,
+    Stroke    = 7u,
+    Bit       = 8u,
+    SurfReg   = 9u,
+    SurfColor = 10u
 };
 
-// Cascade origins ordered strictly by CSS priority
 enum Origin : u8 {
-    ORIGIN_AGENT = 1u,
-    ORIGIN_ITEM  = 3u,
-    ORIGIN_STYLE = 4u,
-    ORIGIN_CSS   = 5u,
-    ORIGIN_RULE  = 6u,
+    ORIGIN_AGENT      = 1u,
+    ORIGIN_ITEM       = 3u,
+    ORIGIN_STYLE      = 4u,
+    ORIGIN_CSS        = 5u,
+    ORIGIN_RULE       = 6u,
     ORIGIN_INLINE_IMP = 7u
 };
 
 struct Schema {
-    StandardPropId id;
-    u16            flags;
-    Channel        chan;
-    u8             slot;    // target reg index or text_bit offset
-    u32            regMask; // text_reg bitmask when mapped onto Block
-    u64            bitMask; // text_bit bitmask when mapped onto Block
-    const char*    kebab;
-    const char*    camel;
-    const char*    alias;
-    const char*    alt;
+    Key         id;
+    u16         flags;
+    Channel     chan;
+    u8          slot;
+    u32         regMask;
+    u64         bitMask;
+    const char* kebab;
+    const char* camel;
+    const char* alias;
+    const char* alt;
 
     [[nodiscard]] constexpr u32 block_regs(bool isBg) const noexcept {
         if (chan == Channel::Bg) {
@@ -264,7 +311,6 @@ struct Schema {
         return bitMask;
     }
 };
-using PropDescriptor = Schema;
 
 namespace detail {
     constexpr u32 rbit(usize r) noexcept { return 1u << r; }
@@ -275,10 +321,10 @@ namespace detail {
 
 inline constexpr MultiArray<Schema, STANDARD_PROP_COUNT> kSchemas = {{
     // Band 0 (0..23): Direct Physical Block<24,1>::reg[0..23] Identity Addresses
-    {PROP_LEFT,             PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE, Channel::Geom,      reg::X0,                 detail::rbit(reg::X0) | detail::rbit(reg::X1),             0ULL, "left",      nullptr, nullptr, nullptr},
-    {PROP_TOP,              PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE, Channel::Geom,      reg::Y0,                 detail::rbit(reg::Y0) | detail::rbit(reg::Y1),             0ULL, "top",       nullptr, nullptr, nullptr},
-    {PROP_WIDTH,            PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE, Channel::Geom,      reg::X1,                 detail::rbit(reg::X1),                                     0ULL, "width",     nullptr, nullptr, nullptr},
-    {PROP_HEIGHT,           PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE, Channel::Geom,      reg::Y1,                 detail::rbit(reg::Y1),                                     0ULL, "height",    nullptr, nullptr, nullptr},
+    {PROP_LEFT,             PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE, Channel::Geom,      reg::X0,                 detail::rbit(reg::X0) | detail::rbit(reg::X1),             0ULL, "left",      nullptr, "inset-inline-start", "insetInlineStart"},
+    {PROP_TOP,              PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE, Channel::Geom,      reg::Y0,                 detail::rbit(reg::Y0) | detail::rbit(reg::Y1),             0ULL, "top",       nullptr, "inset-block-start",  "insetBlockStart"},
+    {PROP_WIDTH,            PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE, Channel::Geom,      reg::X1,                 detail::rbit(reg::X1),                                     0ULL, "width",     nullptr, "inline-size",        "inlineSize"},
+    {PROP_HEIGHT,           PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE, Channel::Geom,      reg::Y1,                 detail::rbit(reg::Y1),                                     0ULL, "height",    nullptr, "block-size",         "blockSize"},
     {PROP_ROTATE,           PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE, Channel::Transform, reg::ROTATE_DEG,         detail::rbit(reg::ROTATE_DEG),                             0ULL, "rotate",    nullptr, nullptr, nullptr},
     {PROP_SCALE,            PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE, Channel::Transform, reg::SCALE_X,            detail::rbit(reg::SCALE_X),                                0ULL, "scale",     nullptr, nullptr, nullptr},
     {PROP_OPACITY,          PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE, Channel::Transform, reg::OPACITY,            detail::rbit(reg::OPACITY),                                0ULL, "opacity",   nullptr, nullptr, nullptr},
@@ -296,15 +342,15 @@ inline constexpr MultiArray<Schema, STANDARD_PROP_COUNT> kSchemas = {{
     {PROP_BACKGROUND_COLOR, PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE,                                             Channel::Bg,     reg::BG_COLOR,            0u,                                     0ULL, "background-color",          "backgroundColor", nullptr,             nullptr},
     {PROP_FONT_FAMILY,      PROP_FLAG_INHERITABLE | PROP_FLAG_STYLE_RULE,                                             Channel::Meta,   text_reg::FONT_HASH,      detail::rbit(text_reg::FONT_HASH) | detail::rbit(text_reg::RESOLVED_FONT_ID), 0ULL, "font-family", "fontFamily", nullptr, nullptr},
     {PROP_FONT_WEIGHT,      PROP_FLAG_INHERITABLE | PROP_FLAG_STYLE_RULE,                                             Channel::Meta,   text_reg::FONT_WEIGHT,    detail::rbit(text_reg::FONT_WEIGHT),    0ULL, "font-weight",    "fontWeight",    nullptr, nullptr},
-    {PROP_WORD_GAP,         PROP_FLAG_INHERITABLE | PROP_FLAG_STYLE_RULE,                                             Channel::Meta,   text_reg::WORD_GAP,       detail::rbit(text_reg::WORD_GAP),       0ULL, "word-gap",       "wordGap",       nullptr, nullptr},
+    {PROP_WORD_GAP,         PROP_FLAG_INHERITABLE | PROP_FLAG_STYLE_RULE,                                             Channel::Meta,   text_reg::WORD_GAP,       detail::rbit(text_reg::WORD_GAP),       0ULL, "word-gap",       "wordGap",       "word-spacing", "wordSpacing"},
     {PROP_FLOW_WEIGHT,      PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE,                                             Channel::Meta,   text_reg::FLOW_WEIGHT,    detail::rbit(text_reg::FLOW_WEIGHT),    0ULL, "flow-weight",    "flowWeight",    "flow",  nullptr},
     {PROP_FILTER,           PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE,                                             Channel::Meta,   text_reg::RESOLVED_FONT_ID, detail::rbit(text_reg::RESOLVED_FONT_ID), 0ULL, "filter",       nullptr,         nullptr, nullptr},
 
-    // Band 1 (24..36): Direct Physical Surface::reg[0..12] Identity Addresses (id - kSurfPropBase == surf::reg)
-    {PROP_BORDER_TOP_LEFT_RADIUS,     PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE | PROP_FLAG_NON_NEG, Channel::SurfReg,   surf::reg::RADIUS_TL,    0u, 0ULL, "border-top-left-radius",     "borderTopLeftRadius",     nullptr, nullptr},
-    {PROP_BORDER_TOP_RIGHT_RADIUS,    PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE | PROP_FLAG_NON_NEG, Channel::SurfReg,   surf::reg::RADIUS_TR,    0u, 0ULL, "border-top-right-radius",    "borderTopRightRadius",    nullptr, nullptr},
-    {PROP_BORDER_BOTTOM_RIGHT_RADIUS, PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE | PROP_FLAG_NON_NEG, Channel::SurfReg,   surf::reg::RADIUS_BR,    0u, 0ULL, "border-bottom-right-radius", "borderBottomRightRadius", nullptr, nullptr},
-    {PROP_BORDER_BOTTOM_LEFT_RADIUS,  PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE | PROP_FLAG_NON_NEG, Channel::SurfReg,   surf::reg::RADIUS_BL,    0u, 0ULL, "border-bottom-left-radius",  "borderBottomLeftRadius",  nullptr, nullptr},
+    // Band 1 (24..36): Direct Physical Surface::reg[0..12] Identity Addresses
+    {PROP_BORDER_TOP_LEFT_RADIUS,     PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE | PROP_FLAG_NON_NEG, Channel::SurfReg,   surf::reg::RADIUS_TL,    0u, 0ULL, "border-top-left-radius",     "borderTopLeftRadius",     "border-start-start-radius", "borderStartStartRadius"},
+    {PROP_BORDER_TOP_RIGHT_RADIUS,    PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE | PROP_FLAG_NON_NEG, Channel::SurfReg,   surf::reg::RADIUS_TR,    0u, 0ULL, "border-top-right-radius",    "borderTopRightRadius",    "border-start-end-radius",   "borderStartEndRadius"},
+    {PROP_BORDER_BOTTOM_RIGHT_RADIUS, PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE | PROP_FLAG_NON_NEG, Channel::SurfReg,   surf::reg::RADIUS_BR,    0u, 0ULL, "border-bottom-right-radius", "borderBottomRightRadius", "border-end-end-radius",     "borderEndEndRadius"},
+    {PROP_BORDER_BOTTOM_LEFT_RADIUS,  PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE | PROP_FLAG_NON_NEG, Channel::SurfReg,   surf::reg::RADIUS_BL,    0u, 0ULL, "border-bottom-left-radius",  "borderBottomLeftRadius",  "border-end-start-radius",   "borderEndStartRadius"},
     {PROP_BORDER_WIDTH,               PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE | PROP_FLAG_NON_NEG, Channel::SurfReg,   surf::reg::BORDER_WIDTH, 0u, 0ULL, "border-width",               "borderWidth",             nullptr, nullptr},
     {PROP_SHADOW_BLUR,                PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE | PROP_FLAG_NON_NEG, Channel::SurfReg,   surf::reg::SHADOW_BLUR,  0u, 0ULL, "shadow-blur",                "shadowBlur",              nullptr, nullptr},
     {PROP_SHADOW_OFFSET_X,            PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE,                     Channel::SurfReg,   surf::reg::SHADOW_OFF_X, 0u, 0ULL, "shadow-offset-x",            "shadowOffsetX",           nullptr, nullptr},
@@ -316,17 +362,17 @@ inline constexpr MultiArray<Schema, STANDARD_PROP_COUNT> kSchemas = {{
     {PROP_SHADOW_COLOR,               PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE,                     Channel::SurfColor, surf::reg::SHADOW_COLOR, 0u, 0ULL, "shadow-color",               "shadowColor",             nullptr, nullptr},
 
     // Band 2 (37..47): Compound Transform, Surface Shorthands & Masking
-    {PROP_TRANSFORM,        PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE,                         Channel::Transform, 0u, 0u, 0ULL, "transform",        nullptr,         nullptr,              nullptr},
-    {PROP_BACKGROUND,       PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE,     Channel::Bg,        reg::BG_COLOR, 0u, 0ULL, "background", nullptr,        nullptr,              nullptr},
-    {PROP_TEXT_ALIGN,       PROP_FLAG_INHERITABLE | PROP_FLAG_STYLE_RULE,                         Channel::Bit,       text_bit::TEXT_ALIGN_LO, 0u, detail::bmask(text_bit::TEXT_ALIGN_LO, 2u), "text-align", "textAlign", nullptr, nullptr},
-    {PROP_TEXT_OVERFLOW,    PROP_FLAG_INHERITABLE | PROP_FLAG_STYLE_RULE,                         Channel::Meta,      0u, 0u, 0ULL, "text-overflow",    "textOverflow",  nullptr,              nullptr},
-    {PROP_BORDER,           PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE,     Channel::None,      0u, 0u, 0ULL, "border",           nullptr,         nullptr,              nullptr},
-    {PROP_BORDER_RADIUS,    PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE,     Channel::None,      0u, 0u, 0ULL, "border-radius",    "borderRadius",  nullptr,              nullptr},
-    {PROP_BORDER_STYLE,     PROP_FLAG_STYLE_RULE  | PROP_FLAG_SURFACE,                            Channel::None,      0u, 0u, 0ULL, "border-style",     "borderStyle",   nullptr,              nullptr},
-    {PROP_CLIP_PATH,        PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE,     Channel::None,      0u, 0u, 0ULL, "clip-path",        "clipPath",      nullptr,              nullptr},
-    {PROP_MASK_IMAGE,       PROP_FLAG_STYLE_RULE  | PROP_FLAG_SURFACE,                            Channel::Meta,      0u, 0u, 0ULL, "mask-image",       "maskImage",     "-webkit-mask-image", "webkitMaskImage"},
-    {PROP_BLEND_MODE,       PROP_FLAG_STYLE_RULE,                                                 Channel::Meta,      0u, 0u, 0ULL, "blend-mode",       "blendMode",     "mix-blend-mode",     "mixBlendMode"},
-    {PROP_TRANSFORM_ORIGIN, PROP_FLAG_STYLE_RULE,                                                 Channel::Transform, 0u, detail::rbit(reg::ANCHOR_X) | detail::rbit(reg::ANCHOR_Y), 0ULL, "transform-origin", "transformOrigin", nullptr, nullptr},
+    {PROP_TRANSFORM,        PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE,                     Channel::Transform, 0u, 0u, 0ULL, "transform",        nullptr,         nullptr,              nullptr},
+    {PROP_BACKGROUND,       PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE, Channel::Bg,        reg::BG_COLOR, 0u, 0ULL, "background", nullptr,        nullptr,              nullptr},
+    {PROP_TEXT_ALIGN,       PROP_FLAG_INHERITABLE | PROP_FLAG_STYLE_RULE,                     Channel::Bit,       text_bit::TEXT_ALIGN_LO, 0u, detail::bmask(text_bit::TEXT_ALIGN_LO, 2u), "text-align", "textAlign", nullptr, nullptr},
+    {PROP_TEXT_OVERFLOW,    PROP_FLAG_INHERITABLE | PROP_FLAG_STYLE_RULE,                     Channel::Meta,      0u, 0u, 0ULL, "text-overflow",    "textOverflow",  nullptr,              nullptr},
+    {PROP_BORDER,           PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE, Channel::None,      0u, 0u, 0ULL, "border",           nullptr,         nullptr,              nullptr},
+    {PROP_BORDER_RADIUS,    PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE, Channel::None,      0u, 0u, 0ULL, "border-radius",    "borderRadius",  nullptr,              nullptr},
+    {PROP_BORDER_STYLE,     PROP_FLAG_STYLE_RULE  | PROP_FLAG_SURFACE,                        Channel::None,      0u, 0u, 0ULL, "border-style",     "borderStyle",   nullptr,              nullptr},
+    {PROP_CLIP_PATH,        PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE, Channel::None,      0u, 0u, 0ULL, "clip-path",        "clipPath",      nullptr,              nullptr},
+    {PROP_MASK_IMAGE,       PROP_FLAG_STYLE_RULE  | PROP_FLAG_SURFACE,                        Channel::Meta,      0u, 0u, 0ULL, "mask-image",       "maskImage",     "-webkit-mask-image", "webkitMaskImage"},
+    {PROP_BLEND_MODE,       PROP_FLAG_STYLE_RULE,                                             Channel::Meta,      0u, 0u, 0ULL, "blend-mode",       "blendMode",     "mix-blend-mode",     "mixBlendMode"},
+    {PROP_TRANSFORM_ORIGIN, PROP_FLAG_STYLE_RULE,                                             Channel::Transform, 0u, detail::rbit(reg::ANCHOR_X) | detail::rbit(reg::ANCHOR_Y), 0ULL, "transform-origin", "transformOrigin", nullptr, nullptr},
 
     // Band 3 (48..63): Dynamics, Audio, Timing & Metadata
     {PROP_SPIN_SPEED,    PROP_FLAG_NONE,       Channel::Meta, 0u, 0u, 0ULL, "spin-speed",    "spinSpeed",    "spin",       nullptr},
@@ -374,25 +420,25 @@ inline constexpr MultiArray<Schema, STANDARD_PROP_COUNT> kSchemas = {{
     {PROP_STROKE_DASHARRAY,  PROP_FLAG_ARRAY,                              Channel::Meta,   0u,                0u,                              0ULL, "stroke-dasharray",  "strokeDasharray",  nullptr,        nullptr},
     {PROP_STROKE_DASHOFFSET, PROP_FLAG_KEYFRAMABLE,                        Channel::Meta,   0u,                0u,                              0ULL, "stroke-dashoffset", "strokeDashoffset", nullptr,        nullptr},
 
-    // Band 6 (88..105): Positioning, Box Model & Sizing
-    {PROP_POSITION,      PROP_FLAG_STYLE_RULE,                        Channel::Geom, 0u, 0u, 0ULL, "position",       nullptr,         nullptr, nullptr},
-    {PROP_RIGHT,         PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE,Channel::Geom, 0u, 0u, 0ULL, "right",          nullptr,         nullptr, nullptr},
-    {PROP_BOTTOM,        PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE,Channel::Geom, 0u, 0u, 0ULL, "bottom",         nullptr,         nullptr, nullptr},
-    {PROP_INSET,         PROP_FLAG_STYLE_RULE,                        Channel::Geom, 0u, 0u, 0ULL, "inset",          nullptr,         nullptr, nullptr},
-    {PROP_BOX_SIZING,    PROP_FLAG_STYLE_RULE,                        Channel::Geom, 0u, 0u, 0ULL, "box-sizing",     "boxSizing",     nullptr, nullptr},
-    {PROP_MIN_WIDTH,     PROP_FLAG_STYLE_RULE,                        Channel::Geom, 0u, 0u, 0ULL, "min-width",      "minWidth",      nullptr, nullptr},
-    {PROP_MAX_WIDTH,     PROP_FLAG_STYLE_RULE,                        Channel::Geom, 0u, 0u, 0ULL, "max-width",      "maxWidth",      nullptr, nullptr},
-    {PROP_MIN_HEIGHT,    PROP_FLAG_STYLE_RULE,                        Channel::Geom, 0u, 0u, 0ULL, "min-height",     "minHeight",     nullptr, nullptr},
-    {PROP_MAX_HEIGHT,    PROP_FLAG_STYLE_RULE,                        Channel::Geom, 0u, 0u, 0ULL, "max-height",     "maxHeight",     nullptr, nullptr},
-    {PROP_ASPECT_RATIO,  PROP_FLAG_STYLE_RULE,                        Channel::Geom, 0u, 0u, 0ULL, "aspect-ratio",   "aspectRatio",   nullptr, nullptr},
-    {PROP_MARGIN_TOP,    PROP_FLAG_STYLE_RULE,                        Channel::Geom, 0u, 0u, 0ULL, "margin-top",     "marginTop",     nullptr, nullptr},
-    {PROP_MARGIN_RIGHT,  PROP_FLAG_STYLE_RULE,                        Channel::Geom, 0u, 0u, 0ULL, "margin-right",   "marginRight",   nullptr, nullptr},
-    {PROP_MARGIN_BOTTOM, PROP_FLAG_STYLE_RULE,                        Channel::Geom, 0u, 0u, 0ULL, "margin-bottom",  "marginBottom",  nullptr, nullptr},
-    {PROP_MARGIN_LEFT,   PROP_FLAG_STYLE_RULE,                        Channel::Geom, 0u, 0u, 0ULL, "margin-left",    "marginLeft",    nullptr, nullptr},
-    {PROP_PADDING_TOP,   PROP_FLAG_STYLE_RULE,                        Channel::Geom, 0u, 0u, 0ULL, "padding-top",    "paddingTop",    nullptr, nullptr},
-    {PROP_PADDING_RIGHT, PROP_FLAG_STYLE_RULE,                        Channel::Geom, 0u, 0u, 0ULL, "padding-right",  "paddingRight",  nullptr, nullptr},
-    {PROP_PADDING_BOTTOM,PROP_FLAG_STYLE_RULE,                        Channel::Geom, 0u, 0u, 0ULL, "padding-bottom", "paddingBottom", nullptr, nullptr},
-    {PROP_PADDING_LEFT,  PROP_FLAG_STYLE_RULE,                        Channel::Geom, 0u, 0u, 0ULL, "padding-left",   "paddingLeft",   nullptr, nullptr},
+    // Band 6 (88..105): Positioning, Box Model & Sizing (with Logical Single-Axis Aliases!)
+    {PROP_POSITION,      PROP_FLAG_STYLE_RULE,                        Channel::Geom, 0u, 0u, 0ULL, "position",       nullptr,         nullptr,                nullptr},
+    {PROP_RIGHT,         PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE,Channel::Geom, 0u, 0u, 0ULL, "right",          nullptr,         "inset-inline-end",     "insetInlineEnd"},
+    {PROP_BOTTOM,        PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE,Channel::Geom, 0u, 0u, 0ULL, "bottom",         nullptr,         "inset-block-end",      "insetBlockEnd"},
+    {PROP_INSET,         PROP_FLAG_STYLE_RULE,                        Channel::Geom, 0u, 0u, 0ULL, "inset",          nullptr,         nullptr,                nullptr},
+    {PROP_BOX_SIZING,    PROP_FLAG_STYLE_RULE,                        Channel::Geom, 0u, 0u, 0ULL, "box-sizing",     "boxSizing",     nullptr,                nullptr},
+    {PROP_MIN_WIDTH,     PROP_FLAG_STYLE_RULE,                        Channel::Geom, 0u, 0u, 0ULL, "min-width",      "minWidth",      "min-inline-size",      "minInlineSize"},
+    {PROP_MAX_WIDTH,     PROP_FLAG_STYLE_RULE,                        Channel::Geom, 0u, 0u, 0ULL, "max-width",      "maxWidth",      "max-inline-size",      "maxInlineSize"},
+    {PROP_MIN_HEIGHT,    PROP_FLAG_STYLE_RULE,                        Channel::Geom, 0u, 0u, 0ULL, "min-height",     "minHeight",     "min-block-size",       "minBlockSize"},
+    {PROP_MAX_HEIGHT,    PROP_FLAG_STYLE_RULE,                        Channel::Geom, 0u, 0u, 0ULL, "max-height",     "maxHeight",     "max-block-size",       "maxBlockSize"},
+    {PROP_ASPECT_RATIO,  PROP_FLAG_STYLE_RULE,                        Channel::Geom, 0u, 0u, 0ULL, "aspect-ratio",   "aspectRatio",   nullptr,                nullptr},
+    {PROP_MARGIN_TOP,    PROP_FLAG_STYLE_RULE,                        Channel::Geom, 0u, 0u, 0ULL, "margin-top",     "marginTop",     "margin-block-start",   "marginBlockStart"},
+    {PROP_MARGIN_RIGHT,  PROP_FLAG_STYLE_RULE,                        Channel::Geom, 0u, 0u, 0ULL, "margin-right",   "marginRight",   "margin-inline-end",    "marginInlineEnd"},
+    {PROP_MARGIN_BOTTOM, PROP_FLAG_STYLE_RULE,                        Channel::Geom, 0u, 0u, 0ULL, "margin-bottom",  "marginBottom",  "margin-block-end",     "marginBlockEnd"},
+    {PROP_MARGIN_LEFT,   PROP_FLAG_STYLE_RULE,                        Channel::Geom, 0u, 0u, 0ULL, "margin-left",    "marginLeft",    "margin-inline-start",  "marginInlineStart"},
+    {PROP_PADDING_TOP,   PROP_FLAG_STYLE_RULE,                        Channel::Geom, 0u, 0u, 0ULL, "padding-top",    "paddingTop",    "padding-block-start",  "paddingBlockStart"},
+    {PROP_PADDING_RIGHT, PROP_FLAG_STYLE_RULE,                        Channel::Geom, 0u, 0u, 0ULL, "padding-right",  "paddingRight",  "padding-inline-end",   "paddingInlineEnd"},
+    {PROP_PADDING_BOTTOM,PROP_FLAG_STYLE_RULE,                        Channel::Geom, 0u, 0u, 0ULL, "padding-bottom", "paddingBottom", "padding-block-end",    "paddingBlockEnd"},
+    {PROP_PADDING_LEFT,  PROP_FLAG_STYLE_RULE,                        Channel::Geom, 0u, 0u, 0ULL, "padding-left",   "paddingLeft",   "padding-inline-start", "paddingInlineStart"},
 
     // Band 7 (106..127): Flexbox & Grid Container/Child
     {PROP_FLEX_WRAP,       PROP_FLAG_STYLE_RULE,                  Channel::Geom, 0u, 0u, 0ULL, "flex-wrap",          "flexWrap",          nullptr, nullptr},
@@ -418,7 +464,7 @@ inline constexpr MultiArray<Schema, STANDARD_PROP_COUNT> kSchemas = {{
     {PROP_GRID_ROW,        PROP_FLAG_STYLE_RULE,                  Channel::Geom, 0u, 0u, 0ULL, "grid-row",           "gridRow",           nullptr, nullptr},
     {PROP_GRID_AREA,       PROP_FLAG_STYLE_RULE,                  Channel::Geom, 0u, 0u, 0ULL, "grid-area",          "gridArea",          nullptr, nullptr},
 
-    // Band 8 (128..139): Visibility, Transform Splits, Text Decoration & Mask Ext (word[2])
+    // Band 8 (128..139): Visibility, Transform Splits, Text Decoration & Mask Ext
     {PROP_VISIBILITY,          PROP_FLAG_INHERITABLE | PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE, Channel::Bit,       bit::CSS_HIDDEN, 0u, detail::bmask(bit::CSS_HIDDEN, 1u), "visibility", nullptr, nullptr, nullptr},
     {PROP_BACKGROUND_SIZE,     PROP_FLAG_STYLE_RULE,                                                 Channel::Meta,      0u, 0u, 0ULL, "background-size",     "backgroundSize",     nullptr, nullptr},
     {PROP_BACKGROUND_POSITION, PROP_FLAG_STYLE_RULE,                                                 Channel::Meta,      0u, 0u, 0ULL, "background-position", "backgroundPosition", nullptr, nullptr},
@@ -426,13 +472,71 @@ inline constexpr MultiArray<Schema, STANDARD_PROP_COUNT> kSchemas = {{
     {PROP_SCALE_Y,             PROP_FLAG_KEYFRAMABLE,                                                Channel::Transform, 0u, 0u, 0ULL, "scale-y", "scaleY", nullptr, nullptr},
     {PROP_TRANSLATE_X,         PROP_FLAG_KEYFRAMABLE,                                                Channel::Transform, 0u, detail::rbit(reg::X0) | detail::rbit(reg::X1), 0ULL, "translate-x", "translateX", "dx", nullptr},
     {PROP_TRANSLATE_Y,         PROP_FLAG_KEYFRAMABLE,                                                Channel::Transform, 0u, detail::rbit(reg::Y0) | detail::rbit(reg::Y1), 0ULL, "translate-y", "translateY", "dy", nullptr},
-    {PROP_TEXT_DECORATION,     PROP_FLAG_STYLE_RULE,                                                 Channel::Bit,       text_bit::DECORATION_UNDERLINE, 0u, detail::bmask(text_bit::DECORATION_UNDERLINE, 3u), "text-decoration", "textDecoration", nullptr, nullptr},
+    {PROP_TEXT_DECORATION,     PROP_FLAG_STYLE_RULE,                                                 Channel::Bit,       text_bit::DECORATION_UNDERLINE, 0u, detail::bmask(text_bit::DECORATION_UNDERLINE, 3u), "text-decoration", "textDecoration", "text-decoration-line", "textDecorationLine"},
     {PROP_MASK_MODE,           PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE,                             Channel::Meta,      0u, 0u, 0ULL, "mask-mode",     "maskMode",     "-webkit-mask-mode",     "webkitMaskMode"},
     {PROP_MASK_SIZE,           PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE,                             Channel::Meta,      0u, 0u, 0ULL, "mask-size",     "maskSize",     "-webkit-mask-size",     "webkitMaskSize"},
     {PROP_MASK_POSITION,       PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE,                             Channel::Meta,      0u, 0u, 0ULL, "mask-position", "maskPosition", "-webkit-mask-position", "webkitMaskPosition"},
-    {PROP_MASK_REPEAT,         PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE,                             Channel::Meta,      0u, 0u, 0ULL, "mask-repeat",   "maskRepeat",   "-webkit-mask-repeat",   "webkitMaskRepeat"}
+    {PROP_MASK_REPEAT,         PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE,                             Channel::Meta,      0u, 0u, 0ULL, "mask-repeat",   "maskRepeat",   "-webkit-mask-repeat",   "webkitMaskRepeat"},
+
+    // Band 9 (140..181): Logical Pair Shorthands, Color Grading, Border Sides, Outline, Text & 3D
+    {PROP_PADDING_INLINE,       PROP_FLAG_STYLE_RULE,                                                 Channel::Geom,      0u, 0u, 0ULL, "padding-inline",       "paddingInline",       nullptr, nullptr},
+    {PROP_PADDING_BLOCK,        PROP_FLAG_STYLE_RULE,                                                 Channel::Geom,      0u, 0u, 0ULL, "padding-block",        "paddingBlock",        nullptr, nullptr},
+    {PROP_MARGIN_INLINE,        PROP_FLAG_STYLE_RULE,                                                 Channel::Geom,      0u, 0u, 0ULL, "margin-inline",        "marginInline",        nullptr, nullptr},
+    {PROP_MARGIN_BLOCK,         PROP_FLAG_STYLE_RULE,                                                 Channel::Geom,      0u, 0u, 0ULL, "margin-block",         "marginBlock",         nullptr, nullptr},
+    {PROP_INSET_INLINE,         PROP_FLAG_STYLE_RULE,                                                 Channel::Geom,      0u, 0u, 0ULL, "inset-inline",         "insetInline",         nullptr, nullptr},
+    {PROP_INSET_BLOCK,          PROP_FLAG_STYLE_RULE,                                                 Channel::Geom,      0u, 0u, 0ULL, "inset-block",          "insetBlock",          nullptr, nullptr},
+    {PROP_BRIGHTNESS,           PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE | PROP_FLAG_NON_NEG,     Channel::Meta,      0u, 0u, 0ULL, "brightness",           nullptr,               nullptr, nullptr},
+    {PROP_CONTRAST,             PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE | PROP_FLAG_NON_NEG,     Channel::Meta,      0u, 0u, 0ULL, "contrast",             nullptr,               nullptr, nullptr},
+    {PROP_SATURATE,             PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE | PROP_FLAG_NON_NEG,     Channel::Meta,      0u, 0u, 0ULL, "saturate",             "saturation",          nullptr, nullptr},
+    {PROP_GRAYSCALE,            PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE | PROP_FLAG_NON_NEG,     Channel::Meta,      0u, 0u, 0ULL, "grayscale",            nullptr,               nullptr, nullptr},
+    {PROP_SEPIA,                PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE | PROP_FLAG_NON_NEG,     Channel::Meta,      0u, 0u, 0ULL, "sepia",                nullptr,               nullptr, nullptr},
+    {PROP_INVERT,               PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE | PROP_FLAG_NON_NEG,     Channel::Meta,      0u, 0u, 0ULL, "invert",               nullptr,               nullptr, nullptr},
+    {PROP_HUE_ROTATE,           PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE,                         Channel::Meta,      0u, 0u, 0ULL, "hue-rotate",           "hueRotate",           nullptr, nullptr},
+    {PROP_BACKDROP_FILTER,      PROP_FLAG_STYLE_RULE,                                                 Channel::Meta,      0u, 0u, 0ULL, "backdrop-filter",      "backdropFilter",      "-webkit-backdrop-filter", nullptr},
+    {PROP_BORDER_TOP,           PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE,                             Channel::None,      0u, 0u, 0ULL, "border-top",           "borderTop",           "border-block-start",  "borderBlockStart"},
+    {PROP_BORDER_RIGHT,         PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE,                             Channel::None,      0u, 0u, 0ULL, "border-right",         "borderRight",         "border-inline-end",   "borderInlineEnd"},
+    {PROP_BORDER_BOTTOM,        PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE,                             Channel::None,      0u, 0u, 0ULL, "border-bottom",        "borderBottom",        "border-block-end",    "borderBlockEnd"},
+    {PROP_BORDER_LEFT,          PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE,                             Channel::None,      0u, 0u, 0ULL, "border-left",          "borderLeft",          "border-inline-start", "borderInlineStart"},
+    {PROP_BORDER_TOP_WIDTH,     PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE | PROP_FLAG_NON_NEG,         Channel::None,      0u, 0u, 0ULL, "border-top-width",     "borderTopWidth",      nullptr, nullptr},
+    {PROP_BORDER_RIGHT_WIDTH,   PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE | PROP_FLAG_NON_NEG,         Channel::None,      0u, 0u, 0ULL, "border-right-width",   "borderRightWidth",    nullptr, nullptr},
+    {PROP_BORDER_BOTTOM_WIDTH,  PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE | PROP_FLAG_NON_NEG,         Channel::None,      0u, 0u, 0ULL, "border-bottom-width",  "borderBottomWidth",   nullptr, nullptr},
+    {PROP_BORDER_LEFT_WIDTH,    PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE | PROP_FLAG_NON_NEG,         Channel::None,      0u, 0u, 0ULL, "border-left-width",    "borderLeftWidth",     nullptr, nullptr},
+    {PROP_OUTLINE,              PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE,                             Channel::None,      0u, 0u, 0ULL, "outline",              nullptr,               nullptr, nullptr},
+    {PROP_OUTLINE_WIDTH,        PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE | PROP_FLAG_NON_NEG,         Channel::None,      0u, 0u, 0ULL, "outline-width",        "outlineWidth",        nullptr, nullptr},
+    {PROP_OUTLINE_STYLE,        PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE,                             Channel::None,      0u, 0u, 0ULL, "outline-style",        "outlineStyle",        nullptr, nullptr},
+    {PROP_OUTLINE_COLOR,        PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE,                             Channel::None,      0u, 0u, 0ULL, "outline-color",        "outlineColor",        nullptr, nullptr},
+    {PROP_OUTLINE_OFFSET,       PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE,                             Channel::None,      0u, 0u, 0ULL, "outline-offset",       "outlineOffset",       nullptr, nullptr},
+    {PROP_TEXT_STROKE,          PROP_FLAG_STYLE_RULE,                                                 Channel::Meta,      0u, 0u, 0ULL, "-webkit-text-stroke",  "webkitTextStroke",    "text-stroke", "textStroke"},
+    {PROP_TEXT_INDENT,          PROP_FLAG_INHERITABLE | PROP_FLAG_STYLE_RULE,                         Channel::Meta,      0u, 0u, 0ULL, "text-indent",          "textIndent",          nullptr, nullptr},
+    {PROP_TEXT_DECORATION_COLOR,PROP_FLAG_STYLE_RULE,                                                 Channel::Meta,      0u, 0u, 0ULL, "text-decoration-color","textDecorationColor", nullptr, nullptr},
+    {PROP_WRITING_MODE,         PROP_FLAG_INHERITABLE | PROP_FLAG_STYLE_RULE,                         Channel::Meta,      0u, 0u, 0ULL, "writing-mode",         "writingMode",         nullptr, nullptr},
+    {PROP_DIRECTION,            PROP_FLAG_INHERITABLE | PROP_FLAG_STYLE_RULE,                         Channel::Meta,      0u, 0u, 0ULL, "direction",            nullptr,               nullptr, nullptr},
+    {PROP_SKEW_X,               PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE,                         Channel::Transform, 0u, 0u, 0ULL, "skew-x",               "skewX",               nullptr, nullptr},
+    {PROP_SKEW_Y,               PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE,                         Channel::Transform, 0u, 0u, 0ULL, "skew-y",               "skewY",               nullptr, nullptr},
+    {PROP_PERSPECTIVE,          PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE | PROP_FLAG_NON_NEG,     Channel::Transform, 0u, 0u, 0ULL, "perspective",          nullptr,               nullptr, nullptr},
+    {PROP_ISOLATION,            PROP_FLAG_STYLE_RULE,                                                 Channel::Meta,      0u, 0u, 0ULL, "isolation",            nullptr,               nullptr, nullptr},
+    {PROP_OVERFLOW_X,           PROP_FLAG_STYLE_RULE,                                                 Channel::Geom,      0u, 0u, 0ULL, "overflow-x",           "overflowX",           nullptr, nullptr},
+    {PROP_OVERFLOW_Y,           PROP_FLAG_STYLE_RULE,                                                 Channel::Geom,      0u, 0u, 0ULL, "overflow-y",           "overflowY",           nullptr, nullptr},
+    {PROP_BACKGROUND_IMAGE,     PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE,                             Channel::Meta,      0u, 0u, 0ULL, "background-image",     "backgroundImage",     nullptr, nullptr},
+    {PROP_BACKGROUND_REPEAT,    PROP_FLAG_STYLE_RULE,                                                 Channel::Meta,      0u, 0u, 0ULL, "background-repeat",    "backgroundRepeat",    nullptr, nullptr},
+    {PROP_BACKGROUND_CLIP,      PROP_FLAG_STYLE_RULE,                                                 Channel::Meta,      0u, 0u, 0ULL, "background-clip",      "backgroundClip",      "-webkit-background-clip", nullptr},
+    {PROP_POINTER_EVENTS,       PROP_FLAG_INHERITABLE | PROP_FLAG_STYLE_RULE,                         Channel::Meta,      0u, 0u, 0ULL, "pointer-events",       "pointerEvents",       nullptr, nullptr}
 }};
-inline constexpr auto& kPropSchemas = kSchemas;
+
+// Declarative 2-Axis Logical Shorthand Law (auto-expanded inside Bag::set, 0 hardcode in compiler)
+struct PairRule {
+    Key shorthand;
+    Key first;
+    Key second;
+};
+inline constexpr MultiArray<PairRule, 6> kPairRules = {{
+    {PROP_PADDING_INLINE, PROP_PADDING_LEFT, PROP_PADDING_RIGHT},
+    {PROP_PADDING_BLOCK,  PROP_PADDING_TOP,  PROP_PADDING_BOTTOM},
+    {PROP_MARGIN_INLINE,  PROP_MARGIN_LEFT,  PROP_MARGIN_RIGHT},
+    {PROP_MARGIN_BLOCK,   PROP_MARGIN_TOP,   PROP_MARGIN_BOTTOM},
+    {PROP_INSET_INLINE,   PROP_LEFT,         PROP_RIGHT},
+    {PROP_INSET_BLOCK,    PROP_TOP,          PROP_BOTTOM}
+}};
 
 constexpr bool verify_schemas() noexcept {
     for (u32 i = 0u; i < STANDARD_PROP_COUNT; ++i) {
@@ -440,9 +544,8 @@ constexpr bool verify_schemas() noexcept {
     }
     return true;
 }
-static_assert(verify_schemas(), "kSchemas must exactly match StandardPropId");
+static_assert(verify_schemas(), "kSchemas must exactly match prop::Key");
 
-// Compile-Time Proof of Zero-Translation Identity Addressing (Band 0 == Block::reg, Band 1 == Surface::reg)
 consteval bool verify_identity_addresses() noexcept {
     for (u32 i = 0u; i < STANDARD_PROP_COUNT; ++i) {
         const Schema& s = kSchemas[i];
@@ -465,9 +568,8 @@ consteval bool verify_identity_addresses() noexcept {
     }
     return true;
 }
-static_assert(verify_identity_addresses(), "Band 0/1 properties must match physical Block::reg and Surface::reg addresses 1-to-1");
+static_assert(verify_identity_addresses(), "Band 0/1 properties must match Block::reg and Surface::reg 1:1");
 
-// Auto-derived 64-bit mask of Band 0 properties where bit(id) == bit(Block::reg) with 0 translation!
 consteval u64 compute_direct_block_prop_mask() noexcept {
     u64 m = 0ULL;
     for (u32 i = 0u; i < 24u; ++i) {
@@ -489,19 +591,18 @@ constexpr usize count_flagged_props(u16 flagMask) noexcept {
     return c;
 }
 inline constexpr usize INHERITABLE_PROP_COUNT = count_flagged_props(PROP_FLAG_INHERITABLE);
-static_assert(INHERITABLE_PROP_COUNT == 13, "Expected 13 CSS inheritable typography/flow/visibility properties");
+static_assert(INHERITABLE_PROP_COUNT == 17u, "Expected 17 CSS inheritable properties");
 
-constexpr MultiArray<StandardPropId, INHERITABLE_PROP_COUNT> build_inheritable_props() noexcept {
-    MultiArray<StandardPropId, INHERITABLE_PROP_COUNT> out{};
+constexpr MultiArray<Key, INHERITABLE_PROP_COUNT> build_inheritable_props() noexcept {
+    MultiArray<Key, INHERITABLE_PROP_COUNT> out{};
     usize idx = 0u;
     for (u32 i = 0u; i < STANDARD_PROP_COUNT; ++i) {
         if ((kSchemas[i].flags & PROP_FLAG_INHERITABLE) != 0u) out[idx++] = kSchemas[i].id;
     }
     return out;
 }
-inline constexpr MultiArray<StandardPropId, INHERITABLE_PROP_COUNT> kInheritablePropIds = build_inheritable_props();
+inline constexpr MultiArray<Key, INHERITABLE_PROP_COUNT> kInheritablePropIds = build_inheritable_props();
 
-// Auto-sized compile-time open-addressing lookup table directly from kSchemas (0 duplicate files!)
 struct Bucket {
     u32 h   = 0u;
     u16 len = 0u;
@@ -588,11 +689,8 @@ constexpr bool verify_table() noexcept {
     }
     return true;
 }
-static_assert(verify_table(), "Compile-time property LUT kTable must resolve 100% of kSchemas names/aliases");
+static_assert(verify_table(), "Compile-time LUT kTable must resolve 100% of kSchemas names/aliases");
 
-// Zero-Translation Bitboard Mask Projection:
-// 1. All 1:1 Band-0 Block register props project in ONE single CPU AND instruction (0 loops, 0 table lookups!)
-// 2. Only remaining compound / bit / bg properties iterate sparsely via pop_lsb.
 inline void project_masks(const Bits& mask, bool isBg, u32& outRegMask, u64& outBitMask) noexcept {
     outRegMask = 0u;
     outBitMask = 0ULL;
@@ -610,9 +708,6 @@ inline void project_masks(const Bits& mask, bool isBg, u32& outRegMask, u64& out
     });
 }
 
-// Single-Noun Cascade Property Bag:
-// 16-bit Cascade PrecKey: [15: !important][14..12: origin][11..0: declaration order]
-// Inline !important (style/css) maps to origin=7 so it beats stylesheet Rule !important (origin=6) per CSS Cascade!
 constexpr u16 make_prec_key(u8 origin, u16 order, bool important) noexcept {
     const u8 effOrig = (important && (origin == ORIGIN_STYLE || origin == ORIGIN_CSS))
                          ? static_cast<u8>(ORIGIN_INLINE_IMP)
@@ -622,8 +717,13 @@ constexpr u16 make_prec_key(u8 origin, u16 order, bool important) noexcept {
                             (order & 0x0FFFu));
 }
 
+[[nodiscard]] constexpr bool is_custom_var_name(StringSpan name) noexcept {
+    return name.length >= 3u && name.data && name.data[0] == '-' && name.data[1] == '-';
+}
+
 struct Bag {
     static constexpr u32 kInlineSlabCap = 1536u;
+    static constexpr u32 kMaxVars       = 32u;
 
     struct Entry {
         u32 off  = 0u;
@@ -631,8 +731,16 @@ struct Bag {
         u16 prec = 0u;
     };
 
+    struct Var {
+        u32 hash = 0u;
+        u32 off  = 0u;
+        u16 len  = 0u;
+        u16 prec = 0u;
+    };
+
     Bits found{};
     Bits important{};
+    Bits hasVarRef{};
     u32 offsetStart  = 0u, offsetEnd  = 0u;
     u32 contentStart = 0u, contentEnd = 0u;
     u32 styleStart   = 0u, styleEnd   = 0u;
@@ -642,21 +750,25 @@ struct Bag {
     bool hasStyle    = false;
     bool hasCss      = false;
     u16  declSeq     = 0u;
+    u8   varCount    = 0u;
     u32  slabUsed    = 0u;
     u32  heapCap     = 0u;
     AlignedPtr<char[]> heapSlab{};
     MultiArray<char, kInlineSlabCap> inlineSlab{};
     MultiArray<Entry, STANDARD_PROP_COUNT> entries{};
+    MultiArray<Var, kMaxVars> vars{};
 
     inline void reset() noexcept {
         found.clear();
         important.clear();
+        hasVarRef.clear();
         offsetStart = offsetEnd = 0u;
         contentStart = contentEnd = 0u;
         styleStart = styleEnd = 0u;
         cssStart = cssEnd = 0u;
         hasOffset = hasContent = hasStyle = hasCss = false;
         declSeq = 0u;
+        varCount = 0u;
         slabUsed = 0u;
     }
 
@@ -687,11 +799,107 @@ struct Bag {
         return dst;
     }
 
-    inline void set(Id id, StringSpan rawVal, u8 origin = ORIGIN_ITEM) noexcept {
-        if (id >= STANDARD_PROP_COUNT || !rawVal.data) return;
+    [[nodiscard]] static inline bool contains_var_call(StringSpan s) noexcept {
+        if (!s.data || s.length < 6u) return false;
+        for (u32 i = 0u; i + 4u <= s.length; ++i) {
+            if (ascii_lower(s.data[i]) == 'v' &&
+                ascii_lower(s.data[i + 1u]) == 'a' &&
+                ascii_lower(s.data[i + 2u]) == 'r' &&
+                s.data[i + 3u] == '(') {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    inline void set_var(StringSpan name, StringSpan rawVal, u8 origin = ORIGIN_ITEM) noexcept {
+        if (!is_custom_var_name(name) || !rawVal.data) return;
         bool isImp = false;
         const StringSpan clean = strip_important_suffix(rawVal, isImp);
         if (clean.length == 0u) return;
+        const u32 h = fnv1a_32_n(name.data, name.length);
+        const u16 newPrec = make_prec_key(origin, ++declSeq, isImp);
+        for (u8 i = 0u; i < varCount; ++i) {
+            if (vars[i].hash == h) {
+                if (newPrec < vars[i].prec) return;
+                const u32 off = slabUsed;
+                char* dst = alloc_slab(clean.length + 1u);
+                if (!dst) return;
+                std::memcpy(dst, clean.data, clean.length);
+                dst[clean.length] = '\0';
+                vars[i] = Var{h, off, static_cast<u16>(clean.length > 0xFFFFu ? 0xFFFFu : clean.length), newPrec};
+                return;
+            }
+        }
+        if (varCount >= kMaxVars) return;
+        const u32 off = slabUsed;
+        char* dst = alloc_slab(clean.length + 1u);
+        if (!dst) return;
+        std::memcpy(dst, clean.data, clean.length);
+        dst[clean.length] = '\0';
+        vars[varCount++] = Var{h, off, static_cast<u16>(clean.length > 0xFFFFu ? 0xFFFFu : clean.length), newPrec};
+    }
+
+    [[nodiscard]] inline bool find_var(StringSpan name, StringSpan& outVal) const noexcept {
+        if (!is_custom_var_name(name) || varCount == 0u) return false;
+        const u32 h = fnv1a_32_n(name.data, name.length);
+        const char* sl = slab_ptr();
+        for (u8 i = 0u; i < varCount; ++i) {
+            if (vars[i].hash == h) {
+                outVal = StringSpan{sl + vars[i].off, static_cast<u32>(vars[i].len)};
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Zero-allocation recursive var(--name, fallback) expander (works inside calc(), borders, colors, etc.)
+    [[nodiscard]] inline u32 expand_vars(StringSpan raw, char* dst, u32 cap, u32 depth = 0u) const noexcept {
+        if (!raw.data || raw.length == 0u || !dst || cap == 0u) return 0u;
+        if (depth >= 8u || !contains_var_call(raw)) {
+            const u32 n = (raw.length < cap - 1u) ? raw.length : (cap - 1u);
+            std::memcpy(dst, raw.data, n);
+            dst[n] = '\0';
+            return n;
+        }
+        u32 out = 0u;
+        u32 i = 0u;
+        while (i < raw.length && out + 1u < cap) {
+            if (i + 4u <= raw.length &&
+                ascii_lower(raw.data[i]) == 'v' &&
+                ascii_lower(raw.data[i + 1u]) == 'a' &&
+                ascii_lower(raw.data[i + 2u]) == 'r' &&
+                raw.data[i + 3u] == '(') {
+                u32 p = i + 4u;
+                i32 d = 1;
+                u32 comma = INVALID_U32;
+                while (p < raw.length && d > 0) {
+                    if (raw.data[p] == '(') ++d;
+                    else if (raw.data[p] == ')') --d;
+                    else if (raw.data[p] == ',' && d == 1 && comma == INVALID_U32) comma = p;
+                    if (d > 0) ++p;
+                }
+                if (d == 0) {
+                    const u32 nameEnd = (comma != INVALID_U32) ? comma : p;
+                    const StringSpan vName = trim_span(StringSpan{raw.data + i + 4u, nameEnd - (i + 4u)});
+                    StringSpan vVal{};
+                    if (find_var(vName, vVal)) {
+                        out += expand_vars(vVal, dst + out, cap - out, depth + 1u);
+                    } else if (comma != INVALID_U32 && p > comma + 1u) {
+                        const StringSpan fb = trim_span(StringSpan{raw.data + comma + 1u, p - (comma + 1u)});
+                        out += expand_vars(fb, dst + out, cap - out, depth + 1u);
+                    }
+                    i = p + 1u;
+                    continue;
+                }
+            }
+            dst[out++] = raw.data[i++];
+        }
+        dst[out] = '\0';
+        return out;
+    }
+
+    inline void set_raw(Id id, StringSpan clean, bool isImp, u8 origin) noexcept {
         const u16 newPrec = make_prec_key(origin, ++declSeq, isImp);
         if (found.test_bit(id) && newPrec < entries[id].prec) return;
         const u32 off = slabUsed;
@@ -702,6 +910,57 @@ struct Bag {
         entries[id] = Entry{off, static_cast<u16>(clean.length > 0xFFFFu ? 0xFFFFu : clean.length), newPrec};
         found.set_bit(id);
         important.set_bit(id, isImp);
+        hasVarRef.set_bit(id, contains_var_call(clean));
+    }
+
+    inline void set(Id id, StringSpan rawVal, u8 origin = ORIGIN_ITEM) noexcept {
+        if (id >= STANDARD_PROP_COUNT || !rawVal.data) return;
+        bool isImp = false;
+        const StringSpan clean = strip_important_suffix(rawVal, isImp);
+        if (clean.length == 0u) return;
+
+        // Declarative 2-Axis Logical Shorthand Law (padding/margin/inset-inline & -block)
+        if (id >= PROP_PADDING_INLINE && id <= PROP_INSET_BLOCK) {
+            const PairRule& pr = kPairRules[id - PROP_PADDING_INLINE];
+            // Split top-level 1 or 2 whitespace tokens (preserving parens like calc(...))
+            u32 split = clean.length;
+            i32 depth = 0;
+            for (u32 k = 0u; k < clean.length; ++k) {
+                const char ch = clean.data[k];
+                if (ch == '(') ++depth;
+                else if (ch == ')' && depth > 0) --depth;
+                else if (depth == 0 && is_ascii_space(ch)) { split = k; break; }
+            }
+            const StringSpan tok0 = trim_span(StringSpan{clean.data, split});
+            const StringSpan tok1 = (split < clean.length)
+                ? trim_span(StringSpan{clean.data + split + 1u, clean.length - split - 1u})
+                : tok0;
+            if (!tok0.empty()) set_raw(pr.first,  tok0, isImp, origin);
+            if (!tok1.empty()) set_raw(pr.second, tok1, isImp, origin);
+            return;
+        }
+        set_raw(id, clean, isImp, origin);
+    }
+
+    // Resolves all pending var(--x, fallback) references in O(popcount(hasVarRef))!
+    inline void resolve_vars_inplace() noexcept {
+        if (hasVarRef.empty()) return;
+        char tmp[512];
+        Bits pending = hasVarRef;
+        hasVarRef.clear();
+        pending.for_each_active([&](u32 id) noexcept {
+            if (!found.test_bit(id)) return;
+            const Entry e = entries[id];
+            const StringSpan src{slab_ptr() + e.off, static_cast<u32>(e.len)};
+            const u32 n = expand_vars(src, tmp, static_cast<u32>(sizeof(tmp)));
+            if (n > 0u) {
+                const u32 off = slabUsed;
+                char* dst = alloc_slab(n + 1u);
+                if (!dst) return;
+                std::memcpy(dst, tmp, n + 1u);
+                entries[id] = Entry{off, static_cast<u16>(n), e.prec};
+            }
+        });
     }
 
     inline void copy_from(const Bag& o) noexcept {
@@ -709,6 +968,7 @@ struct Bag {
         reset();
         found = o.found;
         important = o.important;
+        hasVarRef = o.hasVarRef;
         offsetStart = o.offsetStart; offsetEnd = o.offsetEnd;
         contentStart = o.contentStart; contentEnd = o.contentEnd;
         styleStart = o.styleStart; styleEnd = o.styleEnd;
@@ -716,6 +976,7 @@ struct Bag {
         hasOffset = o.hasOffset; hasContent = o.hasContent;
         hasStyle = o.hasStyle; hasCss = o.hasCss;
         declSeq = o.declSeq;
+        varCount = o.varCount;
         if (o.slabUsed > 0u) {
             char* dst = alloc_slab(o.slabUsed);
             if (dst) std::memcpy(dst, o.slab_ptr(), o.slabUsed);
@@ -723,12 +984,38 @@ struct Bag {
         found.for_each_active([&](u32 id) noexcept {
             entries[id] = o.entries[id];
         });
+        for (u8 i = 0u; i < varCount; ++i) vars[i] = o.vars[i];
     }
 
-    // CSS Cascade merge: higher prec (including !important / origin / order) wins in O(popcount)!
     inline void merge(const Bag& overlay) noexcept {
-        if (overlay.found.empty()) return;
         const char* oSlab = overlay.slab_ptr();
+        for (u8 i = 0u; i < overlay.varCount; ++i) {
+            const Var& ov = overlay.vars[i];
+            bool updated = false;
+            for (u8 j = 0u; j < varCount; ++j) {
+                if (vars[j].hash == ov.hash) {
+                    updated = true;
+                    if (ov.prec >= vars[j].prec) {
+                        const u32 off = slabUsed;
+                        char* dst = alloc_slab(static_cast<u32>(ov.len) + 1u);
+                        if (dst) {
+                            std::memcpy(dst, oSlab + ov.off, static_cast<usize>(ov.len) + 1u);
+                            vars[j] = Var{ov.hash, off, ov.len, ov.prec};
+                        }
+                    }
+                    break;
+                }
+            }
+            if (!updated && varCount < kMaxVars) {
+                const u32 off = slabUsed;
+                char* dst = alloc_slab(static_cast<u32>(ov.len) + 1u);
+                if (dst) {
+                    std::memcpy(dst, oSlab + ov.off, static_cast<usize>(ov.len) + 1u);
+                    vars[varCount++] = Var{ov.hash, off, ov.len, ov.prec};
+                }
+            }
+        }
+        if (overlay.found.empty()) return;
         overlay.found.for_each_active([&](u32 id) noexcept {
             const Entry& oe = overlay.entries[id];
             if (found.test_bit(id) && oe.prec < entries[id].prec) return;
@@ -739,17 +1026,25 @@ struct Bag {
             entries[id] = Entry{off, oe.len, oe.prec};
             found.set_bit(id);
             important.set_bit(id, (oe.prec & 0x8000u) != 0u);
+            hasVarRef.set_bit(id, overlay.hasVarRef.test_bit(id));
         });
     }
 
     [[nodiscard]] inline const Bag& cascade_with(const Bag* overlay, Bag& scratch) const noexcept {
-        if (!overlay || overlay->found.empty()) return *this;
+        if (!overlay || (overlay->found.empty() && overlay->varCount == 0u)) {
+            if (!hasVarRef.empty()) {
+                scratch.copy_from(*this);
+                scratch.resolve_vars_inplace();
+                return scratch;
+            }
+            return *this;
+        }
         scratch.copy_from(*this);
         scratch.merge(*overlay);
+        scratch.resolve_vars_inplace();
         return scratch;
     }
 
-    // Picks whichever property ID has higher Cascade precedence (resolves shorthands/aliases cleanly!)
     [[nodiscard]] [[gnu::always_inline]] inline Id best_of(Id a, Id b) const noexcept {
         const bool ha = has(a), hb = has(b);
         if (!ha && !hb) return INVALID_PROPERTY_ID;

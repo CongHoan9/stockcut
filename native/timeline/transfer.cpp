@@ -25,18 +25,16 @@ inline void upload_gpu_transfer_cmd(const TransferCmd& c, GLuint& boundVbo) noex
 }
 } // namespace
 
-// Cấp phát tĩnh vùng nhớ thực sự tại đây (Zero-Allocation)
-TransferQueue g_gpuQueue;
-void flush_gpu_transfer_queue() noexcept {
-    const u32 totalCmds = g_gpuQueue.count;
-    if (!Render::has_context() || totalCmds == 0u) {
-        g_gpuQueue.clear();
+void TransferQueue::flush(bool hasContext) noexcept {
+    const u32 totalCmds = count;
+    if (!hasContext || totalCmds == 0u) {
+        clear();
         return;
     }
     GLuint boundVbo = 0;
-    for (const TransferCmd* p = g_gpuQueue.commands.data(), *const end = p + totalCmds; p < end; ++p) {
+    for (const TransferCmd* p = commands.data(), *const end = p + totalCmds; p < end; ++p) {
         upload_gpu_transfer_cmd(*p, boundVbo);
     }
-    g_gpuQueue.clear();
+    clear();
 }
 } // namespace stockcut

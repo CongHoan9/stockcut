@@ -40,11 +40,11 @@ inline void init_def(CtrlDef& d, CtrlMeta& m, Kind k, u8 flags, u16 id, u16 base
 } // namespace
 
 CtrlReg& CtrlReg::get() noexcept {
-    static CtrlReg s_reg;
-    if (!s_reg.inited_) [[unlikely]] {
-        s_reg.ensure_init();
+    static CtrlReg reg;
+    if (!reg.inited_) [[unlikely]] {
+        reg.ensure_init();
     }
-    return s_reg;
+    return reg;
 }
 
 void CtrlReg::ensure_def_cap(u32 needed) noexcept {

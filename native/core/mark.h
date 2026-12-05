@@ -254,10 +254,11 @@ namespace detail {
 
 template <typename T>
 concept BitSource = requires(const T& x, u32 w) {
-    { T::kFixedWords } -> std::convertible_to<u32>;
-    { x.word_count() } -> std::convertible_to<u32>;
-    { x.has_tail() }   -> std::convertible_to<bool>;
-    { x.word(w) }      -> std::convertible_to<u64>;
+    { T::kFixedWords }   -> std::convertible_to<u32>;
+    { x.word_count() }   -> std::convertible_to<u32>;
+    { x.has_tail() }     -> std::convertible_to<bool>;
+    { x.tail_summary() } -> std::convertible_to<u64>;
+    { x.word(w) }        -> std::convertible_to<u64>;
 };
 
 template <typename T> struct is_fixed_mask : std::false_type {};
@@ -310,6 +311,10 @@ using ExprOperand = std::conditional_t<
 
 // Sentinel bằng 0 cho các view mặc định (tổng quát cho mọi K <= 8)
 alignas(16) inline constexpr u64 kZeroSentinel[8] = {};
+
+[[nodiscard]] [[gnu::always_inline]] inline constexpr u64 tail_bit(u32 ew) noexcept {
+    return 1ULL << ((ew < 63u) ? ew : 63u);
+}
 
 // ============================================================================
 // 2A. BitKernel: 1 Lõi SIMD128 Tổng Quát Duy Nhất (Compile-Time Unroll Mọi K!)
@@ -383,8 +388,22 @@ struct BitKernel {
 
     template <BitSource Src>
     [[gnu::noinline]] static bool any_tail_cold(const Src& src) noexcept {
+        if (src.tail_summary() == 0ULL) return false;
         const u32 n = src.word_count();
-        for (u32 w = Src::kFixedWords; w < n; ++w) if (src.word(w) != 0ULL) return true;
+        u32 w = Src::kFixedWords;
+#if defined(__wasm_simd128__)
+        if (!std::is_constant_evaluated()) {
+            v128_t acc = wasm_i64x2_splat(0LL);
+            for (; w + 3u < n; w += 4u) {
+                acc = wasm_v128_or(acc, wasm_v128_or(src.word_v128(w), src.word_v128(w + 2u)));
+            }
+            for (; w + 1u < n; w += 2u) {
+                acc = wasm_v128_or(acc, src.word_v128(w));
+            }
+            if (wasm_v128_any_true(acc)) return true;
+        }
+#endif
+        for (; w < n; ++w) if (src.word(w) != 0ULL) return true;
         return false;
     }
 
@@ -414,9 +433,23 @@ struct BitKernel {
 
     template <BitSource Src>
     [[gnu::noinline]] static u64 fold_or_tail_cold(const Src& src) noexcept {
+        if (src.tail_summary() == 0ULL) return 0ULL;
         u64 acc = 0ULL;
         const u32 n = src.word_count();
-        for (u32 w = Src::kFixedWords; w < n; ++w) acc |= src.word(w);
+        u32 w = Src::kFixedWords;
+#if defined(__wasm_simd128__)
+        if (!std::is_constant_evaluated()) {
+            v128_t vacc = wasm_i64x2_splat(0LL);
+            for (; w + 3u < n; w += 4u) {
+                vacc = wasm_v128_or(vacc, wasm_v128_or(src.word_v128(w), src.word_v128(w + 2u)));
+            }
+            for (; w + 1u < n; w += 2u) {
+                vacc = wasm_v128_or(vacc, src.word_v128(w));
+            }
+            acc = wasm_u64x2_extract_lane(vacc, 0) | wasm_u64x2_extract_lane(vacc, 1);
+        }
+#endif
+        for (; w < n; ++w) acc |= src.word(w);
         return acc;
     }
 
@@ -447,9 +480,22 @@ struct BitKernel {
 
     template <BitSource Src>
     [[gnu::noinline]] static u32 popcount_tail_cold(const Src& src) noexcept {
+        u64 ts = src.tail_summary();
+        if (ts == 0ULL) return 0u;
         u32 total = 0u;
         const u32 n = src.word_count();
-        for (u32 w = Src::kFixedWords; w < n; ++w) total += BitOps<u64>::popcount64(src.word(w));
+        constexpr u32 K = Src::kFixedWords;
+        // Hierarchical 64-word skip: touches ONLY non-zero extended words!
+        u64 lo = ts & ~(1ULL << 63u);
+        while (lo != 0ULL) {
+            const u32 ew = BitOps<u64>::pop_lsb(lo);
+            const u32 w = K + ew;
+            if (w >= n) break;
+            total += BitOps<u64>::popcount64(src.word(w));
+        }
+        if ((ts & (1ULL << 63u)) != 0ULL) [[unlikely]] {
+            for (u32 w = K + 63u; w < n; ++w) total += BitOps<u64>::popcount64(src.word(w));
+        }
         return total;
     }
 
@@ -472,11 +518,25 @@ struct BitKernel {
             while (bits) fn(base | BitOps<u64>::pop_lsb(bits));
         }
         if (src.has_tail()) [[unlikely]] {
+            u64 ts = src.tail_summary();
+            if (ts == 0ULL) return;
             const u32 n = src.word_count();
-            for (u32 w = K; w < n; ++w) {
+            // Hierarchical 64-slot skip via tail_summary(): O(active words) instead of O(N/64)!
+            u64 lo = ts & ~(1ULL << 63u);
+            while (lo != 0ULL) {
+                const u32 ew = BitOps<u64>::pop_lsb(lo);
+                const u32 w = K + ew;
+                if (w >= n) break;
                 u64 bits = src.word(w);
                 const u32 base = w << 6;
                 while (bits) fn(base | BitOps<u64>::pop_lsb(bits));
+            }
+            if ((ts & (1ULL << 63u)) != 0ULL) [[unlikely]] {
+                for (u32 w = K + 63u; w < n; ++w) {
+                    u64 bits = src.word(w);
+                    const u32 base = w << 6;
+                    while (bits) fn(base | BitOps<u64>::pop_lsb(bits));
+                }
             }
         }
     }
@@ -502,7 +562,22 @@ struct BitKernel {
         const u32 dl = l.word_count();
         const u32 dr = r.word_count();
         const u32 lim = (dl > dr) ? dl : dr;
-        for (u32 w = startW; w < lim; ++w) if (l.word(w) != r.word(w)) return false;
+        u32 w = startW;
+#if defined(__wasm_simd128__)
+        if (!std::is_constant_evaluated()) {
+            v128_t diff = wasm_i64x2_splat(0LL);
+            for (; w + 3u < lim; w += 4u) {
+                const v128_t d0 = wasm_v128_xor(l.word_v128(w),      r.word_v128(w));
+                const v128_t d1 = wasm_v128_xor(l.word_v128(w + 2u), r.word_v128(w + 2u));
+                diff = wasm_v128_or(diff, wasm_v128_or(d0, d1));
+            }
+            for (; w + 1u < lim; w += 2u) {
+                diff = wasm_v128_or(diff, wasm_v128_xor(l.word_v128(w), r.word_v128(w)));
+            }
+            if (wasm_v128_any_true(diff)) return false;
+        }
+#endif
+        for (; w < lim; ++w) if (l.word(w) != r.word(w)) return false;
         return true;
     }
 
@@ -540,14 +615,30 @@ struct BitKernel {
 
     template <BitSource Src>
     [[nodiscard]] [[gnu::always_inline]] static inline i32 top_source(const Src& src) noexcept {
+        constexpr u32 K = Src::kFixedWords;
         if (src.has_tail()) [[unlikely]] {
-            for (i32 w = static_cast<i32>(src.word_count()) - 1; w >= static_cast<i32>(Src::kFixedWords); --w) {
-                const u64 v = src.word(static_cast<u32>(w));
-                if (v != 0ULL) return (w * 64) + static_cast<i32>(63 - __builtin_clzll(v));
+            const u64 ts = src.tail_summary();
+            if (ts != 0ULL) {
+                const u32 n = src.word_count();
+                if ((ts & (1ULL << 63u)) != 0ULL) [[unlikely]] {
+                    for (i32 w = static_cast<i32>(n) - 1; w >= static_cast<i32>(K + 63u); --w) {
+                        const u64 v = src.word(static_cast<u32>(w));
+                        if (v != 0ULL) return (w * 64) + static_cast<i32>(63 - __builtin_clzll(v));
+                    }
+                }
+                u64 lo = ts & ~(1ULL << 63u);
+                while (lo != 0ULL) {
+                    const u32 ew = static_cast<u32>(63 - __builtin_clzll(lo));
+                    lo &= ~(1ULL << ew);
+                    const u32 w = K + ew;
+                    if (w >= n) continue;
+                    const u64 v = src.word(w);
+                    if (v != 0ULL) return static_cast<i32>(w * 64u) + static_cast<i32>(63 - __builtin_clzll(v));
+                }
             }
         }
         #pragma clang loop unroll(full)
-        for (i32 w = static_cast<i32>(Src::kFixedWords) - 1; w >= 0; --w) {
+        for (i32 w = static_cast<i32>(K) - 1; w >= 0; --w) {
             const u64 v = src.fixed_word(static_cast<u32>(w));
             if (v != 0ULL) return (w * 64) + static_cast<i32>(63 - __builtin_clzll(v));
         }
@@ -556,19 +647,173 @@ struct BitKernel {
 
     template <BitSource Src>
     [[nodiscard]] [[gnu::always_inline]] static inline i32 bottom_source(const Src& src) noexcept {
+        constexpr u32 K = Src::kFixedWords;
         #pragma clang loop unroll(full)
-        for (u32 w = 0u; w < Src::kFixedWords; ++w) {
+        for (u32 w = 0u; w < K; ++w) {
             const u64 v = src.fixed_word(w);
             if (v != 0ULL) return static_cast<i32>(w * 64u + static_cast<u32>(__builtin_ctzll(v)));
         }
         if (src.has_tail()) [[unlikely]] {
-            const u32 n = src.word_count();
-            for (u32 w = Src::kFixedWords; w < n; ++w) {
-                const u64 v = src.word(w);
-                if (v != 0ULL) return static_cast<i32>(w * 64u + static_cast<u32>(__builtin_ctzll(v)));
+            const u64 ts = src.tail_summary();
+            if (ts != 0ULL) {
+                const u32 n = src.word_count();
+                u64 lo = ts & ~(1ULL << 63u);
+                while (lo != 0ULL) {
+                    const u32 ew = BitOps<u64>::pop_lsb(lo);
+                    const u32 w = K + ew;
+                    if (w >= n) break;
+                    const u64 v = src.word(w);
+                    if (v != 0ULL) return static_cast<i32>(w * 64u + static_cast<u32>(__builtin_ctzll(v)));
+                }
+                if ((ts & (1ULL << 63u)) != 0ULL) [[unlikely]] {
+                    for (u32 w = K + 63u; w < n; ++w) {
+                        const u64 v = src.word(w);
+                        if (v != 0ULL) return static_cast<i32>(w * 64u + static_cast<u32>(__builtin_ctzll(v)));
+                    }
+                }
             }
         }
         return -1;
+    }
+
+    // --- 1 Lõi Tail Duy Nhất Cho Cả Mask<u64[], K> lẫn Mask<u64*, K> (0 lặp code, clean-zero + sparse + SIMD128!) ---
+    static inline void clear_tail(u64* __restrict tail, u32 tailCount, u64 oldSum) noexcept {
+        if ((oldSum & (1ULL << 63u)) == 0ULL && __builtin_popcountll(oldSum) <= 8) {
+            u64 s = oldSum;
+            while (s != 0ULL) tail[BitOps<u64>::pop_lsb(s)] = 0ULL;
+        } else if (tailCount > 0u) {
+            std::memset(tail, 0, static_cast<usize>(tailCount) * sizeof(u64));
+        }
+    }
+
+    template <u32 K, BitSource Src>
+    [[nodiscard]] static inline u64 assign_tail(
+        u64* __restrict dstTail, u32 oldCount, u32 needExt, u64 oldSum, const Src& src
+    ) noexcept {
+        const u64 srcSum = src.tail_summary();
+        if constexpr (Src::kFixedWords <= K) {
+            if (((srcSum | oldSum) & (1ULL << 63u)) == 0ULL && srcSum != 0ULL && __builtin_popcountll(srcSum) <= 8) {
+                u64 stale = oldSum & ~srcSum;
+                while (stale != 0ULL) dstTail[BitOps<u64>::pop_lsb(stale)] = 0ULL;
+                u64 s = srcSum;
+                u64 newSum = 0ULL;
+                while (s != 0ULL) {
+                    const u32 ew = BitOps<u64>::pop_lsb(s);
+                    if (ew < needExt) {
+                        const u64 v = src.word(K + ew);
+                        dstTail[ew] = v;
+                        if (v != 0ULL) newSum |= (1ULL << ew);
+                    }
+                }
+                return newSum;
+            }
+        }
+        u64 sum = 0ULL;
+        u32 ew = 0u;
+#if defined(__wasm_simd128__)
+        const v128_t zero = wasm_i64x2_splat(0LL);
+        for (; ew + 1u < needExt; ew += 2u) {
+            const v128_t v = src.word_v128(K + ew);
+            wasm_v128_store(&dstTail[ew], v);
+            const u32 nz = static_cast<u32>(wasm_i64x2_bitmask(wasm_i64x2_ne(v, zero)));
+            if (nz != 0u) {
+                if (ew < 62u) [[likely]] sum |= (static_cast<u64>(nz) << ew);
+                else {
+                    if (nz & 1u) sum |= tail_bit(ew);
+                    if (nz & 2u) sum |= tail_bit(ew + 1u);
+                }
+            }
+        }
+#endif
+        for (; ew < needExt; ++ew) {
+            const u64 v = src.word(K + ew);
+            dstTail[ew] = v;
+            if (v != 0ULL) sum |= tail_bit(ew);
+        }
+        if (oldCount > needExt) {
+            std::memset(dstTail + needExt, 0, static_cast<usize>(oldCount - needExt) * sizeof(u64));
+        }
+        return sum;
+    }
+
+    template <typename Op, u32 K, BitSource Src>
+    [[nodiscard]] static inline u64 apply_tail(
+        u64* __restrict dstTail, u32 oldCount, u32 lim, u64 curSum, const Src& src
+    ) noexcept {
+        const u64 srcSum = src.tail_summary();
+        if constexpr (std::is_same_v<Op, OpAnd>) {
+            if ((curSum & (1ULL << 63u)) == 0ULL && __builtin_popcountll(curSum) <= 8) {
+                u64 s = curSum;
+                u64 newSum = 0ULL;
+                while (s != 0ULL) {
+                    const u32 ew = BitOps<u64>::pop_lsb(s);
+                    const u64 nw = (ew < lim) ? (dstTail[ew] & src.word(K + ew)) : 0ULL;
+                    dstTail[ew] = nw;
+                    if (nw != 0ULL) newSum |= (1ULL << ew);
+                }
+                return newSum;
+            }
+        } else if constexpr (std::is_same_v<Op, OpSub>) {
+            const u64 overlap = curSum & srcSum;
+            if ((overlap & (1ULL << 63u)) == 0ULL && __builtin_popcountll(overlap) <= 8) {
+                u64 s = overlap;
+                u64 newSum = curSum;
+                while (s != 0ULL) {
+                    const u32 ew = BitOps<u64>::pop_lsb(s);
+                    if (ew < lim) {
+                        const u64 nw = dstTail[ew] & ~src.word(K + ew);
+                        dstTail[ew] = nw;
+                        if (nw == 0ULL) newSum &= ~(1ULL << ew);
+                    }
+                }
+                return newSum;
+            }
+        } else {
+            if constexpr (Src::kFixedWords <= K) {
+                if ((srcSum & (1ULL << 63u)) == 0ULL && srcSum != 0ULL && __builtin_popcountll(srcSum) <= 8) {
+                    u64 s = srcSum;
+                    u64 newSum = curSum;
+                    while (s != 0ULL) {
+                        const u32 ew = BitOps<u64>::pop_lsb(s);
+                        if (ew < lim) {
+                            const u64 nw = Op::apply(dstTail[ew], src.word(K + ew));
+                            dstTail[ew] = nw;
+                            if (nw != 0ULL) newSum |= (1ULL << ew);
+                            else            newSum &= ~(1ULL << ew);
+                        }
+                    }
+                    return newSum;
+                }
+            }
+        }
+        u64 sum = 0ULL;
+        u32 ew = 0u;
+#if defined(__wasm_simd128__)
+        const v128_t zero = wasm_i64x2_splat(0LL);
+        for (; ew + 1u < lim; ew += 2u) {
+            const v128_t v = Op::apply_v128(wasm_v128_load(&dstTail[ew]), src.word_v128(K + ew));
+            wasm_v128_store(&dstTail[ew], v);
+            const u32 nz = static_cast<u32>(wasm_i64x2_bitmask(wasm_i64x2_ne(v, zero)));
+            if (nz != 0u) {
+                if (ew < 62u) [[likely]] sum |= (static_cast<u64>(nz) << ew);
+                else {
+                    if (nz & 1u) sum |= tail_bit(ew);
+                    if (nz & 2u) sum |= tail_bit(ew + 1u);
+                }
+            }
+        }
+#endif
+        for (; ew < lim; ++ew) {
+            const u64 v = Op::apply(dstTail[ew], src.word(K + ew));
+            dstTail[ew] = v;
+            if (v != 0ULL) sum |= tail_bit(ew);
+        }
+        if constexpr (std::is_same_v<Op, OpAnd>) {
+            if (oldCount > lim) {
+                std::memset(dstTail + lim, 0, static_cast<usize>(oldCount - lim) * sizeof(u64));
+            }
+        }
+        return sum;
     }
 };
 
@@ -634,13 +879,29 @@ struct BitExpr : BitBase<BitExpr<Op, L, R>> {
     [[nodiscard]] [[gnu::always_inline]] constexpr u32 depth() const noexcept { return word_count(); }
     [[nodiscard]] [[gnu::always_inline]] constexpr bool has_tail() const noexcept {
         if constexpr (std::is_same_v<Op, OpAnd>) {
-            return (lhs.has_tail() && (R::kFixedWords > kFixedWords || rhs.has_tail())) ||
-                   (rhs.has_tail() && (L::kFixedWords > kFixedWords || lhs.has_tail())) ||
-                   (L::kFixedWords != R::kFixedWords && false);
+            if constexpr (L::kFixedWords == R::kFixedWords) {
+                return (lhs.tail_summary() & rhs.tail_summary()) != 0ULL;
+            } else {
+                return (lhs.has_tail() && (R::kFixedWords > kFixedWords || rhs.has_tail())) ||
+                       (rhs.has_tail() && (L::kFixedWords > kFixedWords || lhs.has_tail()));
+            }
         } else if constexpr (std::is_same_v<Op, OpSub>) {
-            return (L::kFixedWords > kFixedWords) || lhs.has_tail();
+            if constexpr (L::kFixedWords == R::kFixedWords) return lhs.tail_summary() != 0ULL;
+            else return (L::kFixedWords > kFixedWords) || lhs.has_tail();
         } else {
-            return (L::kFixedWords > kFixedWords) || (R::kFixedWords > kFixedWords) || lhs.has_tail() || rhs.has_tail();
+            if constexpr (L::kFixedWords == R::kFixedWords) return (lhs.tail_summary() | rhs.tail_summary()) != 0ULL;
+            else return (L::kFixedWords > kFixedWords) || (R::kFixedWords > kFixedWords) || lhs.has_tail() || rhs.has_tail();
+        }
+    }
+    [[nodiscard]] [[gnu::always_inline]] constexpr u64 tail_summary() const noexcept {
+        if constexpr (L::kFixedWords != R::kFixedWords) {
+            return has_tail() ? ~0ULL : 0ULL;
+        } else if constexpr (std::is_same_v<Op, OpAnd>) {
+            return lhs.tail_summary() & rhs.tail_summary();
+        } else if constexpr (std::is_same_v<Op, OpSub>) {
+            return lhs.tail_summary();
+        } else {
+            return lhs.tail_summary() | rhs.tail_summary();
         }
     }
     [[nodiscard]] [[gnu::always_inline]] constexpr u64 fixed_word(u32 w) const noexcept {
@@ -649,6 +910,9 @@ struct BitExpr : BitBase<BitExpr<Op, L, R>> {
 #if defined(__wasm_simd128__)
     [[nodiscard]] [[gnu::always_inline]] inline v128_t fixed_v128(u32 w) const noexcept {
         return Op::apply_v128(lhs.fixed_v128(w), rhs.fixed_v128(w));
+    }
+    [[nodiscard]] [[gnu::always_inline]] inline v128_t word_v128(u32 w) const noexcept {
+        return Op::apply_v128(lhs.word_v128(w), rhs.word_v128(w));
     }
 #endif
     [[nodiscard]] [[gnu::always_inline]] constexpr u64 word(u32 w) const noexcept {
@@ -660,25 +924,35 @@ struct BitExpr : BitBase<BitExpr<Op, L, R>> {
 
 // ============================================================================
 // 2D. Mask<const u64*, K> & Mask<u64*, K>: Non-Owning Bank View (K bất kỳ!)
+//     Mang trực tiếp 64-bit exact tailSum (0 null-check, 16B vừa thanh ghi wasm32!)
 // ============================================================================
 template <usize MinBlocks>
 struct Mask<const u64*, MinBlocks> : detail::BitBase<Mask<const u64*, MinBlocks>> {
     static constexpr u32  kFixedWords = static_cast<u32>(MinBlocks);
     static constexpr bool kIsDynamic  = true;
 
-    const u64* ptr_   = detail::kZeroSentinel;
-    u32        count_ = static_cast<u32>(MinBlocks);
+    const u64* ptr_     = detail::kZeroSentinel;
+    u32        count_   = static_cast<u32>(MinBlocks);
+    u64        tailSum_ = 0ULL;
 
     constexpr Mask() noexcept = default;
-    constexpr Mask(const u64* p, u32 n) noexcept : ptr_(p), count_(n) {}
+    constexpr Mask(const u64* p, u32 n) noexcept
+        : ptr_(p), count_(n), tailSum_((n > kFixedWords) ? ~0ULL : 0ULL) {}
+    constexpr Mask(const u64* p, u32 n, u64 tailSum) noexcept
+        : ptr_(p), count_(n), tailSum_(tailSum) {}
 
     [[nodiscard]] [[gnu::always_inline]] constexpr const u64* data() const noexcept { return ptr_; }
     [[nodiscard]] [[gnu::always_inline]] constexpr u32 word_count() const noexcept { return count_; }
     [[nodiscard]] [[gnu::always_inline]] constexpr u32 depth() const noexcept { return count_; }
-    [[nodiscard]] [[gnu::always_inline]] constexpr bool has_tail() const noexcept { return count_ > kFixedWords; }
+    [[nodiscard]] [[gnu::always_inline]] constexpr bool has_tail() const noexcept { return tailSum_ != 0ULL; }
+    [[nodiscard]] [[gnu::always_inline]] constexpr u64 tail_summary() const noexcept { return tailSum_; }
     [[nodiscard]] [[gnu::always_inline]] constexpr u64 fixed_word(u32 w) const noexcept { return ptr_[w]; }
 #if defined(__wasm_simd128__)
     [[nodiscard]] [[gnu::always_inline]] inline v128_t fixed_v128(u32 w) const noexcept { return wasm_v128_load(&ptr_[w]); }
+    [[nodiscard]] [[gnu::always_inline]] inline v128_t word_v128(u32 w) const noexcept {
+        if (w + 1u < count_) [[likely]] return wasm_v128_load(&ptr_[w]);
+        return wasm_i64x2_make(static_cast<i64>(word(w)), static_cast<i64>(word(w + 1u)));
+    }
 #endif
     [[nodiscard]] [[gnu::always_inline]] constexpr u64 word(usize b) const noexcept { return (b < count_) ? ptr_[b] : 0ULL; }
     [[nodiscard]] [[gnu::always_inline]] constexpr bool is_full() const noexcept {
@@ -693,43 +967,116 @@ struct Mask<u64*, MinBlocks> : detail::BitBase<Mask<u64*, MinBlocks>> {
     static constexpr u32  kFixedWords = static_cast<u32>(MinBlocks);
     static constexpr bool kIsDynamic  = true;
 
-    u64* ptr_   = nullptr;
-    u32  count_ = 0u;
+    u64* ptr_;
+    u32  count_;
+    u64* tailSumPtr_; // Invariant-by-Construction: luôn trỏ tới &Bank::tailSums[rowId] (0 null-check, 0 global sink!)
 
-    constexpr Mask() noexcept = default;
-    constexpr Mask(u64* p, u32 n) noexcept : ptr_(p), count_(n) {}
+    constexpr Mask(u64* p, u32 n, u64* tailSumPtr) noexcept
+        : ptr_(p), count_(n), tailSumPtr_(tailSumPtr) {}
 
-    [[nodiscard]] [[gnu::always_inline]] constexpr operator Mask<const u64*, MinBlocks>() const noexcept { return { ptr_, count_ }; }
+    [[nodiscard]] [[gnu::always_inline]] constexpr operator Mask<const u64*, MinBlocks>() const noexcept {
+        return { ptr_, count_, *tailSumPtr_ };
+    }
     [[nodiscard]] [[gnu::always_inline]] constexpr u64* data() noexcept { return ptr_; }
     [[nodiscard]] [[gnu::always_inline]] constexpr const u64* data() const noexcept { return ptr_; }
     [[nodiscard]] [[gnu::always_inline]] constexpr u32 word_count() const noexcept { return count_; }
     [[nodiscard]] [[gnu::always_inline]] constexpr u32 depth() const noexcept { return count_; }
-    [[nodiscard]] [[gnu::always_inline]] constexpr bool has_tail() const noexcept { return count_ > kFixedWords; }
+    [[nodiscard]] [[gnu::always_inline]] constexpr bool has_tail() const noexcept { return *tailSumPtr_ != 0ULL; }
+    [[nodiscard]] [[gnu::always_inline]] constexpr u64 tail_summary() const noexcept { return *tailSumPtr_; }
     [[nodiscard]] [[gnu::always_inline]] constexpr u64 fixed_word(u32 w) const noexcept { return ptr_[w]; }
 #if defined(__wasm_simd128__)
     [[nodiscard]] [[gnu::always_inline]] inline v128_t fixed_v128(u32 w) const noexcept { return wasm_v128_load(&ptr_[w]); }
+    [[nodiscard]] [[gnu::always_inline]] inline v128_t word_v128(u32 w) const noexcept {
+        if (w + 1u < count_) [[likely]] return wasm_v128_load(&ptr_[w]);
+        return wasm_i64x2_make(static_cast<i64>(word(w)), static_cast<i64>(word(w + 1u)));
+    }
 #endif
     [[nodiscard]] [[gnu::always_inline]] constexpr u64 word(usize b) const noexcept { return (b < count_) ? ptr_[b] : 0ULL; }
     [[gnu::always_inline]] inline void clear() noexcept {
         if constexpr (kFixedWords > 0u) detail::BitKernel::clear_fixed<kFixedWords>(ptr_);
-        if (count_ > kFixedWords) [[unlikely]] std::memset(ptr_ + kFixedWords, 0, static_cast<usize>(count_ - kFixedWords) * sizeof(u64));
+        const u64 oldSum = *tailSumPtr_;
+        if (oldSum != 0ULL) [[unlikely]] {
+            detail::BitKernel::clear_tail(ptr_ + kFixedWords, count_ - kFixedWords, oldSum);
+            *tailSumPtr_ = 0ULL;
+        }
     }
     [[gnu::always_inline]] inline void set_bit(usize slot, bool val = true) noexcept {
         const u32 w = static_cast<u32>(slot >> 6);
         const u64 s = slot & 63u;
-        ptr_[w] = (ptr_[w] & ~(1ULL << s)) | (static_cast<u64>(val) << s);
+        const u64 nw = (ptr_[w] & ~(1ULL << s)) | (static_cast<u64>(val) << s);
+        ptr_[w] = nw;
+        if (w >= kFixedWords) [[unlikely]] {
+            const u32 ew = w - kFixedWords;
+            if (val) *tailSumPtr_ |= detail::tail_bit(ew);
+            else if (nw == 0ULL && ew < 63u) *tailSumPtr_ &= ~(1ULL << ew);
+        }
     }
-    [[gnu::always_inline]] inline void clear_bit(usize slot) noexcept { ptr_[slot >> 6] &= ~(1ULL << (slot & 63u)); }
+    [[gnu::always_inline]] inline void clear_bit(usize slot) noexcept {
+        const u32 w = static_cast<u32>(slot >> 6);
+        const u64 nw = ptr_[w] & ~(1ULL << (slot & 63u));
+        ptr_[w] = nw;
+        if (w >= kFixedWords && nw == 0ULL) [[unlikely]] {
+            const u32 ew = w - kFixedWords;
+            if (ew < 63u) *tailSumPtr_ &= ~(1ULL << ew);
+        }
+    }
     [[nodiscard]] [[gnu::always_inline]] inline u32 pop_lsb() noexcept {
-        for (u32 w = 0u; w < count_; ++w) if (ptr_[w] != 0ULL) return (w << 6) | BitOps<u64>::pop_lsb(ptr_[w]);
+        #pragma clang loop unroll(full)
+        for (u32 w = 0u; w < kFixedWords; ++w) {
+            if (ptr_[w] != 0ULL) [[likely]] return (w << 6) | BitOps<u64>::pop_lsb(ptr_[w]);
+        }
+        const u64 sum = *tailSumPtr_;
+        if (sum != 0ULL) [[unlikely]] {
+            const u64 lo = sum & ~(1ULL << 63u);
+            if (lo != 0ULL) {
+                const u32 ew = BitOps<u64>::lsb(lo);
+                const u32 w = kFixedWords + ew;
+                const u32 b = BitOps<u64>::pop_lsb(ptr_[w]);
+                if (ptr_[w] == 0ULL) *tailSumPtr_ &= ~(1ULL << ew);
+                return (w << 6) | b;
+            }
+            for (u32 w = kFixedWords + 63u; w < count_; ++w) {
+                if (ptr_[w] != 0ULL) return (w << 6) | BitOps<u64>::pop_lsb(ptr_[w]);
+            }
+            *tailSumPtr_ &= ~(1ULL << 63u);
+        }
         return INVALID_U32;
     }
-    [[gnu::always_inline]] inline void rebind(u64* p, u32 n) noexcept { ptr_ = p; count_ = n; }
+
+    template <typename Op, detail::BitSource Src>
+    [[gnu::noinline]] void apply_tail_cold(const Src& src) noexcept {
+        const u32 tailCap = count_ - kFixedWords;
+        const u64 curSum = *tailSumPtr_;
+        if constexpr (std::is_same_v<Op, detail::OpAnd>) {
+            if ((curSum & src.tail_summary()) == 0ULL) {
+                detail::BitKernel::clear_tail(ptr_ + kFixedWords, tailCap, curSum);
+                *tailSumPtr_ = 0ULL;
+                return;
+            }
+        } else if constexpr (std::is_same_v<Op, detail::OpSub>) {
+            if ((curSum & src.tail_summary()) == 0ULL) return;
+        }
+        *tailSumPtr_ = detail::BitKernel::apply_tail<Op, kFixedWords>(ptr_ + kFixedWords, tailCap, tailCap, curSum, src);
+    }
+
+    template <detail::BitSource Src>
+    [[gnu::noinline]] void assign_tail_cold(const Src& src) noexcept {
+        const u32 tailCap = count_ - kFixedWords;
+        const u64 oldSum = *tailSumPtr_;
+        if (src.tail_summary() == 0ULL) {
+            if (oldSum != 0ULL) {
+                detail::BitKernel::clear_tail(ptr_ + kFixedWords, tailCap, oldSum);
+                *tailSumPtr_ = 0ULL;
+            }
+            return;
+        }
+        *tailSumPtr_ = detail::BitKernel::assign_tail<kFixedWords>(ptr_ + kFixedWords, tailCap, tailCap, oldSum, src);
+    }
 
     [[gnu::always_inline]] inline Mask& operator=(const Mask& rhs) noexcept {
         if constexpr (kFixedWords > 0u) detail::BitKernel::copy_fixed<kFixedWords>(ptr_, rhs.ptr_);
-        if (count_ > kFixedWords) [[unlikely]] {
-            for (u32 w = kFixedWords; w < count_; ++w) ptr_[w] = rhs.word(w);
+        if (count_ > kFixedWords && ((*tailSumPtr_ | *rhs.tailSumPtr_) != 0ULL)) [[unlikely]] {
+            assign_tail_cold(rhs);
         }
         return *this;
     }
@@ -737,33 +1084,33 @@ struct Mask<u64*, MinBlocks> : detail::BitBase<Mask<u64*, MinBlocks>> {
     requires (!std::is_same_v<std::remove_cvref_t<Src>, Mask>)
     [[gnu::always_inline]] inline Mask& operator=(const Src& src) noexcept {
         if constexpr (kFixedWords > 0u) detail::BitKernel::eval_fixed<kFixedWords>(ptr_, src);
-        if (count_ > kFixedWords) [[unlikely]] {
-            for (u32 w = kFixedWords; w < count_; ++w) ptr_[w] = src.word(w);
+        if (count_ > kFixedWords && ((*tailSumPtr_ | src.tail_summary()) != 0ULL)) [[unlikely]] {
+            assign_tail_cold(src);
         }
         return *this;
     }
     template <detail::BitSource Src>
     [[gnu::always_inline]] inline Mask& operator|=(const Src& src) noexcept {
         if constexpr (kFixedWords > 0u) detail::BitKernel::apply_fixed<detail::OpOr, kFixedWords>(ptr_, src);
-        if (count_ > kFixedWords) [[unlikely]] { for (u32 w = kFixedWords; w < count_; ++w) ptr_[w] |= src.word(w); }
+        if (count_ > kFixedWords && src.has_tail()) [[unlikely]] apply_tail_cold<detail::OpOr>(src);
         return *this;
     }
     template <detail::BitSource Src>
     [[gnu::always_inline]] inline Mask& operator&=(const Src& src) noexcept {
         if constexpr (kFixedWords > 0u) detail::BitKernel::apply_fixed<detail::OpAnd, kFixedWords>(ptr_, src);
-        if (count_ > kFixedWords) [[unlikely]] { for (u32 w = kFixedWords; w < count_; ++w) ptr_[w] &= src.word(w); }
+        if (count_ > kFixedWords && (*tailSumPtr_ != 0ULL)) [[unlikely]] apply_tail_cold<detail::OpAnd>(src);
         return *this;
     }
     template <detail::BitSource Src>
     [[gnu::always_inline]] inline Mask& operator^=(const Src& src) noexcept {
         if constexpr (kFixedWords > 0u) detail::BitKernel::apply_fixed<detail::OpXor, kFixedWords>(ptr_, src);
-        if (count_ > kFixedWords) [[unlikely]] { for (u32 w = kFixedWords; w < count_; ++w) ptr_[w] ^= src.word(w); }
+        if (count_ > kFixedWords && src.has_tail()) [[unlikely]] apply_tail_cold<detail::OpXor>(src);
         return *this;
     }
     template <detail::BitSource Src>
     [[gnu::always_inline]] inline Mask& operator-=(const Src& src) noexcept {
         if constexpr (kFixedWords > 0u) detail::BitKernel::apply_fixed<detail::OpSub, kFixedWords>(ptr_, src);
-        if (count_ > kFixedWords) [[unlikely]] { for (u32 w = kFixedWords; w < count_; ++w) ptr_[w] &= ~src.word(w); }
+        if (count_ > kFixedWords && ((*tailSumPtr_ & src.tail_summary()) != 0ULL)) [[unlikely]] apply_tail_cold<detail::OpSub>(src);
         return *this;
     }
 };
@@ -816,15 +1163,19 @@ struct alignas(8) Mask<u64[Blocks], Unused> : detail::BitBase<Mask<u64[Blocks], 
     [[nodiscard]] [[gnu::always_inline]] constexpr u32 word_count() const noexcept { return kDepth; }
     [[nodiscard]] [[gnu::always_inline]] constexpr u32 depth() const noexcept { return kDepth; }
     [[nodiscard]] [[gnu::always_inline]] constexpr bool has_tail() const noexcept { return false; }
+    [[nodiscard]] [[gnu::always_inline]] constexpr u64 tail_summary() const noexcept { return 0ULL; }
     [[nodiscard]] [[gnu::always_inline]] constexpr u64 fixed_word(u32 w) const noexcept { return words[w]; }
 #if defined(__wasm_simd128__)
     [[nodiscard]] [[gnu::always_inline]] inline v128_t fixed_v128(u32 w) const noexcept { return wasm_v128_load(&words[w]); }
+    [[nodiscard]] [[gnu::always_inline]] inline v128_t word_v128(u32 w) const noexcept {
+        if (w + 1u < kDepth) [[likely]] return wasm_v128_load(&words[w]);
+        return wasm_i64x2_make(static_cast<i64>(word(w)), static_cast<i64>(word(w + 1u)));
+    }
 #endif
     [[nodiscard]] [[gnu::always_inline]] constexpr u64 word(usize b) const noexcept { return (b < Blocks) ? words[b] : 0ULL; }
     [[nodiscard]] [[gnu::always_inline]] constexpr u64* data() noexcept { return words.data(); }
     [[nodiscard]] [[gnu::always_inline]] constexpr const u64* data() const noexcept { return words.data(); }
-    [[nodiscard]] [[gnu::always_inline]] constexpr operator Mask<const u64*, Blocks>() const noexcept { return { words.data(), kDepth }; }
-    [[nodiscard]] [[gnu::always_inline]] constexpr operator Mask<u64*, Blocks>() noexcept { return { words.data(), kDepth }; }
+    [[nodiscard]] [[gnu::always_inline]] constexpr operator Mask<const u64*, Blocks>() const noexcept { return { words.data(), kDepth, 0ULL }; }
 
     [[gnu::always_inline]] inline void clear() noexcept { detail::BitKernel::clear_fixed<kDepth>(words.data()); }
     [[nodiscard]] [[gnu::always_inline]] constexpr bool is_full() const noexcept {
@@ -958,9 +1309,14 @@ struct alignas(Blocks >= 2 ? 16 : 8) Mask<u64[], Blocks> : detail::BitBase<Mask<
     using Base::operator!=;
 
     alignas(Blocks >= 2 ? 16 : 8) u64 words_[Blocks]{};
-    u64* ext_      = nullptr;
-    u32  extCount_ = 0u;
-    u32  extCap_   = 0u;
+    u64  extSummary_ = 0ULL; // Hierarchical 64-bit summary: bit i (0..62) = ext_[i] != 0, bit 63 = any ext_[63..] != 0
+    u64* ext_        = nullptr;
+    u16  extCount_   = 0u;
+    u16  extCap_     = 0u;
+
+    [[nodiscard]] [[gnu::always_inline]] static constexpr u64 ext_bit(u32 ew) noexcept {
+        return 1ULL << ((ew < 63u) ? ew : 63u);
+    }
 
     Mask() noexcept = default;
     explicit Mask(u64 single_word) noexcept { words_[0] = single_word; }
@@ -968,12 +1324,12 @@ struct alignas(Blocks >= 2 ? 16 : 8) Mask<u64[], Blocks> : detail::BitBase<Mask<
 
     Mask(const Mask& o) noexcept {
         detail::BitKernel::copy_fixed<kFixedWords>(words_, o.words_);
-        if (o.extCount_ != 0u) [[unlikely]] init_ext_copy_cold(o);
+        if (o.extSummary_ != 0ULL) [[unlikely]] init_ext_copy_cold(o);
     }
     Mask(Mask&& o) noexcept {
         detail::BitKernel::copy_fixed<kFixedWords>(words_, o.words_);
-        ext_ = o.ext_; extCount_ = o.extCount_; extCap_ = o.extCap_;
-        o.ext_ = nullptr; o.extCount_ = 0u; o.extCap_ = 0u;
+        extSummary_ = o.extSummary_; ext_ = o.ext_; extCount_ = o.extCount_; extCap_ = o.extCap_;
+        o.extSummary_ = 0ULL; o.ext_ = nullptr; o.extCount_ = 0u; o.extCap_ = 0u;
         detail::BitKernel::clear_fixed<kFixedWords>(o.words_);
     }
     template <detail::BitSource Src> requires (!std::is_same_v<std::remove_cvref_t<Src>, Mask>)
@@ -981,41 +1337,56 @@ struct alignas(Blocks >= 2 ? 16 : 8) Mask<u64[], Blocks> : detail::BitBase<Mask<
 
     [[gnu::always_inline]] inline Mask& operator=(const Mask& o) noexcept {
         detail::BitKernel::copy_fixed<kFixedWords>(words_, o.words_);
-        if ((extCount_ | o.extCount_) != 0u) [[unlikely]] copy_ext_cold(o);
+        if ((extSummary_ | o.extSummary_) != 0ULL) [[unlikely]] copy_ext_cold(o);
         return *this;
     }
     [[gnu::always_inline]] inline Mask& operator=(Mask&& o) noexcept {
         if (this == &o) return *this;
         if (ext_ != nullptr) [[unlikely]] free_ext_cold();
         detail::BitKernel::copy_fixed<kFixedWords>(words_, o.words_);
-        ext_ = o.ext_; extCount_ = o.extCount_; extCap_ = o.extCap_;
-        o.ext_ = nullptr; o.extCount_ = 0u; o.extCap_ = 0u;
+        extSummary_ = o.extSummary_; ext_ = o.ext_; extCount_ = o.extCount_; extCap_ = o.extCap_;
+        o.extSummary_ = 0ULL; o.ext_ = nullptr; o.extCount_ = 0u; o.extCap_ = 0u;
         detail::BitKernel::clear_fixed<kFixedWords>(o.words_);
         return *this;
     }
     template <detail::BitSource Src> requires (!std::is_same_v<std::remove_cvref_t<Src>, Mask>)
     [[gnu::always_inline]] inline Mask& operator=(const Src& src) noexcept { assign_from(src); return *this; }
 
-    // --- BitSource interface (0 pointer aliasing trên words_!) ---
+    // --- BitSource interface (0 pointer aliasing trên words_ + O(1) hierarchical tail_summary!) ---
     [[nodiscard]] [[gnu::always_inline]] inline u64* fixed_data() noexcept { return words_; }
     [[nodiscard]] [[gnu::always_inline]] inline const u64* fixed_data() const noexcept { return words_; }
-    [[nodiscard]] [[gnu::always_inline]] constexpr u32 word_count() const noexcept { return kFixedWords + extCount_; }
-    [[nodiscard]] [[gnu::always_inline]] constexpr bool has_tail() const noexcept { return extCount_ != 0u; }
-    [[nodiscard]] [[gnu::always_inline]] constexpr u32 capacity_depth() const noexcept { return kFixedWords + extCap_; }
+    [[nodiscard]] [[gnu::always_inline]] constexpr u32 word_count() const noexcept { return kFixedWords + static_cast<u32>(extCount_); }
+    [[nodiscard]] [[gnu::always_inline]] constexpr bool has_tail() const noexcept { return extSummary_ != 0ULL; }
+    [[nodiscard]] [[gnu::always_inline]] constexpr u64 tail_summary() const noexcept { return extSummary_; }
+    [[nodiscard]] [[gnu::always_inline]] constexpr u32 capacity_depth() const noexcept { return kFixedWords + static_cast<u32>(extCap_); }
     [[nodiscard]] [[gnu::always_inline]] constexpr bool is_inline() const noexcept { return ext_ == nullptr; }
     [[nodiscard]] [[gnu::always_inline]] constexpr u64 fixed_word(u32 w) const noexcept { return words_[w]; }
 #if defined(__wasm_simd128__)
     [[nodiscard]] [[gnu::always_inline]] inline v128_t fixed_v128(u32 w) const noexcept { return wasm_v128_load(&words_[w]); }
+    [[nodiscard]] [[gnu::always_inline]] inline v128_t word_v128(u32 w) const noexcept {
+        if (w + 1u < Blocks) [[likely]] return wasm_v128_load(&words_[w]);
+        if (w >= Blocks) {
+            const u32 ew = w - kFixedWords;
+            if (ew + 1u < static_cast<u32>(extCount_)) [[likely]] return wasm_v128_load(&ext_[ew]);
+        }
+        return wasm_i64x2_make(static_cast<i64>(word(w)), static_cast<i64>(word(w + 1u)));
+    }
 #endif
     [[nodiscard]] [[gnu::always_inline]] inline u64 word(usize b) const noexcept {
         if (b < Blocks) [[likely]] return words_[b];
         const usize ew = b - Blocks;
-        return (ew < extCount_) ? ext_[ew] : 0ULL;
+        return (ew < static_cast<usize>(extCount_)) ? ext_[ew] : 0ULL;
     }
 
     [[nodiscard]] inline u32 depth() const noexcept {
-        if (extCount_ != 0u) [[unlikely]] {
-            for (u32 i = extCount_; i > 0u; --i) if (ext_[i - 1u] != 0ULL) return kFixedWords + i;
+        if (extSummary_ != 0ULL) [[unlikely]] {
+            if ((extSummary_ & (1ULL << 63u)) != 0ULL) [[unlikely]] {
+                for (u32 i = static_cast<u32>(extCount_); i > 63u; --i) {
+                    if (ext_[i - 1u] != 0ULL) return kFixedWords + i;
+                }
+            }
+            const u64 lo = extSummary_ & ~(1ULL << 63u);
+            if (lo != 0ULL) return kFixedWords + static_cast<u32>(64 - __builtin_clzll(lo));
         }
         for (u32 w = kFixedWords; w > 1u; --w) if (words_[w - 1u] != 0ULL) return w;
         return 1u;
@@ -1029,37 +1400,47 @@ struct alignas(Blocks >= 2 ? 16 : 8) Mask<u64[], Blocks> : detail::BitBase<Mask<
     }
 
     [[gnu::noinline]] void reserve_depth(u32 minCapDepth) noexcept {
-        if (minCapDepth <= kFixedWords + extCap_) return;
+        if (minCapDepth <= kFixedWords + static_cast<u32>(extCap_)) return;
         const u32 needExt = minCapDepth - kFixedWords;
-        u32 newCap = (extCap_ >= 4u) ? extCap_ : 4u;
+        u32 newCap = (extCap_ >= 4u) ? static_cast<u32>(extCap_) : 4u;
         while (newCap < needExt) newCap <<= 1u;
         u64* nextPtr = static_cast<u64*>(std_aligned_alloc(64, static_cast<usize>(newCap) * sizeof(u64)));
         if (extCount_ > 0u) std::memcpy(nextPtr, ext_, static_cast<usize>(extCount_) * sizeof(u64));
+        // Clean-zero invariant: mọi word [extCount_..newCap) luôn = 0ULL từ lúc cấp phát
+        std::memset(nextPtr + extCount_, 0, static_cast<usize>(newCap - extCount_) * sizeof(u64));
         if (ext_ != nullptr) std_aligned_free(ext_);
         ext_    = nextPtr;
-        extCap_ = newCap;
+        extCap_ = static_cast<u16>(newCap);
     }
 
     [[gnu::noinline]] void grow_to(u32 neededDepth) noexcept {
         if (neededDepth <= kFixedWords) return;
         const u32 needExt = neededDepth - kFixedWords;
-        if (needExt <= extCount_) return;
-        if (needExt > extCap_) reserve_depth(neededDepth);
-        std::memset(ext_ + extCount_, 0, static_cast<usize>(needExt - extCount_) * sizeof(u64));
-        extCount_ = needExt;
+        if (needExt <= static_cast<u32>(extCount_)) return;
+        if (needExt > static_cast<u32>(extCap_)) reserve_depth(neededDepth);
+        // [extCount_..extCap_) đã sạch 0 theo bất biến clean-zero
+        extCount_ = static_cast<u16>(needExt);
     }
 
     inline void compact() noexcept {
         while (extCount_ > 0u && ext_[extCount_ - 1u] == 0ULL) --extCount_;
-        if (extCount_ == 0u && ext_ != nullptr) {
-            std_aligned_free(ext_);
-            ext_ = nullptr; extCap_ = 0u;
+        if (extCount_ <= 63u) extSummary_ &= ~(1ULL << 63u);
+        if (extCount_ == 0u) {
+            extSummary_ = 0ULL;
+            if (ext_ != nullptr) {
+                std_aligned_free(ext_);
+                ext_ = nullptr; extCap_ = 0u;
+            }
         }
     }
 
     [[gnu::always_inline]] inline void clear() noexcept {
         detail::BitKernel::clear_fixed<kFixedWords>(words_);
-        if (extCount_ != 0u) [[unlikely]] extCount_ = 0u;
+        if (extSummary_ != 0ULL) [[unlikely]] {
+            clear_ext_cold();
+        } else if (extCount_ != 0u) [[unlikely]] {
+            extCount_ = 0u;
+        }
     }
 
     [[gnu::always_inline]] inline void set_bit(usize slot, bool val = true) noexcept {
@@ -1075,7 +1456,14 @@ struct alignas(Blocks >= 2 ? 16 : 8) Mask<u64[], Blocks> : detail::BitBase<Mask<
     [[gnu::always_inline]] inline void clear_bit(usize slot) noexcept {
         const u32 w = static_cast<u32>(slot >> 6);
         if (w < Blocks) [[likely]] words_[w] &= ~(1ULL << (slot & 63u));
-        else if (w - kFixedWords < extCount_) ext_[w - kFixedWords] &= ~(1ULL << (slot & 63u));
+        else {
+            const u32 ew = w - kFixedWords;
+            if (ew < static_cast<u32>(extCount_)) {
+                const u64 nw = ext_[ew] & ~(1ULL << (slot & 63u));
+                ext_[ew] = nw;
+                if (nw == 0ULL && ew < 63u) extSummary_ &= ~(1ULL << ew);
+            }
+        }
     }
 
     [[nodiscard]] inline u32 alloc_slot() noexcept {
@@ -1101,8 +1489,18 @@ struct alignas(Blocks >= 2 ? 16 : 8) Mask<u64[], Blocks> : detail::BitBase<Mask<
     [[nodiscard]] [[gnu::always_inline]] inline u32 pop_lsb() noexcept {
         #pragma clang loop unroll(full)
         for (u32 w = 0u; w < Blocks; ++w) if (words_[w] != 0ULL) return (w << 6) | BitOps<u64>::pop_lsb(words_[w]);
-        if (extCount_ != 0u) [[unlikely]] {
-            for (u32 ew = 0u; ew < extCount_; ++ew) if (ext_[ew] != 0ULL) return ((kFixedWords + ew) << 6) | BitOps<u64>::pop_lsb(ext_[ew]);
+        if (extSummary_ != 0ULL) [[unlikely]] {
+            const u64 lo = extSummary_ & ~(1ULL << 63u);
+            if (lo != 0ULL) [[likely]] {
+                const u32 ew = BitOps<u64>::lsb(lo);
+                const u32 b = BitOps<u64>::pop_lsb(ext_[ew]);
+                if (ext_[ew] == 0ULL) extSummary_ &= ~(1ULL << ew);
+                return ((kFixedWords + ew) << 6) | b;
+            }
+            for (u32 ew = 63u; ew < static_cast<u32>(extCount_); ++ew) {
+                if (ext_[ew] != 0ULL) return ((kFixedWords + ew) << 6) | BitOps<u64>::pop_lsb(ext_[ew]);
+            }
+            extSummary_ &= ~(1ULL << 63u);
         }
         return INVALID_U32;
     }
@@ -1117,12 +1515,20 @@ struct alignas(Blocks >= 2 ? 16 : 8) Mask<u64[], Blocks> : detail::BitBase<Mask<
         if (need > Blocks) r.grow_to(need);
         for (u32 w = 0u; w < full; ++w) {
             if (w < Blocks) r.words_[w] = ~0ULL;
-            else r.ext_[w - kFixedWords] = ~0ULL;
+            else {
+                const u32 ew = w - kFixedWords;
+                r.ext_[ew] = ~0ULL;
+                r.extSummary_ |= ext_bit(ew);
+            }
         }
         if (rem) {
             const u64 tail = (1ULL << rem) - 1ULL;
             if (full < Blocks) r.words_[full] = tail;
-            else r.ext_[full - kFixedWords] = tail;
+            else {
+                const u32 ew = full - kFixedWords;
+                r.ext_[ew] = tail;
+                r.extSummary_ |= ext_bit(ew);
+            }
         }
         return r;
     }
@@ -1148,7 +1554,7 @@ struct alignas(Blocks >= 2 ? 16 : 8) Mask<u64[], Blocks> : detail::BitBase<Mask<
     template <detail::BitSource Src>
     [[gnu::always_inline]] inline Mask& operator&=(const Src& src) noexcept {
         detail::BitKernel::apply_fixed<detail::OpAnd, kFixedWords>(words_, src);
-        if (extCount_ != 0u) [[unlikely]] apply_ext_cold<detail::OpAnd>(src);
+        if (extSummary_ != 0ULL) [[unlikely]] apply_ext_cold<detail::OpAnd>(src);
         return *this;
     }
     template <detail::BitSource Src>
@@ -1161,112 +1567,189 @@ struct alignas(Blocks >= 2 ? 16 : 8) Mask<u64[], Blocks> : detail::BitBase<Mask<
     template <detail::BitSource Src>
     [[gnu::always_inline]] inline Mask& operator-=(const Src& src) noexcept {
         detail::BitKernel::apply_fixed<detail::OpSub, kFixedWords>(words_, src);
-        if (extCount_ != 0u) [[unlikely]] apply_ext_cold<detail::OpSub>(src);
+        if (extSummary_ != 0ULL) [[unlikely]] apply_ext_cold<detail::OpSub>(src);
         return *this;
     }
     [[nodiscard]] [[gnu::always_inline]] inline bool operator==(const Mask& rhs) const noexcept { return detail::BitKernel::equal(*this, rhs); }
     [[nodiscard]] [[gnu::always_inline]] inline bool operator!=(const Mask& rhs) const noexcept { return !detail::BitKernel::equal(*this, rhs); }
 
-    // --- Bank Lồng Trực Tiếp: strideDepth_ >= Blocks, trả Mask<u64*, Blocks> 0-if ---
+    // --- Bank Lồng Trực Tiếp: strideDepth_ >= Blocks + 64-bit exact tailSums (0 null-check!) ---
     struct alignas(64) Bank {
         AlignedPtr<u64[]> words;
+        AlignedPtr<u64[]> tailSums;
         u32 rowCount_    = 0u;
         u32 strideDepth_ = static_cast<u32>(Blocks);
         u32 capWords_    = 0u;
+        u32 capRows_     = 0u;
 
         [[nodiscard]] [[gnu::always_inline]] constexpr u32 row_count() const noexcept { return rowCount_; }
         [[nodiscard]] [[gnu::always_inline]] constexpr u32 stride_depth() const noexcept { return strideDepth_; }
         [[nodiscard]] [[gnu::always_inline]] constexpr u32 capacity_words() const noexcept { return capWords_; }
 
         [[nodiscard]] [[gnu::always_inline]] inline Mask<u64*, Blocks> operator[](u32 rowId) noexcept {
-            return { words.get() + static_cast<usize>(rowId) * strideDepth_, strideDepth_ };
+            return { words.get() + static_cast<usize>(rowId) * strideDepth_, strideDepth_, &tailSums[rowId] };
         }
         [[nodiscard]] [[gnu::always_inline]] inline Mask<const u64*, Blocks> operator[](u32 rowId) const noexcept {
-            return { words.get() + static_cast<usize>(rowId) * strideDepth_, strideDepth_ };
+            return { words.get() + static_cast<usize>(rowId) * strideDepth_, strideDepth_, tailSums[rowId] };
         }
 
         inline void clear_all() noexcept {
-            if (words && rowCount_ > 0u) std::memset(words.get(), 0, static_cast<usize>(rowCount_) * strideDepth_ * sizeof(u64));
+            if (words && rowCount_ > 0u) {
+                std::memset(words.get(), 0, static_cast<usize>(rowCount_) * strideDepth_ * sizeof(u64));
+                std::memset(tailSums.get(), 0, static_cast<usize>(rowCount_) * sizeof(u64));
+            }
         }
         [[gnu::always_inline]] inline void clear_row(u32 rowId) noexcept {
-            if (words && rowId < rowCount_) std::memset(words.get() + static_cast<usize>(rowId) * strideDepth_, 0, static_cast<usize>(strideDepth_) * sizeof(u64));
+            if (words && rowId < rowCount_) {
+                std::memset(words.get() + static_cast<usize>(rowId) * strideDepth_, 0, static_cast<usize>(strideDepth_) * sizeof(u64));
+                tailSums[rowId] = 0ULL;
+            }
         }
         inline void reshape(u32 newRowCount, u32 newStrideDepth) noexcept {
             const u32 sd = (newStrideDepth < static_cast<u32>(Blocks)) ? static_cast<u32>(Blocks) : newStrideDepth;
             const u32 needed = newRowCount * sd;
             if (needed == 0u) { rowCount_ = 0u; strideDepth_ = sd; return; }
-            if (sd == strideDepth_ && needed <= capWords_ && words) {
+            if (sd == strideDepth_ && needed <= capWords_ && newRowCount <= capRows_ && words && tailSums) {
                 if (newRowCount > rowCount_) {
                     std::memset(words.get() + static_cast<usize>(rowCount_) * sd, 0, static_cast<usize>(newRowCount - rowCount_) * sd * sizeof(u64));
+                    std::memset(tailSums.get() + rowCount_, 0, static_cast<usize>(newRowCount - rowCount_) * sizeof(u64));
                 }
                 rowCount_ = newRowCount;
                 return;
             }
             AlignedPtr<u64[]> next = make_unique_aligned_uninit<u64[]>(needed);
+            AlignedPtr<u64[]> nextSums = make_unique_aligned_uninit<u64[]>(newRowCount);
             std::memset(next.get(), 0, static_cast<usize>(needed) * sizeof(u64));
+            std::memset(nextSums.get(), 0, static_cast<usize>(newRowCount) * sizeof(u64));
             const u32 copyRows = (rowCount_ < newRowCount) ? rowCount_ : newRowCount;
             const u32 copyStride = (strideDepth_ < sd) ? strideDepth_ : sd;
             if (words && copyRows > 0u) {
                 for (u32 r = 0u; r < copyRows; ++r) {
-                    std::memcpy(next.get() + static_cast<usize>(r) * sd, words.get() + static_cast<usize>(r) * strideDepth_, static_cast<usize>(copyStride) * sizeof(u64));
+                    u64* dstRow = next.get() + static_cast<usize>(r) * sd;
+                    std::memcpy(dstRow, words.get() + static_cast<usize>(r) * strideDepth_, static_cast<usize>(copyStride) * sizeof(u64));
+                    u64 rSum = 0ULL;
+                    for (u32 w = static_cast<u32>(Blocks); w < copyStride; ++w) {
+                        if (dstRow[w] != 0ULL) rSum |= detail::tail_bit(w - static_cast<u32>(Blocks));
+                    }
+                    nextSums[r] = rSum;
                 }
             }
-            words = std::move(next); rowCount_ = newRowCount; strideDepth_ = sd; capWords_ = needed;
+            words = std::move(next);
+            tailSums = std::move(nextSums);
+            rowCount_ = newRowCount;
+            strideDepth_ = sd;
+            capWords_ = needed;
+            capRows_ = newRowCount;
         }
     };
 
 private:
     [[gnu::noinline]] void free_ext_cold() noexcept { std_aligned_free(ext_); }
+    [[gnu::noinline]] void clear_ext_cold() noexcept {
+        detail::BitKernel::clear_tail(ext_, static_cast<u32>(extCount_), extSummary_);
+        extSummary_ = 0ULL;
+        extCount_ = 0u;
+    }
     [[gnu::noinline]] void init_ext_copy_cold(const Mask& o) noexcept {
-        extCap_ = o.extCount_; extCount_ = o.extCount_;
+        extCap_ = o.extCount_; extCount_ = o.extCount_; extSummary_ = o.extSummary_;
         ext_ = static_cast<u64*>(std_aligned_alloc(64, static_cast<usize>(extCap_) * sizeof(u64)));
         std::memcpy(ext_, o.ext_, static_cast<usize>(extCount_) * sizeof(u64));
     }
     [[gnu::noinline]] void copy_ext_cold(const Mask& o) noexcept {
         if (this == &o) return;
-        if (o.extCount_ == 0u) { extCount_ = 0u; return; }
-        if (o.extCount_ > extCap_) reserve_depth(kFixedWords + o.extCount_);
-        extCount_ = o.extCount_;
-        std::memcpy(ext_, o.ext_, static_cast<usize>(extCount_) * sizeof(u64));
+        if (o.extSummary_ == 0ULL) { clear_ext_cold(); return; }
+        const u32 oldCount = static_cast<u32>(extCount_);
+        const u32 needExt = ((o.extSummary_ & (1ULL << 63u)) == 0ULL)
+            ? static_cast<u32>(64 - __builtin_clzll(o.extSummary_))
+            : static_cast<u32>(o.extCount_);
+        if (needExt > static_cast<u32>(extCap_)) reserve_depth(kFixedWords + needExt);
+        extSummary_ = detail::BitKernel::assign_tail<kFixedWords>(ext_, oldCount, needExt, extSummary_, o);
+        extCount_ = (extSummary_ != 0ULL) ? static_cast<u16>(needExt) : 0u;
     }
     [[gnu::noinline]] void set_bit_ext_cold(u32 ew, u32 bit, bool val) noexcept {
-        if (val) { if (ew >= extCount_) grow_to(kFixedWords + ew + 1u); ext_[ew] |= (1ULL << bit); }
-        else if (ew < extCount_) ext_[ew] &= ~(1ULL << bit);
+        if (val) {
+            if (ew >= static_cast<u32>(extCount_)) grow_to(kFixedWords + ew + 1u);
+            ext_[ew] |= (1ULL << bit);
+            extSummary_ |= ext_bit(ew);
+        } else if (ew < static_cast<u32>(extCount_)) {
+            const u64 nw = ext_[ew] & ~(1ULL << bit);
+            ext_[ew] = nw;
+            if (nw == 0ULL && ew < 63u) extSummary_ &= ~(1ULL << ew);
+        }
     }
     [[gnu::noinline]] u32 alloc_slot_ext_cold() noexcept {
-        for (u32 ew = 0u; ew < extCount_; ++ew) {
+        for (u32 ew = 0u; ew < static_cast<u32>(extCount_); ++ew) {
             const u64 freeBits = ~ext_[ew];
-            if (freeBits != 0ULL) { const u32 bit = BitOps<u64>::lsb(freeBits); ext_[ew] |= (1ULL << bit); return ((kFixedWords + ew) << 6) | bit; }
+            if (freeBits != 0ULL) {
+                const u32 bit = BitOps<u64>::lsb(freeBits);
+                ext_[ew] |= (1ULL << bit);
+                extSummary_ |= ext_bit(ew);
+                return ((kFixedWords + ew) << 6) | bit;
+            }
         }
-        const u32 newEw = extCount_;
+        const u32 newEw = static_cast<u32>(extCount_);
         grow_to(kFixedWords + newEw + 1u);
         ext_[newEw] = 1ULL;
+        extSummary_ |= ext_bit(newEw);
         return (kFixedWords + newEw) << 6;
     }
 
-    // ĐÚNG 1 template assign_ext_cold & 1 template apply_ext_cold<Op> duy nhất!
+    // 1 Lõi BitKernel::assign_tail / apply_tail duy nhất (0 nhân bản sparse/dense!)
     template <detail::BitSource Src>
     [[gnu::noinline]] void assign_ext_cold(const Src& src) noexcept {
+        const u64 srcSum = src.tail_summary();
+        if constexpr (Src::kFixedWords <= kFixedWords) {
+            if (srcSum == 0ULL) { clear_ext_cold(); return; }
+        }
         const u32 sd = src.word_count();
-        if (sd <= kFixedWords) { extCount_ = 0u; return; }
-        const u32 needExt = sd - kFixedWords;
-        if (needExt > extCap_) reserve_depth(sd);
-        extCount_ = needExt;
-        for (u32 ew = 0u; ew < needExt; ++ew) ext_[ew] = src.word(kFixedWords + ew);
+        if (sd <= kFixedWords) { clear_ext_cold(); return; }
+        const u32 maxExt = sd - kFixedWords;
+        const u32 oldCount = static_cast<u32>(extCount_);
+        const u32 needExt = (Src::kFixedWords <= kFixedWords && (srcSum & (1ULL << 63u)) == 0ULL && srcSum != 0ULL)
+            ? ((static_cast<u32>(64 - __builtin_clzll(srcSum)) < maxExt) ? static_cast<u32>(64 - __builtin_clzll(srcSum)) : maxExt)
+            : maxExt;
+        if (needExt > static_cast<u32>(extCap_)) reserve_depth(kFixedWords + needExt);
+        extSummary_ = detail::BitKernel::assign_tail<kFixedWords>(ext_, oldCount, needExt, extSummary_, src);
+        extCount_ = (extSummary_ != 0ULL)
+            ? (((extSummary_ & (1ULL << 63u)) == 0ULL) ? static_cast<u16>(64 - __builtin_clzll(extSummary_)) : static_cast<u16>(needExt))
+            : 0u;
     }
     template <typename Op, detail::BitSource Src>
     [[gnu::noinline]] void apply_ext_cold(const Src& src) noexcept {
-        if constexpr (std::is_same_v<Op, detail::OpOr> || std::is_same_v<Op, detail::OpXor>) {
+        const u64 srcSum = src.tail_summary();
+        if constexpr (std::is_same_v<Op, detail::OpAnd>) {
+            if constexpr (Src::kFixedWords <= kFixedWords) {
+                if ((extSummary_ & srcSum) == 0ULL) { clear_ext_cold(); return; }
+            }
+        } else if constexpr (std::is_same_v<Op, detail::OpSub>) {
+            if constexpr (Src::kFixedWords <= kFixedWords) {
+                if ((extSummary_ & srcSum) == 0ULL) return;
+            }
+        } else {
             const u32 sd = src.word_count();
-            if (sd > kFixedWords + extCount_) grow_to(sd);
+            const u32 maxExt = (sd > kFixedWords) ? (sd - kFixedWords) : 0u;
+            const u32 needExt = (Src::kFixedWords <= kFixedWords && (srcSum & (1ULL << 63u)) == 0ULL && srcSum != 0ULL)
+                ? ((static_cast<u32>(64 - __builtin_clzll(srcSum)) < maxExt) ? static_cast<u32>(64 - __builtin_clzll(srcSum)) : maxExt)
+                : maxExt;
+            if (needExt > static_cast<u32>(extCount_)) grow_to(kFixedWords + needExt);
         }
-        for (u32 ew = 0u; ew < extCount_; ++ew) ext_[ew] = Op::apply(ext_[ew], src.word(kFixedWords + ew));
+        const u32 oldCount = static_cast<u32>(extCount_);
+        u32 lim = oldCount;
+        if constexpr (std::is_same_v<Op, detail::OpAnd>) {
+            const u32 sd = src.word_count();
+            const u32 srcExt = (sd > kFixedWords) ? (sd - kFixedWords) : 0u;
+            if (srcExt < lim) lim = srcExt;
+        }
+        extSummary_ = detail::BitKernel::apply_tail<Op, kFixedWords>(ext_, oldCount, lim, extSummary_, src);
+        extCount_ = (extSummary_ != 0ULL)
+            ? (((extSummary_ & (1ULL << 63u)) == 0ULL) ? static_cast<u16>(64 - __builtin_clzll(extSummary_)) : static_cast<u16>(lim))
+            : 0u;
     }
     template <detail::BitSource Src>
     [[gnu::always_inline]] inline void assign_from(const Src& src) noexcept {
         detail::BitKernel::eval_fixed<kFixedWords>(words_, src);
         if constexpr (Src::kFixedWords > kFixedWords) { assign_ext_cold(src); }
-        else if ((extCount_ != 0u) | src.has_tail()) [[unlikely]] { assign_ext_cold(src); }
+        else if ((extSummary_ != 0ULL) | src.has_tail()) [[unlikely]] { assign_ext_cold(src); }
     }
 };
 
@@ -1292,8 +1775,9 @@ static_assert(sizeof(Mask<u64[1]>) == 8 && std::is_standard_layout_v<Mask<u64[1]
               "Mask<u64[1]> must be 8 bytes standard-layout");
 static_assert(sizeof(Mask<u64[3]>) == 24 && std::is_standard_layout_v<Mask<u64[3]>> && std::is_trivially_copyable_v<Mask<u64[3]>>,
               "Mask<u64[3]> (64|64|64) must be 24 bytes contiguous standard-layout");
-static_assert(sizeof(Mask<u64[], 2>) == 32, "Mask<u64[], 2> must be 32 bytes");
-static_assert(sizeof(Mask<u64[], 4>) == 48, "Mask<u64[], 4> must be 48 bytes");
+static_assert(sizeof(Mask<const u64*, 4>) == (sizeof(void*) == 4 ? 16 : 24), "Mask<const u64*, 4> must stay 16B on wasm32 (fits in registers by value)");
+static_assert(sizeof(Mask<u64[], 2>) == (sizeof(void*) == 4 ? 32 : 48), "Mask<u64[], 2> must remain 32B on wasm32 (0 bytes added for 64-bit extSummary_)");
+static_assert(sizeof(Mask<u64[], 4>) == (sizeof(void*) == 4 ? 48 : 64), "Mask<u64[], 4> must remain 48B on wasm32 (0 bytes added for 64-bit extSummary_)");
 
 using DefaultSlotMask = Mask<u64[], kMaskBlocksOf<MAX_TIMELINE_SLOTS>>;
 

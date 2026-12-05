@@ -8,80 +8,109 @@
 
 namespace stockcut {
 
-alignas(64) static SharedState g_sharedState = {
-    .currentTimeMs       = 0.0,
-    .projectDurationMs   = DEFAULT_PROJECT_DURATION_MS,
-    .playbackState       = PLAYBACK_STOPPED,
-    .activeItemsCount    = 0,
-    .activeMask          = 0ULL,
-    .frameIndex          = 0,
-    .playbackRate        = 1.0f,
-    .commandCount        = 0,
-    .zobristHashLow      = 0,
-    .zobristHashHigh     = 0,
-    .renderDecision      = 0,
-    .flags               = SHARED_FLAG_NONE,
-    .activeBgColorRgba   = 0,
-    .activeTextColorRgba = 0,
-    .activeBassHitIdx    = 0,
-    .stateTransferPolicy = static_cast<u32>(StateTransferPolicy::FullTransfer),
-    .gpuUploadedBytes    = 0,
-    .gpuTransferCmdCount = 0,
-    .dirtyPagesSynced    = 0,
-    .dirtySlotsMaskLo    = 0,
-    .dirtySlotsMaskHi    = 0,
-    .ufeDrawCalls        = 0,
-    .ufeStageFxCount     = 0,
-    .ufeBloomOps         = 0,
-    .ufeCpuFolded        = 0,
-    .ufeDirectPullFrames = 0,
-    .activeQuadCount     = 0,
-    .activeVisualCount   = 0,
-    .abiRevision         = 2
+namespace {
+struct alignas(64) SharedClockShell {
+    alignas(64) SharedState state = {
+        .currentTimeMs       = 0.0,
+        .projectDurationMs   = DEFAULT_PROJECT_DURATION_MS,
+        .playbackState       = PLAYBACK_STOPPED,
+        .activeItemsCount    = 0,
+        .activeMask          = 0ULL,
+        .frameIndex          = 0,
+        .playbackRate        = 1.0f,
+        .commandCount        = 0,
+        .zobristHashLow      = 0,
+        .zobristHashHigh     = 0,
+        .renderDecision      = 0,
+        .flags               = SHARED_FLAG_NONE,
+        .activeBgColorRgba   = 0,
+        .activeTextColorRgba = 0,
+        .activeBassHitIdx    = 0,
+        .stateTransferPolicy = static_cast<u32>(Transfer::FullTransfer),
+        .gpuUploadedBytes    = 0,
+        .gpuTransferCmdCount = 0,
+        .dirtyPagesSynced    = 0,
+        .dirtySlotsMaskLo    = 0,
+        .dirtySlotsMaskHi    = 0,
+        .ufeDrawCalls        = 0,
+        .ufeStageFxCount     = 0,
+        .ufeBloomOps         = 0,
+        .ufeCpuFolded        = 0,
+        .ufeDirectPullFrames = 0,
+        .activeQuadCount     = 0,
+        .activeVisualCount   = 0,
+        .abiRevision         = 2
+    };
+    alignas(64) RenderState renderState{};
+    alignas(64) law::Clock masterClock{};
+
+    inline void publish_clock() noexcept {
+        masterClock.frameCounter = state.frameIndex;
+        masterClock.publish(
+            state.playbackState == PLAYBACK_PLAYING,
+            state.currentTimeMs,
+            0.0,
+            state.projectDurationMs,
+            state.playbackRate,
+            state.flags
+        );
+    }
 };
 
-alignas(64) static RenderState g_sharedRenderState{};
+inline SharedClockShell& shared_clock_shell() noexcept {
+    static SharedClockShell shell{};
+    return shell;
+}
+} // namespace
 
 SharedState* engine_get_shared_state() {
-    return &g_sharedState;
+    return &shared_clock_shell().state;
+}
+
+law::Clock* engine_get_master_clock() {
+    return &shared_clock_shell().masterClock;
 }
 
 RenderState* render_state() {
-    return &g_sharedRenderState;
+    return &shared_clock_shell().renderState;
 }
 
 template <bool EmitQuadStream, bool BumpFrameIndex>
 static u32 sync_clock_position(double timeMs) {
-    Position<>& pos = *timeline_position_get_instance();
+    SharedClockShell& sh = shared_clock_shell();
+    Position<>& pos = timeline_position();
     StateInfo<>& nextSt = *timeline_position_advance(static_cast<i64>(timeMs));
     u32 cmdCount = 0u;
     if constexpr (EmitQuadStream) {
         cmdCount = engineManager().gpuQuadStream().build_from_position(pos, nextSt);
-        g_sharedState.commandCount = cmdCount;
+        sh.state.commandCount = cmdCount;
     }
-    g_sharedState.activeMask = nextSt.activeBB.word(0);
-    g_sharedState.activeItemsCount = nextSt.activeCount;
+    sh.state.activeMask = nextSt.activeBB.word(0);
+    sh.state.activeItemsCount = nextSt.activeCount;
     if constexpr (BumpFrameIndex) {
-        ++g_sharedState.frameIndex;
+        ++sh.state.frameIndex;
     }
     return cmdCount;
 }
 
 template <bool EmitQuadStream>
 static u32 tick_clock(double deltaMs) {
-    if (g_sharedState.playbackState == PLAYBACK_PLAYING) {
-        g_sharedState.currentTimeMs += deltaMs * static_cast<double>(g_sharedState.playbackRate);
-        if (g_sharedState.projectDurationMs > 0.0 && g_sharedState.currentTimeMs >= g_sharedState.projectDurationMs) {
-            g_sharedState.currentTimeMs = 0.0;
-            g_sharedState.flags |= SHARED_FLAG_LOOPED;
-            timeline_position_get_instance()->invalidate_history();
+    SharedClockShell& sh = shared_clock_shell();
+    if (sh.state.playbackState == PLAYBACK_PLAYING) {
+        sh.state.currentTimeMs += deltaMs * static_cast<double>(sh.state.playbackRate);
+        if (sh.state.projectDurationMs > 0.0 && sh.state.currentTimeMs >= sh.state.projectDurationMs) {
+            sh.state.currentTimeMs = 0.0;
+            sh.state.flags |= SHARED_FLAG_LOOPED;
+            timeline_position().invalidate_history();
             engineManager().gpuQuadStream().reset();
         }
     }
     Telemetry& telem = *telemetry_get_ptr();
-    telem.nowMs = g_sharedState.currentTimeMs;
-    telem.flags = (g_sharedState.playbackState == PLAYBACK_PLAYING) ? 1u : 0u;
-    return sync_clock_position<EmitQuadStream, true>(g_sharedState.currentTimeMs);
+    telem.nowMs = sh.state.currentTimeMs;
+    telem.flags = (sh.state.playbackState == PLAYBACK_PLAYING) ? 1u : 0u;
+    const u32 cmdCount = sync_clock_position<EmitQuadStream, true>(sh.state.currentTimeMs);
+    sh.publish_clock();
+    return cmdCount;
 }
 
 } // namespace stockcut
@@ -91,47 +120,61 @@ using namespace stockcut;
 extern "C" {
 
 WASM_EXPORT(wasm_get_shared_state_ptr) SharedState* wasm_get_shared_state_ptr() {
-    return &g_sharedState;
+    return &shared_clock_shell().state;
+}
+
+WASM_EXPORT(wasm_get_master_clock_ptr) law::Clock* wasm_get_master_clock_ptr() {
+    return &shared_clock_shell().masterClock;
 }
 
 WASM_EXPORT(wasm_clock_play) void wasm_clock_play() {
-    g_sharedState.playbackState = PLAYBACK_PLAYING;
+    SharedClockShell& sh = shared_clock_shell();
+    sh.state.playbackState = PLAYBACK_PLAYING;
+    sh.publish_clock();
 }
 
 WASM_EXPORT(wasm_clock_pause) void wasm_clock_pause() {
-    g_sharedState.playbackState = PLAYBACK_PAUSED;
+    SharedClockShell& sh = shared_clock_shell();
+    sh.state.playbackState = PLAYBACK_PAUSED;
+    sh.publish_clock();
 }
 
 WASM_EXPORT(wasm_clock_stop) void wasm_clock_stop() {
-    g_sharedState.playbackState = PLAYBACK_STOPPED;
-    g_sharedState.currentTimeMs = 0.0;
+    SharedClockShell& sh = shared_clock_shell();
+    sh.state.playbackState = PLAYBACK_STOPPED;
+    sh.state.currentTimeMs = 0.0;
+    sh.publish_clock();
 }
 
 WASM_EXPORT(wasm_clock_set_rate) void wasm_clock_set_rate(float rate) {
     if (rate > 0.0f && rate <= MAX_PLAYBACK_RATE) {
-        g_sharedState.playbackRate = rate;
+        SharedClockShell& sh = shared_clock_shell();
+        sh.state.playbackRate = rate;
+        sh.publish_clock();
     }
 }
 
 WASM_EXPORT(wasm_clock_set_duration) void wasm_clock_set_duration(double durMs) {
     if (durMs >= 0.0) {
-        g_sharedState.projectDurationMs = durMs;
+        SharedClockShell& sh = shared_clock_shell();
+        sh.state.projectDurationMs = durMs;
+        sh.publish_clock();
     }
 }
 
 WASM_EXPORT(wasm_clock_seek) u32 wasm_clock_seek(double timeMs) {
+    SharedClockShell& sh = shared_clock_shell();
     if (timeMs < 0.0) timeMs = 0.0;
-    if (g_sharedState.projectDurationMs > 0.0 && timeMs > g_sharedState.projectDurationMs) {
-        timeMs = g_sharedState.projectDurationMs;
+    if (sh.state.projectDurationMs > 0.0 && timeMs > sh.state.projectDurationMs) {
+        timeMs = sh.state.projectDurationMs;
     }
-    g_sharedState.currentTimeMs = timeMs;
-    g_sharedState.flags |= SHARED_FLAG_SEEKED;
-    Position<>* pos = timeline_position_get_instance();
-    if (pos) {
-        pos->invalidate_history();
-    }
+    sh.state.currentTimeMs = timeMs;
+    sh.state.flags |= SHARED_FLAG_SEEKED;
+    timeline_position().invalidate_history();
     engineManager().gpuQuadStream().reset();
-    return sync_clock_position<true, false>(timeMs);
+    const u32 cmdCount = sync_clock_position<true, false>(timeMs);
+    sh.publish_clock();
+    return cmdCount;
 }
 
 WASM_EXPORT(wasm_clock_tick) u32 wasm_clock_tick(double deltaMs) { return tick_clock<true>(deltaMs); }

@@ -486,8 +486,22 @@ namespace stockcut::timeline::project
     {
         if (start >= size_)
             return false;
-        static Stack<u8> s_stack{};
-        s_stack.clear();
+        // Re-entrant local stack (0 globals, 0 heap alloc for depth <= 64, unlimited overflow!)
+        u8 inlineStack[64];
+        u32 stackDepth = 0u;
+        Stack<u8> spillStack{};
+        auto pushKind = [&](u8 k) noexcept {
+            if (stackDepth < 64u) [[likely]] inlineStack[stackDepth] = k;
+            else spillStack.push(k);
+            ++stackDepth;
+        };
+        auto topKind = [&]() noexcept -> u8 {
+            return (stackDepth <= 64u) ? inlineStack[stackDepth - 1u] : spillStack.top();
+        };
+        auto popKind = [&]() noexcept {
+            if (stackDepth > 64u) (void)spillStack.pop();
+            --stackDepth;
+        };
 
         u32 pos = start;
         for (;;)
@@ -507,7 +521,7 @@ namespace stockcut::timeline::project
                 }
                 else
                 {
-                    s_stack.push(0u); // Object
+                    pushKind(0u); // Object
                     u32 keyStart = 0u, keyEnd = 0u;
                     if (!stringBounds(pos, keyStart, keyEnd))
                         return false;
@@ -528,7 +542,7 @@ namespace stockcut::timeline::project
                 }
                 else
                 {
-                    s_stack.push(1u); // Array
+                    pushKind(1u); // Array
                     continue;
                 }
             }
@@ -574,12 +588,12 @@ namespace stockcut::timeline::project
 
             // Phase 2: Complete value and unwind enclosing containers until next sibling or root end
             bool needNextValue = false;
-            while (!s_stack.empty())
+            while (stackDepth > 0u)
             {
                 whitespace(pos);
                 if (pos >= size_)
                     return false;
-                const u8 kind = s_stack.top();
+                const u8 kind = topKind();
                 if (kind == 0u) // Object
                 {
                     if (data_[pos] == ',')
@@ -601,7 +615,7 @@ namespace stockcut::timeline::project
                     if (data_[pos] == '}')
                     {
                         ++pos;
-                        (void)s_stack.pop();
+                        popKind();
                         continue;
                     }
                     return false;
@@ -620,7 +634,7 @@ namespace stockcut::timeline::project
                     if (data_[pos] == ']')
                     {
                         ++pos;
-                        (void)s_stack.pop();
+                        popKind();
                         continue;
                     }
                     return false;
@@ -854,12 +868,10 @@ namespace stockcut::timeline::project
         return true;
     }
 
-    namespace {
-        AlignedPtr<char[]> g_projectJson{};
-    }
     char* projectJsonBuffer() {
-        if (!g_projectJson) g_projectJson = make_unique_aligned_uninit<char[]>(PROJECT_JSON_CAPACITY);
-        return g_projectJson.get();
+        static AlignedPtr<char[]> buf{};
+        if (!buf) [[unlikely]] buf = make_unique_aligned_uninit<char[]>(PROJECT_JSON_CAPACITY);
+        return buf.get();
     }
     u32   projectJsonCapacity() { return PROJECT_JSON_CAPACITY; }
 } // namespace stockcut::timeline::project

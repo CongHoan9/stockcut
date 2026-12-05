@@ -19,6 +19,7 @@
 #include "../render/spec.h"
 
 namespace stockcut {
+class AudioMap;
 namespace vm {
 
 constexpr u32 MAX_TAPES    = 512u;
@@ -150,10 +151,11 @@ struct Env {
     u32          paramCount;
     float*       outParams;
     u32          outParamCount;
-    u64          bits          = 0ULL;
-    const float* scratchIn     = nullptr;
-    u32          scratchInCount = 0u;
-    u32          arrOffset     = 0u;
+    u64            bits           = 0ULL;
+    const float*   scratchIn      = nullptr;
+    u32            scratchInCount = 0u;
+    u32            arrOffset      = 0u;
+    const AudioMap* audio         = nullptr;
 };
 
 class VM {
@@ -171,6 +173,8 @@ public:
     }
 
     [[nodiscard]] const Tape* at(u16 id) const noexcept;
+    [[nodiscard]] inline const u32*   inst_data()  const noexcept { return insts_.data(); }
+    [[nodiscard]] inline const float* const_data() const noexcept { return consts_.data(); }
     [[nodiscard]] u32 count() const noexcept { return tapeCount_; }
     [[nodiscard]] VmDiag last_diag() const noexcept { return lastDiag_; }
     [[nodiscard]] static const char* diag_name(u16 code) noexcept {
@@ -202,7 +206,8 @@ public:
         float tSec, float durSec, float nowSec, float bass,
         float x, float y, float w, float h,
         const float* params, u32 paramCount,
-        unit::Dyn* outDyn
+        unit::Dyn* outDyn,
+        const AudioMap* audio = nullptr
     ) const noexcept;
 
     static void run_bc(u16 id, HookCtx& ctx) noexcept;

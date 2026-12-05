@@ -203,16 +203,18 @@ namespace fx_r {
 //    bits: bit 0 = cancel
 // ============================================================================
 struct alignas(64) HookCtx {
-    void*  pos;   // Position<>*
-    void*  fx;    // EffectArena*
-    void*  blk;   // active Block*
-    void*  arg;   // stage payload*
-    double t;     // global nowMs
-    double lt;    // local ms
-    float  bass;  // audio envelope
-    u32    slot;  // ctrl slot
-    u32    sub;   // sub index
-    u32    bits;  // anonymous context/return bits (bit 0 = cancel)
+    void*       pos;   // Position<>*
+    void*       fx;    // EffectArena*
+    void*       specs; // Specs* (per-Position GPU spec store, 0 global!)
+    const void* audio; // const AudioMap* (per-Position audio script, 0 global!)
+    void*       blk;   // active Block*
+    void*       arg;   // stage payload*
+    double      t;     // global nowMs
+    double      lt;    // local ms
+    float       bass;  // audio envelope
+    u32         slot;  // ctrl slot
+    u32         sub;   // sub index
+    u32         bits;  // anonymous context/return bits (bit 0 = cancel)
 };
 static_assert(std::is_standard_layout_v<HookCtx>);
 

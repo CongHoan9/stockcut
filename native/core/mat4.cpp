@@ -5,8 +5,6 @@
 
 namespace stockcut {
 
-MatrixStack g_matrixStack;
-
 namespace {
 inline float vec4_dot_fast(const Vec4& a, const Vec4& b) noexcept {
 #if HAS_WASM_SIMD
@@ -128,34 +126,34 @@ void Matrix4::rotation_z(Matrix4& dst, float rad) {
     dst.y.y = c;
 }
 
-MatrixStack::MatrixStack() : m_index(0) {
+MatrixStack::MatrixStack() : index_(0) {
     reset();
 }
 
 void MatrixStack::reset() {
-    m_index = 0;
-    m_stack[0].identity();
+    index_ = 0;
+    stack_[0].identity();
 }
 
 void MatrixStack::push() {
-    if (m_index + 1 < MATRIX_STACK_DEPTH) {
-        m_stack[m_index + 1] = m_stack[m_index];
-        ++m_index;
+    if (index_ + 1 < MATRIX_STACK_DEPTH) {
+        stack_[index_ + 1] = stack_[index_];
+        ++index_;
     }
 }
 
 void MatrixStack::pop() {
-    if (m_index > 0) {
-        --m_index;
+    if (index_ > 0) {
+        --index_;
     }
 }
 
 Matrix4& MatrixStack::current() {
-    return m_stack[m_index];
+    return stack_[index_];
 }
 
 const Matrix4& MatrixStack::current() const {
-    return m_stack[m_index];
+    return stack_[index_];
 }
 
 void MatrixStack::translate(float tx, float ty, float tz) {
@@ -178,8 +176,8 @@ void MatrixStack::rotate_z(float rad) {
 
 void MatrixStack::mul(const Matrix4& m) {
     Matrix4 res;
-    m_stack[m_index].mul(m, res);
-    m_stack[m_index] = res;
+    stack_[index_].mul(m, res);
+    stack_[index_] = res;
 }
 
 } // namespace stockcut

@@ -270,14 +270,7 @@ using EffectBlock = effect::Huge;
 static_assert(sizeof(Block<16, 1>) == 80,  "Block<16, 1> must be 80 bytes");
 static_assert(sizeof(TextBlock)    == 112, "TextBlock must be 112 bytes");
 static_assert(sizeof(EffectBlock)  == 416, "EffectBlock must be 416 bytes");
-
-struct RectF {
-    float left;
-    float top;
-    float width;
-    float height;
-};
-static_assert(sizeof(RectF) == 16 && std::is_trivially_copyable_v<RectF>, "RectF must be 16-byte trivially copyable");
+static_assert(sizeof(Vec4f)        == 16 && std::is_trivially_copyable_v<Vec4f>, "Vec4f replaces duplicate RectF");
 
 // ============================================================================
 // 4. ZERO-SEMANTIC SIMD128 BLOCK INTERPOLATION & ANONYMOUS KEYFRAME<M> / TRACK

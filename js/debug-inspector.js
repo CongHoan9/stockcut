@@ -284,6 +284,7 @@
             drawerEl.classList.add('is-open');
             window.__debugInspectorOpen = true;
             if (chevronEl) chevronEl.classList.add('is-expanded');
+            updateTelemetryDOM(performance.now(), true);
         } else {
             drawerEl.classList.remove('is-open');
             window.__debugInspectorOpen = false;
@@ -328,8 +329,18 @@
         activeFxList: null,
         activeLayersList: null
     };
+    let _telemRafPending = false;
+    function scheduleTelemetryLoop() {
+        if (_telemRafPending) return;
+        _telemRafPending = true;
+        requestAnimationFrame(telemetryRafTick);
+    }
+    function telemetryRafTick(now) {
+        _telemRafPending = false;
+        scheduleTelemetryLoop();
+        updateTelemetryDOM(now, false);
+    }
     function updateTelemetryDOM(now, force) {
-        requestAnimationFrame(updateTelemetryDOM);
         // Throttle 10Hz (100ms/lần): triệt tiêu 100% hiện tượng sụt giảm FPS render
         if (!force && (now - lastDomUpdate < 100)) return;
         lastDomUpdate = now;
@@ -591,7 +602,7 @@
         if (fpsMinVal && fpsMinVal.textContent !== minStr) fpsMinVal.textContent = minStr;
         if (fpsAvgVal && fpsAvgVal.textContent !== avgStr) fpsAvgVal.textContent = avgStr;
         if (fpsMaxVal && fpsMaxVal.textContent !== maxStr) fpsMaxVal.textContent = maxStr;
-        // Ngân sách khung hình chuẩn VSync động (từ ReflexVSyncPacer, mặc định 16.6ms)
+        // Ngân sách khung hình chuẩn VSync động (từ Pacer, mặc định 16.6ms)
         const targetMs = (telem && telem.vsyncPeriodMs > 2.0) ? telem.vsyncPeriodMs : 16.6667;
         const effectiveFrameCostMs = Math.max(cpuTimeMs || 0, (telem && telem.gpuTimeMs) ? telem.gpuTimeMs : 0);
         const budgetPercent = Math.min(100, Math.max(0, (effectiveFrameCostMs / targetMs) * 100));
@@ -997,12 +1008,12 @@
     // Khởi chạy ngay lập tức nếu elements đã có trong DOM (vì script nằm ở cuối trang)
     try {
         initDOMElements();
-        requestAnimationFrame(updateTelemetryDOM);
+        scheduleTelemetryLoop();
     } catch (e) { }
     if (document.readyState === 'loading') {
         window.addEventListener('DOMContentLoaded', () => {
             initDOMElements();
-            requestAnimationFrame(updateTelemetryDOM);
+            scheduleTelemetryLoop();
         });
     }
     window.DebugInspector = {

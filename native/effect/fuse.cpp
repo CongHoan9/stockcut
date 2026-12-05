@@ -14,6 +14,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#if defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#endif
 
 namespace stockcut {
 namespace effect {
@@ -538,7 +541,8 @@ inline u16 pack_invocation_to_tape(
     u32 width,
     u32 height,
     float* dstTape,
-    u32 maxVec4s
+    u32 maxVec4s,
+    effect_catalog::FxArena* fxArena
 ) noexcept {
     if (maxVec4s == 0u) return 0u;
     if (kOrd == KERNEL_ORD_INTRO || kOrd == KERNEL_ORD_OUTRO) {
@@ -568,8 +572,8 @@ inline u16 pack_invocation_to_tape(
     // Resolution is always provided via uniform vec2 u_res (zero conflict!).
     const float bass      = inv.extra0;
     const float itemAlpha = inv.alpha;
-    if (inv.instanceSlot != 0xFFFFu) {
-        auto& arena = effect_catalog::global_effect_arena();
+    if (inv.instanceSlot != 0xFFFFu && fxArena != nullptr) {
+        auto& arena = *fxArena;
         if (inv.instanceSlot < arena.instanceCount && arena.item(inv.instanceSlot).hook_id() != 0u) [[unlikely]] {
             HookCtx hctx{};
             hctx.fx   = &arena;
@@ -596,8 +600,8 @@ inline u16 pack_invocation_to_tape(
         dstTape[2] = bass;
         dstTape[3] = itemAlpha;
         if (sc->floatCount > 0u) {
-            const float* src = (inv.blockFloatCount >= sc->floatCount)
-                ? effect_catalog::global_effect_arena().reg_ptr(inv.blockRegOff)
+            const float* src = (inv.blockFloatCount >= sc->floatCount && fxArena != nullptr)
+                ? fxArena->reg_ptr(inv.blockRegOff)
                 : reg.schema_default_regs(inv.schemaId);
             if (src) {
                 std::memcpy(dstTape + 4u, src, static_cast<usize>(sc->floatCount) * sizeof(float));
@@ -620,7 +624,8 @@ u32 pack_item_chain_tape_fast(
     u32 itemW,
     u32 itemH,
     float* dstTape,
-    u32 maxVec4s
+    u32 maxVec4s,
+    effect_catalog::FxArena* fxArena
 ) noexcept {
     assert(calls != nullptr && dstTape != nullptr);
     const u32 needed = chainEpoch.tapeVec4Count;
@@ -635,13 +640,15 @@ u32 pack_item_chain_tape_fast(
         const u16 written = pack_invocation_to_tape(
             inv, kOrd, itemW, itemH,
             dstTape + (st.tapeVec4Offset * 4u),
-            st.tapeVec4Count);
+            st.tapeVec4Count, fxArena);
         if (written != st.tapeVec4Count) return 0u;
     }
     return needed;
 }
 
 u32 pack_spec_chain_tape_fast(
+    const Specs& specs,
+    effect_catalog::FxArena& arena,
     const Plan& chainPlan,
     const Epoch& chainEpoch,
     const Spec& spec,
@@ -652,10 +659,9 @@ u32 pack_spec_chain_tape_fast(
     u32 maxVec4s
 ) noexcept {
     assert(dstTape != nullptr);
-    const Span<const GpuFxEntry> entries = Specs::get().gpu_fx(spec);
+    const Span<const GpuFxEntry> entries = specs.gpu_fx(spec);
     const u32 needed = chainEpoch.tapeVec4Count;
     if (needed == 0u || needed > maxVec4s || entries.size() != chainEpoch.stageCount) return 0u;
-    auto& arena = effect_catalog::global_effect_arena();
     const auto& reg = effect_registry::EffectRegistry::instance();
     const u32 sEnd = chainEpoch.stageBegin + chainEpoch.stageCount;
     u32 idx = 0u;
@@ -705,6 +711,8 @@ u32 pack_spec_chain_tape_fast(
 // 3. COLD-PATH ADMISSION GATE, ZOBRIST KEY & EPOCH COMPILER
 // ============================================================================
 bool admit_item_gpu_fx(
+    Specs& specs,
+    const effect_catalog::FxArena& fxArena,
     Spec& spec,
     u16 schemaId,
     u16 fxSlot,
@@ -726,7 +734,6 @@ bool admit_item_gpu_fx(
     u32 regOff = 0u;
     u16 floatCnt = 0u;
     u16 boundSlot = INVALID_U16;
-    const auto& fxArena = effect_catalog::global_effect_arena();
     if (fxSlot != INVALID_U16 && fxSlot < fxArena.instanceCount) {
         const Fx& fx = fxArena.item(fxSlot);
         regOff    = fx.roff();
@@ -755,7 +762,7 @@ bool admit_item_gpu_fx(
             (static_cast<u32>(sc->boundedRegIdx) << 16u) |
             (static_cast<u32>(sc->flags) << 24u)
     };
-    return Specs::get().push_gpu_fx(
+    return specs.push_gpu_fx(
         spec, entry, effect_algebra::aux_bits(sc->algebraWord),
         padPx, haloPx, gridN, effSpecFlags);
 }
@@ -801,10 +808,12 @@ void Plan::compile_chain(
     u32 inputCount,
     u32 width,
     u32 height,
-    const TileSum& summary
+    const TileSum& summary,
+    effect_catalog::FxArena* fxArena
 ) noexcept {
     assert(inputs != nullptr && inputCount > 0u && width > 0u && height > 0u);
     reset();
+    boundFxArena = fxArena;
     const u32 clampedCount = min(inputCount, FUSION_MAX_INPUT_EFFECTS);
     totalInputCount = clampedCount;
 
@@ -1014,7 +1023,7 @@ void Plan::compile_chain(
                                            FUSION_TAPE_MAX_VEC4 - tapeVec4Used);
                 const u16 relOff = cur->tapeVec4Count;
                 const u16 writtenVec4s = pack_invocation_to_tape(
-                    inv, kOrd, width, height, paramTape.data() + (tapeVec4Used * 4u), availVec4s
+                    inv, kOrd, width, height, paramTape.data() + (tapeVec4Used * 4u), availVec4s, fxArena
                 );
                 if (writtenVec4s > 0u) {
                     tapeVec4Used += writtenVec4s;
@@ -1144,7 +1153,7 @@ void Plan::compile_chain(
                                    FUSION_TAPE_MAX_VEC4 - tapeVec4Used);
         const u16 relOff = cur->tapeVec4Count;
         const u16 writtenVec4s = pack_invocation_to_tape(
-            inv, kOrd, width, height, paramTape.data() + (tapeVec4Used * 4u), availVec4s
+            inv, kOrd, width, height, paramTape.data() + (tapeVec4Used * 4u), availVec4s, fxArena
         );
         if (writtenVec4s == 0u) continue;
 
@@ -1235,7 +1244,8 @@ bool Plan::compile_or_patch(
     u32 inputCount,
     u32 width,
     u32 height,
-    const TileSum& summary
+    const TileSum& summary,
+    effect_catalog::FxArena* fxArena
 ) noexcept {
     assert(inputs != nullptr && inputCount > 0u && width > 0u && height > 0u);
     const u32 n = min(inputCount, FUSION_MAX_INPUT_EFFECTS);
@@ -1247,6 +1257,7 @@ bool Plan::compile_or_patch(
         prevPublished.cachedWidth == width &&
         prevPublished.cachedHeight == height)
     {
+        boundFxArena = fxArena;
         if (this != &prevPublished) {
             // Only copy the tiny pre-baked header slices (typically 1 epoch = 64B + 2..5 stages = 32..80B)
             epochCount          = prevPublished.epochCount;
@@ -1288,7 +1299,7 @@ bool Plan::compile_or_patch(
                         if (ep.geomKernelOrdinal == KERNEL_ORD_EXTERNAL && ep.stageCount == 1u) {
                             const Stage& st = stages[ep.stageBegin];
                             float* dst = paramTape.data() + ((static_cast<u32>(ep.tapeVec4Begin) + static_cast<u32>(st.tapeVec4Offset)) * 4u);
-                            const u16 written = pack_invocation_to_tape(inv, KERNEL_ORD_EXTERNAL, width, height, dst, st.tapeVec4Count);
+                            const u16 written = pack_invocation_to_tape(inv, KERNEL_ORD_EXTERNAL, width, height, dst, st.tapeVec4Count, fxArena);
                             if (written != st.tapeVec4Count) patchOk = false;
                         }
                         break;
@@ -1390,7 +1401,7 @@ bool Plan::compile_or_patch(
                             patchOk = false;
                             break;
                         }
-                        const u16 written = pack_invocation_to_tape(inv, st.kernelOrdinal, width, height, dst, st.tapeVec4Count);
+                        const u16 written = pack_invocation_to_tape(inv, st.kernelOrdinal, width, height, dst, st.tapeVec4Count, fxArena);
                         if (written != st.tapeVec4Count) {
                             patchOk = false;
                             break;
@@ -1406,7 +1417,7 @@ bool Plan::compile_or_patch(
         if (patchOk) return true;
     }
 
-    compile_chain(inputs, n, width, height, summary);
+    compile_chain(inputs, n, width, height, summary, fxArena);
     return false;
 }
 
@@ -1416,80 +1427,40 @@ bool Plan::compile_or_patch(
 //    and synth_pull_compositor_glsl -> zero copy-paste divergence!).
 // ============================================================================
 
-// Contravariant UV Pullback Chain:
-// For ascending-Z warps [W_1, ..., W_k], (W_k o ... o W_1)(I)(p) = I(w_1(...w_k(p)...)),
-// so higher-Z warps MUST execute FIRST on `uv` (reverse Z-order: sEnd - 1 down to stageBegin).
-template <bool UseBaseOff, bool FullWetSpec>
-static inline void emit_uv_pullback_chain(
+// Unified Stockfish-style Stage Chain Emitter (AbiStage == 0: Contravariant reverse-Z UV pullback;
+// AbiStage == 2: Forward-Z Color field receiving unwarped screenUv/itemUv):
+template <u8 AbiStage, bool UseBaseOff, bool FullWetSpec>
+static inline void emit_stage_chain(
     GlslWriter& w,
     const Plan& plan,
     const Epoch& epoch
 ) noexcept {
+    static_assert(AbiStage == 0u || AbiStage == 2u, "emit_stage_chain only supports ABI_UV(0) or ABI_COLOR(2)");
+    constexpr bool kIsUv = (AbiStage == 0u);
     const u32 sEnd = epoch.stageBegin + epoch.stageCount;
     assert(sEnd <= plan.stageCount);
-    for (u32 i = sEnd; i-- > epoch.stageBegin; ) {
-        const Stage& st = plan.stages[i];
-        if (st.abiStage != 0u) continue;
-        if (st.kernelOrdinal == KERNEL_ORD_EXTERNAL) {
-            assert(st.schemaId > 0u);
-            if constexpr (FullWetSpec) {
-                w.append_lit("    uv = fx_ext_");
-                w.append_u32(st.schemaId);
-                if constexpr (UseBaseOff) w.append_lit("(uv, baseOff + ");
-                else                      w.append_lit("(uv, ");
-                w.append_u32(st.tapeVec4Offset);
-                w.append_lit(");\n");
-            } else {
-                w.append_lit("    uv = mix(uv, fx_ext_");
-                w.append_u32(st.schemaId);
-                if constexpr (UseBaseOff) w.append_lit("(uv, baseOff + ");
-                else                      w.append_lit("(uv, ");
-                w.append_u32(st.tapeVec4Offset);
-                if constexpr (UseBaseOff) w.append_lit("), clamp(u_tape[baseOff + ");
-                else                      w.append_lit("), clamp(u_tape[");
-                w.append_u32(st.tapeVec4Offset);
-                w.append_lit("].y, 0.0, 1.0));\n");
-            }
-        } else {
-            assert(kKernelSnippets[st.kernelOrdinal] != nullptr);
-            w.append_lit("    uv = fx_uv_");
-            w.append_u32(st.kernelOrdinal);
-            if constexpr (UseBaseOff) w.append_lit("(uv, baseOff + ");
-            else                      w.append_lit("(uv, ");
-            w.append_u32(st.tapeVec4Offset);
-            w.append_lit(");\n");
-        }
-    }
-}
 
-// Forward-Z Color Field Chain:
-// (C o W)(I)(p) = g_C(I(w(p)), p) -> ALWAYS receives unwarped screenUv (or itemUv), NEVER warped uv!
-template <bool UseBaseOff, bool FullWetSpec>
-static inline void emit_color_stage_chain(
-    GlslWriter& w,
-    const Plan& plan,
-    const Epoch& epoch
-) noexcept {
-    const u32 sEnd = epoch.stageBegin + epoch.stageCount;
-    assert(sEnd <= plan.stageCount);
-    for (u32 i = epoch.stageBegin; i < sEnd; ++i) {
-        const Stage& st = plan.stages[i];
-        if (st.abiStage != 2u) continue;
+    auto emitArgsAndOff = [&](u32 tapeOff) noexcept {
+        if constexpr (kIsUv && UseBaseOff)       w.append_lit("(uv, baseOff + ");
+        else if constexpr (kIsUv && !UseBaseOff) w.append_lit("(uv, ");
+        else if constexpr (UseBaseOff)           w.append_lit("(col, itemUv, baseOff + ");
+        else                                     w.append_lit("(col, screenUv, ");
+        w.append_u32(tapeOff);
+    };
+
+    auto emitOne = [&](const Stage& st) noexcept {
+        if (st.abiStage != AbiStage) return;
         if (st.kernelOrdinal == KERNEL_ORD_EXTERNAL) {
             assert(st.schemaId > 0u);
+            if constexpr (kIsUv && FullWetSpec)       w.append_lit("    uv = fx_ext_");
+            else if constexpr (kIsUv && !FullWetSpec) w.append_lit("    uv = mix(uv, fx_ext_");
+            else if constexpr (FullWetSpec)           w.append_lit("    col = fx_ext_");
+            else                                      w.append_lit("    col = mix(col, fx_ext_");
+            w.append_u32(st.schemaId);
+            emitArgsAndOff(st.tapeVec4Offset);
             if constexpr (FullWetSpec) {
-                w.append_lit("    col = fx_ext_");
-                w.append_u32(st.schemaId);
-                if constexpr (UseBaseOff) w.append_lit("(col, itemUv, baseOff + ");
-                else                      w.append_lit("(col, screenUv, ");
-                w.append_u32(st.tapeVec4Offset);
                 w.append_lit(");\n");
             } else {
-                w.append_lit("    col = mix(col, fx_ext_");
-                w.append_u32(st.schemaId);
-                if constexpr (UseBaseOff) w.append_lit("(col, itemUv, baseOff + ");
-                else                      w.append_lit("(col, screenUv, ");
-                w.append_u32(st.tapeVec4Offset);
                 if constexpr (UseBaseOff) w.append_lit("), clamp(u_tape[baseOff + ");
                 else                      w.append_lit("), clamp(u_tape[");
                 w.append_u32(st.tapeVec4Offset);
@@ -1497,13 +1468,18 @@ static inline void emit_color_stage_chain(
             }
         } else {
             assert(kKernelSnippets[st.kernelOrdinal] != nullptr);
-            w.append_lit("    col = fx_col_");
+            if constexpr (kIsUv) w.append_lit("    uv = fx_uv_");
+            else                 w.append_lit("    col = fx_col_");
             w.append_u32(st.kernelOrdinal);
-            if constexpr (UseBaseOff) w.append_lit("(col, itemUv, baseOff + ");
-            else                      w.append_lit("(col, screenUv, ");
-            w.append_u32(st.tapeVec4Offset);
+            emitArgsAndOff(st.tapeVec4Offset);
             w.append_lit(");\n");
         }
+    };
+
+    if constexpr (kIsUv) {
+        for (u32 i = sEnd; i-- > epoch.stageBegin; ) emitOne(plan.stages[i]);
+    } else {
+        for (u32 i = epoch.stageBegin; i < sEnd; ++i) emitOne(plan.stages[i]);
     }
 }
 
@@ -1617,8 +1593,8 @@ u32 synth_glsl(
     }
 
     // Stage 1: Contravariant Coordinate Diffeomorphism chain (ABI_UV, reverse Z-order)
-    if (fullWetSpec) emit_uv_pullback_chain<false, true>(w, plan, epoch);
-    else             emit_uv_pullback_chain<false, false>(w, plan, epoch);
+    if (fullWetSpec) emit_stage_chain<0u, false, true>(w, plan, epoch);
+    else             emit_stage_chain<0u, false, false>(w, plan, epoch);
 
     // Map UV into local texture UV + branchless Zero-Alpha Border for ItemQuad
     if constexpr (IsItemQuad) {
@@ -1695,8 +1671,8 @@ u32 synth_glsl(
     }
 
     // Stage 3: Radiometric & Procedural Color Field chain (ABI_COLOR @ unwarped screenUv)
-    if (fullWetSpec) emit_color_stage_chain<false, true>(w, plan, epoch);
-    else             emit_color_stage_chain<false, false>(w, plan, epoch);
+    if (fullWetSpec) emit_stage_chain<2u, false, true>(w, plan, epoch);
+    else             emit_stage_chain<2u, false, false>(w, plan, epoch);
 
     if constexpr (IsItemQuad) {
         w.append_lit("    outColor = col * u_tape[0].w;\n}\n");
@@ -1738,7 +1714,7 @@ layout(std140) uniform AudioFft {
 out vec4 outColor;
 )";
 
-constexpr const char* kSharedBankHelpers = R"(
+constexpr const char* kSharedBankGlsl = R"(
 float fx_fft(float band) {
     int b = clamp(int(band + 0.5), 0, 31);
     vec4 v = u_fft[b >> 2];
@@ -1832,7 +1808,7 @@ static void emit_item_fx_eval_fns(
                      "    vec2 itemUv = uv;\n");
 
         // Item ABI_UV chain (contravariant reverse Z-order, wetMix invariant == 1.0 -> direct call)
-        emit_uv_pullback_chain<true, true>(w, ip, ie);
+        emit_stage_chain<0u, true, true>(w, ip, ie);
 
         // Branchless Zero-Alpha Border (elided when padPx==0 && !chainHasUv since v_uv in [0,1]^2!)
         if (needInside) {
@@ -1914,7 +1890,7 @@ static void emit_item_fx_eval_fns(
         }
 
         // Item ABI_COLOR chain (forward Z-order @ unwarped itemUv, wetMix invariant == 1.0)
-        emit_color_stage_chain<true, true>(w, ip, ie);
+        emit_stage_chain<2u, true, true>(w, ip, ie);
 
         // Phase-1 Early-Z Opaque output (GL_BLEND=OFF, formally proved alpha==1.0)
         if (opaqueOut) {
@@ -1961,7 +1937,7 @@ u32 synth_item_batch_instanced_glsl(
 
     static const u32 kPreLen  = static_cast<u32>(std::strlen(kItemBatchHeaderPre));
     static const u32 kPostLen = static_cast<u32>(std::strlen(kItemBatchHeaderPost));
-    static const u32 kHlpLen  = static_cast<u32>(std::strlen(kSharedBankHelpers));
+    static const u32 kHlpLen  = static_cast<u32>(std::strlen(kSharedBankGlsl));
     w.append_n(kItemBatchHeaderPre, kPreLen);
     for (u32 t = 0u; t < 4u; ++t) {
         if ((tierMask & (1u << t)) != 0u) {
@@ -1977,7 +1953,7 @@ u32 synth_item_batch_instanced_glsl(
                      "uniform sampler2D u_dynTex3;\n");
     }
     w.append_n(kItemBatchHeaderPost, kPostLen);
-    w.append_n(kSharedBankHelpers, kHlpLen);
+    w.append_n(kSharedBankGlsl, kHlpLen);
 
     // Emit minimal specialized pull_sample_bank (SSOT shared with PullCompositor!)
     emit_specialized_sample_bank(w, tierMask, emitDyn);
@@ -2120,7 +2096,7 @@ u32 synth_pull_compositor_glsl(
 
     static const u32 kPullPreLen  = static_cast<u32>(std::strlen(kPullHeaderPre));
     static const u32 kPullPostLen = static_cast<u32>(std::strlen(kPullHeaderPost));
-    static const u32 kSharedHlpLen = static_cast<u32>(std::strlen(kSharedBankHelpers));
+    static const u32 kSharedHlpLen = static_cast<u32>(std::strlen(kSharedBankGlsl));
     w.append_n(kPullHeaderPre, kPullPreLen);
     for (u32 t = 0u; t < 4u; ++t) {
         if ((tierMask & (1u << t)) != 0u) {
@@ -2140,7 +2116,7 @@ u32 synth_pull_compositor_glsl(
     if constexpr (IsGroupPull) {
         w.append_lit("uniform vec4 u_grpClipRect;\nuniform vec4 u_grpMod;\n");
     }
-    w.append_n(kSharedBankHelpers, kSharedHlpLen);
+    w.append_n(kSharedBankGlsl, kSharedHlpLen);
     emit_specialized_sample_bank(w, tierMask, emitDyn);
 
     if constexpr (HasNonOverBlend) {
@@ -2279,8 +2255,8 @@ mediump vec4 eval_pull_layer(int i, vec2 sp, out int outBlend) {
     // 4. void main(): Stage ABI_UV (reverse Z) -> Compositor Loop -> Stage ABI_COLOR (@ screenUv)
     w.append_lit("\nvoid main() {\n    vec2 screenUv = v_uv * u_chunkXform.zw + u_chunkXform.xy;\n    vec2 uv = screenUv;\n");
     if (stagePlan && stageEpoch) {
-        if (stageFullWet) emit_uv_pullback_chain<false, true>(w, *stagePlan, *stageEpoch);
-        else              emit_uv_pullback_chain<false, false>(w, *stagePlan, *stageEpoch);
+        if (stageFullWet) emit_stage_chain<0u, false, true>(w, *stagePlan, *stageEpoch);
+        else              emit_stage_chain<0u, false, false>(w, *stagePlan, *stageEpoch);
     }
 
     w.append_lit("    vec2 suv = clamp(uv, 0.001, 0.999);\n"
@@ -2371,8 +2347,8 @@ mediump vec4 eval_pull_layer(int i, vec2 sp, out int outBlend) {
         }
     }
     if (hasStageColor) {
-        if (stageFullWet) emit_color_stage_chain<false, true>(w, *stagePlan, *stageEpoch);
-        else              emit_color_stage_chain<false, false>(w, *stagePlan, *stageEpoch);
+        if (stageFullWet) emit_stage_chain<2u, false, true>(w, *stagePlan, *stageEpoch);
+        else              emit_stage_chain<2u, false, false>(w, *stagePlan, *stageEpoch);
     }
     if constexpr (IsGroupPull) {
         if (hasStageColor) {
@@ -2605,106 +2581,53 @@ u32 exec_chunk_slab_simd128(
     return pixelsShaded;
 }
 
-Rcu<Plan>& plan_rcu() noexcept {
-    static AlignedPtr<Rcu<Plan>> s_planRcu;
-    if (!s_planRcu) s_planRcu = make_unique_aligned<Rcu<Plan>>();
-    return *s_planRcu;
-}
-
-Plan& plan_buf() noexcept {
-    return plan_rcu().staging();
-}
-
-PipeTT& pipe_tt() noexcept {
-    static AlignedPtr<PipeTT> s_tt;
-    if (!s_tt) s_tt = make_unique_aligned<PipeTT>();
-    return *s_tt;
-}
-
-Rcu<RegimeTable<DefaultSlotMask>>& regime_rcu() noexcept {
-    static AlignedPtr<Rcu<RegimeTable<DefaultSlotMask>>> s_regimes;
-    if (!s_regimes) s_regimes = make_unique_aligned<Rcu<RegimeTable<DefaultSlotMask>>>();
-    return *s_regimes;
-}
-
-void regime_hot_add(u32 zRank, const FxSpan& sp, u32 width, u32 height) noexcept {
-    auto& rcu = regime_rcu();
-    const auto& cur = rcu.read();
-    auto& stg = rcu.staging();
-    // Sync spans from published bank into staging bank before mutation
-    stg.reset();
-    cur.spans.for_each_active([&](const FxSpan& existing, u32 z) {
-        stg.add_span(z, existing);
-    });
-    stg.add_span(zRank, sp);
-    stg.rebuild_sweep(width, height);
-    rcu.publish();
-}
-
-void regime_hot_remove(u32 zRank, u32 width, u32 height) noexcept {
-    auto& rcu = regime_rcu();
-    const auto& cur = rcu.read();
-    auto& stg = rcu.staging();
-    stg.reset();
-    cur.spans.for_each_active([&](const FxSpan& existing, u32 z) {
-        if (z != zRank) stg.add_span(z, existing);
-    });
-    stg.rebuild_sweep(width, height);
-    rcu.publish();
-}
-
 // ============================================================================
-// 5. WEBGL2 / GLES3 EXECUTION RUNTIME (UBO + SHARED 256x256 NOISE ATLAS + ZOBRIST TT)
+// 5. SELF-CONTAINED PER-RENDER FUSION GPU ENGINE (ZERO MUTABLE GLOBALS!)
 // ============================================================================
-#if defined(__EMSCRIPTEN__)
-
 namespace {
-constexpr u32 PARAM_TAPE_UBO_RING_DEPTH = 16u;
-constexpr u32 PULL_LAYER_UBO_RING_DEPTH = 8u;
-constexpr u32 AUDIO_FFT_UBO_RING_DEPTH  = 8u;
-constexpr u32 ITEM_BATCH_RING_DEPTH     = 8u;
-constexpr u32 TILE_QUAD_MAX_RECTS       = 256u;
-Ring<GLuint, PARAM_TAPE_UBO_RING_DEPTH> s_paramTapeUboRing{};
-Ring<GLuint, PULL_LAYER_UBO_RING_DEPTH> s_pullLayerUboRing{};
-Ring<GLuint, AUDIO_FFT_UBO_RING_DEPTH>  s_audioFftUboRing{};
-Ring<GLuint, ITEM_BATCH_RING_DEPTH> s_itemBatchVaoRing{};
-Ring<GLuint, ITEM_BATCH_RING_DEPTH> s_itemBatchVboRing{};
-GLuint s_tileQuadVao    = 0u;
-GLuint s_tileQuadVbo    = 0u;
-u64    s_lastTapeHash   = 0ULL;
-u32    s_lastTapeVec4s  = 0u;
-u64    s_lastPullHash   = 0ULL;
-u32    s_lastPullLayers = 0u;
-u64    s_lastFftHash    = 0ULL;
-GLuint s_noiseAtlasTex  = 0u;
-GLuint s_boundTex8      = 0u;
-bool   s_fusionInited   = false;
-AlignedPtr<char[]> s_glslScratch{};
+constexpr u32 PARAM_TAPE_UBO_RING_DEPTH     = 16u;
+constexpr u32 PULL_LAYER_UBO_RING_DEPTH     = 8u;
+constexpr u32 AUDIO_FFT_UBO_RING_DEPTH      = 8u;
+constexpr u32 ITEM_BATCH_RING_DEPTH         = 8u;
+constexpr u32 TILE_QUAD_MAX_RECTS           = 256u;
+constexpr u32 MAX_ASYNC_COMPILE_JOBS        = 8u;
+constexpr u32 MAX_CACHED_STD_CHUNK_PROGRAMS = 64u;
+constexpr u32 MAX_CACHED_PULL_PROGRAMS      = 128u;
+constexpr u32 MAX_CACHED_ITEM_QUAD_PROGRAMS = 64u;
+constexpr u32 MAX_CACHED_ITEM_BATCH_PROGRAMS = 64u;
+constexpr u64 kTier2SpecXor                 = 0x54494552325F5350ULL;
 
-// Non-blocking Parallel Shader Compile Queue (KHR_parallel_shader_compile -> 0ms mid-playback hitch)
+#if defined(__EMSCRIPTEN__)
 struct PendingAsyncCompile {
     Key             pipeKey  = 0ULL;
     AsyncProgramJob job{};
     u8              progKind = 0u; // 0=Standard(kQuadVS), 1=Pull(kQuadVS)
     bool            active   = false;
 };
-constexpr u32 MAX_ASYNC_COMPILE_JOBS = 8u;
-MultiArray<PendingAsyncCompile, MAX_ASYNC_COMPILE_JOBS> s_asyncJobs{};
-
-// Tier-2 Invariant Tape Profile Table (reuses cache::TT<TapeSpec, 8, 2> — 0 duplicate TT!)
-alignas(64) TapeProfileTT s_tapeProfileTT{};
-u32  s_tier2DeoptCount          = 0u;
-bool s_lastPullHadInvariantSpec = false;
 
 struct StdChunkLocs {
     GLint locSrcChunk      = -1;
     GLint locSrcChunkClamp = -1;
 };
-constexpr u32 MAX_CACHED_STD_CHUNK_PROGRAMS = 64u;
-MultiArray<StdChunkLocs, MAX_CACHED_STD_CHUNK_PROGRAMS> s_stdChunkLocs{};
-u32 s_stdChunkLocCount = 0u;
 
-constexpr u64 kTier2SpecXor = 0x54494552325F5350ULL;
+struct PullProgramLocs {
+    GLint locBg          = -1;
+    GLint locCount       = -1;
+    GLint locSplit       = -1;
+    GLint locGrpClipRect = -1;
+    GLint locGrpMod      = -1;
+};
+
+struct ItemQuadProgramLocs {
+    GLint locQuadRect  = -1;
+    GLint locQuadXform = -1;
+    GLint locInvResZ   = -1;
+    GLint locGridN     = -1;
+};
+
+struct ItemBatchProgramLocs {
+    GLint locInvRes = -1;
+};
 
 [[nodiscard]] inline bool epoch_all_external_full_wet(const Plan& plan, const Epoch& epoch) noexcept {
     bool hasExt = false;
@@ -2737,593 +2660,1199 @@ constexpr u64 kTier2SpecXor = 0x54494552325F5350ULL;
     return hasExt;
 }
 
-[[nodiscard]] inline bool is_async_compile_in_flight(Key key) noexcept {
-    for (u32 j = 0u; j < MAX_ASYNC_COMPILE_JOBS; ++j) {
-        if (s_asyncJobs[j].active && s_asyncJobs[j].pipeKey == key) return true;
-    }
-    return false;
-}
-
-[[nodiscard]] inline bool queue_async_compile(Key key, const char* vsSrc, const char* fsSrc, u8 progKind) noexcept {
-    u32 freeSlot = MAX_ASYNC_COMPILE_JOBS;
-    for (u32 j = 0u; j < MAX_ASYNC_COMPILE_JOBS; ++j) {
-        if (s_asyncJobs[j].active) {
-            if (s_asyncJobs[j].pipeKey == key) return true; // already in flight
-        } else if (freeSlot == MAX_ASYNC_COMPILE_JOBS) {
-            freeSlot = j;
-        }
-    }
-    if (freeSlot == MAX_ASYNC_COMPILE_JOBS) return false;
-    const AsyncProgramJob job = begin_link_effect_program_async(vsSrc, fsSrc);
-    if (job.prog == 0u) return false;
-    s_asyncJobs[freeSlot] = PendingAsyncCompile{ key, job, progKind, true };
-    return true;
-}
-
-inline char* ensure_glsl_scratch() noexcept {
-    if (!s_glslScratch) [[unlikely]] {
-        s_glslScratch = make_unique_aligned_uninit<char[]>(FUSION_GLSL_SCRATCH_BYTES);
-    }
-    return s_glslScratch.get();
-}
-
-inline void upload_effect_tape_ubo(const float* data, u32 vec4Count) noexcept {
-    assert(data != nullptr && vec4Count > 0u && vec4Count <= ITEM_BATCH_MAX_TAPE_VEC4);
+// Shared 4-wide WASM SIMD128 UBO digest (replaces 3 duplicate scalar FNV loops!)
+[[nodiscard]] [[gnu::always_inline]] inline u64 hash_ubo_vec4_simd(const void* data, u32 vec4Count, u64 seed) noexcept {
     const u32* words = reinterpret_cast<const u32*>(data);
+#if defined(__wasm_simd128__)
+    v128_t acc0 = wasm_i32x4_make(
+        static_cast<i32>(seed & 0xFFFFFFFFULL),
+        static_cast<i32>(seed >> 32),
+        static_cast<i32>(0x9E3779B1u ^ vec4Count),
+        static_cast<i32>(0x85EBCA77u ^ (vec4Count * 2654435761u))
+    );
+    const v128_t kMulA = wasm_i32x4_splat(static_cast<i32>(0x7FEB352Du));
+    const v128_t kMulB = wasm_i32x4_splat(static_cast<i32>(0x846CA68Bu));
+    for (u32 i = 0u; i < vec4Count; ++i) {
+        const v128_t v = wasm_v128_load(words + (i << 2u));
+        acc0 = wasm_v128_xor(acc0, v);
+        acc0 = wasm_i32x4_mul(acc0, kMulA);
+        acc0 = wasm_v128_xor(acc0, wasm_u32x4_shr(acc0, 15));
+        acc0 = wasm_i32x4_mul(acc0, kMulB);
+    }
+    alignas(16) u32 lanes[4];
+    wasm_v128_store(lanes, acc0);
+    const u64 lo = (static_cast<u64>(lanes[0]) << 32) | static_cast<u64>(lanes[1]);
+    const u64 hi = (static_cast<u64>(lanes[2]) << 32) | static_cast<u64>(lanes[3]);
+    u64 h = splitmix64(lo ^ rotl64(hi, 29));
+    return h | static_cast<u64>(h == 0ULL);
+#else
     const u32 wordCount = vec4Count * 4u;
-    u64 h = 14695981039346656037ULL ^ static_cast<u64>(vec4Count);
+    u64 h = 14695981039346656037ULL ^ seed;
     for (u32 i = 0u; i < wordCount; ++i) {
         h ^= static_cast<u64>(words[i]);
         h *= 1099511628211ULL;
     }
-    h |= static_cast<u64>(h == 0ULL);
-    if (h == s_lastTapeHash && vec4Count == s_lastTapeVec4s) {
-        render::g_gpuState.bind_ubo_base(3u, s_paramTapeUboRing.current());
-        return;
-    }
-    s_paramTapeUboRing.advance();
-    const GLuint ubo = s_paramTapeUboRing.current();
-    assert(ubo != 0u);
-    glBindBuffer(GL_UNIFORM_BUFFER, ubo);
-    glBufferData(GL_UNIFORM_BUFFER, static_cast<GLsizeiptr>(ITEM_BATCH_MAX_TAPE_VEC4 * 16u), nullptr, GL_STREAM_DRAW);
-    glBufferSubData(GL_UNIFORM_BUFFER, 0, static_cast<GLsizeiptr>(vec4Count) * 16, data);
-    render::g_gpuState.bind_ubo_base(3u, ubo);
-    s_lastTapeHash = h;
-    s_lastTapeVec4s = vec4Count;
+    return h | static_cast<u64>(h == 0ULL);
+#endif
 }
-
-inline void upload_pull_layers_ubo(Span<const PullLayerDesc> layers) noexcept {
-    const u32 count = static_cast<u32>(layers.size());
-    assert(count > 0u && count <= PULL_MAX_LAYERS && layers.data() != nullptr);
-    const u32* words = reinterpret_cast<const u32*>(layers.data());
-    const u32 wordCount = count * static_cast<u32>(sizeof(PullLayerDesc) / sizeof(u32));
-    u64 h = 14695981039346656037ULL ^ static_cast<u64>(count);
-    for (u32 i = 0u; i < wordCount; ++i) {
-        h ^= static_cast<u64>(words[i]);
-        h *= 1099511628211ULL;
-    }
-    h |= static_cast<u64>(h == 0ULL);
-    if (h == s_lastPullHash && count == s_lastPullLayers) {
-        render::g_gpuState.bind_ubo_base(4u, s_pullLayerUboRing.current());
-        return;
-    }
-    s_pullLayerUboRing.advance();
-    const GLuint ubo = s_pullLayerUboRing.current();
-    assert(ubo != 0u);
-    glBindBuffer(GL_UNIFORM_BUFFER, ubo);
-    glBufferData(GL_UNIFORM_BUFFER, static_cast<GLsizeiptr>(PULL_MAX_LAYERS * sizeof(PullLayerDesc)), nullptr, GL_STREAM_DRAW);
-    glBufferSubData(GL_UNIFORM_BUFFER, 0, static_cast<GLsizeiptr>(count * sizeof(PullLayerDesc)), layers.data());
-    render::g_gpuState.bind_ubo_base(4u, ubo);
-    s_lastPullHash = h;
-    s_lastPullLayers = count;
-}
-
-struct PullProgramLocs {
-    GLint locBg          = -1;
-    GLint locCount       = -1;
-    GLint locSplit       = -1;
-    GLint locGrpClipRect = -1;
-    GLint locGrpMod      = -1;
-};
-constexpr u32 MAX_CACHED_PULL_PROGRAMS = 128u;
-MultiArray<PullProgramLocs, MAX_CACHED_PULL_PROGRAMS> s_pullLocs{};
-u32 s_pullLocCount = 0u;
-
-struct ItemQuadProgramLocs {
-    GLint locQuadRect  = -1;
-    GLint locQuadXform = -1;
-    GLint locInvResZ   = -1;
-    GLint locGridN     = -1;
-};
-constexpr u32 MAX_CACHED_ITEM_QUAD_PROGRAMS = 64u;
-MultiArray<ItemQuadProgramLocs, MAX_CACHED_ITEM_QUAD_PROGRAMS> s_itemQuadLocs{};
-u32 s_itemQuadLocCount = 0u;
-
-struct ItemBatchProgramLocs {
-    GLint locInvRes = -1;
-};
-constexpr u32 MAX_CACHED_ITEM_BATCH_PROGRAMS = 64u;
-MultiArray<ItemBatchProgramLocs, MAX_CACHED_ITEM_BATCH_PROGRAMS> s_itemBatchLocs{};
-u32 s_itemBatchLocCount = 0u;
-
-// Bind static sampler units & UBO block ONCE at link time (0 per-frame glUniform1i / glGetUniformLocation!)
-inline PipeData build_standard_pipe_data(GLuint prog) noexcept {
-    render::g_gpuState.use_program(prog);
-    const GLint locSrc        = glGetUniformLocation(prog, "u_src");
-    const GLint locRes        = glGetUniformLocation(prog, "u_res");
-    const GLint locNoise      = glGetUniformLocation(prog, "u_noiseAtlas");
-    const GLint locBackdrop   = glGetUniformLocation(prog, "u_backdropTex");
-    const GLint locPrev       = glGetUniformLocation(prog, "u_prevTex");
-    const GLint locChunk      = glGetUniformLocation(prog, "u_chunkXform");
-    const GLint locSrcChunk   = glGetUniformLocation(prog, "u_srcChunkXform");
-    const GLint locSrcClamp   = glGetUniformLocation(prog, "u_srcChunkClamp");
-    const GLuint blockIdx = glGetUniformBlockIndex(prog, "EffectTape");
-    if (blockIdx != GL_INVALID_INDEX) {
-        glUniformBlockBinding(prog, blockIdx, 3u);
-    }
-    const GLuint fftBlock = glGetUniformBlockIndex(prog, "AudioFft");
-    if (fftBlock != GL_INVALID_INDEX) {
-        glUniformBlockBinding(prog, fftBlock, 5u);
-    }
-    if (locSrc >= 0)      glUniform1i(locSrc, 0);
-    if (locNoise >= 0)    glUniform1i(locNoise, 4);
-    if (locBackdrop >= 0) glUniform1i(locBackdrop, 6);
-    if (locPrev >= 0)     glUniform1i(locPrev, 7);
-    if (locChunk >= 0)    glUniform4f(locChunk, 0.0f, 0.0f, 1.0f, 1.0f);
-    if (locSrcChunk >= 0) glUniform4f(locSrcChunk, 0.0f, 0.0f, 1.0f, 1.0f);
-    if (locSrcClamp >= 0) glUniform4f(locSrcClamp, 0.0f, 0.0f, 1.0f, 1.0f);
-    u16 auxSlot = 0xFFFFu;
-    u16 flags   = static_cast<u16>(1u | 4u); // bit0=valid, bit2=chunkIsIdentity
-    if (locSrcChunk >= 0 || locSrcClamp >= 0) {
-        const u32 slot = (s_stdChunkLocCount < MAX_CACHED_STD_CHUNK_PROGRAMS)
-            ? (s_stdChunkLocCount++)
-            : (MAX_CACHED_STD_CHUNK_PROGRAMS - 1u);
-        s_stdChunkLocs[slot] = StdChunkLocs{ locSrcChunk, locSrcClamp };
-        auxSlot = static_cast<u16>(slot);
-        flags  |= 32u; // bit5=hasStdChunkLocs
-    }
-    return PipeData{
-        prog,
-        static_cast<i16>(locRes),
-        static_cast<i16>(locChunk),
-        0u, 0u,
-        auxSlot,
-        flags
-    };
-}
-
-inline PipeData build_pull_pipe_data(GLuint prog) noexcept {
-    render::g_gpuState.use_program(prog);
-    const GLint locRes   = glGetUniformLocation(prog, "u_res");
-    const GLint locNoise = glGetUniformLocation(prog, "u_noiseAtlas");
-    const GLint locChunk = glGetUniformLocation(prog, "u_chunkXform");
-    const GLuint tapeBlock = glGetUniformBlockIndex(prog, "EffectTape");
-    if (tapeBlock != GL_INVALID_INDEX) glUniformBlockBinding(prog, tapeBlock, 3u);
-    const GLuint layerBlock = glGetUniformBlockIndex(prog, "PullLayers");
-    if (layerBlock != GL_INVALID_INDEX) glUniformBlockBinding(prog, layerBlock, 4u);
-    const GLuint fftBlock = glGetUniformBlockIndex(prog, "AudioFft");
-    if (fftBlock != GL_INVALID_INDEX) glUniformBlockBinding(prog, fftBlock, 5u);
-
-    // Non-overlapping unit binding: 0..3 = sampler2DArray tiers, 4..7 = dynamic sampler2D, 8 = noiseAtlas
-    static constexpr const char* kArrNames[4] = { "u_texArr0", "u_texArr1", "u_texArr2", "u_texArr3" };
-    static constexpr const char* kDynNames[4] = { "u_dynTex0", "u_dynTex1", "u_dynTex2", "u_dynTex3" };
-    for (u32 i = 0u; i < 4u; ++i) {
-        const GLint lArr = glGetUniformLocation(prog, kArrNames[i]);
-        if (lArr >= 0) glUniform1i(lArr, static_cast<GLint>(i));
-        const GLint lDyn = glGetUniformLocation(prog, kDynNames[i]);
-        if (lDyn >= 0) glUniform1i(lDyn, static_cast<GLint>(4u + i));
-    }
-    if (locNoise >= 0) glUniform1i(locNoise, 8);
-    if (locChunk >= 0) glUniform4f(locChunk, 0.0f, 0.0f, 1.0f, 1.0f);
-
-    const u32 slot = (s_pullLocCount < MAX_CACHED_PULL_PROGRAMS) ? (s_pullLocCount++) : (MAX_CACHED_PULL_PROGRAMS - 1u);
-    s_pullLocs[slot] = PullProgramLocs{
-        glGetUniformLocation(prog, "u_bgColor"),
-        glGetUniformLocation(prog, "u_layerCount"),
-        glGetUniformLocation(prog, "u_splitIdx"),
-        glGetUniformLocation(prog, "u_grpClipRect"),
-        glGetUniformLocation(prog, "u_grpMod")
-    };
-    return PipeData{
-        prog,
-        static_cast<i16>(locRes),
-        static_cast<i16>(locChunk),
-        0u, 0u,
-        static_cast<u16>(slot),
-        static_cast<u16>(2u | 4u) // bit1=pull, bit2=chunkIsIdentity
-    };
-}
-
-inline PipeData build_item_quad_pipe_data(GLuint prog) noexcept {
-    PipeData pd = build_standard_pipe_data(prog);
-    const u32 slot = (s_itemQuadLocCount < MAX_CACHED_ITEM_QUAD_PROGRAMS)
-        ? (s_itemQuadLocCount++)
-        : (MAX_CACHED_ITEM_QUAD_PROGRAMS - 1u);
-    s_itemQuadLocs[slot] = ItemQuadProgramLocs{
-        glGetUniformLocation(prog, "u_quadRect"),
-        glGetUniformLocation(prog, "u_quadXform"),
-        glGetUniformLocation(prog, "u_invResZ"),
-        glGetUniformLocation(prog, "u_gridN")
-    };
-    pd.auxSlot = static_cast<u16>(slot);
-    pd.flags   = static_cast<u16>(1u | 4u | 8u); // bit0=valid, bit2=chunkIsIdentity, bit3=itemQuad
-    return pd;
-}
-
-inline PipeData build_item_batch_pipe_data(GLuint prog) noexcept {
-    render::g_gpuState.use_program(prog);
-    const GLint locRes   = glGetUniformLocation(prog, "u_res");
-    const GLint locNoise = glGetUniformLocation(prog, "u_noiseAtlas");
-    const GLuint tapeBlock = glGetUniformBlockIndex(prog, "EffectTape");
-    if (tapeBlock != GL_INVALID_INDEX) glUniformBlockBinding(prog, tapeBlock, 3u);
-    const GLuint fftBlock = glGetUniformBlockIndex(prog, "AudioFft");
-    if (fftBlock != GL_INVALID_INDEX) glUniformBlockBinding(prog, fftBlock, 5u);
-
-    static constexpr const char* kArrNames[4] = { "u_texArr0", "u_texArr1", "u_texArr2", "u_texArr3" };
-    static constexpr const char* kDynNames[4] = { "u_dynTex0", "u_dynTex1", "u_dynTex2", "u_dynTex3" };
-    for (u32 i = 0u; i < 4u; ++i) {
-        const GLint lArr = glGetUniformLocation(prog, kArrNames[i]);
-        if (lArr >= 0) glUniform1i(lArr, static_cast<GLint>(i));
-        const GLint lDyn = glGetUniformLocation(prog, kDynNames[i]);
-        if (lDyn >= 0) glUniform1i(lDyn, static_cast<GLint>(4u + i));
-    }
-    if (locNoise >= 0) glUniform1i(locNoise, 8);
-
-    const u32 slot = (s_itemBatchLocCount < MAX_CACHED_ITEM_BATCH_PROGRAMS)
-        ? (s_itemBatchLocCount++)
-        : (MAX_CACHED_ITEM_BATCH_PROGRAMS - 1u);
-    s_itemBatchLocs[slot] = ItemBatchProgramLocs{
-        glGetUniformLocation(prog, "u_invRes")
-    };
-    return PipeData{
-        prog,
-        static_cast<i16>(locRes),
-        -1,
-        0u, 0u,
-        static_cast<u16>(slot),
-        static_cast<u16>(1u | 16u) // bit0=valid, bit4=itemBatch
-    };
-}
-
-void create_analytical_noise_atlas() noexcept {
-    if (s_noiseAtlasTex != 0u) return;
-    constexpr u32 kDim = 256u;
-    // Transient 256KB upload buffer — freed immediately after glTexImage2D (0B permanent BSS!)
-    AlignedPtr<u8[]> pixels = make_unique_aligned_uninit<u8[]>(kDim * kDim * 4u);
-    if (!pixels) return;
-    for (u32 y = 0u; y < kDim; ++y) {
-        for (u32 x = 0u; x < kDim; ++x) {
-            const float s = std::sin(static_cast<float>(x) * 12.9898f + static_cast<float>(y) * 78.233f) * 43758.5453f;
-            const float hSin = s - std::floor(s);
-            const u32 r8 = static_cast<u32>(clamp(hSin * 255.0f + 0.5f, 0.0f, 255.0f));
-            const u32 h0 = static_cast<u32>(splitmix64((static_cast<u64>(x) << 16) | y));
-            const u32 h1 = static_cast<u32>(splitmix64(((static_cast<u64>(x >> 1) << 16) | (y >> 1)) ^ 0x12345ULL));
-            const u32 h2 = static_cast<u32>(splitmix64(((static_cast<u64>(x >> 2) << 16) | (y >> 2)) ^ 0x9E377ULL));
-            const u32 idx = (y * kDim + x) * 4u;
-            pixels[idx + 0u] = static_cast<u8>(r8);                // R: Exact fx_hash2(x,y) lattice for HW bilinear value noise!
-            pixels[idx + 1u] = static_cast<u8>((h0 + h1) >> 1);    // G: Smooth value blend
-            pixels[idx + 2u] = static_cast<u8>((h1 + h2) >> 1);    // B: Low-freq fBm base
-            pixels[idx + 3u] = static_cast<u8>((h0 ^ h2) & 0xFFu); // A: Blue/cellular seed
-        }
-    }
-    glGenTextures(1, &s_noiseAtlasTex);
-    if (!s_noiseAtlasTex) return;
-    render::g_gpuState.bind_texture<0>(s_noiseAtlasTex);
-    render::g_gpuState.set_unpack_state(false, false, 4, 0);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, kDim, kDim, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels.get());
-    glGenerateMipmap(GL_TEXTURE_2D);
-}
+#endif
 } // namespace
 
-bool fuse_init() noexcept {
-    if (s_fusionInited) return true;
-    static_assert(offsetof(ItemFxInstance, rect) == 0u &&
-                  offsetof(ItemFxInstance, pivot) == 8u &&
-                  offsetof(ItemFxInstance, rotRad) == 12u &&
-                  offsetof(ItemFxInstance, aux) == 16u &&
-                  offsetof(ItemFxInstance, packedMeta) == 24u &&
-                  offsetof(ItemFxInstance, colorPacked) == 28u &&
-                  sizeof(ItemFxInstance) == 32u,
-                  "ItemFxInstance 32B layout must match kItemBatchInstancedVS attributes 0..4");
-    s_paramTapeUboRing.reset();
-    s_pullLayerUboRing.reset();
-    s_audioFftUboRing.reset();
-    s_itemBatchVaoRing.reset();
-    s_itemBatchVboRing.reset();
-    s_tileQuadVao = 0u;
-    s_tileQuadVbo = 0u;
-    s_lastTapeHash = 0ULL;
-    s_lastTapeVec4s = 0u;
-    s_lastPullHash = 0ULL;
-    s_lastPullLayers = 0u;
-    s_lastFftHash = 0ULL;
-    glGenBuffers(static_cast<GLsizei>(PARAM_TAPE_UBO_RING_DEPTH), s_paramTapeUboRing.data());
-    for (u32 i = 0u; i < PARAM_TAPE_UBO_RING_DEPTH; ++i) {
-        if (s_paramTapeUboRing[i] != 0u) {
-            glBindBuffer(GL_UNIFORM_BUFFER, s_paramTapeUboRing[i]);
-            glBufferData(GL_UNIFORM_BUFFER, ITEM_BATCH_MAX_TAPE_VEC4 * 16u, nullptr, GL_STREAM_DRAW);
+struct alignas(64) FuseGpu::Impl {
+    AlignedPtr<Rcu<Plan>> planRcu_{};
+    AlignedPtr<PipeTT>    pipeTT_{};
+
+    [[nodiscard]] inline Rcu<Plan>& plan_rcu() noexcept {
+        if (!planRcu_) [[unlikely]] planRcu_ = make_unique_aligned<Rcu<Plan>>();
+        return *planRcu_;
+    }
+    [[nodiscard]] inline PipeTT& pipe_tt() noexcept {
+        if (!pipeTT_) [[unlikely]] pipeTT_ = make_unique_aligned<PipeTT>();
+        return *pipeTT_;
+    }
+
+#if defined(__EMSCRIPTEN__)
+    GraphGpu              graphGpu_{};
+    StaticTextureRegistry staticTextures_{};
+    alignas(64) TapeProfileTT tapeProfileTT_{};
+
+    Ring<GLuint, PARAM_TAPE_UBO_RING_DEPTH> paramTapeUboRing_{};
+    Ring<GLuint, PULL_LAYER_UBO_RING_DEPTH> pullLayerUboRing_{};
+    Ring<GLuint, AUDIO_FFT_UBO_RING_DEPTH>  audioFftUboRing_{};
+    Ring<GLuint, ITEM_BATCH_RING_DEPTH>     itemBatchVaoRing_{};
+    Ring<GLuint, ITEM_BATCH_RING_DEPTH>     itemBatchVboRing_{};
+
+    GLuint tileQuadVao_    = 0u;
+    GLuint tileQuadVbo_    = 0u;
+    u64    lastTapeHash_   = 0ULL;
+    u32    lastTapeVec4s_  = 0u;
+    u64    lastPullHash_   = 0ULL;
+    u32    lastPullLayers_ = 0u;
+    u64    lastFftHash_    = 0ULL;
+    GLuint noiseAtlasTex_  = 0u;
+    GLuint boundTex8_      = 0u;
+    bool   fusionInited_   = false;
+    u32    tier2DeoptCount_          = 0u;
+    bool   lastPullHadInvariantSpec_ = false;
+
+    AlignedPtr<char[]> glslScratch_{};
+    AlignedPtr<Plan>   lookPlan_{};
+
+    MultiArray<PendingAsyncCompile, MAX_ASYNC_COMPILE_JOBS> asyncJobs_{};
+    MultiArray<StdChunkLocs, MAX_CACHED_STD_CHUNK_PROGRAMS> stdChunkLocs_{};
+    u32 stdChunkLocCount_ = 0u;
+    MultiArray<PullProgramLocs, MAX_CACHED_PULL_PROGRAMS> pullLocs_{};
+    u32 pullLocCount_ = 0u;
+    MultiArray<ItemQuadProgramLocs, MAX_CACHED_ITEM_QUAD_PROGRAMS> itemQuadLocs_{};
+    u32 itemQuadLocCount_ = 0u;
+    MultiArray<ItemBatchProgramLocs, MAX_CACHED_ITEM_BATCH_PROGRAMS> itemBatchLocs_{};
+    u32 itemBatchLocCount_ = 0u;
+
+    [[nodiscard]] inline bool is_async_compile_in_flight(Key key) const noexcept {
+        for (u32 j = 0u; j < MAX_ASYNC_COMPILE_JOBS; ++j) {
+            if (asyncJobs_[j].active && asyncJobs_[j].pipeKey == key) return true;
         }
-    }
-    glGenVertexArrays(static_cast<GLsizei>(ITEM_BATCH_RING_DEPTH), s_itemBatchVaoRing.data());
-    glGenBuffers(static_cast<GLsizei>(ITEM_BATCH_RING_DEPTH), s_itemBatchVboRing.data());
-    for (u32 i = 0u; i < ITEM_BATCH_RING_DEPTH; ++i) {
-        if (s_itemBatchVaoRing[i] != 0u && s_itemBatchVboRing[i] != 0u) {
-            glBindVertexArray(s_itemBatchVaoRing[i]);
-            glBindBuffer(GL_ARRAY_BUFFER, s_itemBatchVboRing[i]);
-            glBufferData(GL_ARRAY_BUFFER,
-                         static_cast<GLsizeiptr>(ITEM_BATCH_MAX_INSTANCES * sizeof(ItemFxInstance)),
-                         nullptr, GL_STREAM_DRAW);
-            glEnableVertexAttribArray(0);
-            glVertexAttribPointer(0, 4, GL_SHORT, GL_FALSE, sizeof(ItemFxInstance), reinterpret_cast<const void*>(0));
-            glVertexAttribDivisor(0, 1);
-            glEnableVertexAttribArray(1);
-            glVertexAttribPointer(1, 2, GL_SHORT, GL_FALSE, sizeof(ItemFxInstance), reinterpret_cast<const void*>(8));
-            glVertexAttribDivisor(1, 1);
-            glEnableVertexAttribArray(2);
-            glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, sizeof(ItemFxInstance), reinterpret_cast<const void*>(12));
-            glVertexAttribDivisor(2, 1);
-            glEnableVertexAttribArray(3);
-            glVertexAttribPointer(3, 4, GL_UNSIGNED_SHORT, GL_FALSE, sizeof(ItemFxInstance), reinterpret_cast<const void*>(16));
-            glVertexAttribDivisor(3, 1);
-            glEnableVertexAttribArray(4);
-            glVertexAttribIPointer(4, 2, GL_UNSIGNED_INT, sizeof(ItemFxInstance), reinterpret_cast<const void*>(24));
-            glVertexAttribDivisor(4, 1);
-        }
-    }
-    glBindVertexArray(0);
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
-    render::g_gpuState.currentVao = 0u;
-    glGenBuffers(static_cast<GLsizei>(PULL_LAYER_UBO_RING_DEPTH), s_pullLayerUboRing.data());
-    for (u32 i = 0u; i < PULL_LAYER_UBO_RING_DEPTH; ++i) {
-        if (s_pullLayerUboRing[i] != 0u) {
-            glBindBuffer(GL_UNIFORM_BUFFER, s_pullLayerUboRing[i]);
-            glBufferData(GL_UNIFORM_BUFFER, PULL_MAX_LAYERS * sizeof(PullLayerDesc), nullptr, GL_STREAM_DRAW);
-        }
-    }
-    const float zeroFft[32] = {};
-    glGenBuffers(static_cast<GLsizei>(AUDIO_FFT_UBO_RING_DEPTH), s_audioFftUboRing.data());
-    for (u32 i = 0u; i < AUDIO_FFT_UBO_RING_DEPTH; ++i) {
-        if (s_audioFftUboRing[i] != 0u) {
-            glBindBuffer(GL_UNIFORM_BUFFER, s_audioFftUboRing[i]);
-            glBufferData(GL_UNIFORM_BUFFER, 32u * sizeof(float), zeroFft, GL_STREAM_DRAW);
-        }
-    }
-    for (u32 i = 0u; i < MAX_ASYNC_COMPILE_JOBS; ++i) {
-        s_asyncJobs[i] = PendingAsyncCompile{};
-    }
-    s_tapeProfileTT.clear();
-    s_tier2DeoptCount = 0u;
-    s_lastPullHadInvariantSpec = false;
-    s_stdChunkLocCount = 0u;
-    if (s_paramTapeUboRing[0] != 0u) {
-        render::g_gpuState.bind_ubo_base(3u, s_paramTapeUboRing[0]);
-    }
-    if (s_pullLayerUboRing[0] != 0u) {
-        render::g_gpuState.bind_ubo_base(4u, s_pullLayerUboRing[0]);
-    }
-    if (s_audioFftUboRing[0] != 0u) {
-        render::g_gpuState.bind_ubo_base(5u, s_audioFftUboRing[0]);
-    }
-    create_analytical_noise_atlas();
-    graph_exec_init();
-    s_fusionInited = true;
-    return s_paramTapeUboRing[0] != 0u;
-}
-
-void fuse_bind_tex(u32 slot, u32 texId, u32 width, u32 height) noexcept {
-    register_static_texture(slot, texId, width, height);
-}
-
-void fuse_bind_backdrop_tex(GLuint texId) noexcept {
-    if (texId != 0u) {
-        render::g_gpuState.bind_texture_dynamic(6u, texId);
-    }
-}
-
-void fuse_bind_prev_tex(GLuint prevTex) noexcept {
-    assert(prevTex != 0u);
-    render::g_gpuState.bind_texture_dynamic(7u, prevTex);
-}
-
-void fuse_upload_audio_fft(const float bands32[32]) noexcept {
-    assert(s_fusionInited && bands32 != nullptr);
-    const u32* words = reinterpret_cast<const u32*>(bands32);
-    u64 h = 14695981039346656037ULL;
-    for (u32 i = 0u; i < 32u; ++i) {
-        h ^= static_cast<u64>(words[i]);
-        h *= 1099511628211ULL;
-    }
-    h |= static_cast<u64>(h == 0ULL);
-    if (h == s_lastFftHash) {
-        render::g_gpuState.bind_ubo_base(5u, s_audioFftUboRing.current());
-        return;
-    }
-    s_audioFftUboRing.advance();
-    const GLuint ubo = s_audioFftUboRing.current();
-    assert(ubo != 0u);
-    glBindBuffer(GL_UNIFORM_BUFFER, ubo);
-    glBufferData(GL_UNIFORM_BUFFER, 32u * sizeof(float), nullptr, GL_STREAM_DRAW);
-    glBufferSubData(GL_UNIFORM_BUFFER, 0, 32u * sizeof(float), bands32);
-    render::g_gpuState.bind_ubo_base(5u, ubo);
-    s_lastFftHash = h;
-}
-
-u32 fuse_poll_async_compiles() noexcept {
-    if (!s_fusionInited) return 0u;
-    auto& tt = pipe_tt();
-    u32 finished = 0u;
-    for (u32 i = 0u; i < MAX_ASYNC_COMPILE_JOBS; ++i) {
-        PendingAsyncCompile& p = s_asyncJobs[i];
-        if (!p.active) continue;
-        if (!is_async_program_ready(p.job)) continue;
-        const GLuint prog = finalize_async_program(p.job);
-        const u8 kind = p.progKind;
-        const Key key = p.pipeKey;
-        p.active = false;
-        if (prog != 0u) {
-            tt.write(key, (kind == 1u) ? build_pull_pipe_data(prog) : build_standard_pipe_data(prog));
-            ++finished;
-        }
-    }
-    return finished;
-}
-
-u32 fuse_step_lookahead_precompile(double nowMs, double horizonMs, u32 maxStarts) noexcept {
-    if (!s_fusionInited || maxStarts == 0u) return 0u;
-    fuse_poll_async_compiles();
-
-    u32 activeJobs = 0u;
-    for (u32 i = 0u; i < MAX_ASYNC_COMPILE_JOBS; ++i) {
-        if (s_asyncJobs[i].active) ++activeJobs;
-    }
-    // Keep at most 2 background compiles in flight so ANGLE/D3D11 compiler threads never contend with VSync draw
-    if (activeJobs >= 2u) return 0u;
-
-    const auto& tbl = regime_rcu().read();
-    if (tbl.regimeCount == 0u) return 0u;
-
-    auto& tt = pipe_tt();
-    static AlignedPtr<Plan> s_lookPlan;
-    if (!s_lookPlan) s_lookPlan = make_unique_aligned<Plan>();
-    char* scratch = ensure_glsl_scratch();
-    if (!s_lookPlan || !scratch) return 0u;
-
-    const double endWindow = nowMs + max(horizonMs, 250.0);
-    u32 started = 0u;
-    for (u32 r = 0u; r < tbl.regimeCount && started < maxStarts && activeJobs < 2u; ++r) {
-        const auto& reg = tbl.regimes[r];
-        if (static_cast<double>(reg.endMs) < nowMs) continue;
-        if (static_cast<double>(reg.startMs) > endWindow) break;
-        tbl.materialize_static_plan(reg, *s_lookPlan);
-        for (u32 e = 0u; e < s_lookPlan->epochCount && started < maxStarts && activeJobs < 2u; ++e) {
-            const Epoch& ep = s_lookPlan->epochs[e];
-            if (ep.isGeomBarrier != 0u) continue;
-            const Key key = ep.pipelineKey | 1ULL;
-            PipeEntry* existing = tt.probe_direct(key);
-            if (existing && existing->payload.glProgram != 0u) continue;
-            bool alreadyQueued = false;
-            for (u32 j = 0u; j < MAX_ASYNC_COMPILE_JOBS; ++j) {
-                if (s_asyncJobs[j].active && s_asyncJobs[j].pipeKey == key) { alreadyQueued = true; break; }
-            }
-            if (alreadyQueued) continue;
-            const u32 glslLen = synth_glsl<false>(*s_lookPlan, ep, scratch, FUSION_GLSL_SCRATCH_BYTES, false, false, nullptr);
-            if (glslLen == 0u) continue;
-            if (queue_async_compile(key, kQuadVS, scratch, 0u)) {
-                ++started;
-                ++activeJobs;
-            }
-        }
-    }
-    return started;
-}
-
-bool fuse_request_tier2_async(const Plan& plan, const Epoch& epoch) noexcept {
-    if (!s_fusionInited || epoch.isGeomBarrier != 0u) return false;
-    fuse_poll_async_compiles();
-    auto& tt = pipe_tt();
-    const Key baseKey = epoch.pipelineKey | 1ULL;
-
-    // 1. Prefer Full TapeSpec Constant Folding (u_res + all proven-invariant u_tape[] lanes + fullWet)
-    if (auto* tEntry = s_tapeProfileTT.probe_direct(baseKey);
-        tEntry && tEntry->payload.state >= 1u &&
-        (tEntry->payload.invariantCnt > 0u || (tEntry->payload.frozenW > 0u && tEntry->payload.frozenH > 0u))) {
-        TapeSpec& ts = tEntry->payload;
-        if (PipeEntry* existing = tt.probe_direct(ts.specKey); existing && existing->payload.glProgram != 0u) {
-            ts.state = 2u;
-            return true;
-        }
-        if (is_async_compile_in_flight(ts.specKey)) return false;
-        char* scratch = ensure_glsl_scratch();
-        if (!scratch) return false;
-        const bool fullWet = epoch_all_external_full_wet_invariant(plan, epoch, ts);
-        const u32 glslLen = synth_glsl<false>(plan, epoch, scratch, FUSION_GLSL_SCRATCH_BYTES, false, fullWet, &ts);
-        if (glslLen == 0u) return false;
-        (void)queue_async_compile(ts.specKey, kQuadVS, scratch, 0u);
         return false;
     }
 
-    // 2. Fallback for >32-vec4 epochs: wetMix-only Tier-2 specialization
-    if (!epoch_all_external_full_wet(plan, epoch)) return false;
-    const Key tier2Key = (epoch.pipelineKey ^ kTier2SpecXor) | 1ULL;
-    if (PipeEntry* existing = tt.probe_direct(tier2Key); existing && existing->payload.glProgram != 0u) {
+    [[nodiscard]] inline bool queue_async_compile(Key key, const char* vsSrc, const char* fsSrc, u8 progKind) noexcept {
+        u32 freeSlot = MAX_ASYNC_COMPILE_JOBS;
+        for (u32 j = 0u; j < MAX_ASYNC_COMPILE_JOBS; ++j) {
+            if (asyncJobs_[j].active) {
+                if (asyncJobs_[j].pipeKey == key) return true;
+            } else if (freeSlot == MAX_ASYNC_COMPILE_JOBS) {
+                freeSlot = j;
+            }
+        }
+        if (freeSlot == MAX_ASYNC_COMPILE_JOBS) return false;
+        const AsyncProgramJob job = begin_link_effect_program_async(vsSrc, fsSrc);
+        if (job.prog == 0u) return false;
+        asyncJobs_[freeSlot] = PendingAsyncCompile{ key, job, progKind, true };
         return true;
     }
-    if (is_async_compile_in_flight(tier2Key)) return false;
-    char* scratch = ensure_glsl_scratch();
-    if (!scratch) return false;
-    const u32 glslLen = synth_glsl<false>(plan, epoch, scratch, FUSION_GLSL_SCRATCH_BYTES, false, true, nullptr);
-    if (glslLen == 0u) return false;
-    (void)queue_async_compile(tier2Key, kQuadVS, scratch, 0u);
-    return false;
-}
 
-bool fuse_is_tier2_ready(const Epoch& epoch) noexcept {
-    if (!s_fusionInited || epoch.isGeomBarrier != 0u) return false;
-    fuse_poll_async_compiles();
-    const Key baseKey = epoch.pipelineKey | 1ULL;
-    if (auto* tEntry = s_tapeProfileTT.probe_direct(baseKey); tEntry && tEntry->payload.state >= 1u) {
-        PipeEntry* existing = pipe_tt().probe_direct(tEntry->payload.specKey);
-        if (existing && existing->payload.glProgram != 0u) {
-            tEntry->payload.state = 2u;
+    inline char* ensure_glsl_scratch() noexcept {
+        if (!glslScratch_) [[unlikely]] {
+            glslScratch_ = make_unique_aligned_uninit<char[]>(FUSION_GLSL_SCRATCH_BYTES);
+        }
+        return glslScratch_.get();
+    }
+
+    inline void upload_effect_tape_ubo(render::StateManager& gpuState, const float* data, u32 vec4Count) noexcept {
+        assert(data != nullptr && vec4Count > 0u && vec4Count <= ITEM_BATCH_MAX_TAPE_VEC4);
+        const u64 h = hash_ubo_vec4_simd(data, vec4Count, static_cast<u64>(vec4Count));
+        if (h == lastTapeHash_ && vec4Count == lastTapeVec4s_) {
+            gpuState.bind_ubo_base(3u, paramTapeUboRing_.current());
+            return;
+        }
+        paramTapeUboRing_.advance();
+        const GLuint ubo = paramTapeUboRing_.current();
+        assert(ubo != 0u);
+        glBindBuffer(GL_UNIFORM_BUFFER, ubo);
+        glBufferData(GL_UNIFORM_BUFFER, static_cast<GLsizeiptr>(ITEM_BATCH_MAX_TAPE_VEC4 * 16u), nullptr, GL_STREAM_DRAW);
+        glBufferSubData(GL_UNIFORM_BUFFER, 0, static_cast<GLsizeiptr>(vec4Count) * 16, data);
+        gpuState.bind_ubo_base(3u, ubo);
+        lastTapeHash_ = h;
+        lastTapeVec4s_ = vec4Count;
+    }
+
+    inline void upload_pull_layers_ubo(render::StateManager& gpuState, Span<const PullLayerDesc> layers) noexcept {
+        const u32 count = static_cast<u32>(layers.size());
+        assert(count > 0u && count <= PULL_MAX_LAYERS && layers.data() != nullptr);
+        static_assert((sizeof(PullLayerDesc) % 16u) == 0u, "PullLayerDesc must be 16-byte SIMD aligned");
+        const u32 vec4Count = count * static_cast<u32>(sizeof(PullLayerDesc) / 16u);
+        const u64 h = hash_ubo_vec4_simd(layers.data(), vec4Count, static_cast<u64>(count));
+        if (h == lastPullHash_ && count == lastPullLayers_) {
+            gpuState.bind_ubo_base(4u, pullLayerUboRing_.current());
+            return;
+        }
+        pullLayerUboRing_.advance();
+        const GLuint ubo = pullLayerUboRing_.current();
+        assert(ubo != 0u);
+        glBindBuffer(GL_UNIFORM_BUFFER, ubo);
+        glBufferData(GL_UNIFORM_BUFFER, static_cast<GLsizeiptr>(PULL_MAX_LAYERS * sizeof(PullLayerDesc)), nullptr, GL_STREAM_DRAW);
+        glBufferSubData(GL_UNIFORM_BUFFER, 0, static_cast<GLsizeiptr>(count * sizeof(PullLayerDesc)), layers.data());
+        gpuState.bind_ubo_base(4u, ubo);
+        lastPullHash_ = h;
+        lastPullLayers_ = count;
+    }
+
+    inline PipeData build_standard_pipe_data(render::StateManager& gpuState, GLuint prog) noexcept {
+        gpuState.use_program(prog);
+        const GLint locSrc        = glGetUniformLocation(prog, "u_src");
+        const GLint locRes        = glGetUniformLocation(prog, "u_res");
+        const GLint locNoise      = glGetUniformLocation(prog, "u_noiseAtlas");
+        const GLint locBackdrop   = glGetUniformLocation(prog, "u_backdropTex");
+        const GLint locPrev       = glGetUniformLocation(prog, "u_prevTex");
+        const GLint locChunk      = glGetUniformLocation(prog, "u_chunkXform");
+        const GLint locSrcChunk   = glGetUniformLocation(prog, "u_srcChunkXform");
+        const GLint locSrcClamp   = glGetUniformLocation(prog, "u_srcChunkClamp");
+        const GLuint blockIdx = glGetUniformBlockIndex(prog, "EffectTape");
+        if (blockIdx != GL_INVALID_INDEX) {
+            glUniformBlockBinding(prog, blockIdx, 3u);
+        }
+        const GLuint fftBlock = glGetUniformBlockIndex(prog, "AudioFft");
+        if (fftBlock != GL_INVALID_INDEX) {
+            glUniformBlockBinding(prog, fftBlock, 5u);
+        }
+        if (locSrc >= 0)      glUniform1i(locSrc, 0);
+        if (locNoise >= 0)    glUniform1i(locNoise, 4);
+        if (locBackdrop >= 0) glUniform1i(locBackdrop, 6);
+        if (locPrev >= 0)     glUniform1i(locPrev, 7);
+        if (locChunk >= 0)    glUniform4f(locChunk, 0.0f, 0.0f, 1.0f, 1.0f);
+        if (locSrcChunk >= 0) glUniform4f(locSrcChunk, 0.0f, 0.0f, 1.0f, 1.0f);
+        if (locSrcClamp >= 0) glUniform4f(locSrcClamp, 0.0f, 0.0f, 1.0f, 1.0f);
+        u16 auxSlot = 0xFFFFu;
+        u16 flags   = static_cast<u16>(1u | 4u); // bit0=valid, bit2=chunkIsIdentity
+        if (locSrcChunk >= 0 || locSrcClamp >= 0) {
+            const u32 slot = (stdChunkLocCount_ < MAX_CACHED_STD_CHUNK_PROGRAMS)
+                ? (stdChunkLocCount_++)
+                : (MAX_CACHED_STD_CHUNK_PROGRAMS - 1u);
+            stdChunkLocs_[slot] = StdChunkLocs{ locSrcChunk, locSrcClamp };
+            auxSlot = static_cast<u16>(slot);
+            flags  |= 32u; // bit5=hasStdChunkLocs
+        }
+        return PipeData{
+            prog,
+            static_cast<i16>(locRes),
+            static_cast<i16>(locChunk),
+            0u, 0u,
+            auxSlot,
+            flags
+        };
+    }
+
+    inline PipeData build_pull_pipe_data(render::StateManager& gpuState, GLuint prog) noexcept {
+        gpuState.use_program(prog);
+        const GLint locRes   = glGetUniformLocation(prog, "u_res");
+        const GLint locNoise = glGetUniformLocation(prog, "u_noiseAtlas");
+        const GLint locChunk = glGetUniformLocation(prog, "u_chunkXform");
+        const GLuint tapeBlock = glGetUniformBlockIndex(prog, "EffectTape");
+        if (tapeBlock != GL_INVALID_INDEX) glUniformBlockBinding(prog, tapeBlock, 3u);
+        const GLuint layerBlock = glGetUniformBlockIndex(prog, "PullLayers");
+        if (layerBlock != GL_INVALID_INDEX) glUniformBlockBinding(prog, layerBlock, 4u);
+        const GLuint fftBlock = glGetUniformBlockIndex(prog, "AudioFft");
+        if (fftBlock != GL_INVALID_INDEX) glUniformBlockBinding(prog, fftBlock, 5u);
+
+        static constexpr const char* kArrNames[4] = { "u_texArr0", "u_texArr1", "u_texArr2", "u_texArr3" };
+        static constexpr const char* kDynNames[4] = { "u_dynTex0", "u_dynTex1", "u_dynTex2", "u_dynTex3" };
+        for (u32 i = 0u; i < 4u; ++i) {
+            const GLint lArr = glGetUniformLocation(prog, kArrNames[i]);
+            if (lArr >= 0) glUniform1i(lArr, static_cast<GLint>(i));
+            const GLint lDyn = glGetUniformLocation(prog, kDynNames[i]);
+            if (lDyn >= 0) glUniform1i(lDyn, static_cast<GLint>(4u + i));
+        }
+        if (locNoise >= 0) glUniform1i(locNoise, 8);
+        if (locChunk >= 0) glUniform4f(locChunk, 0.0f, 0.0f, 1.0f, 1.0f);
+
+        const u32 slot = (pullLocCount_ < MAX_CACHED_PULL_PROGRAMS) ? (pullLocCount_++) : (MAX_CACHED_PULL_PROGRAMS - 1u);
+        pullLocs_[slot] = PullProgramLocs{
+            glGetUniformLocation(prog, "u_bgColor"),
+            glGetUniformLocation(prog, "u_layerCount"),
+            glGetUniformLocation(prog, "u_splitIdx"),
+            glGetUniformLocation(prog, "u_grpClipRect"),
+            glGetUniformLocation(prog, "u_grpMod")
+        };
+        return PipeData{
+            prog,
+            static_cast<i16>(locRes),
+            static_cast<i16>(locChunk),
+            0u, 0u,
+            static_cast<u16>(slot),
+            static_cast<u16>(2u | 4u)
+        };
+    }
+
+    inline PipeData build_item_quad_pipe_data(render::StateManager& gpuState, GLuint prog) noexcept {
+        PipeData pd = build_standard_pipe_data(gpuState, prog);
+        const u32 slot = (itemQuadLocCount_ < MAX_CACHED_ITEM_QUAD_PROGRAMS)
+            ? (itemQuadLocCount_++)
+            : (MAX_CACHED_ITEM_QUAD_PROGRAMS - 1u);
+        itemQuadLocs_[slot] = ItemQuadProgramLocs{
+            glGetUniformLocation(prog, "u_quadRect"),
+            glGetUniformLocation(prog, "u_quadXform"),
+            glGetUniformLocation(prog, "u_invResZ"),
+            glGetUniformLocation(prog, "u_gridN")
+        };
+        pd.auxSlot = static_cast<u16>(slot);
+        pd.flags   = static_cast<u16>(1u | 4u | 8u);
+        return pd;
+    }
+
+    inline PipeData build_item_batch_pipe_data(render::StateManager& gpuState, GLuint prog) noexcept {
+        gpuState.use_program(prog);
+        const GLint locRes   = glGetUniformLocation(prog, "u_res");
+        const GLint locNoise = glGetUniformLocation(prog, "u_noiseAtlas");
+        const GLuint tapeBlock = glGetUniformBlockIndex(prog, "EffectTape");
+        if (tapeBlock != GL_INVALID_INDEX) glUniformBlockBinding(prog, tapeBlock, 3u);
+        const GLuint fftBlock = glGetUniformBlockIndex(prog, "AudioFft");
+        if (fftBlock != GL_INVALID_INDEX) glUniformBlockBinding(prog, fftBlock, 5u);
+
+        static constexpr const char* kArrNames[4] = { "u_texArr0", "u_texArr1", "u_texArr2", "u_texArr3" };
+        static constexpr const char* kDynNames[4] = { "u_dynTex0", "u_dynTex1", "u_dynTex2", "u_dynTex3" };
+        for (u32 i = 0u; i < 4u; ++i) {
+            const GLint lArr = glGetUniformLocation(prog, kArrNames[i]);
+            if (lArr >= 0) glUniform1i(lArr, static_cast<GLint>(i));
+            const GLint lDyn = glGetUniformLocation(prog, kDynNames[i]);
+            if (lDyn >= 0) glUniform1i(lDyn, static_cast<GLint>(4u + i));
+        }
+        if (locNoise >= 0) glUniform1i(locNoise, 8);
+
+        const u32 slot = (itemBatchLocCount_ < MAX_CACHED_ITEM_BATCH_PROGRAMS)
+            ? (itemBatchLocCount_++)
+            : (MAX_CACHED_ITEM_BATCH_PROGRAMS - 1u);
+        itemBatchLocs_[slot] = ItemBatchProgramLocs{
+            glGetUniformLocation(prog, "u_invRes")
+        };
+        return PipeData{
+            prog,
+            static_cast<i16>(locRes),
+            -1,
+            0u, 0u,
+            static_cast<u16>(slot),
+            static_cast<u16>(1u | 16u)
+        };
+    }
+
+    void create_analytical_noise_atlas(render::StateManager& gpuState) noexcept {
+        if (noiseAtlasTex_ != 0u) return;
+        constexpr u32 kDim = 256u;
+        AlignedPtr<u8[]> pixels = make_unique_aligned_uninit<u8[]>(kDim * kDim * 4u);
+        if (!pixels) return;
+        for (u32 y = 0u; y < kDim; ++y) {
+            for (u32 x = 0u; x < kDim; ++x) {
+                const float s = std::sin(static_cast<float>(x) * 12.9898f + static_cast<float>(y) * 78.233f) * 43758.5453f;
+                const float hSin = s - std::floor(s);
+                const u32 r8 = static_cast<u32>(clamp(hSin * 255.0f + 0.5f, 0.0f, 255.0f));
+                const u32 h0 = static_cast<u32>(splitmix64((static_cast<u64>(x) << 16) | y));
+                const u32 h1 = static_cast<u32>(splitmix64(((static_cast<u64>(x >> 1) << 16) | (y >> 1)) ^ 0x12345ULL));
+                const u32 h2 = static_cast<u32>(splitmix64(((static_cast<u64>(x >> 2) << 16) | (y >> 2)) ^ 0x9E377ULL));
+                const u32 idx = (y * kDim + x) * 4u;
+                pixels[idx + 0u] = static_cast<u8>(r8);
+                pixels[idx + 1u] = static_cast<u8>((h0 + h1) >> 1);
+                pixels[idx + 2u] = static_cast<u8>((h1 + h2) >> 1);
+                pixels[idx + 3u] = static_cast<u8>((h0 ^ h2) & 0xFFu);
+            }
+        }
+        glGenTextures(1, &noiseAtlasTex_);
+        if (!noiseAtlasTex_) return;
+        gpuState.bind_texture<0>(noiseAtlasTex_);
+        gpuState.set_unpack_state(false, false, 4, 0);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, kDim, kDim, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels.get());
+        glGenerateMipmap(GL_TEXTURE_2D);
+    }
+
+    bool init(render::StateManager& gpuState) noexcept {
+        if (fusionInited_) return true;
+        static_assert(offsetof(ItemFxInstance, rect) == 0u &&
+                      offsetof(ItemFxInstance, pivot) == 8u &&
+                      offsetof(ItemFxInstance, rotRad) == 12u &&
+                      offsetof(ItemFxInstance, aux) == 16u &&
+                      offsetof(ItemFxInstance, packedMeta) == 24u &&
+                      offsetof(ItemFxInstance, colorPacked) == 28u &&
+                      sizeof(ItemFxInstance) == 32u,
+                      "ItemFxInstance 32B layout must match kItemBatchInstancedVS attributes 0..4");
+        paramTapeUboRing_.reset();
+        pullLayerUboRing_.reset();
+        audioFftUboRing_.reset();
+        itemBatchVaoRing_.reset();
+        itemBatchVboRing_.reset();
+        tileQuadVao_ = 0u;
+        tileQuadVbo_ = 0u;
+        lastTapeHash_ = 0ULL;
+        lastTapeVec4s_ = 0u;
+        lastPullHash_ = 0ULL;
+        lastPullLayers_ = 0u;
+        lastFftHash_ = 0ULL;
+        glGenBuffers(static_cast<GLsizei>(PARAM_TAPE_UBO_RING_DEPTH), paramTapeUboRing_.data());
+        for (u32 i = 0u; i < PARAM_TAPE_UBO_RING_DEPTH; ++i) {
+            if (paramTapeUboRing_[i] != 0u) {
+                glBindBuffer(GL_UNIFORM_BUFFER, paramTapeUboRing_[i]);
+                glBufferData(GL_UNIFORM_BUFFER, ITEM_BATCH_MAX_TAPE_VEC4 * 16u, nullptr, GL_STREAM_DRAW);
+            }
+        }
+        glGenVertexArrays(static_cast<GLsizei>(ITEM_BATCH_RING_DEPTH), itemBatchVaoRing_.data());
+        glGenBuffers(static_cast<GLsizei>(ITEM_BATCH_RING_DEPTH), itemBatchVboRing_.data());
+        for (u32 i = 0u; i < ITEM_BATCH_RING_DEPTH; ++i) {
+            if (itemBatchVaoRing_[i] != 0u && itemBatchVboRing_[i] != 0u) {
+                glBindVertexArray(itemBatchVaoRing_[i]);
+                glBindBuffer(GL_ARRAY_BUFFER, itemBatchVboRing_[i]);
+                glBufferData(GL_ARRAY_BUFFER,
+                             static_cast<GLsizeiptr>(ITEM_BATCH_MAX_INSTANCES * sizeof(ItemFxInstance)),
+                             nullptr, GL_STREAM_DRAW);
+                glEnableVertexAttribArray(0);
+                glVertexAttribPointer(0, 4, GL_SHORT, GL_FALSE, sizeof(ItemFxInstance), reinterpret_cast<const void*>(0));
+                glVertexAttribDivisor(0, 1);
+                glEnableVertexAttribArray(1);
+                glVertexAttribPointer(1, 2, GL_SHORT, GL_FALSE, sizeof(ItemFxInstance), reinterpret_cast<const void*>(8));
+                glVertexAttribDivisor(1, 1);
+                glEnableVertexAttribArray(2);
+                glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, sizeof(ItemFxInstance), reinterpret_cast<const void*>(12));
+                glVertexAttribDivisor(2, 1);
+                glEnableVertexAttribArray(3);
+                glVertexAttribPointer(3, 4, GL_UNSIGNED_SHORT, GL_FALSE, sizeof(ItemFxInstance), reinterpret_cast<const void*>(16));
+                glVertexAttribDivisor(3, 1);
+                glEnableVertexAttribArray(4);
+                glVertexAttribIPointer(4, 2, GL_UNSIGNED_INT, sizeof(ItemFxInstance), reinterpret_cast<const void*>(24));
+                glVertexAttribDivisor(4, 1);
+            }
+        }
+        glBindVertexArray(0);
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        gpuState.currentVao = 0u;
+        glGenBuffers(static_cast<GLsizei>(PULL_LAYER_UBO_RING_DEPTH), pullLayerUboRing_.data());
+        for (u32 i = 0u; i < PULL_LAYER_UBO_RING_DEPTH; ++i) {
+            if (pullLayerUboRing_[i] != 0u) {
+                glBindBuffer(GL_UNIFORM_BUFFER, pullLayerUboRing_[i]);
+                glBufferData(GL_UNIFORM_BUFFER, PULL_MAX_LAYERS * sizeof(PullLayerDesc), nullptr, GL_STREAM_DRAW);
+            }
+        }
+        const float zeroFft[32] = {};
+        glGenBuffers(static_cast<GLsizei>(AUDIO_FFT_UBO_RING_DEPTH), audioFftUboRing_.data());
+        for (u32 i = 0u; i < AUDIO_FFT_UBO_RING_DEPTH; ++i) {
+            if (audioFftUboRing_[i] != 0u) {
+                glBindBuffer(GL_UNIFORM_BUFFER, audioFftUboRing_[i]);
+                glBufferData(GL_UNIFORM_BUFFER, 32u * sizeof(float), zeroFft, GL_STREAM_DRAW);
+            }
+        }
+        for (u32 i = 0u; i < MAX_ASYNC_COMPILE_JOBS; ++i) {
+            asyncJobs_[i] = PendingAsyncCompile{};
+        }
+        tapeProfileTT_.clear();
+        tier2DeoptCount_ = 0u;
+        lastPullHadInvariantSpec_ = false;
+        stdChunkLocCount_ = 0u;
+        if (paramTapeUboRing_[0] != 0u) {
+            gpuState.bind_ubo_base(3u, paramTapeUboRing_[0]);
+        }
+        if (pullLayerUboRing_[0] != 0u) {
+            gpuState.bind_ubo_base(4u, pullLayerUboRing_[0]);
+        }
+        if (audioFftUboRing_[0] != 0u) {
+            gpuState.bind_ubo_base(5u, audioFftUboRing_[0]);
+        }
+        create_analytical_noise_atlas(gpuState);
+        graph_exec_init(graphGpu_, gpuState);
+        fusionInited_ = true;
+        return paramTapeUboRing_[0] != 0u;
+    }
+
+    void upload_audio_fft(render::StateManager& gpuState, const float bands32[32]) noexcept {
+        assert(fusionInited_ && bands32 != nullptr);
+        const u64 h = hash_ubo_vec4_simd(bands32, 8u, 0x46465433ULL);
+        if (h == lastFftHash_) {
+            gpuState.bind_ubo_base(5u, audioFftUboRing_.current());
+            return;
+        }
+        audioFftUboRing_.advance();
+        const GLuint ubo = audioFftUboRing_.current();
+        assert(ubo != 0u);
+        glBindBuffer(GL_UNIFORM_BUFFER, ubo);
+        glBufferData(GL_UNIFORM_BUFFER, 32u * sizeof(float), nullptr, GL_STREAM_DRAW);
+        glBufferSubData(GL_UNIFORM_BUFFER, 0, 32u * sizeof(float), bands32);
+        gpuState.bind_ubo_base(5u, ubo);
+        lastFftHash_ = h;
+    }
+
+    u32 poll_async_compiles(render::StateManager& gpuState) noexcept {
+        if (!fusionInited_) return 0u;
+        auto& tt = pipe_tt();
+        u32 finished = 0u;
+        for (u32 i = 0u; i < MAX_ASYNC_COMPILE_JOBS; ++i) {
+            PendingAsyncCompile& p = asyncJobs_[i];
+            if (!p.active) continue;
+            if (!is_async_program_ready(p.job)) continue;
+            const GLuint prog = finalize_async_program(p.job);
+            const u8 kind = p.progKind;
+            const Key key = p.pipeKey;
+            p.active = false;
+            if (prog != 0u) {
+                tt.write(key, (kind == 1u) ? build_pull_pipe_data(gpuState, prog) : build_standard_pipe_data(gpuState, prog));
+                ++finished;
+            }
+        }
+        return finished;
+    }
+
+    u32 step_lookahead_precompile(
+        render::StateManager& gpuState,
+        const RegimeTable<DefaultSlotMask>& tbl,
+        double nowMs,
+        double horizonMs,
+        u32 maxStarts
+    ) noexcept {
+        if (!fusionInited_ || maxStarts == 0u) return 0u;
+        poll_async_compiles(gpuState);
+
+        u32 activeJobs = 0u;
+        for (u32 i = 0u; i < MAX_ASYNC_COMPILE_JOBS; ++i) {
+            if (asyncJobs_[i].active) ++activeJobs;
+        }
+        if (activeJobs >= 2u) return 0u;
+        if (tbl.regimeCount == 0u) return 0u;
+
+        auto& tt = pipe_tt();
+        if (!lookPlan_) lookPlan_ = make_unique_aligned<Plan>();
+        char* scratch = ensure_glsl_scratch();
+        if (!lookPlan_ || !scratch) return 0u;
+
+        const double endWindow = nowMs + max(horizonMs, 250.0);
+        u32 started = 0u;
+        for (u32 r = 0u; r < tbl.regimeCount && started < maxStarts && activeJobs < 2u; ++r) {
+            const auto& reg = tbl.regimes[r];
+            if (static_cast<double>(reg.endMs) < nowMs) continue;
+            if (static_cast<double>(reg.startMs) > endWindow) break;
+            tbl.materialize_static_plan(reg, *lookPlan_);
+            for (u32 e = 0u; e < lookPlan_->epochCount && started < maxStarts && activeJobs < 2u; ++e) {
+                const Epoch& ep = lookPlan_->epochs[e];
+                if (ep.isGeomBarrier != 0u) continue;
+                const Key key = ep.pipelineKey | 1ULL;
+                PipeEntry* existing = tt.probe_direct(key);
+                if (existing && existing->payload.glProgram != 0u) continue;
+                if (is_async_compile_in_flight(key)) continue;
+                const u32 glslLen = synth_glsl<false>(*lookPlan_, ep, scratch, FUSION_GLSL_SCRATCH_BYTES, false, false, nullptr);
+                if (glslLen == 0u) continue;
+                if (queue_async_compile(key, kQuadVS, scratch, 0u)) {
+                    ++started;
+                    ++activeJobs;
+                }
+            }
+        }
+        return started;
+    }
+
+    bool request_tier2_async(render::StateManager& gpuState, const Plan& plan, const Epoch& epoch) noexcept {
+        if (!fusionInited_ || epoch.isGeomBarrier != 0u) return false;
+        poll_async_compiles(gpuState);
+        auto& tt = pipe_tt();
+        const Key baseKey = epoch.pipelineKey | 1ULL;
+
+        if (auto* tEntry = tapeProfileTT_.probe_direct(baseKey);
+            tEntry && tEntry->payload.state >= 1u &&
+            (tEntry->payload.invariantCnt > 0u || (tEntry->payload.frozenW > 0u && tEntry->payload.frozenH > 0u))) {
+            TapeSpec& ts = tEntry->payload;
+            if (PipeEntry* existing = tt.probe_direct(ts.specKey); existing && existing->payload.glProgram != 0u) {
+                ts.state = 2u;
+                return true;
+            }
+            if (is_async_compile_in_flight(ts.specKey)) return false;
+            char* scratch = ensure_glsl_scratch();
+            if (!scratch) return false;
+            const bool fullWet = epoch_all_external_full_wet_invariant(plan, epoch, ts);
+            const u32 glslLen = synth_glsl<false>(plan, epoch, scratch, FUSION_GLSL_SCRATCH_BYTES, false, fullWet, &ts);
+            if (glslLen == 0u) return false;
+            (void)queue_async_compile(ts.specKey, kQuadVS, scratch, 0u);
+            return false;
+        }
+
+        if (!epoch_all_external_full_wet(plan, epoch)) return false;
+        const Key tier2Key = (epoch.pipelineKey ^ kTier2SpecXor) | 1ULL;
+        if (PipeEntry* existing = tt.probe_direct(tier2Key); existing && existing->payload.glProgram != 0u) {
             return true;
+        }
+        if (is_async_compile_in_flight(tier2Key)) return false;
+        char* scratch = ensure_glsl_scratch();
+        if (!scratch) return false;
+        const u32 glslLen = synth_glsl<false>(plan, epoch, scratch, FUSION_GLSL_SCRATCH_BYTES, false, true, nullptr);
+        if (glslLen == 0u) return false;
+        (void)queue_async_compile(tier2Key, kQuadVS, scratch, 0u);
+        return false;
+    }
+
+    bool is_tier2_ready(render::StateManager& gpuState, const Epoch& epoch) noexcept {
+        if (!fusionInited_ || epoch.isGeomBarrier != 0u) return false;
+        poll_async_compiles(gpuState);
+        const Key baseKey = epoch.pipelineKey | 1ULL;
+        if (auto* tEntry = tapeProfileTT_.probe_direct(baseKey); tEntry && tEntry->payload.state >= 1u) {
+            PipeEntry* existing = pipe_tt().probe_direct(tEntry->payload.specKey);
+            if (existing && existing->payload.glProgram != 0u) {
+                tEntry->payload.state = 2u;
+                return true;
+            }
+            return false;
+        }
+        const Key tier2Key = (epoch.pipelineKey ^ kTier2SpecXor) | 1ULL;
+        PipeEntry* existing = pipe_tt().probe_direct(tier2Key);
+        return existing && existing->payload.glProgram != 0u;
+    }
+
+    bool epoch_has_invariant_spec(const Epoch& epoch) const noexcept {
+        if (!fusionInited_ || epoch.isGeomBarrier != 0u) return false;
+        const Key baseKey = epoch.pipelineKey | 1ULL;
+        if (const auto* tEntry = const_cast<TapeProfileTT&>(tapeProfileTT_).probe_direct(baseKey);
+            tEntry && tEntry->payload.state >= 1u) {
+            return (tEntry->payload.invariantCnt > 0u) || (tEntry->payload.frozenW > 0u && tEntry->payload.frozenH > 0u);
         }
         return false;
     }
-    const Key tier2Key = (epoch.pipelineKey ^ kTier2SpecXor) | 1ULL;
-    PipeEntry* existing = pipe_tt().probe_direct(tier2Key);
-    return existing && existing->payload.glProgram != 0u;
-}
 
-u32 fuse_tier2_deopt_count() noexcept {
-    return s_tier2DeoptCount;
-}
-
-bool fuse_epoch_has_invariant_spec(const Epoch& epoch) noexcept {
-    if (!s_fusionInited || epoch.isGeomBarrier != 0u) return false;
-    const Key baseKey = epoch.pipelineKey | 1ULL;
-    if (auto* tEntry = s_tapeProfileTT.probe_direct(baseKey); tEntry && tEntry->payload.state >= 1u) {
-        return (tEntry->payload.invariantCnt > 0u) || (tEntry->payload.frozenW > 0u && tEntry->payload.frozenH > 0u);
+    u32 prewarm_regimes(render::StateManager& gpuState, const RegimeTable<DefaultSlotMask>& tbl) noexcept {
+        assert(fusionInited_);
+        if (tbl.regimeCount == 0u) return 0u;
+        auto& tt = pipe_tt();
+        AlignedPtr<Plan> warmPlan = make_unique_aligned<Plan>();
+        char* scratch = ensure_glsl_scratch();
+        if (!warmPlan || !scratch) return 0u;
+        u32 compiled = 0u;
+        for (u32 r = 0u; r < tbl.regimeCount; ++r) {
+            tbl.materialize_static_plan(tbl.regimes[r], *warmPlan);
+            for (u32 e = 0u; e < warmPlan->epochCount; ++e) {
+                const Epoch& ep = warmPlan->epochs[e];
+                if (ep.isGeomBarrier != 0u) continue;
+                const Key key = ep.pipelineKey | 1ULL;
+                PipeEntry* existing = tt.probe_direct(key);
+                if (existing && existing->payload.glProgram != 0u) continue;
+                const u32 glslLen = synth_glsl(*warmPlan, ep, scratch, FUSION_GLSL_SCRATCH_BYTES, false);
+                if (glslLen == 0u) continue;
+                const GLuint prog = link_effect_program(kQuadVS, scratch);
+                if (!prog) continue;
+                tt.write(key, build_standard_pipe_data(gpuState, prog));
+                ++compiled;
+            }
+        }
+        return compiled;
     }
-    return false;
-}
 
-bool fuse_last_pull_has_invariant_spec() noexcept {
-    return s_lastPullHadInvariantSpec;
-}
+    void run(
+        render::StateManager& gpuState,
+        const Plan& plan,
+        const Epoch& epoch,
+        GLuint inTex,
+        const float* chunkXform4,
+        const float* srcChunkXform4,
+        const float* srcChunkClamp4
+    ) noexcept {
+        assert(fusionInited_);
+        if (epoch.isGeomBarrier != 0u) {
+            graph_exec_run(graphGpu_, gpuState, plan, epoch, inTex, plan.boundFxArena);
+            return;
+        }
 
-u32 fuse_prewarm_regimes() noexcept {
-    assert(s_fusionInited);
-    const auto& tbl = regime_rcu().read();
-    if (tbl.regimeCount == 0u) return 0u;
-    auto& tt = pipe_tt();
-    AlignedPtr<Plan> warmPlan = make_unique_aligned<Plan>();
-    char* scratch = ensure_glsl_scratch();
-    if (!warmPlan || !scratch) return 0u;
-    u32 compiled = 0u;
-    for (u32 r = 0u; r < tbl.regimeCount; ++r) {
-        tbl.materialize_static_plan(tbl.regimes[r], *warmPlan);
-        for (u32 e = 0u; e < warmPlan->epochCount; ++e) {
-            const Epoch& ep = warmPlan->epochs[e];
-            if (ep.isGeomBarrier != 0u) continue;
-            const Key key = ep.pipelineKey | 1ULL;
-            PipeEntry* existing = tt.probe_direct(key);
-            if (existing && existing->payload.glProgram != 0u) continue;
-            const u32 glslLen = synth_glsl(*warmPlan, ep, scratch, FUSION_GLSL_SCRATCH_BYTES, false);
-            if (glslLen == 0u) continue;
-            const GLuint prog = link_effect_program(kQuadVS, scratch);
-            if (!prog) continue;
-            tt.write(key, build_standard_pipe_data(prog));
-            ++compiled;
+        const bool isChunked = (chunkXform4 != nullptr);
+        auto& tt = pipe_tt();
+        PipeEntry* entry = nullptr;
+
+        if (!isChunked) {
+            if (epoch.tapeVec4Count <= TapeSpec::kMaxVec4) {
+                const Key baseKey = epoch.pipelineKey | 1ULL;
+                auto* tEntry = tapeProfileTT_.probe_direct(baseKey);
+                if (!tEntry) {
+                    tEntry = tapeProfileTT_.allocate(baseKey);
+                    tEntry->payload = TapeSpec{};
+                    tEntry->flags = cache::TT_FLAG_VALID;
+                }
+                TapeSpec& ts = tEntry->payload;
+                const float* liveTape = (epoch.tapeVec4Count > 0u)
+                    ? (plan.paramTape.data() + (epoch.tapeVec4Begin * 4u))
+                    : nullptr;
+                const TapeGuardResult gRes = ts.observe_or_guard(baseKey, liveTape, epoch.tapeVec4Count, epoch.width, epoch.height);
+                if (gRes == TapeGuardResult::Deopt) [[unlikely]] {
+                    ++tier2DeoptCount_;
+                } else if (gRes == TapeGuardResult::Hit || gRes == TapeGuardResult::Ready) {
+                    if (PipeEntry* t2 = tt.probe_direct(ts.specKey); t2 && t2->payload.glProgram != 0u) {
+                        ts.state = 2u;
+                        entry = t2;
+                    }
+                }
+            } else if (epoch_all_external_full_wet(plan, epoch)) {
+                const Key tier2Key = (epoch.pipelineKey ^ kTier2SpecXor) | 1ULL;
+                if (PipeEntry* t2 = tt.probe_direct(tier2Key); t2 && t2->payload.glProgram != 0u) {
+                    entry = t2;
+                }
+            }
+        }
+
+        if (!entry) {
+            const Key pipeKey = (isChunked ? (epoch.pipelineKey ^ 0x43484E4B5F5556ULL) : epoch.pipelineKey) | 1ULL;
+            entry = tt.probe_direct(pipeKey);
+            if (!entry || entry->payload.glProgram == 0u) [[unlikely]] {
+                for (u32 j = 0u; j < MAX_ASYNC_COMPILE_JOBS; ++j) {
+                    if (asyncJobs_[j].active && asyncJobs_[j].pipeKey == pipeKey) {
+                        const GLuint prog = finalize_async_program(asyncJobs_[j].job);
+                        asyncJobs_[j].active = false;
+                        if (prog != 0u) {
+                            entry = tt.write(pipeKey, build_standard_pipe_data(gpuState, prog));
+                        }
+                        break;
+                    }
+                }
+            }
+            if (!entry || entry->payload.glProgram == 0u) [[unlikely]] {
+                char* scratch = ensure_glsl_scratch();
+                if (!scratch) return;
+                const u32 glslLen = synth_glsl<false>(plan, epoch, scratch, FUSION_GLSL_SCRATCH_BYTES, isChunked, false);
+                if (glslLen == 0u) return;
+                const GLuint prog = link_effect_program(kQuadVS, scratch);
+                if (!prog) return;
+                entry = tt.write(pipeKey, build_standard_pipe_data(gpuState, prog));
+            }
+        }
+
+        if (epoch.tapeVec4Count > 0u) {
+            upload_effect_tape_ubo(gpuState, plan.paramTape.data() + (epoch.tapeVec4Begin * 4u), epoch.tapeVec4Count);
+        }
+
+        PipeData& pd = entry->payload;
+        if ((epoch.auxMask & effect_algebra::AUX_MIP_PYRAMID) != 0ULL && inTex != 0u) [[unlikely]] {
+            gpuState.bind_texture<0>(inTex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+            glGenerateMipmap(GL_TEXTURE_2D);
+        }
+        bind_effect_program_input(
+            gpuState, pd.glProgram, inTex, pd.locRes, epoch.width, epoch.height, pd.lastResW, pd.lastResH
+        );
+
+        if (isChunked) {
+            if (pd.locChunkXform >= 0) {
+                glUniform4f(pd.locChunkXform, chunkXform4[0], chunkXform4[1], chunkXform4[2], chunkXform4[3]);
+            }
+            if ((pd.flags & 32u) != 0u && pd.auxSlot < MAX_CACHED_STD_CHUNK_PROGRAMS) {
+                const StdChunkLocs& cl = stdChunkLocs_[pd.auxSlot];
+                if (cl.locSrcChunk >= 0) {
+                    const float* sc = srcChunkXform4 ? srcChunkXform4 : chunkXform4;
+                    glUniform4f(cl.locSrcChunk, sc[0], sc[1], sc[2], sc[3]);
+                }
+                if (cl.locSrcChunkClamp >= 0) {
+                    if (srcChunkClamp4) {
+                        glUniform4f(cl.locSrcChunkClamp, srcChunkClamp4[0], srcChunkClamp4[1], srcChunkClamp4[2], srcChunkClamp4[3]);
+                    } else {
+                        glUniform4f(cl.locSrcChunkClamp, 0.0f, 0.0f, 1.0f, 1.0f);
+                    }
+                }
+            }
+        }
+
+        if (noiseAtlasTex_ != 0u) {
+            gpuState.bind_texture<4>(noiseAtlasTex_);
         }
     }
-    return compiled;
+
+    bool run_tile_quads(
+        render::StateManager& gpuState,
+        const Plan& plan,
+        const Epoch& epoch,
+        GLuint inTex,
+        const float* tileUvRects4,
+        u32 rectCount
+    ) noexcept {
+        assert(fusionInited_);
+        if (epoch.isGeomBarrier != 0u || !tileUvRects4 || rectCount == 0u || rectCount > TILE_QUAD_MAX_RECTS) {
+            return false;
+        }
+
+        const Key tileKey = (epoch.pipelineKey ^ 0x54494C455F514432ULL) | 1ULL;
+        auto& tt = pipe_tt();
+        PipeEntry* entry = tt.probe_direct(tileKey);
+        if (!entry || entry->payload.glProgram == 0u) [[unlikely]] {
+            char* scratch = ensure_glsl_scratch();
+            if (!scratch) return false;
+            const u32 glslLen = synth_glsl(plan, epoch, scratch, FUSION_GLSL_SCRATCH_BYTES, false);
+            if (glslLen == 0u) return false;
+            const GLuint prog = link_effect_program(kTileQuadVS, scratch);
+            if (!prog) return false;
+            entry = tt.write(tileKey, build_standard_pipe_data(gpuState, prog));
+        }
+
+        if (tileQuadVao_ == 0u) [[unlikely]] {
+            glGenVertexArrays(1, &tileQuadVao_);
+            glGenBuffers(1, &tileQuadVbo_);
+            glBindVertexArray(tileQuadVao_);
+            glBindBuffer(GL_ARRAY_BUFFER, tileQuadVbo_);
+            glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(TILE_QUAD_MAX_RECTS * 16u), nullptr, GL_STREAM_DRAW);
+            glEnableVertexAttribArray(0);
+            glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 16, reinterpret_cast<const void*>(0));
+            glVertexAttribDivisor(0, 1);
+            glBindVertexArray(0);
+        }
+
+        if (epoch.tapeVec4Count > 0u) {
+            upload_effect_tape_ubo(gpuState, plan.paramTape.data() + (epoch.tapeVec4Begin * 4u), epoch.tapeVec4Count);
+        }
+
+        PipeData& pd = entry->payload;
+        if ((epoch.auxMask & effect_algebra::AUX_MIP_PYRAMID) != 0ULL && inTex != 0u) [[unlikely]] {
+            gpuState.bind_texture<0>(inTex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+            glGenerateMipmap(GL_TEXTURE_2D);
+        }
+        bind_effect_program_input(
+            gpuState, pd.glProgram, inTex, pd.locRes, epoch.width, epoch.height, pd.lastResW, pd.lastResH
+        );
+        if (noiseAtlasTex_ != 0u) {
+            gpuState.bind_texture<4>(noiseAtlasTex_);
+        }
+
+        gpuState.bind_vao(tileQuadVao_);
+        glBindBuffer(GL_ARRAY_BUFFER, tileQuadVbo_);
+        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(TILE_QUAD_MAX_RECTS * 16u), nullptr, GL_STREAM_DRAW);
+        glBufferSubData(GL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(rectCount * 16u), tileUvRects4);
+        glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, static_cast<GLsizei>(rectCount));
+        return true;
+    }
+
+    bool run_item_quad(
+        render::StateManager& gpuState,
+        const Plan& plan,
+        const Epoch& epoch,
+        GLuint inTex,
+        float quadX, float quadY, float quadW, float quadH,
+        float pivotX, float pivotY, float rotRad, float padPx,
+        float invTargetW2, float negInvTargetH2, float ndcZ,
+        u32 gridN
+    ) noexcept {
+        assert(fusionInited_);
+        if (epoch.isGeomBarrier != 0u) return false;
+
+        const Key itemKey = (epoch.pipelineKey ^ 0x4954454D5F514431ULL) | 1ULL;
+        auto& tt = pipe_tt();
+        PipeEntry* entry = tt.probe_direct(itemKey);
+        if (!entry || entry->payload.glProgram == 0u) [[unlikely]] {
+            char* scratch = ensure_glsl_scratch();
+            if (!scratch) return false;
+            const u32 glslLen = synth_glsl<true>(plan, epoch, scratch, FUSION_GLSL_SCRATCH_BYTES, false);
+            if (glslLen == 0u) return false;
+            const GLuint prog = link_effect_program(kItemQuadVS, scratch);
+            if (!prog) return false;
+            entry = tt.write(itemKey, build_item_quad_pipe_data(gpuState, prog));
+        }
+
+        if (epoch.tapeVec4Count > 0u) {
+            upload_effect_tape_ubo(gpuState, plan.paramTape.data() + (epoch.tapeVec4Begin * 4u), epoch.tapeVec4Count);
+        }
+
+        PipeData& pd = entry->payload;
+        if ((epoch.auxMask & effect_algebra::AUX_MIP_PYRAMID) != 0ULL && inTex != 0u) [[unlikely]] {
+            gpuState.bind_texture<0>(inTex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+            glGenerateMipmap(GL_TEXTURE_2D);
+        }
+        bind_effect_program_input(
+            gpuState, pd.glProgram, inTex, pd.locRes, epoch.width, epoch.height, pd.lastResW, pd.lastResH
+        );
+
+        assert(pd.auxSlot < MAX_CACHED_ITEM_QUAD_PROGRAMS);
+        const ItemQuadProgramLocs& locs = itemQuadLocs_[pd.auxSlot];
+        if (locs.locQuadRect >= 0)  glUniform4f(locs.locQuadRect,  quadX, quadY, quadW, quadH);
+        if (locs.locQuadXform >= 0) glUniform4f(locs.locQuadXform, pivotX, pivotY, rotRad, padPx);
+        if (locs.locInvResZ >= 0)   glUniform3f(locs.locInvResZ,   invTargetW2, negInvTargetH2, ndcZ);
+        if (locs.locGridN >= 0)     glUniform1i(locs.locGridN,     static_cast<GLint>(gridN));
+
+        if (noiseAtlasTex_ != 0u) {
+            gpuState.bind_texture<4>(noiseAtlasTex_);
+        }
+        return true;
+    }
+
+    bool run_item_batch_instanced(
+        render::StateManager& gpuState,
+        Span<const PullItemFxDesc> itemChains,
+        u16 batchSpecMask,
+        Span<const float> unifiedTapeFloats,
+        Span<const ItemFxInstance> instances,
+        const GLuint texArrayHandles[4],
+        const GLuint dynLayerTextures[4],
+        u32 viewportW,
+        u32 viewportH
+    ) noexcept {
+        assert(fusionInited_);
+        assert(itemChains.size() <= PULL_MAX_ITEM_CHAINS);
+        assert(instances.size() > 0u && instances.size() <= ITEM_BATCH_MAX_INSTANCES);
+
+        const u32 chainCount = static_cast<u32>(itemChains.size());
+        Key batchKey = 0x4954454D5F424154ULL ^
+                       (static_cast<u64>(chainCount) * 0x9E3779B97F4A7C15ULL) ^
+                       (static_cast<u64>(batchSpecMask) << 48);
+        for (u32 c = 0u; c < chainCount; ++c) {
+            batchKey = hash_mix64(batchKey, itemChains[c].chainKey ^ (static_cast<u64>(c + 1u) << 56));
+        }
+        batchKey |= 1ULL;
+
+        auto& tt = pipe_tt();
+        PipeEntry* entry = tt.probe_direct(batchKey);
+        if (!entry || entry->payload.glProgram == 0u) [[unlikely]] {
+            char* scratch = ensure_glsl_scratch();
+            if (!scratch) return false;
+            const u32 glslLen = synth_item_batch_instanced_glsl(itemChains, batchSpecMask, scratch, FUSION_GLSL_SCRATCH_BYTES);
+            if (glslLen == 0u) return false;
+            const GLuint prog = link_effect_program(kItemBatchInstancedVS, scratch);
+            if (!prog) return false;
+            entry = tt.write(batchKey, build_item_batch_pipe_data(gpuState, prog));
+        }
+
+        PipeData& pd = entry->payload;
+        gpuState.use_program(pd.glProgram);
+
+        const u32 tapeVec4s = static_cast<u32>(unifiedTapeFloats.size()) >> 2u;
+        if (tapeVec4s > 0u) {
+            upload_effect_tape_ubo(gpuState, unifiedTapeFloats.data(), tapeVec4s);
+        }
+
+        if (pd.lastResW != static_cast<u16>(viewportW) || pd.lastResH != static_cast<u16>(viewportH)) {
+            assert(pd.auxSlot < MAX_CACHED_ITEM_BATCH_PROGRAMS);
+            const ItemBatchProgramLocs& locs = itemBatchLocs_[pd.auxSlot];
+            if (pd.locRes >= 0) {
+                glUniform2f(pd.locRes, static_cast<float>(viewportW), static_cast<float>(viewportH));
+            }
+            if (locs.locInvRes >= 0) {
+                glUniform2f(locs.locInvRes, 2.0f / static_cast<float>(viewportW), -2.0f / static_cast<float>(viewportH));
+            }
+            pd.lastResW = static_cast<u16>(viewportW);
+            pd.lastResH = static_cast<u16>(viewportH);
+        }
+
+        const u8 tierBits = static_cast<u8>(batchSpecMask & 0x0Fu);
+        for (u32 t = 0u; t < 4u; ++t) {
+            if ((tierBits & (1u << t)) != 0u) {
+                assert(texArrayHandles[t] != 0u);
+                gpuState.bind_texture_array_dynamic(t, texArrayHandles[t]);
+            }
+        }
+        if ((batchSpecMask & ITEM_BATCH_SPEC_DYN_TEX) != 0u) {
+            for (u32 d = 0u; d < 4u; ++d) {
+                assert(dynLayerTextures[d] != 0u);
+                gpuState.bind_texture_dynamic(4u + d, dynLayerTextures[d]);
+            }
+        }
+        if (boundTex8_ != noiseAtlasTex_) [[unlikely]] {
+            assert(noiseAtlasTex_ != 0u);
+            glActiveTexture(GL_TEXTURE8);
+            glBindTexture(GL_TEXTURE_2D, noiseAtlasTex_);
+            boundTex8_ = noiseAtlasTex_;
+            glActiveTexture(GL_TEXTURE0);
+            gpuState.currentActiveTexUnit = GL_TEXTURE0;
+        }
+
+        itemBatchVaoRing_.advance();
+        itemBatchVboRing_.advance();
+        const GLuint vbo = itemBatchVboRing_.current();
+        const GLuint vao = itemBatchVaoRing_.current();
+        glBindBuffer(GL_ARRAY_BUFFER, vbo);
+        glBufferData(GL_ARRAY_BUFFER,
+                     static_cast<GLsizeiptr>(ITEM_BATCH_MAX_INSTANCES * sizeof(ItemFxInstance)),
+                     nullptr, GL_STREAM_DRAW);
+        glBufferSubData(GL_ARRAY_BUFFER, 0,
+                        static_cast<GLsizeiptr>(instances.size() * sizeof(ItemFxInstance)),
+                        instances.data());
+        gpuState.bind_vao(vao);
+        glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, static_cast<GLsizei>(instances.size()));
+        return true;
+    }
+
+    bool run_pull_direct(
+        render::StateManager& gpuState,
+        const Plan* stagePlan,
+        const Epoch* stageEpoch,
+        Span<const PullItemFxDesc> itemChains,
+        Span<const float> unifiedTapeFloats,
+        Span<const PullLayerDesc> layersFrontToBack,
+        u32 blendSplitIdx,
+        const GLuint texArrayHandles[4],
+        const GLuint dynLayerTextures[4],
+        u32 viewportW,
+        u32 viewportH,
+        float bgR, float bgG, float bgB, float bgA,
+        const PullGroupClip* groupClip,
+        u8* ioPullTier2State
+    ) noexcept {
+        assert(fusionInited_);
+        assert(layersFrontToBack.size() <= PULL_MAX_LAYERS);
+        assert(itemChains.size() <= PULL_MAX_ITEM_CHAINS);
+        assert(!stageEpoch || (stageEpoch->isGeomBarrier == 0u && stageEpoch->hasSampleStage == 0u));
+
+        const u32 n = static_cast<u32>(layersFrontToBack.size());
+        const u32 splitIdx = min(blendSplitIdx, n);
+        const bool hasNonOver = (splitIdx < n);
+        const bool isGroupPull = (groupClip != nullptr);
+        const u32 chainCount = static_cast<u32>(itemChains.size());
+
+        u16 pullSpecMask = 0u;
+        for (u32 i = 0u; i < n; ++i) {
+            const u32 pm   = layersFrontToBack[i].packed_meta();
+            const u32 tier = (pm >> 12u) & 0x7u;
+            const u32 mode = (pm >> 20u) & 0x3u;
+            if (mode == 0u) {
+                pullSpecMask |= PULL_SPEC_MODE_SOLID;
+            } else {
+                if (tier < 4u)  pullSpecMask |= static_cast<u16>(1u << tier);
+                else            pullSpecMask |= PULL_SPEC_DYN_TEX;
+            }
+        }
+        for (u32 c = 0u; c < chainCount; ++c) {
+            if (itemChains[c].epoch->hasSampleStage != 0u) {
+                pullSpecMask |= PULL_SPEC_DYN_TEX;
+                break;
+            }
+        }
+        if ((pullSpecMask & 0x1Fu) == 0u) pullSpecMask |= 0x01u;
+
+        const u8 tier0Cap = (n <= 4u) ? 4u : ((n <= 8u) ? 8u : ((n <= 16u) ? 16u : 32u));
+        const u16 tier0SpecMask = static_cast<u16>(pullSpecMask | PULL_SPEC_CAP_LAYERS);
+
+        Key pullKey = (stageEpoch ? stageEpoch->pipelineKey : 0x9E3779B97F4A7C15ULL) ^
+                      0x50554C4C5F464232ULL ^
+                      (static_cast<u64>(pullSpecMask) << 48) ^
+                      (static_cast<u64>(tier0Cap) << 40);
+        if (hasNonOver) pullKey ^= 0x424C454E445F4859ULL;
+        if (isGroupPull) pullKey ^= 0x4752505F50554C4CULL;
+        for (u32 c = 0u; c < chainCount; ++c) {
+            pullKey = hash_mix64(pullKey, itemChains[c].chainKey ^ (static_cast<u64>(c + 1u) << 56));
+        }
+        pullKey |= 1ULL;
+
+        auto& tt = pipe_tt();
+        PipeEntry* entry = nullptr;
+
+        if (!isGroupPull) {
+            lastPullHadInvariantSpec_ = false;
+            const u32 stageVec4s = (stagePlan && stageEpoch) ? static_cast<u32>(stageEpoch->tapeVec4Count) : 0u;
+            if (n > 0u && n <= PULL_MAX_LAYERS && stageVec4s <= TapeSpec::kMaxVec4) {
+                const Key profileKey = hash_mix64(pullKey ^ 0x504C5F54325F5350ULL, static_cast<u64>(n)) | 1ULL;
+                auto* tEntry = tapeProfileTT_.probe_direct(profileKey);
+                if (!tEntry) {
+                    tEntry = tapeProfileTT_.allocate(profileKey);
+                    tEntry->payload = TapeSpec{};
+                    tEntry->flags = cache::TT_FLAG_VALID;
+                }
+                TapeSpec& ts = tEntry->payload;
+                const float* liveStageTape = (stageVec4s > 0u)
+                    ? (stagePlan->paramTape.data() + (stageEpoch->tapeVec4Begin * 4u))
+                    : nullptr;
+                const TapeGuardResult gRes = ts.observe_or_guard(profileKey, liveStageTape, stageVec4s, viewportW, viewportH);
+                if (gRes == TapeGuardResult::Deopt) [[unlikely]] {
+                    ++tier2DeoptCount_;
+                    if (ioPullTier2State) *ioPullTier2State = 0u;
+                } else if (gRes == TapeGuardResult::Observing) {
+                    if (ioPullTier2State && *ioPullTier2State == 3u) *ioPullTier2State = 0u;
+                } else if (gRes == TapeGuardResult::Hit || gRes == TapeGuardResult::Ready) {
+                    lastPullHadInvariantSpec_ = true;
+                    poll_async_compiles(gpuState);
+                    if (PipeEntry* t2 = tt.probe_direct(ts.specKey); t2 && t2->payload.glProgram != 0u) {
+                        ts.state = 2u;
+                        entry = t2;
+                        if (ioPullTier2State) *ioPullTier2State = 3u;
+                    } else if (ioPullTier2State && (*ioPullTier2State == 1u || *ioPullTier2State == 2u)) {
+                        if (is_async_compile_in_flight(ts.specKey)) {
+                            *ioPullTier2State = 2u;
+                        } else if (char* scratch = ensure_glsl_scratch()) {
+                            u16 t2SpecMask = pullSpecMask;
+                            if (stagePlan && stageEpoch && epoch_all_external_full_wet_invariant(*stagePlan, *stageEpoch, ts)) {
+                                t2SpecMask |= PULL_SPEC_FULL_WET;
+                            }
+                            const u8 fixedN = static_cast<u8>(n);
+                            const u32 glslLen = hasNonOver
+                                ? synth_pull_compositor_glsl<true,  false>(stagePlan, stageEpoch, itemChains, scratch, FUSION_GLSL_SCRATCH_BYTES, t2SpecMask, fixedN, &ts)
+                                : synth_pull_compositor_glsl<false, false>(stagePlan, stageEpoch, itemChains, scratch, FUSION_GLSL_SCRATCH_BYTES, t2SpecMask, fixedN, &ts);
+                            if (glslLen > 0u && queue_async_compile(ts.specKey, kQuadVS, scratch, 1u)) {
+                                *ioPullTier2State = 2u;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!entry) {
+            entry = tt.probe_direct(pullKey);
+            if (!entry || entry->payload.glProgram == 0u) [[unlikely]] {
+                char* scratch = ensure_glsl_scratch();
+                if (!scratch) return false;
+                const u32 glslLen = isGroupPull
+                    ? (hasNonOver
+                        ? synth_pull_compositor_glsl<true,  true>(stagePlan, stageEpoch, itemChains, scratch, FUSION_GLSL_SCRATCH_BYTES, tier0SpecMask, tier0Cap, nullptr)
+                        : synth_pull_compositor_glsl<false, true>(stagePlan, stageEpoch, itemChains, scratch, FUSION_GLSL_SCRATCH_BYTES, tier0SpecMask, tier0Cap, nullptr))
+                    : (hasNonOver
+                        ? synth_pull_compositor_glsl<true,  false>(stagePlan, stageEpoch, itemChains, scratch, FUSION_GLSL_SCRATCH_BYTES, tier0SpecMask, tier0Cap, nullptr)
+                        : synth_pull_compositor_glsl<false, false>(stagePlan, stageEpoch, itemChains, scratch, FUSION_GLSL_SCRATCH_BYTES, tier0SpecMask, tier0Cap, nullptr));
+                if (glslLen == 0u) return false;
+                const GLuint prog = link_effect_program(kQuadVS, scratch);
+                if (!prog) return false;
+                entry = tt.write(pullKey, build_pull_pipe_data(gpuState, prog));
+            }
+        }
+
+        PipeData& pd = entry->payload;
+        gpuState.use_program(pd.glProgram);
+
+        const u32 tapeVec4s = static_cast<u32>(unifiedTapeFloats.size()) >> 2u;
+        if (tapeVec4s > 0u) {
+            upload_effect_tape_ubo(gpuState, unifiedTapeFloats.data(), tapeVec4s);
+        }
+        if (n > 0u) {
+            upload_pull_layers_ubo(gpuState, layersFrontToBack);
+        }
+
+        if (pd.locRes >= 0 && (pd.lastResW != static_cast<u16>(viewportW) || pd.lastResH != static_cast<u16>(viewportH))) {
+            glUniform2f(pd.locRes, static_cast<float>(viewportW), static_cast<float>(viewportH));
+            pd.lastResW = static_cast<u16>(viewportW);
+            pd.lastResH = static_cast<u16>(viewportH);
+        }
+        assert(pd.auxSlot < MAX_CACHED_PULL_PROGRAMS);
+        const PullProgramLocs& locs = pullLocs_[pd.auxSlot];
+        if (locs.locBg >= 0) glUniform4f(locs.locBg, bgR, bgG, bgB, bgA);
+        if (locs.locCount >= 0) glUniform1i(locs.locCount, static_cast<GLint>(n));
+        if (hasNonOver && locs.locSplit >= 0) {
+            glUniform1i(locs.locSplit, static_cast<GLint>(splitIdx));
+        }
+        if (isGroupPull) {
+            if (locs.locGrpClipRect >= 0) {
+                glUniform4f(locs.locGrpClipRect, groupClip->clipX0, groupClip->clipY0, groupClip->clipX1, groupClip->clipY1);
+            }
+            if (locs.locGrpMod >= 0) {
+                glUniform4f(locs.locGrpMod, groupClip->opacity, groupClip->radiusPx, groupClip->clipMode, 1.0f);
+            }
+        }
+
+        const u8 tierBits = static_cast<u8>(pullSpecMask & 0x0Fu);
+        for (u32 t = 0u; t < 4u; ++t) {
+            if ((tierBits & (1u << t)) != 0u) {
+                assert(texArrayHandles[t] != 0u);
+                gpuState.bind_texture_array_dynamic(t, texArrayHandles[t]);
+            }
+        }
+        if ((pullSpecMask & PULL_SPEC_DYN_TEX) != 0u) {
+            for (u32 d = 0u; d < 4u; ++d) {
+                assert(dynLayerTextures[d] != 0u);
+                gpuState.bind_texture_dynamic(4u + d, dynLayerTextures[d]);
+            }
+        }
+
+        if (boundTex8_ != noiseAtlasTex_) [[unlikely]] {
+            assert(noiseAtlasTex_ != 0u);
+            glActiveTexture(GL_TEXTURE8);
+            glBindTexture(GL_TEXTURE_2D, noiseAtlasTex_);
+            boundTex8_ = noiseAtlasTex_;
+            glActiveTexture(GL_TEXTURE0);
+            gpuState.currentActiveTexUnit = GL_TEXTURE0;
+        }
+        return true;
+    }
+#endif
+};
+
+FuseGpu::~FuseGpu() noexcept {
+    if (impl_) {
+        impl_->~Impl();
+        std_aligned_free(impl_);
+        impl_ = nullptr;
+    }
 }
 
-void fuse_run(
+FuseGpu& FuseGpu::operator=(FuseGpu&& other) noexcept {
+    if (this != &other) {
+        if (impl_) { impl_->~Impl(); std_aligned_free(impl_); }
+        impl_ = other.impl_;
+        other.impl_ = nullptr;
+    }
+    return *this;
+}
+
+FuseGpu::Impl& FuseGpu::ensure_impl() noexcept {
+    if (!impl_) [[unlikely]] {
+        void* raw = std_aligned_alloc(alignof(Impl), sizeof(Impl));
+        impl_ = new (raw) Impl();
+    }
+    return *impl_;
+}
+
+Rcu<Plan>& FuseGpu::plan_rcu() noexcept { return ensure_impl().plan_rcu(); }
+PipeTT& FuseGpu::pipe_tt() noexcept     { return ensure_impl().pipe_tt(); }
+
+#if defined(__EMSCRIPTEN__)
+bool FuseGpu::init(render::StateManager& gpuState) noexcept {
+    return ensure_impl().init(gpuState);
+}
+void FuseGpu::bind_static_texture(render::StateManager& gpuState, u32 slot, u32 texId, u32 width, u32 height) noexcept {
+    ensure_impl().staticTextures_.register_slot(gpuState, slot, texId, width, height);
+}
+void FuseGpu::bind_backdrop_tex(render::StateManager& gpuState, GLuint texId) noexcept {
+    if (texId != 0u) gpuState.bind_texture_dynamic(6u, texId);
+}
+void FuseGpu::bind_prev_tex(render::StateManager& gpuState, GLuint prevTex) noexcept {
+    assert(prevTex != 0u);
+    gpuState.bind_texture_dynamic(7u, prevTex);
+}
+void FuseGpu::upload_audio_fft(render::StateManager& gpuState, const float bands32[32]) noexcept {
+    ensure_impl().upload_audio_fft(gpuState, bands32);
+}
+void FuseGpu::release_graph_targets() noexcept {
+    if (impl_) graph_exec_release_targets(impl_->graphGpu_);
+}
+u32 FuseGpu::prewarm_regimes(render::StateManager& gpuState, const RegimeTable<DefaultSlotMask>& tbl) noexcept {
+    return ensure_impl().prewarm_regimes(gpuState, tbl);
+}
+u32 FuseGpu::poll_async_compiles(render::StateManager& gpuState) noexcept {
+    return impl_ ? impl_->poll_async_compiles(gpuState) : 0u;
+}
+u32 FuseGpu::step_lookahead_precompile(
+    render::StateManager& gpuState,
+    const RegimeTable<DefaultSlotMask>& tbl,
+    double nowMs,
+    double horizonMs,
+    u32 maxStarts
+) noexcept {
+    return ensure_impl().step_lookahead_precompile(gpuState, tbl, nowMs, horizonMs, maxStarts);
+}
+bool FuseGpu::request_tier2_async(render::StateManager& gpuState, const Plan& plan, const Epoch& epoch) noexcept {
+    return ensure_impl().request_tier2_async(gpuState, plan, epoch);
+}
+bool FuseGpu::is_tier2_ready(render::StateManager& gpuState, const Epoch& epoch) noexcept {
+    return impl_ ? impl_->is_tier2_ready(gpuState, epoch) : false;
+}
+u32 FuseGpu::tier2_deopt_count() const noexcept {
+    return impl_ ? impl_->tier2DeoptCount_ : 0u;
+}
+bool FuseGpu::epoch_has_invariant_spec(const Epoch& epoch) const noexcept {
+    return impl_ ? impl_->epoch_has_invariant_spec(epoch) : false;
+}
+bool FuseGpu::last_pull_has_invariant_spec() const noexcept {
+    return impl_ ? impl_->lastPullHadInvariantSpec_ : false;
+}
+void FuseGpu::run(
+    render::StateManager& gpuState,
     const Plan& plan,
     const Epoch& epoch,
     GLuint inTex,
@@ -3331,181 +3860,20 @@ void fuse_run(
     const float* srcChunkXform4,
     const float* srcChunkClamp4
 ) noexcept {
-    assert(s_fusionInited);
-
-    // Anonymous Graph-Tier Multi-Pass Executor (0 hardcoded effects, shared RtPool + PipeTT!)
-    if (epoch.isGeomBarrier != 0u) {
-        graph_exec_run(plan, epoch, inTex);
-        return;
-    }
-
-    const bool isChunked = (chunkXform4 != nullptr);
-    auto& tt = pipe_tt();
-    PipeEntry* entry = nullptr;
-
-    // Tier-2 Constant-Folded Hot-Regime Fast Path with 3ns WASM SIMD128 Guarded De-Opt!
-    // If ANY frozen tape lane or viewport dimension mutates -> instant 0ms De-Opt to Tier-0!
-    if (!isChunked) {
-        if (epoch.tapeVec4Count <= TapeSpec::kMaxVec4) {
-            const Key baseKey = epoch.pipelineKey | 1ULL;
-            auto* tEntry = s_tapeProfileTT.probe_direct(baseKey);
-            if (!tEntry) {
-                tEntry = s_tapeProfileTT.allocate(baseKey);
-                tEntry->payload = TapeSpec{};
-                tEntry->flags = cache::TT_FLAG_VALID;
-            }
-            TapeSpec& ts = tEntry->payload;
-            const float* liveTape = (epoch.tapeVec4Count > 0u)
-                ? (plan.paramTape.data() + (epoch.tapeVec4Begin * 4u))
-                : nullptr;
-            const TapeGuardResult gRes = ts.observe_or_guard(baseKey, liveTape, epoch.tapeVec4Count, epoch.width, epoch.height);
-            if (gRes == TapeGuardResult::Deopt) [[unlikely]] {
-                ++s_tier2DeoptCount;
-            } else if (gRes == TapeGuardResult::Hit || gRes == TapeGuardResult::Ready) {
-                if (PipeEntry* t2 = tt.probe_direct(ts.specKey); t2 && t2->payload.glProgram != 0u) {
-                    ts.state = 2u;
-                    entry = t2;
-                }
-            }
-        } else if (epoch_all_external_full_wet(plan, epoch)) {
-            const Key tier2Key = (epoch.pipelineKey ^ kTier2SpecXor) | 1ULL;
-            if (PipeEntry* t2 = tt.probe_direct(tier2Key); t2 && t2->payload.glProgram != 0u) {
-                entry = t2;
-            }
-        }
-    }
-
-    if (!entry) {
-        const Key pipeKey = (isChunked ? (epoch.pipelineKey ^ 0x43484E4B5F5556ULL) : epoch.pipelineKey) | 1ULL;
-        entry = tt.probe_direct(pipeKey);
-        if (!entry || entry->payload.glProgram == 0u) [[unlikely]] {
-            // Check if Lookahead Pre-Compiler already started this exact program on background thread!
-            for (u32 j = 0u; j < MAX_ASYNC_COMPILE_JOBS; ++j) {
-                if (s_asyncJobs[j].active && s_asyncJobs[j].pipeKey == pipeKey) {
-                    const GLuint prog = finalize_async_program(s_asyncJobs[j].job);
-                    s_asyncJobs[j].active = false;
-                    if (prog != 0u) {
-                        entry = tt.write(pipeKey, build_standard_pipe_data(prog));
-                    }
-                    break;
-                }
-            }
-        }
-        if (!entry || entry->payload.glProgram == 0u) [[unlikely]] {
-            char* scratch = ensure_glsl_scratch();
-            if (!scratch) return;
-            const u32 glslLen = synth_glsl<false>(plan, epoch, scratch, FUSION_GLSL_SCRATCH_BYTES, isChunked, false);
-            if (glslLen == 0u) return;
-            const GLuint prog = link_effect_program(kQuadVS, scratch);
-            if (!prog) return;
-            entry = tt.write(pipeKey, build_standard_pipe_data(prog));
-        }
-    }
-
-    // 1 single dirty-checked ring-buffered UBO upload for the ENTIRE fused epoch!
-    if (epoch.tapeVec4Count > 0u) {
-        upload_effect_tape_ubo(plan.paramTape.data() + (epoch.tapeVec4Begin * 4u), epoch.tapeVec4Count);
-    }
-
-    PipeData& pd = entry->payload;
-    if ((epoch.auxMask & effect_algebra::AUX_MIP_PYRAMID) != 0ULL && inTex != 0u) [[unlikely]] {
-        render::g_gpuState.bind_texture<0>(inTex);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-        glGenerateMipmap(GL_TEXTURE_2D);
-    }
-    bind_effect_program_input(
-        pd.glProgram, inTex, pd.locRes, epoch.width, epoch.height, pd.lastResW, pd.lastResH
-    );
-
-    if (isChunked) {
-        if (pd.locChunkXform >= 0) {
-            glUniform4f(pd.locChunkXform, chunkXform4[0], chunkXform4[1], chunkXform4[2], chunkXform4[3]);
-        }
-        if ((pd.flags & 32u) != 0u && pd.auxSlot < MAX_CACHED_STD_CHUNK_PROGRAMS) {
-            const StdChunkLocs& cl = s_stdChunkLocs[pd.auxSlot];
-            if (cl.locSrcChunk >= 0) {
-                const float* sc = srcChunkXform4 ? srcChunkXform4 : chunkXform4;
-                glUniform4f(cl.locSrcChunk, sc[0], sc[1], sc[2], sc[3]);
-            }
-            if (cl.locSrcChunkClamp >= 0) {
-                if (srcChunkClamp4) {
-                    glUniform4f(cl.locSrcChunkClamp, srcChunkClamp4[0], srcChunkClamp4[1], srcChunkClamp4[2], srcChunkClamp4[3]);
-                } else {
-                    glUniform4f(cl.locSrcChunkClamp, 0.0f, 0.0f, 1.0f, 1.0f);
-                }
-            }
-        }
-    }
-
-    // Bind shared 256x256 AnalyticalNoiseAtlas on texture unit 4 via state tracker (u_noiseAtlas=4 bound once at link!)
-    if (s_noiseAtlasTex != 0u) {
-        render::g_gpuState.bind_texture<4>(s_noiseAtlasTex);
-    }
+    ensure_impl().run(gpuState, plan, epoch, inTex, chunkXform4, srcChunkXform4, srcChunkClamp4);
 }
-
-bool fuse_run_tile_quads(
+bool FuseGpu::run_tile_quads(
+    render::StateManager& gpuState,
     const Plan& plan,
     const Epoch& epoch,
     GLuint inTex,
     const float* tileUvRects4,
     u32 rectCount
 ) noexcept {
-    assert(s_fusionInited);
-    if (epoch.isGeomBarrier != 0u || !tileUvRects4 || rectCount == 0u || rectCount > TILE_QUAD_MAX_RECTS) {
-        return false;
-    }
-
-    const Key tileKey = (epoch.pipelineKey ^ 0x54494C455F514432ULL) | 1ULL;
-    auto& tt = pipe_tt();
-    PipeEntry* entry = tt.probe_direct(tileKey);
-    if (!entry || entry->payload.glProgram == 0u) [[unlikely]] {
-        char* scratch = ensure_glsl_scratch();
-        if (!scratch) return false;
-        const u32 glslLen = synth_glsl(plan, epoch, scratch, FUSION_GLSL_SCRATCH_BYTES, false);
-        if (glslLen == 0u) return false;
-        const GLuint prog = link_effect_program(kTileQuadVS, scratch);
-        if (!prog) return false;
-        entry = tt.write(tileKey, build_standard_pipe_data(prog));
-    }
-
-    if (s_tileQuadVao == 0u) [[unlikely]] {
-        glGenVertexArrays(1, &s_tileQuadVao);
-        glGenBuffers(1, &s_tileQuadVbo);
-        glBindVertexArray(s_tileQuadVao);
-        glBindBuffer(GL_ARRAY_BUFFER, s_tileQuadVbo);
-        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(TILE_QUAD_MAX_RECTS * 16u), nullptr, GL_STREAM_DRAW);
-        glEnableVertexAttribArray(0);
-        glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 16, reinterpret_cast<const void*>(0));
-        glVertexAttribDivisor(0, 1);
-        glBindVertexArray(0);
-    }
-
-    if (epoch.tapeVec4Count > 0u) {
-        upload_effect_tape_ubo(plan.paramTape.data() + (epoch.tapeVec4Begin * 4u), epoch.tapeVec4Count);
-    }
-
-    PipeData& pd = entry->payload;
-    if ((epoch.auxMask & effect_algebra::AUX_MIP_PYRAMID) != 0ULL && inTex != 0u) [[unlikely]] {
-        render::g_gpuState.bind_texture<0>(inTex);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-        glGenerateMipmap(GL_TEXTURE_2D);
-    }
-    bind_effect_program_input(
-        pd.glProgram, inTex, pd.locRes, epoch.width, epoch.height, pd.lastResW, pd.lastResH
-    );
-    if (s_noiseAtlasTex != 0u) {
-        render::g_gpuState.bind_texture<4>(s_noiseAtlasTex);
-    }
-
-    render::g_gpuState.bind_vao(s_tileQuadVao);
-    glBindBuffer(GL_ARRAY_BUFFER, s_tileQuadVbo);
-    glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(TILE_QUAD_MAX_RECTS * 16u), nullptr, GL_STREAM_DRAW);
-    glBufferSubData(GL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(rectCount * 16u), tileUvRects4);
-    glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, static_cast<GLsizei>(rectCount));
-    return true;
+    return ensure_impl().run_tile_quads(gpuState, plan, epoch, inTex, tileUvRects4, rectCount);
 }
-
-bool fuse_run_item_quad(
+bool FuseGpu::run_item_quad(
+    render::StateManager& gpuState,
     const Plan& plan,
     const Epoch& epoch,
     GLuint inTex,
@@ -3514,50 +3882,14 @@ bool fuse_run_item_quad(
     float invTargetW2, float negInvTargetH2, float ndcZ,
     u32 gridN
 ) noexcept {
-    assert(s_fusionInited);
-    if (epoch.isGeomBarrier != 0u) return false;
-
-    const Key itemKey = (epoch.pipelineKey ^ 0x4954454D5F514431ULL) | 1ULL;
-    auto& tt = pipe_tt();
-    PipeEntry* entry = tt.probe_direct(itemKey);
-    if (!entry || entry->payload.glProgram == 0u) [[unlikely]] {
-        char* scratch = ensure_glsl_scratch();
-        if (!scratch) return false;
-        const u32 glslLen = synth_glsl<true>(plan, epoch, scratch, FUSION_GLSL_SCRATCH_BYTES, false);
-        if (glslLen == 0u) return false;
-        const GLuint prog = link_effect_program(kItemQuadVS, scratch);
-        if (!prog) return false;
-        entry = tt.write(itemKey, build_item_quad_pipe_data(prog));
-    }
-
-    if (epoch.tapeVec4Count > 0u) {
-        upload_effect_tape_ubo(plan.paramTape.data() + (epoch.tapeVec4Begin * 4u), epoch.tapeVec4Count);
-    }
-
-    PipeData& pd = entry->payload;
-    if ((epoch.auxMask & effect_algebra::AUX_MIP_PYRAMID) != 0ULL && inTex != 0u) [[unlikely]] {
-        render::g_gpuState.bind_texture<0>(inTex);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-        glGenerateMipmap(GL_TEXTURE_2D);
-    }
-    bind_effect_program_input(
-        pd.glProgram, inTex, pd.locRes, epoch.width, epoch.height, pd.lastResW, pd.lastResH
-    );
-
-    assert(pd.auxSlot < MAX_CACHED_ITEM_QUAD_PROGRAMS);
-    const ItemQuadProgramLocs& locs = s_itemQuadLocs[pd.auxSlot];
-    if (locs.locQuadRect >= 0)  glUniform4f(locs.locQuadRect,  quadX, quadY, quadW, quadH);
-    if (locs.locQuadXform >= 0) glUniform4f(locs.locQuadXform, pivotX, pivotY, rotRad, padPx);
-    if (locs.locInvResZ >= 0)   glUniform3f(locs.locInvResZ,   invTargetW2, negInvTargetH2, ndcZ);
-    if (locs.locGridN >= 0)     glUniform1i(locs.locGridN,     static_cast<GLint>(gridN));
-
-    if (s_noiseAtlasTex != 0u) {
-        render::g_gpuState.bind_texture<4>(s_noiseAtlasTex);
-    }
-    return true;
+    return ensure_impl().run_item_quad(
+        gpuState, plan, epoch, inTex,
+        quadX, quadY, quadW, quadH,
+        pivotX, pivotY, rotRad, padPx,
+        invTargetW2, negInvTargetH2, ndcZ, gridN);
 }
-
-bool fuse_run_item_batch_instanced(
+bool FuseGpu::run_item_batch_instanced(
+    render::StateManager& gpuState,
     Span<const PullItemFxDesc> itemChains,
     u16 batchSpecMask,
     Span<const float> unifiedTapeFloats,
@@ -3567,91 +3899,12 @@ bool fuse_run_item_batch_instanced(
     u32 viewportW,
     u32 viewportH
 ) noexcept {
-    assert(s_fusionInited);
-    assert(itemChains.size() <= PULL_MAX_ITEM_CHAINS);
-    assert(instances.size() > 0u && instances.size() <= ITEM_BATCH_MAX_INSTANCES);
-
-    const u32 chainCount = static_cast<u32>(itemChains.size());
-    Key batchKey = 0x4954454D5F424154ULL ^
-                   (static_cast<u64>(chainCount) * 0x9E3779B97F4A7C15ULL) ^
-                   (static_cast<u64>(batchSpecMask) << 48);
-    for (u32 c = 0u; c < chainCount; ++c) {
-        batchKey = hash_mix64(batchKey, itemChains[c].chainKey ^ (static_cast<u64>(c + 1u) << 56));
-    }
-    batchKey |= 1ULL;
-
-    auto& tt = pipe_tt();
-    PipeEntry* entry = tt.probe_direct(batchKey);
-    if (!entry || entry->payload.glProgram == 0u) [[unlikely]] {
-        char* scratch = ensure_glsl_scratch();
-        if (!scratch) return false;
-        const u32 glslLen = synth_item_batch_instanced_glsl(itemChains, batchSpecMask, scratch, FUSION_GLSL_SCRATCH_BYTES);
-        if (glslLen == 0u) return false;
-        const GLuint prog = link_effect_program(kItemBatchInstancedVS, scratch);
-        if (!prog) return false;
-        entry = tt.write(batchKey, build_item_batch_pipe_data(prog));
-    }
-
-    PipeData& pd = entry->payload;
-    render::g_gpuState.use_program(pd.glProgram);
-
-    const u32 tapeVec4s = static_cast<u32>(unifiedTapeFloats.size()) >> 2u;
-    if (tapeVec4s > 0u) {
-        upload_effect_tape_ubo(unifiedTapeFloats.data(), tapeVec4s);
-    }
-
-    if (pd.lastResW != static_cast<u16>(viewportW) || pd.lastResH != static_cast<u16>(viewportH)) {
-        assert(pd.auxSlot < MAX_CACHED_ITEM_BATCH_PROGRAMS);
-        const ItemBatchProgramLocs& locs = s_itemBatchLocs[pd.auxSlot];
-        if (pd.locRes >= 0) {
-            glUniform2f(pd.locRes, static_cast<float>(viewportW), static_cast<float>(viewportH));
-        }
-        if (locs.locInvRes >= 0) {
-            glUniform2f(locs.locInvRes, 2.0f / static_cast<float>(viewportW), -2.0f / static_cast<float>(viewportH));
-        }
-        pd.lastResW = static_cast<u16>(viewportW);
-        pd.lastResH = static_cast<u16>(viewportH);
-    }
-
-    const u8 tierBits = static_cast<u8>(batchSpecMask & 0x0Fu);
-    for (u32 t = 0u; t < 4u; ++t) {
-        if ((tierBits & (1u << t)) != 0u) {
-            assert(texArrayHandles[t] != 0u);
-            render::g_gpuState.bind_texture_array_dynamic(t, texArrayHandles[t]);
-        }
-    }
-    if ((batchSpecMask & ITEM_BATCH_SPEC_DYN_TEX) != 0u) {
-        for (u32 d = 0u; d < 4u; ++d) {
-            assert(dynLayerTextures[d] != 0u);
-            render::g_gpuState.bind_texture_dynamic(4u + d, dynLayerTextures[d]);
-        }
-    }
-    if (s_boundTex8 != s_noiseAtlasTex) [[unlikely]] {
-        assert(s_noiseAtlasTex != 0u);
-        glActiveTexture(GL_TEXTURE8);
-        glBindTexture(GL_TEXTURE_2D, s_noiseAtlasTex);
-        s_boundTex8 = s_noiseAtlasTex;
-        glActiveTexture(GL_TEXTURE0);
-        render::g_gpuState.currentActiveTexUnit = GL_TEXTURE0;
-    }
-
-    s_itemBatchVaoRing.advance();
-    s_itemBatchVboRing.advance();
-    const GLuint vbo = s_itemBatchVboRing.current();
-    const GLuint vao = s_itemBatchVaoRing.current();
-    glBindBuffer(GL_ARRAY_BUFFER, vbo);
-    glBufferData(GL_ARRAY_BUFFER,
-                 static_cast<GLsizeiptr>(ITEM_BATCH_MAX_INSTANCES * sizeof(ItemFxInstance)),
-                 nullptr, GL_STREAM_DRAW);
-    glBufferSubData(GL_ARRAY_BUFFER, 0,
-                    static_cast<GLsizeiptr>(instances.size() * sizeof(ItemFxInstance)),
-                    instances.data());
-    render::g_gpuState.bind_vao(vao);
-    glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, static_cast<GLsizei>(instances.size()));
-    return true;
+    return ensure_impl().run_item_batch_instanced(
+        gpuState, itemChains, batchSpecMask, unifiedTapeFloats, instances,
+        texArrayHandles, dynLayerTextures, viewportW, viewportH);
 }
-
-bool fuse_run_pull_direct(
+bool FuseGpu::run_pull_direct(
+    render::StateManager& gpuState,
     const Plan* stagePlan,
     const Epoch* stageEpoch,
     Span<const PullItemFxDesc> itemChains,
@@ -3666,194 +3919,10 @@ bool fuse_run_pull_direct(
     const PullGroupClip* groupClip,
     u8* ioPullTier2State
 ) noexcept {
-    assert(s_fusionInited);
-    assert(layersFrontToBack.size() <= PULL_MAX_LAYERS);
-    assert(itemChains.size() <= PULL_MAX_ITEM_CHAINS);
-    assert(!stageEpoch || (stageEpoch->isGeomBarrier == 0u && stageEpoch->hasSampleStage == 0u));
-
-    const u32 n = static_cast<u32>(layersFrontToBack.size());
-    const u32 splitIdx = min(blendSplitIdx, n);
-    const bool hasNonOver = (splitIdx < n);
-    const bool isGroupPull = (groupClip != nullptr);
-    const u32 chainCount = static_cast<u32>(itemChains.size());
-
-    // Exact Active-Feature Bitmask for Tier-0 & Tier-2 Pull-Compositor Specialization (< 15ns!)
-    u16 pullSpecMask = 0u;
-    for (u32 i = 0u; i < n; ++i) {
-        const u32 pm   = layersFrontToBack[i].packed_meta();
-        const u32 tier = (pm >> 12u) & 0x7u;
-        const u32 mode = (pm >> 20u) & 0x3u;
-        if (mode == 0u) {
-            pullSpecMask |= PULL_SPEC_MODE_SOLID;
-        } else {
-            if (tier < 4u)  pullSpecMask |= static_cast<u16>(1u << tier);
-            else            pullSpecMask |= PULL_SPEC_DYN_TEX;
-        }
-    }
-    for (u32 c = 0u; c < chainCount; ++c) {
-        if (itemChains[c].epoch->hasSampleStage != 0u) {
-            pullSpecMask |= PULL_SPEC_DYN_TEX;
-            break;
-        }
-    }
-    if ((pullSpecMask & 0x1Fu) == 0u) pullSpecMask |= 0x01u;
-
-    const u8 tier0Cap = (n <= 4u) ? 4u : ((n <= 8u) ? 8u : ((n <= 16u) ? 16u : 32u));
-    const u16 tier0SpecMask = static_cast<u16>(pullSpecMask | PULL_SPEC_CAP_LAYERS);
-
-    Key pullKey = (stageEpoch ? stageEpoch->pipelineKey : 0x9E3779B97F4A7C15ULL) ^
-                  0x50554C4C5F464232ULL ^
-                  (static_cast<u64>(pullSpecMask) << 48) ^
-                  (static_cast<u64>(tier0Cap) << 40);
-    if (hasNonOver) pullKey ^= 0x424C454E445F4859ULL;
-    if (isGroupPull) pullKey ^= 0x4752505F50554C4CULL;
-    for (u32 c = 0u; c < chainCount; ++c) {
-        pullKey = hash_mix64(pullKey, itemChains[c].chainKey ^ (static_cast<u64>(c + 1u) << 56));
-    }
-    pullKey |= 1ULL;
-
-    auto& tt = pipe_tt();
-    PipeEntry* entry = nullptr;
-
-    // Tier-2 Pull-Compositor Constant-Folding + Unrolled Fixed-Layer-Count Specialization + 3ns SIMD128 Guard!
-    if (!isGroupPull) {
-        s_lastPullHadInvariantSpec = false;
-        const u32 stageVec4s = (stagePlan && stageEpoch) ? static_cast<u32>(stageEpoch->tapeVec4Count) : 0u;
-        if (n > 0u && n <= PULL_MAX_LAYERS && stageVec4s <= TapeSpec::kMaxVec4) {
-            const Key profileKey = hash_mix64(pullKey ^ 0x504C5F54325F5350ULL, static_cast<u64>(n)) | 1ULL;
-            auto* tEntry = s_tapeProfileTT.probe_direct(profileKey);
-            if (!tEntry) {
-                tEntry = s_tapeProfileTT.allocate(profileKey);
-                tEntry->payload = TapeSpec{};
-                tEntry->flags = cache::TT_FLAG_VALID;
-            }
-            TapeSpec& ts = tEntry->payload;
-            const float* liveStageTape = (stageVec4s > 0u)
-                ? (stagePlan->paramTape.data() + (stageEpoch->tapeVec4Begin * 4u))
-                : nullptr;
-            const TapeGuardResult gRes = ts.observe_or_guard(profileKey, liveStageTape, stageVec4s, viewportW, viewportH);
-            if (gRes == TapeGuardResult::Deopt) [[unlikely]] {
-                ++s_tier2DeoptCount;
-                if (ioPullTier2State) *ioPullTier2State = 0u;
-            } else if (gRes == TapeGuardResult::Observing) {
-                if (ioPullTier2State && *ioPullTier2State == 3u) *ioPullTier2State = 0u;
-            } else if (gRes == TapeGuardResult::Hit || gRes == TapeGuardResult::Ready) {
-                s_lastPullHadInvariantSpec = true;
-                fuse_poll_async_compiles();
-                if (PipeEntry* t2 = tt.probe_direct(ts.specKey); t2 && t2->payload.glProgram != 0u) {
-                    ts.state = 2u;
-                    entry = t2;
-                    if (ioPullTier2State) *ioPullTier2State = 3u; // JIT_TIER_HOT_SPEC
-                } else if (ioPullTier2State && (*ioPullTier2State == 1u || *ioPullTier2State == 2u)) {
-                    if (is_async_compile_in_flight(ts.specKey)) {
-                        *ioPullTier2State = 2u; // JIT_TIER_COMPILING (0ns wait)
-                    } else if (char* scratch = ensure_glsl_scratch()) {
-                        u16 t2SpecMask = pullSpecMask;
-                        if (stagePlan && stageEpoch && epoch_all_external_full_wet_invariant(*stagePlan, *stageEpoch, ts)) {
-                            t2SpecMask |= PULL_SPEC_FULL_WET;
-                        }
-                        const u8 fixedN = static_cast<u8>(n);
-                        const u32 glslLen = hasNonOver
-                            ? synth_pull_compositor_glsl<true,  false>(stagePlan, stageEpoch, itemChains, scratch, FUSION_GLSL_SCRATCH_BYTES, t2SpecMask, fixedN, &ts)
-                            : synth_pull_compositor_glsl<false, false>(stagePlan, stageEpoch, itemChains, scratch, FUSION_GLSL_SCRATCH_BYTES, t2SpecMask, fixedN, &ts);
-                        if (glslLen > 0u && queue_async_compile(ts.specKey, kQuadVS, scratch, 1u)) {
-                            *ioPullTier2State = 2u; // JIT_TIER_COMPILING
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if (!entry) {
-        entry = tt.probe_direct(pullKey);
-        if (!entry || entry->payload.glProgram == 0u) [[unlikely]] {
-            char* scratch = ensure_glsl_scratch();
-            if (!scratch) return false;
-            const u32 glslLen = isGroupPull
-                ? (hasNonOver
-                    ? synth_pull_compositor_glsl<true,  true>(stagePlan, stageEpoch, itemChains, scratch, FUSION_GLSL_SCRATCH_BYTES, tier0SpecMask, tier0Cap, nullptr)
-                    : synth_pull_compositor_glsl<false, true>(stagePlan, stageEpoch, itemChains, scratch, FUSION_GLSL_SCRATCH_BYTES, tier0SpecMask, tier0Cap, nullptr))
-                : (hasNonOver
-                    ? synth_pull_compositor_glsl<true,  false>(stagePlan, stageEpoch, itemChains, scratch, FUSION_GLSL_SCRATCH_BYTES, tier0SpecMask, tier0Cap, nullptr)
-                    : synth_pull_compositor_glsl<false, false>(stagePlan, stageEpoch, itemChains, scratch, FUSION_GLSL_SCRATCH_BYTES, tier0SpecMask, tier0Cap, nullptr));
-            if (glslLen == 0u) return false;
-            const GLuint prog = link_effect_program(kQuadVS, scratch);
-            if (!prog) return false;
-            entry = tt.write(pullKey, build_pull_pipe_data(prog));
-        }
-    }
-
-    PipeData& pd = entry->payload;
-    render::g_gpuState.use_program(pd.glProgram);
-
-    // 1 DMA for EffectTape UBO + 1 DMA for PullLayers UBO (0 defensive null checks!)
-    const u32 tapeVec4s = static_cast<u32>(unifiedTapeFloats.size()) >> 2u;
-    if (tapeVec4s > 0u) {
-        upload_effect_tape_ubo(unifiedTapeFloats.data(), tapeVec4s);
-    }
-    if (n > 0u) {
-        upload_pull_layers_ubo(layersFrontToBack);
-    }
-
-    if (pd.locRes >= 0 && (pd.lastResW != static_cast<u16>(viewportW) || pd.lastResH != static_cast<u16>(viewportH))) {
-        glUniform2f(pd.locRes, static_cast<float>(viewportW), static_cast<float>(viewportH));
-        pd.lastResW = static_cast<u16>(viewportW);
-        pd.lastResH = static_cast<u16>(viewportH);
-    }
-    assert(pd.auxSlot < MAX_CACHED_PULL_PROGRAMS);
-    const PullProgramLocs& locs = s_pullLocs[pd.auxSlot];
-    if (locs.locBg >= 0) glUniform4f(locs.locBg, bgR, bgG, bgB, bgA);
-    if (locs.locCount >= 0) glUniform1i(locs.locCount, static_cast<GLint>(n));
-    if (hasNonOver && locs.locSplit >= 0) {
-        glUniform1i(locs.locSplit, static_cast<GLint>(splitIdx));
-    }
-    if (isGroupPull) {
-        if (locs.locGrpClipRect >= 0) {
-            glUniform4f(locs.locGrpClipRect, groupClip->clipX0, groupClip->clipY0, groupClip->clipX1, groupClip->clipY1);
-        }
-        if (locs.locGrpMod >= 0) {
-            glUniform4f(locs.locGrpMod, groupClip->opacity, groupClip->radiusPx, groupClip->clipMode, 1.0f);
-        }
-    }
-
-    // Bind ONLY active texture array tiers & dynamic 2D textures matching pullSpecMask!
-    const u8 tierBits = static_cast<u8>(pullSpecMask & 0x0Fu);
-    for (u32 t = 0u; t < 4u; ++t) {
-        if ((tierBits & (1u << t)) != 0u) {
-            assert(texArrayHandles[t] != 0u);
-            render::g_gpuState.bind_texture_array_dynamic(t, texArrayHandles[t]);
-        }
-    }
-    if ((pullSpecMask & PULL_SPEC_DYN_TEX) != 0u) {
-        for (u32 d = 0u; d < 4u; ++d) {
-            assert(dynLayerTextures[d] != 0u);
-            render::g_gpuState.bind_texture_dynamic(4u + d, dynLayerTextures[d]);
-        }
-    }
-
-    if (s_boundTex8 != s_noiseAtlasTex) [[unlikely]] {
-        assert(s_noiseAtlasTex != 0u);
-        glActiveTexture(GL_TEXTURE8);
-        glBindTexture(GL_TEXTURE_2D, s_noiseAtlasTex);
-        s_boundTex8 = s_noiseAtlasTex;
-        glActiveTexture(GL_TEXTURE0);
-        render::g_gpuState.currentActiveTexUnit = GL_TEXTURE0;
-    }
-    return true;
-}
-
-void fuse_run_one(
-    const FxCall& inv,
-    GLuint inTex,
-    u32 width,
-    u32 height
-) noexcept {
-    auto& plan = plan_buf();
-    plan.compile_chain(&inv, 1u, width, height, TileSum::full_active());
-    if (plan.epochCount > 0u) {
-        fuse_run(plan, plan.epochs[0], inTex, nullptr);
-    }
+    return ensure_impl().run_pull_direct(
+        gpuState, stagePlan, stageEpoch, itemChains, unifiedTapeFloats, layersFrontToBack,
+        blendSplitIdx, texArrayHandles, dynLayerTextures, viewportW, viewportH,
+        bgR, bgG, bgB, bgA, groupClip, ioPullTier2State);
 }
 #endif
 
@@ -3863,23 +3932,26 @@ namespace effect_algebra {
 
 const char* fx_defaults_json(u32* outLen) noexcept {
     constexpr u32 kJsonBufCap = 32768u;
-    static AlignedPtr<char[]> s_jsonBuf;
-    static u32 s_jsonLen = 0u;
-    static u32 s_lastGen = 0xFFFFFFFFu;
-    if (!s_jsonBuf) [[unlikely]] {
-        s_jsonBuf = make_unique_aligned_uninit<char[]>(kJsonBufCap);
-        if (!s_jsonBuf) { if (outLen) *outLen = 0u; return "{}"; }
-        s_jsonBuf[0] = '\0';
+    struct FxDefaultsJsonCache {
+        AlignedPtr<char[]> buf{};
+        u32 len = 0u;
+        u32 lastGen = 0xFFFFFFFFu;
+    };
+    static FxDefaultsJsonCache cache{};
+    if (!cache.buf) [[unlikely]] {
+        cache.buf = make_unique_aligned_uninit<char[]>(kJsonBufCap);
+        if (!cache.buf) { if (outLen) *outLen = 0u; return "{}"; }
+        cache.buf[0] = '\0';
     }
     const auto& reg = effect_registry::EffectRegistry::instance();
     const u32 curGen = reg.generation();
-    if (s_jsonLen == 0u || s_lastGen != curGen) {
+    if (cache.len == 0u || cache.lastGen != curGen) {
         const auto& dFlk = fx_default(static_cast<u8>(EffectKind::Flicker));
         const auto& dZm  = fx_default(static_cast<u8>(EffectKind::Zoom));
         const auto& dShk = fx_default(static_cast<u8>(EffectKind::Shake));
         const auto& dBlm = fx_default(static_cast<u8>(EffectKind::Bloom));
 
-        char* p = s_jsonBuf.get();
+        char* p = cache.buf.get();
         const u32 cap = kJsonBufCap;
         u32 off = 0u;
         auto emit = [&](int n) noexcept {
@@ -3971,11 +4043,11 @@ const char* fx_defaults_json(u32* outLen) noexcept {
         }
 
         emit(std::snprintf(p + off, cap - off, "}"));
-        s_jsonLen = off;
-        s_lastGen = curGen;
+        cache.len = off;
+        cache.lastGen = curGen;
     }
-    if (outLen) *outLen = s_jsonLen;
-    return s_jsonBuf.get();
+    if (outLen) *outLen = cache.len;
+    return cache.buf.get();
 }
 
 } // namespace effect_algebra

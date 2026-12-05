@@ -33,6 +33,9 @@
 
 namespace stockcut {
 struct Spec;
+#if defined(__EMSCRIPTEN__)
+namespace render { struct StateManager; }
+#endif
 namespace effect {
 
 constexpr u32 FUSION_MAX_INPUT_EFFECTS  = 256u;
@@ -138,6 +141,7 @@ struct alignas(64) Plan {
     u16 maxHaloPx        = 0u; // Max neighborhood dependency radius (0 => Zero-FBO Direct Pull eligible!)
     u8  canDirectPull    = 0u; // 1 => Single-Pass Pull-Compositor directly into fbo=0 (0 intermediate FBO!)
     u8  hasAuxTexture    = 0u; // 1 => At least one fused stage requires auxiliary noise/lut texture
+    const effect_catalog::FxArena* boundFxArena = nullptr;
 
     inline void reset() noexcept {
         epochCount        = 0u;
@@ -154,6 +158,7 @@ struct alignas(64) Plan {
         maxHaloPx         = 0u;
         canDirectPull     = 0u;
         hasAuxTexture     = 0u;
+        boundFxArena      = nullptr;
     }
 
     // Compile arbitrary chain of anonymous EffectInvocations into minimal FusedEpochPlans
@@ -162,7 +167,8 @@ struct alignas(64) Plan {
         u32 inputCount,
         u32 width,
         u32 height,
-        const effect_algebra::TileSum& summary
+        const effect_algebra::TileSum& summary,
+        effect_catalog::FxArena* fxArena = nullptr
     ) noexcept;
 
     // Zero-Compile Regime Fast Path:
@@ -175,7 +181,8 @@ struct alignas(64) Plan {
         u32 inputCount,
         u32 width,
         u32 height,
-        const effect_algebra::TileSum& summary
+        const effect_algebra::TileSum& summary,
+        effect_catalog::FxArena* fxArena = nullptr
     ) noexcept;
 
     // Compute fast order-sensitive topology signature for a live FxCall chain
@@ -760,6 +767,8 @@ struct PullItemFxDesc {
 // Validates schemaId + glslFnLen + algebraWord + EffectArena offsets ONCE and rejects invalid entries
 // at the boundary -> guarantees Hot Path collect_item_fx_calls executes ZERO defensive branches!
 bool admit_item_gpu_fx(
+    Specs& specs,
+    const effect_catalog::FxArena& fxArena,
     Spec& spec,
     u16 schemaId,
     u16 fxSlot,
@@ -774,6 +783,7 @@ bool admit_item_gpu_fx(
 // `ProjectOnly=true` -> projective bitmap shaders). Zero EffectRegistry/EffectArena lookups!
 template <bool ProjectOnly = false, usize Cap = MAX_ITEM_GPU_FX>
 [[nodiscard]] [[gnu::always_inline]] inline u32 collect_item_fx_calls(
+    const Specs& specs,
     const Spec& spec,
     u16 slot,
     float timeSec,
@@ -783,7 +793,7 @@ template <bool ProjectOnly = false, usize Cap = MAX_ITEM_GPU_FX>
 ) noexcept {
     static_assert(Cap >= MAX_ITEM_GPU_FX,
                   "outCalls capacity must be >= MAX_ITEM_GPU_FX without runtime bounds checks");
-    const Span<const GpuFxEntry> entries = Specs::get().gpu_fx(spec);
+    const Span<const GpuFxEntry> entries = specs.gpu_fx(spec);
     const u32 n = static_cast<u32>(entries.size());
     assert(n > 0u && n <= MAX_ITEM_GPU_FX);
     const GpuFxEntry* __restrict__ src = entries.data();
@@ -1047,7 +1057,7 @@ struct alignas(64) RegimeTable {
 
     // Sweep-Line Builder: Phân hoạch trục thời gian thành các khoảng bất biến [t_k, t_{k+1}),
     // mỗi khoảng là DUY NHẤT 1 Hiệu Ứng Tổng Hợp (Regime) với bảng offset u_tape[] cố định!
-    void rebuild_sweep(u32 w, u32 h) noexcept {
+    void rebuild_sweep(u32 w, u32 h, effect_catalog::FxArena* fxArena = nullptr) noexcept {
         width = (w > 0u) ? w : 1920u;
         height = (h > 0u) ? h : 1080u;
         regimeCount = 0u;
@@ -1136,7 +1146,7 @@ struct alignas(64) RegimeTable {
             if (chainLen == 0u) continue;
 
             // Biên dịch 1 lần duy nhất toàn bộ tổ hợp thành 1 Composite Regime
-            tmpPlan.compile_chain(chainBuf.data(), chainLen, width, height, effect_algebra::TileSum::full_active());
+            tmpPlan.compile_chain(chainBuf.data(), chainLen, width, height, effect_algebra::TileSum::full_active(), fxArena);
             if (tmpPlan.epochCount == 0u) continue;
             if (epochCount + tmpPlan.epochCount > kMaxEpochs ||
                 stageCount + tmpPlan.stageCount > kMaxStages ||
@@ -1265,10 +1275,12 @@ struct alignas(64) RegimeTable {
         const Regime<Mask>& reg,
         TimePoint nowMs,
         Plan& outPlan,
-        const Plan* prevPlan = nullptr
+        const Plan* prevPlan = nullptr,
+        effect_catalog::FxArena* fxArena = nullptr
     ) const noexcept {
         if ((reg.flags & (REGIME_FLAG_TIME_DYNAMIC | REGIME_FLAG_KEYFRAMED)) == 0u) {
             materialize_static_plan(reg, outPlan);
+            outPlan.boundFxArena = fxArena;
             return true;
         }
         MultiArray<FxCall, FUSION_MAX_INPUT_EFFECTS> chainBuf;
@@ -1292,11 +1304,10 @@ struct alignas(64) RegimeTable {
                 call.p3     = fxState.reg[7];
                 call.extra0 = fxState.reg[8];
                 call.extra1 = fxState.reg[9];
-                if (call.instanceSlot != 0xFFFFu) {
-                    auto& arena = effect_catalog::global_effect_arena();
+                if (call.instanceSlot != 0xFFFFu && fxArena != nullptr) {
                     const u32 fCount = min<u32>(call.blockFloatCount, 12u);
                     for (u32 k = 0u; k < fCount; ++k) {
-                        arena.set_reg_f32(call.instanceSlot, k, fxState.reg[4u + k]);
+                        fxArena->set_reg_f32(call.instanceSlot, k, fxState.reg[4u + k]);
                     }
                 }
             }
@@ -1307,9 +1318,9 @@ struct alignas(64) RegimeTable {
             return false;
         }
         if (prevPlan) {
-            return outPlan.compile_or_patch(*prevPlan, chainBuf.data(), chainLen, width, height, effect_algebra::TileSum::full_active());
+            return outPlan.compile_or_patch(*prevPlan, chainBuf.data(), chainLen, width, height, effect_algebra::TileSum::full_active(), fxArena);
         }
-        outPlan.compile_chain(chainBuf.data(), chainLen, width, height, effect_algebra::TileSum::full_active());
+        outPlan.compile_chain(chainBuf.data(), chainLen, width, height, effect_algebra::TileSum::full_active(), fxArena);
         return false;
     }
 
@@ -1317,21 +1328,21 @@ struct alignas(64) RegimeTable {
     inline void prewarm_pipe_tt(PipeTT& tt, u32& outSynthesized, u32& outAlreadyWarm) const noexcept {
         outSynthesized = 0u;
         outAlreadyWarm = 0u;
-        static Plan tmpPlan;
-        static AlignedPtr<MultiArray<char, FUSION_GLSL_SCRATCH_BYTES>> s_warmScratch;
-        if (!s_warmScratch) s_warmScratch = make_unique_aligned<MultiArray<char, FUSION_GLSL_SCRATCH_BYTES>>();
+        AlignedPtr<Plan> tmpPlan = make_unique_aligned<Plan>();
+        AlignedPtr<MultiArray<char, FUSION_GLSL_SCRATCH_BYTES>> warmScratch =
+            make_unique_aligned<MultiArray<char, FUSION_GLSL_SCRATCH_BYTES>>();
         for (u32 r = 0u; r < regimeCount; ++r) {
             const Regime<Mask>& reg = regimes[r];
-            materialize_static_plan(reg, tmpPlan);
-            for (u32 e = 0u; e < tmpPlan.epochCount; ++e) {
-                const Epoch& ep = tmpPlan.epochs[e];
+            materialize_static_plan(reg, *tmpPlan);
+            for (u32 e = 0u; e < tmpPlan->epochCount; ++e) {
+                const Epoch& ep = tmpPlan->epochs[e];
                 if (ep.isGeomBarrier != 0u) continue;
                 const Key key = ep.pipelineKey | 1ULL;
                 if (tt.probe_direct(key) != nullptr) {
                     ++outAlreadyWarm;
                     continue;
                 }
-                const u32 glslLen = synth_glsl(tmpPlan, ep, s_warmScratch->data(), FUSION_GLSL_SCRATCH_BYTES);
+                const u32 glslLen = synth_glsl(*tmpPlan, ep, warmScratch->data(), FUSION_GLSL_SCRATCH_BYTES);
                 if (glslLen > 0u) {
                     tt.write(key, PipeData{ 0u, -1, -1, 0u, 0u, 0xFFFFu, 1u });
                     ++outSynthesized;
@@ -1340,16 +1351,6 @@ struct alignas(64) RegimeTable {
         }
     }
 };
-
-// Global zero-allocation Fusion Runtime instances (Pha 5 Lock-Free Rcu!)
-Rcu<Plan>& plan_rcu() noexcept;
-Plan& plan_buf() noexcept;
-PipeTT& pipe_tt() noexcept;
-Rcu<RegimeTable<DefaultSlotMask>>& regime_rcu() noexcept;
-
-// Live Hot-Patch API (+fx / -fx on staging RCU bank + atomic publish)
-void regime_hot_add(u32 zRank, const FxSpan& sp, u32 width, u32 height) noexcept;
-void regime_hot_remove(u32 zRank, u32 width, u32 height) noexcept;
 
 // Fast O(1) tape packer for a pre-compiled single-epoch external/VM ItemFX chain (skips compile_or_patch!)
 u32 pack_item_chain_tape_fast(
@@ -1360,7 +1361,8 @@ u32 pack_item_chain_tape_fast(
     u32 itemW,
     u32 itemH,
     float* dstTape,
-    u32 maxVec4s
+    u32 maxVec4s,
+    effect_catalog::FxArena* fxArena = nullptr
 ) noexcept;
 
 // Synthesize Hardware-Instanced Mega-Item-FX Fragment Shader (0..16 ItemFX chains + active-tier/mode specialization!)
@@ -1373,6 +1375,8 @@ u32 synth_item_batch_instanced_glsl(
 
 // Fast direct tape packing directly from Spec::gpu_fx without constructing intermediate 64B FxCall copies!
 u32 pack_spec_chain_tape_fast(
+    const Specs& specs,
+    effect_catalog::FxArena& fxArena,
     const Plan& chainPlan,
     const Epoch& chainEpoch,
     const Spec& spec,
@@ -1384,69 +1388,8 @@ u32 pack_spec_chain_tape_fast(
 ) noexcept;
 
 // ============================================================================
-// 5. WEBGL2 / GLES3 EXECUTION INTERFACE (ZERO LEGACY dispatch.cpp!)
+// 5. SELF-CONTAINED PER-RENDER FUSION GPU ENGINE (ZERO MUTABLE GLOBALS!)
 // ============================================================================
-#if defined(__EMSCRIPTEN__)
-bool fuse_init() noexcept;
-void fuse_bind_tex(u32 slot, u32 texId, u32 width, u32 height) noexcept;
-void fuse_bind_backdrop_tex(GLuint texId) noexcept;
-void fuse_bind_prev_tex(GLuint prevTex) noexcept;
-void fuse_upload_audio_fft(const float bands32[32]) noexcept;
-
-// Pha 3: Pre-Warm all WebGL2 Mega-Shader programs for the active RegimeTable into PipeTT
-u32 fuse_prewarm_regimes() noexcept;
-
-// Continuous Frame JIT (Tier-1 Lookahead & Tier-2 Constant-Folding Hot Specialization via KHR_parallel_shader_compile):
-u32  fuse_poll_async_compiles() noexcept;
-u32  fuse_step_lookahead_precompile(double nowMs, double horizonMs, u32 maxStarts = 1u) noexcept;
-bool fuse_request_tier2_async(const Plan& plan, const Epoch& epoch) noexcept;
-bool fuse_is_tier2_ready(const Epoch& epoch) noexcept;
-u32  fuse_tier2_deopt_count() noexcept;
-bool fuse_epoch_has_invariant_spec(const Epoch& epoch) noexcept;
-bool fuse_last_pull_has_invariant_spec() noexcept;
-
-// Execute a single Epoch on WebGL2 (1 UBO upload + optional dst/src chunkXform + srcChunkClamp vec4 for Zero-Seam L2 Tiled Ping-Pong)
-void fuse_run(
-    const Plan& plan,
-    const Epoch& epoch,
-    GLuint inTex,
-    const float* chunkXform4 = nullptr,
-    const float* srcChunkXform4 = nullptr,
-    const float* srcChunkClamp4 = nullptr
-) noexcept;
-
-// Execute a single Epoch over disjoint Spatial<16,16> Dirty-Tile Quads in 1 glDrawArraysInstanced call (kTileQuadVS)!
-bool fuse_run_tile_quads(
-    const Plan& plan,
-    const Epoch& epoch,
-    GLuint inTex,
-    const float* tileUvRects4,
-    u32 rectCount
-) noexcept;
-
-// Execute a Per-Item GPU Spec Epoch directly onto active FBO using unified kItemQuadVS (quad or gridN mesh)
-bool fuse_run_item_quad(
-    const Plan& plan,
-    const Epoch& epoch,
-    GLuint inTex,
-    float quadX, float quadY, float quadW, float quadH,
-    float pivotX, float pivotY, float rotRad, float padPx,
-    float invTargetW2, float negInvTargetH2, float ndcZ,
-    u32 gridN = 1u
-) noexcept;
-
-// Execute a Hardware-Instanced Mega-Item-FX Batch (up to 4096 quads + 16 diverse FX chains in 1 glDrawArraysInstanced!)
-bool fuse_run_item_batch_instanced(
-    Span<const PullItemFxDesc> itemChains,
-    u16 batchSpecMask,
-    Span<const float> unifiedTapeFloats,
-    Span<const ItemFxInstance> instances,
-    const GLuint texArrayHandles[4],
-    const GLuint dynLayerTextures[4],
-    u32 viewportW,
-    u32 viewportH
-) noexcept;
-
 // Optional Tier-1 PullGroup descriptor (atomic group opacity + AA SDF clip, 0 FBO!)
 struct PullGroupClip {
     float clipX0;   // Target-local clip rect left
@@ -1459,32 +1402,106 @@ struct PullGroupClip {
     float pad;
 };
 
-// Unified Single-Pass Pull-Compositor directly into active FBO (1 Draw Call: Item FX + Blend + 3D Homography + Stage/Group FX!)
-// Contract: texArrayHandles[0..3] & dynLayerTextures[0..3] always hold valid non-zero GL handles (0 if in hot path!)
-bool fuse_run_pull_direct(
-    const Plan* stagePlan,
-    const Epoch* stageEpoch,
-    Span<const PullItemFxDesc> itemChains,
-    Span<const float> unifiedTapeFloats,
-    Span<const PullLayerDesc> layersFrontToBack,
-    u32 blendSplitIdx,
-    const GLuint texArrayHandles[4],
-    const GLuint dynLayerTextures[4],
-    u32 viewportW,
-    u32 viewportH,
-    float bgR, float bgG, float bgB, float bgA,
-    const PullGroupClip* groupClip = nullptr,
-    u8* ioPullTier2State = nullptr
-) noexcept;
+class FuseGpu {
+public:
+    FuseGpu() noexcept = default;
+    ~FuseGpu() noexcept;
+    FuseGpu(const FuseGpu&) = delete;
+    FuseGpu& operator=(const FuseGpu&) = delete;
+    FuseGpu(FuseGpu&& other) noexcept : impl_(other.impl_) { other.impl_ = nullptr; }
+    FuseGpu& operator=(FuseGpu&& other) noexcept;
 
-// Direct single-effect convenience bridge (compiles 1-element Epoch & executes via Zobrist TT)
-void fuse_run_one(
-    const FxCall& inv,
-    GLuint inTex,
-    u32 width,
-    u32 height
-) noexcept;
+    [[nodiscard]] Rcu<Plan>& plan_rcu() noexcept;
+    [[nodiscard]] PipeTT& pipe_tt() noexcept;
+
+#if defined(__EMSCRIPTEN__)
+    bool init(render::StateManager& gpuState) noexcept;
+    void bind_static_texture(render::StateManager& gpuState, u32 slot, u32 texId, u32 width, u32 height) noexcept;
+    void bind_backdrop_tex(render::StateManager& gpuState, GLuint texId) noexcept;
+    void bind_prev_tex(render::StateManager& gpuState, GLuint prevTex) noexcept;
+    void upload_audio_fft(render::StateManager& gpuState, const float bands32[32]) noexcept;
+    void release_graph_targets() noexcept;
+
+    u32  prewarm_regimes(render::StateManager& gpuState, const RegimeTable<DefaultSlotMask>& tbl) noexcept;
+    u32  poll_async_compiles(render::StateManager& gpuState) noexcept;
+    u32  step_lookahead_precompile(
+        render::StateManager& gpuState,
+        const RegimeTable<DefaultSlotMask>& tbl,
+        double nowMs,
+        double horizonMs,
+        u32 maxStarts = 1u
+    ) noexcept;
+    bool request_tier2_async(render::StateManager& gpuState, const Plan& plan, const Epoch& epoch) noexcept;
+    bool is_tier2_ready(render::StateManager& gpuState, const Epoch& epoch) noexcept;
+    [[nodiscard]] u32  tier2_deopt_count() const noexcept;
+    [[nodiscard]] bool epoch_has_invariant_spec(const Epoch& epoch) const noexcept;
+    [[nodiscard]] bool last_pull_has_invariant_spec() const noexcept;
+
+    void run(
+        render::StateManager& gpuState,
+        const Plan& plan,
+        const Epoch& epoch,
+        GLuint inTex,
+        const float* chunkXform4 = nullptr,
+        const float* srcChunkXform4 = nullptr,
+        const float* srcChunkClamp4 = nullptr
+    ) noexcept;
+
+    bool run_tile_quads(
+        render::StateManager& gpuState,
+        const Plan& plan,
+        const Epoch& epoch,
+        GLuint inTex,
+        const float* tileUvRects4,
+        u32 rectCount
+    ) noexcept;
+
+    bool run_item_quad(
+        render::StateManager& gpuState,
+        const Plan& plan,
+        const Epoch& epoch,
+        GLuint inTex,
+        float quadX, float quadY, float quadW, float quadH,
+        float pivotX, float pivotY, float rotRad, float padPx,
+        float invTargetW2, float negInvTargetH2, float ndcZ,
+        u32 gridN = 1u
+    ) noexcept;
+
+    bool run_item_batch_instanced(
+        render::StateManager& gpuState,
+        Span<const PullItemFxDesc> itemChains,
+        u16 batchSpecMask,
+        Span<const float> unifiedTapeFloats,
+        Span<const ItemFxInstance> instances,
+        const GLuint texArrayHandles[4],
+        const GLuint dynLayerTextures[4],
+        u32 viewportW,
+        u32 viewportH
+    ) noexcept;
+
+    bool run_pull_direct(
+        render::StateManager& gpuState,
+        const Plan* stagePlan,
+        const Epoch* stageEpoch,
+        Span<const PullItemFxDesc> itemChains,
+        Span<const float> unifiedTapeFloats,
+        Span<const PullLayerDesc> layersFrontToBack,
+        u32 blendSplitIdx,
+        const GLuint texArrayHandles[4],
+        const GLuint dynLayerTextures[4],
+        u32 viewportW,
+        u32 viewportH,
+        float bgR, float bgG, float bgB, float bgA,
+        const PullGroupClip* groupClip = nullptr,
+        u8* ioPullTier2State = nullptr
+    ) noexcept;
 #endif
+
+private:
+    struct Impl;
+    Impl& ensure_impl() noexcept;
+    Impl* impl_ = nullptr;
+};
 
 } // namespace effect
 } // namespace stockcut

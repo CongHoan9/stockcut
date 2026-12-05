@@ -1509,15 +1509,16 @@ struct alignas(32) V2 { v128_t lo, hi; };
     const v128_t cv  = wasm_f32x4_sub(o, wasm_f32x4_mul(exp_x4(wasm_f32x4_neg(w0t)), wasm_f32x4_add(o, w0t)));
     return wasm_v128_bitselect(wasm_v128_bitselect(uv, cv, wasm_f32x4_lt(ze, wasm_f32x4_splat(0.999f))), z, wasm_f32x4_gt(dt, z));
 }
-[[nodiscard]] [[gnu::noinline]] v128_t eval_slow_x4(u8 op, v128_t a, v128_t b, double nowMs = 0.0) noexcept {
+[[nodiscard]] [[gnu::noinline]] v128_t eval_slow_x4(
+    u8 op, v128_t a, v128_t b, double nowMs = 0.0, const AudioMap* audio = nullptr
+) noexcept {
     alignas(16) float ta[4], tb[4], td[4];
     wasm_v128_store(ta, a);
     wasm_v128_store(tb, b);
-    const AudioMap& am = active_audio_map();
     for (u32 k = 0u; k < 4u; ++k) {
         if (op == OP_FFT) {
             const i32 bi = clamp<i32>(static_cast<i32>(ta[k] + 0.5f), 0, static_cast<i32>(AUDIO_FFT_BANDS - 1u));
-            td[k] = am.sample_band(nowMs >= 0.0 ? nowMs : 0.0, static_cast<u32>(bi));
+            td[k] = audio ? audio->sample_band(nowMs >= 0.0 ? nowMs : 0.0, static_cast<u32>(bi)) : 0.0f;
         } else if (op == OP_NOISE2) {
             td[k] = cpu_val_noise_f(ta[k], tb[k]);
         } else {
@@ -1877,7 +1878,7 @@ static void eval_scalar_range(
             case OP_FFT: {
                 const double nowMs = (env.in[IN_NOW] > 0.0f) ? static_cast<double>(env.in[IN_NOW]) * 1000.0 : 0.0;
                 const i32 bi = clamp<i32>(static_cast<i32>(r[a] + 0.5f), 0, static_cast<i32>(AUDIO_FFT_BANDS - 1u));
-                r[d] = active_audio_map().sample_band(nowMs, static_cast<u32>(bi));
+                r[d] = env.audio ? env.audio->sample_band(nowMs, static_cast<u32>(bi)) : 0.0f;
                 break;
             }
             case OP_NOISE2:   r[d] = cpu_val_noise_f(r[a], r[b]); break;
@@ -1921,7 +1922,8 @@ void VM::exec_bucket(
     u16 id, const unit::Arena& arena, u32 slotBegin, const unit::Bucket& bucket,
     float tSec, float durSec, float nowSec, float bass,
     float x, float y, float w, float h,
-    const float* params, u32 paramCount, unit::Dyn* outDyn
+    const float* params, u32 paramCount, unit::Dyn* outDyn,
+    const AudioMap* audio
 ) const noexcept {
     assert(outDyn != nullptr && bucket.count > 0u);
     const Tape* tp = at(id);
@@ -1952,7 +1954,7 @@ void VM::exec_bucket(
     // 1. Evaluate loop-invariant hoisted prefix ONCE in scalar, then splat into V2 registers (0 duplicate SIMD switch!)
     if (tp->hoistCount > 0u) {
         Env hEnv{};
-        hEnv.params = params; hEnv.paramCount = paramCount;
+        hEnv.params = params; hEnv.paramCount = paramCount; hEnv.audio = audio;
         hEnv.in[IN_T] = tSec; hEnv.in[IN_T_MS] = tSec * 1000.0f; hEnv.in[IN_DUR] = durSec;
         hEnv.in[IN_DUR_MS] = durSec * 1000.0f;
         const float hRemSec = max(0.0f, durSec - tSec);
@@ -2221,8 +2223,8 @@ void VM::exec_bucket(
                     break;
                 }
                 case OP_BOUNCE: case OP_POW: case OP_ATAN: case OP_ATAN2: case OP_FFT: case OP_NOISE2:
-                    r[d].lo = eval_slow_x4(op, r[a].lo, r[b].lo, static_cast<double>(nowSec) * 1000.0);
-                    r[d].hi = eval_slow_x4(op, r[a].hi, r[b].hi, static_cast<double>(nowSec) * 1000.0);
+                    r[d].lo = eval_slow_x4(op, r[a].lo, r[b].lo, static_cast<double>(nowSec) * 1000.0, audio);
+                    r[d].hi = eval_slow_x4(op, r[a].hi, r[b].hi, static_cast<double>(nowSec) * 1000.0, audio);
                     break;
                 default: break;
             }
@@ -2263,7 +2265,7 @@ void VM::exec_bucket(
         }
     }
 #else
-    Env e{}; e.params = params; e.paramCount = paramCount;
+    Env e{}; e.params = params; e.paramCount = paramCount; e.audio = audio;
     e.in[IN_T] = tSec; e.in[IN_T_MS] = tSec * 1000.0f; e.in[IN_DUR] = durSec; e.in[IN_U] = uGlob;
     e.in[IN_DUR_MS] = durSec * 1000.0f;
     const float remSec = max(0.0f, durSec - tSec);
@@ -2322,7 +2324,8 @@ void VM::run_bc(u16 id, HookCtx& ctx) noexcept {
                         (static_cast<u32>(sc->boundedRegIdx) << 16u) |
                         (static_cast<u32>(sc->flags) << 24u)
                 };
-                Specs::get().push_gpu_fx(
+                assert(ctx.specs != nullptr && "VM GPU spec hook contract: ctx.specs must point to owning Position::specs()");
+                static_cast<Specs*>(ctx.specs)->push_gpu_fx(
                     *sp, entry, effect_algebra::aux_bits(sc->algebraWord),
                     tp->padPx, tp->haloPx, tp->gridN, extraF);
             }
@@ -2332,6 +2335,7 @@ void VM::run_bc(u16 id, HookCtx& ctx) noexcept {
     }
     if (!(tp->flags & tf::CPU)) return;
     Env e{};
+    e.audio      = static_cast<const AudioMap*>(ctx.audio);
     e.in[IN_NOW] = static_cast<float>(ctx.t * 0.001);
     e.in[IN_T]   = e.in[IN_MEDIA_T] = static_cast<float>(ctx.lt * 0.001);
     e.in[IN_T_MS]= static_cast<float>(ctx.lt);

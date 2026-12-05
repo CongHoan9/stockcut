@@ -11,7 +11,7 @@
 //    - Gọi trực tiếp các hàm GLES3 (glBindVertexArray, glDrawElements, glBufferSubData)
 //      từ C++ WebAssembly, không trung gian qua JS.
 // 2. Double-Buffering & Smart Texture Ping-Pong:
-//    - Tái sử dụng vùng đệm FBO tĩnh (s_sceneFbo, s_staticFbo, s_mipTargets) căn chỉnh
+//    - Tái sử dụng vùng đệm FBO (sceneFbo_, passTargets_, bloomMipTargets_) căn chỉnh
 //      theo kích thước canvas, triệt tiêu cấp phát lại trong vòng lặp render.
 // ============================================================================
 #pragma once
@@ -97,25 +97,48 @@ namespace stockcut
 
     struct Telemetry;
     struct PassContext;
-    template <typename Policy>
-    struct PassExecutor;
 
+    // Self-contained per-viewport WebGL2 / Headless Renderer (Stockfish per-board autonomy: 0 mutable globals!)
     class Render
     {
     public:
+        struct Impl;
         friend struct PassContext;
-        template <typename Policy>
-        friend struct PassExecutor;
 
-        static bool init(const char *canvasSelector = "#native-gl-canvas") noexcept;
-        static bool has_context() noexcept { return s_initialized; }
-        static void begin_frame(i32 width, i32 height, float r = 0.0f, float g = 0.0f, float b = 0.0f, float a = 1.0f) noexcept;
-        // Thực thi 1 frame hoàn chỉnh trực tiếp trên GPU từ C++ theo StateTransferPolicy:
-        // - compositeMode == 1 -> StateTransferPolicy::ZeroTransfer (ReuseScene)
-        // - compositeMode == 2 -> StateTransferPolicy::PartialTransfer (DirtyRedraw + glScissor + TransferQueue)
-        // - compositeMode == 0 -> StateTransferPolicy::FullTransfer (FullRedraw / RenderPass DAG)
+        Render() noexcept = default;
+        Render(
+            Position<>& pos,
+            timeline::runtime::Timeline<>& rt,
+            EngineManager& mgr,
+            Telemetry* telem = nullptr,
+            SharedState* shared = nullptr,
+            RenderState* rstate = nullptr) noexcept;
+        ~Render() noexcept;
+        Render(const Render &) = delete;
+        Render &operator=(const Render &) = delete;
+        Render(Render &&other) noexcept : impl_(other.impl_) { other.impl_ = nullptr; }
+        Render &operator=(Render &&other) noexcept;
+
+        void bind_scene(
+            Position<>& pos,
+            timeline::runtime::Timeline<>& rt,
+            EngineManager& mgr) noexcept;
+        void bind_telemetry(
+            Telemetry& telem,
+            SharedState& shared,
+            RenderState& rstate) noexcept;
+
+        bool init(const char *canvasSelector = "#native-gl-canvas") noexcept;
+        [[nodiscard]] bool has_context() const noexcept;
+        void begin_frame(i32 width, i32 height, float r = 0.0f, float g = 0.0f, float b = 0.0f, float a = 1.0f) noexcept;
+        void bind_static_texture(u32 slot, u32 texId, u32 width, u32 height) noexcept;
+
+        // Thực thi 1 frame hoàn chỉnh trực tiếp trên GPU từ C++ theo Transfer:
+        // - compositeMode == 1 -> Transfer::ZeroTransfer (ReuseScene)
+        // - compositeMode == 2 -> Transfer::PartialTransfer (DirtyRedraw + glScissor + TransferQueue)
+        // - compositeMode == 0 -> Transfer::FullTransfer (FullRedraw / RenderPass DAG)
         template <typename Mask = DefaultSlotMask>
-        static u32 execute_frame(
+        u32 execute_frame(
             u32 width, u32 height,
             u32 compositeMode,
             u32 useNativeRenderPlan,
@@ -125,52 +148,38 @@ namespace stockcut
             u32 dirtyRectCount,
             float bgR, float bgG, float bgB, float bgA,
             u32 blitToScreen) noexcept;
-        // Unified Zero-JS Hot-Path Master Render:
-        // C++ tu dong dieu phoi 5 luong kien truc:
-        // 1. Advance timeline position (stepTo)
-        // 2. Lap lich Render Pass DAG (projectRuntime)
-        // 3. Command Marshalling & Quad Packing (SIMD128)
-        // 4. Dirty Rect Tracking & Mode Selection (SlotTracker)
-        // 5. Hardware Blit thang vao Default Framebuffer 0 cua canvas hien thi
+
+        // Unified Zero-JS Hot-Path Master Render
         template <typename Mask = DefaultSlotMask>
-        static u32 render_timeline_frame(
+        u32 render_timeline_frame(
             double nowMs,
             u32 width, u32 height,
             u32 frameTick,
             u32 sceneValid,
             float bgR, float bgG, float bgB, float bgA,
             u32 blitToScreen) noexcept;
-        // Hợp nhất toàn bộ chính sách thực thi phần cứng vào 1 Template duy nhất theo FrameContractFlag
-        template <u32 ContractFlags = FRAME_FLAG_NONE>
-        static u32 execute_policy(
-            u32 width, u32 height, u32 commandCount,
-            const QuadPlanes &qp,
-            const timeline::runtime::Frame<> &plan,
-            const FrameDirty<> &frameDirty,
-            float bgR, float bgG, float bgB, float bgA,
-            RenderState &sharedRender,
-            Telemetry &telem,
-            Key kParam = 0ULL,
-            u16 streamCapsMask = 0u) noexcept;
-        static void blit_scene_to_screen(u32 width, u32 height) noexcept;
-        static void render_selection_overlay(
+
+        void blit_scene_to_screen(u32 width, u32 height) noexcept;
+        void render_selection_overlay(
             float stageW, float stageH,
             const void* segsPtr, u32 segCount, float dx, float dy,
             float lineThick) noexcept;
-        static void sync_glyph_atlas() noexcept;
-        static u32 alloc_texture() noexcept;
-        static void bind_texture(u32 texId) noexcept;
-        static void free_texture(u32 texId) noexcept;
-        static void prepare_texture_upload(u32 texId, bool flipY, bool premulAlpha) noexcept;
-        static void notify_slot_media_updated(u32 slot) noexcept;
+        void sync_glyph_atlas() noexcept;
+        u32 alloc_texture() noexcept;
+        void bind_texture(u32 texId) noexcept;
+        void free_texture(u32 texId) noexcept;
+        void prepare_texture_upload(u32 texId, bool flipY, bool premulAlpha) noexcept;
+        void notify_slot_media_updated(u32 slot) noexcept;
+
         // Smart Reflex VSync & Continuous Self-Evaluating Frame JIT API (Single-Owner Worker rAF)
-        static u32 on_vsync_begin(double vsyncTs, u32 isInteractive) noexcept;
-        static float get_late_latch_ms() noexcept;
-        static float get_vsync_period_ms() noexcept;
-        static u32 step_jit_lookahead(double nowMs, double horizonMs) noexcept;
-        static u32 read_scene_rgba(u8* dstRgba, u32 width, u32 height) noexcept;
-        // Isolated Anonymous C++ Effect Preview (Zero disturbance of live project / s_sceneFbo, Zero effect hardcodes)
-        static u32 render_effect_preview(
+        u32 on_vsync_begin(double vsyncTs, u32 isInteractive) noexcept;
+        [[nodiscard]] float get_late_latch_ms() const noexcept;
+        [[nodiscard]] float get_vsync_period_ms() const noexcept;
+        u32 step_jit_lookahead(double nowMs, double horizonMs) noexcept;
+        u32 read_scene_rgba(u8* dstRgba, u32 width, u32 height) noexcept;
+
+        // Isolated Anonymous C++ Effect Preview (Zero disturbance of live project / sceneFbo, Zero effect hardcodes)
+        u32 render_effect_preview(
             const char* effectId,
             u32 srcTexId,
             u32 width,
@@ -180,10 +189,11 @@ namespace stockcut
             float bassLevelOverride,
             i32 bassHitOverride,
             u8* dstRgba) noexcept;
+
         struct TexArrayRef {
             u32   texId;    //  0.. 3 : Source GL_TEXTURE_2D handle (0 = empty bucket)
             u16   tier;     //  4.. 5 : 0=512, 1=1024, 2=2048, 3=4096
-            u16   slice;    //  6.. 7 : Slice index inside s_texArrayBank[tier]
+            u16   slice;    //  6.. 7 : Slice index inside texArrayBank[tier]
             float uvScaleX; //  8..11 : origW / tierDim (100% original pixel fidelity!)
             float uvScaleY; // 12..15 : origH / tierDim
         };
@@ -191,19 +201,20 @@ namespace stockcut
         static constexpr u32 kTexArrayTierCount = 4u;
         static constexpr MultiArray<u32, 4> kTexArrayTierDim = {{ 512u, 1024u, 2048u, 4096u }};
 
-        static bool register_texture_dims(u32 texId, u32 width, u32 height) noexcept;
-        static const TexArrayRef* lookup_texture_array(u32 texId) noexcept;
-        static u32 get_tex_array_handle(u32 tier) noexcept;
-        static u32 get_tex_array_slice_count(u32 tier) noexcept;
-        static void set_texture_opaque(u32 texId, bool isOpaque) noexcept;
-        static bool is_texture_opaque(u32 texId) noexcept;
-        static u32 get_glyph_atlas_tex_id() noexcept { return s_glyphAtlasTex; }
-        static u32 get_scene_fbo_id() noexcept { return s_sceneFbo; }
-        static u32 get_scene_tex_id() noexcept { return s_sceneTex; }
-        static u32 get_scene_w() noexcept { return s_sceneW; }
-        static u32 get_scene_h() noexcept { return s_sceneH; }
-        static GLuint get_quad_vao() noexcept { return s_quadVao; }
-        static void store_glyph_cache(
+        bool register_texture_dims(u32 texId, u32 width, u32 height) noexcept;
+        [[nodiscard]] const TexArrayRef* lookup_texture_array(u32 texId) const noexcept;
+        [[nodiscard]] u32 get_tex_array_handle(u32 tier) const noexcept;
+        [[nodiscard]] u32 get_tex_array_slice_count(u32 tier) const noexcept;
+        void set_texture_opaque(u32 texId, bool isOpaque) noexcept;
+        [[nodiscard]] bool is_texture_opaque(u32 texId) const noexcept;
+        [[nodiscard]] u32 get_glyph_atlas_tex_id() const noexcept;
+        [[nodiscard]] u32 get_scene_fbo_id() const noexcept;
+        [[nodiscard]] u32 get_scene_tex_id() const noexcept;
+        [[nodiscard]] u32 get_scene_w() const noexcept;
+        [[nodiscard]] u32 get_scene_h() const noexcept;
+        [[nodiscard]] GLuint get_quad_vao() const noexcept;
+
+        void store_glyph_cache(
             u32 cacheSlot,
             const float *glyphDataF32,
             u32 glyphCount,
@@ -212,80 +223,45 @@ namespace stockcut
             float lineHeight,
             u32 alignCode,
             float baselineOffset) noexcept;
-        static float *get_glyph_upload_scratch() noexcept;
-        static float *get_line_widths_scratch() noexcept;
-        static void set_slot_texture(u32 slot, u32 texId) noexcept;
-        static u32 get_slot_texture(u32 slot) noexcept;
-        static void set_resource_texture(u32 resourceId, u32 texId) noexcept;
-        static u32 get_resource_texture(u32 resourceId) noexcept;
-        static void set_slot_glyph_cache(u32 slot, u32 cacheSlot) noexcept;
-        static u32 get_glyph_cache_count(u32 cacheSlot) noexcept;
-        static const GlyphRun &get_glyph_cache_run(u32 cacheSlot) noexcept;
-        static void reset_project_state() noexcept;
-        static u32 get_slot_glyph_cache(u32 slot) noexcept;
-        static void set_slot_text_source(u32 slot, const char *utf8, u32 utf8Len, const char *fontFamily) noexcept;
-        static void invalidate_all_text_caches() noexcept;
-        static void invalidate_slot_text_cache(u32 slot) noexcept;
-        static void ensure_slot_text_shaped(u32 slot, float sx) noexcept;
-        static cache::TT<cache::GpuSurface, 4, 4>& get_gpu_surface_tt() noexcept;
-        static cache::ZPyramid<>& get_zobrist_pyramid() noexcept;
-        static u32* get_slot_textures_ptr() noexcept {
-            if (s_slotTextures.empty()) [[unlikely]] s_slotTextures.ensure_zeroed(MAX_TIMELINE_SLOTS);
-            return s_slotTextures.data();
-        }
-        static inline GLuint get_instanced_program() noexcept { return s_instancedProgram; }
-        static inline GLuint get_instanced_opaque_program() noexcept { return s_instancedOpaqueProgram; }
+        [[nodiscard]] float *get_glyph_upload_scratch() noexcept;
+        [[nodiscard]] float *get_line_widths_scratch() noexcept;
+        void set_slot_texture(u32 slot, u32 texId) noexcept;
+        [[nodiscard]] u32 get_slot_texture(u32 slot) const noexcept;
+        u32 rasterize_path_slot(
+            u32 slot, u32 cw, u32 ch,
+            float vbX, float vbY, float vbW, float vbH,
+            u32 fillRgba, u32 strokeRgba, float strokeWidth,
+            u32 fillRule, u32 lineCap) noexcept;
+        void set_resource_texture(u32 resourceId, u32 texId) noexcept;
+        [[nodiscard]] u32 get_resource_texture(u32 resourceId) const noexcept;
+        void set_slot_glyph_cache(u32 slot, u32 cacheSlot) noexcept;
+        [[nodiscard]] u32 get_glyph_cache_count(u32 cacheSlot) const noexcept;
+        [[nodiscard]] const GlyphRun &get_glyph_cache_run(u32 cacheSlot) noexcept;
+        void reset_project_state() noexcept;
+        [[nodiscard]] u32 get_slot_glyph_cache(u32 slot) const noexcept;
+        void set_slot_text_source(u32 slot, const char *utf8, u32 utf8Len, const char *fontFamily) noexcept;
+        void invalidate_all_text_caches() noexcept;
+        void invalidate_slot_text_cache(u32 slot) noexcept;
+        void ensure_slot_text_shaped(u32 slot, float sx) noexcept;
+        [[nodiscard]] cache::TT<cache::GpuSurface, 4, 4>& get_gpu_surface_tt() noexcept;
+        [[nodiscard]] cache::ZPyramid<>& get_zobrist_pyramid() noexcept;
+        [[nodiscard]] FrameDirty<MAX_TIMELINE_SLOTS>& frame_dirty() noexcept;
+        [[nodiscard]] u32* get_slot_textures_ptr() noexcept;
+        [[nodiscard]] GLuint get_instanced_program() const noexcept;
+        [[nodiscard]] GLuint get_instanced_opaque_program() const noexcept;
+
+        // 4K Adaptive Chunking & PBO Stitch helpers (owned per-Render, 0 globals!)
+        u32 compute_chunk_grid(u32 fullW, u32 fullH, u32 haloPx, u32 cacheBudgetBytes) noexcept;
+        [[nodiscard]] u32 chunk_grid_count() const noexcept;
+        [[nodiscard]] u32 chunk_grid_dirty_count() const noexcept;
+        void fill_chunk_slab(u32 chunkIdx, u32 frameSeq, SlabHeader* outHdr) const noexcept;
+        u32 stitch_chunk_pbo(u32 targetTexId, const SlabHeader* hdr, const u8* rgbaPixels) noexcept;
+
     private:
-        static void release_transient_fbos() noexcept;
-        static void execute_bloom_pyramid(
-            const timeline::runtime::BloomOp &bop,
-            bool useColor,
-            u32 levelCount,
-            GLuint baseTex,
-            u32 bw,
-            u32 bh,
-            GLuint dstFbo,
-            u32 passW,
-            u32 passH) noexcept;
-        static bool execute_bloom_pass(
-            const timeline::runtime::RenderPass *p,
-            const timeline::runtime::Frame<> &plan,
-            const PassContext &execCtx,
-            u8 &liveSceneTarget,
-            bool canDirectScanout,
-            Telemetry &telem) noexcept;
-        static void execute_fuse_epoch_loop(
-            const effect::Plan &fplan,
-            u8 firstInTarget,
-            u8 finalOutTarget,
-            u32 passW,
-            u32 passH,
-            bool isTailToScreen,
-            const PassContext &execCtx,
-            Telemetry &telem,
-            u8 &liveSceneTarget) noexcept;
-        static bool s_initialized;
-        alignas(64) static MultiArray<u32[], MAX_TIMELINE_SLOTS> s_slotTextures;
-        alignas(64) static MultiArray<u32[], MAX_TIMELINE_SLOTS> s_slotGlyphCache;
-        static GLuint s_instancedProgram;
-        static GLuint s_instancedOpaqueProgram;
-        static GLuint s_copyProgram;
-        static GLuint s_blurProgram;
-        static GLuint s_bloomExtractProgram;
-        static GLuint s_bloomExtractColorProgram;
-        static GLuint s_bloomDownProgram;
-        static GLuint s_bloomUpInPlaceProgram;
-        static GLuint s_bloomCompositeProgram;
-        static GLuint s_bloomCompositeNoAaProgram;
-        static GLuint s_cachedFboForScissor;
-        static GLuint s_quadVao;
-        static GLuint s_quadVbo;
-        static GLuint s_whiteTex;
-        static GLuint s_glyphAtlasTex;
-        static GLuint s_sceneFbo;
-        static GLuint s_sceneTex;
-        static GLuint s_sceneDepthRbo;
-        static u32 s_sceneW;
-        static u32 s_sceneH;
+        Impl& ensure_impl() noexcept;
+        Impl* impl_ = nullptr;
     };
-    } // namespace stockcut
+
+    // Single-canvas WASM shell accessor (analogous to timeline_position() / projectRuntime())
+    Render& default_render() noexcept;
+} // namespace stockcut

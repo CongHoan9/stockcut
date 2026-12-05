@@ -535,10 +535,10 @@ struct ScopeArena {
     // 1-Pass Top-Down Transform/Opacity + Tight AABB + Live Subtree Zobrist Evaluator (60 FPS Hot Path!)
     // Called ONLY when needs_frame_eval() == true (0 ns on static Tier-0 scenes!).
     // Tier-0 PassThrough groups skip AABB/RT math completely!
-    template <typename LeafBoxFn, typename LeafHashFn>
+    template <typename ActiveVisT, typename LeafBoxFn, typename LeafHashFn>
     inline void evaluate_groups(
         double nowMs,
-        const Mask& activeVisualBB,
+        const ActiveVisT& activeVisualBB,
         u32 stageW,
         u32 stageH,
         float scaleX,
@@ -590,7 +590,7 @@ struct ScopeArena {
                 ge.worldOpacity = op;
             }
 
-            const Mask activeMembers = memberBB[g] & activeVisualBB;
+            const auto activeMembers = (memberBB[g] & activeVisualBB);
             const u32 activeCnt = activeMembers.popcount();
             ge.activeChildCount = activeCnt;
             ge.visible = (activeCnt > 0u && ge.worldOpacity > 1e-4f) ? 1u : 0u;
@@ -695,11 +695,6 @@ struct ScopeArena {
         }
     }
 };
-
-inline ScopeArena<DefaultSlotMask>& project_scope_arena() noexcept {
-    static ScopeArena<DefaultSlotMask> s_arena{};
-    return s_arena;
-}
 
 } // namespace timeline
 } // namespace stockcut

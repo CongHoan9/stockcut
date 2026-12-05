@@ -9,6 +9,8 @@
 #include "core/parse.h"
 #include "timeline/project/duration.h"
 #include "timeline/runtime/runtime.h"
+#include "timeline/transfer.h"
+#include "app/tracker.h"
 #include "render/command.h"
 #include "core/mark.h"
 
@@ -124,6 +126,10 @@ public:
     u32 projectGeneration() const;
     ConfigOptionsMap& config_options() noexcept { return configOptions_; }
     const ConfigOptionsMap& config_options() const noexcept { return configOptions_; }
+    SlotTrack& slot_tracker() noexcept { return slotTracker_; }
+    const SlotTrack& slot_tracker() const noexcept { return slotTracker_; }
+    TransferQueue& gpu_queue() noexcept { return gpuQueue_; }
+    const TransferQueue& gpu_queue() const noexcept { return gpuQueue_; }
 
 private:
     void resetPostLoadCaches() noexcept;
@@ -132,6 +138,8 @@ private:
     DurationResult activeDurationResult_{-1.0, 0, 0};
     u32 projectCompileStatus_ = 0;
     QuadStream gpuQuadStream_{};
+    SlotTrack slotTracker_{};
+    TransferQueue gpuQueue_{};
     MultiArray<FxOrder, COMPOSITE_EFFECT_CAPACITY> compositeEffectOrderInput_;
     MultiArray<u32, COMPOSITE_EFFECT_CAPACITY> compositeEffectOrderOutput_;
     u32 compositeEffectOrderCount_ = 0;

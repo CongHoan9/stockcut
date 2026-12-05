@@ -3,7 +3,7 @@
 // 1. Khởi tạo và biên dịch Shader phân mảnh:
 //    - Tự viết logic biên dịch shader ở từng file gây trùng lặp và khó kiểm soát lỗi.
 // 2. Đồng bộ thuộc tính Quad và Uniform Locations:
-//    - Cần quy chuẩn hóa Vertex Shader fullscreen quad chuẩn ES 3.00 để tái sử dụng s_quadVao.
+//    - Cần quy chuẩn hóa Vertex Shader fullscreen quad chuẩn ES 3.00 để tái sử dụng quadVao_.
 //
 // [HƯỚNG KHẮC PHỤC TRIỆT ĐỂ — KHÔNG VÁ]:
 // 1. Single Shader Pipeline Utility:
@@ -33,7 +33,7 @@ struct alignas(64) StaticTextureRegistry {
     MultiArray<StaticTextureSlot, STATIC_TEXTURE_SLOT_CAP> slots{};
     MultiArray<GLuint, STATIC_TEXTURE_SLOT_CAP> defaultTex{};
 
-    inline void register_slot(u32 slot, u32 texId, u32 width, u32 height) noexcept {
+    inline void register_slot(render::StateManager& gpuState, u32 slot, u32 texId, u32 width, u32 height) noexcept {
         assert(slot < STATIC_TEXTURE_SLOT_CAP);
         slots[slot].texId = static_cast<GLuint>(texId);
         slots[slot].width = width;
@@ -47,11 +47,11 @@ struct alignas(64) StaticTextureRegistry {
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrapMode);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrapMode);
             glGenerateMipmap(GL_TEXTURE_2D);
-            render::g_gpuState.invalidate_texture<0>();
+            gpuState.invalidate_texture<0>();
         }
     }
 
-    inline GLuint get_or_default(u32 slot) noexcept {
+    inline GLuint get_or_default(render::StateManager& gpuState, u32 slot) noexcept {
         assert(slot < STATIC_TEXTURE_SLOT_CAP);
         if (slots[slot].texId != 0) return slots[slot].texId;
         if (defaultTex[slot] != 0) return defaultTex[slot];
@@ -71,24 +71,11 @@ struct alignas(64) StaticTextureRegistry {
             rgba[0] = 128; rgba[1] = 127; rgba[2] = 255; rgba[3] = 255; // Flat normal default
         }
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
-        render::g_gpuState.invalidate_texture<0>();
+        gpuState.invalidate_texture<0>();
         defaultTex[slot] = fb;
         return fb;
     }
 };
-
-inline StaticTextureRegistry& static_texture_registry() noexcept {
-    static StaticTextureRegistry s_reg{};
-    return s_reg;
-}
-
-inline void register_static_texture(u32 slot, u32 texId, u32 width, u32 height) noexcept {
-    static_texture_registry().register_slot(slot, texId, width, height);
-}
-
-inline GLuint get_static_texture(u32 slot) noexcept {
-    return static_texture_registry().get_or_default(slot);
-}
 inline constexpr const char* kQuadVS = R"(#version 300 es
 out vec2 v_uv;
 void main() {
@@ -292,11 +279,12 @@ inline GLuint finalize_async_program(AsyncProgramJob& job) noexcept {
     return outProg;
 }
 inline void bind_effect_program_input(
+    render::StateManager& gpuState,
     GLuint prog, GLuint inTex, GLint locRes, u32 width, u32 height,
     u16& cachedResW, u16& cachedResH
 ) noexcept {
-    render::g_gpuState.use_program(prog);
-    render::g_gpuState.bind_texture<0>(inTex);
+    gpuState.use_program(prog);
+    gpuState.bind_texture<0>(inTex);
     if (locRes >= 0 && (cachedResW != static_cast<u16>(width) || cachedResH != static_cast<u16>(height))) {
         glUniform2f(locRes, static_cast<float>(width), static_cast<float>(height));
         cachedResW = static_cast<u16>(width);

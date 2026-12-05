@@ -91,24 +91,10 @@ bool parseStrictPercent(StringSpan value, double& result) {
 
 double cssDimension(StringSpan value, double reference, double fallback,
                     double stageW, double stageH) {
-    value = trim_span(value);
-    if (!value.length) return fallback;
-    double number = 0.0;
-    if (!parse_css_number_prefix(value, number)) {
-        if (span_ends_with(value, "px", 2)) return 0.0;
-        if (span_ends_with(value, "%", 1) || span_ends_with(value, "cqw", 3) ||
-            span_ends_with(value, "vw", 2) || span_ends_with(value, "cqh", 3) ||
-            span_ends_with(value, "vh", 2))
-            return __builtin_nan("");
-        return fallback;
-    }
-    if (span_ends_with(value, "%", 1))
-        return number * reference / 100.0;
-    if (span_ends_with(value, "cqw", 3) || span_ends_with(value, "vw", 2))
-        return number * (reference > 0.0 ? reference : (stageW != 0.0 ? stageW : DEFAULT_STAGE_WIDTH)) / 100.0;
-    if (span_ends_with(value, "cqh", 3) || span_ends_with(value, "vh", 2))
-        return number * (reference > 0.0 ? reference : (stageH != 0.0 ? stageH : DEFAULT_STAGE_HEIGHT)) / 100.0;
-    return number;
+    const double sw = (stageW != 0.0) ? stageW : DEFAULT_STAGE_WIDTH;
+    const double sh = (stageH != 0.0) ? stageH : DEFAULT_STAGE_HEIGHT;
+    double out = fallback;
+    return stockcut::parse_length(value, reference, sw, sh, 16.0, fallback, out) ? out : fallback;
 }
 
 u32 parseTimelineFontCategory(StringSpan family) {
@@ -289,16 +275,17 @@ bool EngineManager::beginTimeline(float stageW, float stageH) {
         !std::isfinite(stageW) || !std::isfinite(stageH) ||
         stageW <= 0.0f || stageH <= 0.0f)
         return false;
-    Render::reset_project_state();
+    default_render().reset_project_state();
+    effect_registry::EffectRegistry::instance().clear_missing();
     timeline_position_reset();
-    get_active_music_script()->reset();
-    Position<>* position = timeline_position_get_instance();
-    position->set_duration(static_cast<TimePoint>(pendingDurationResult_.durationMs));
-    position->set_stage_dimensions(stageW, stageH);
+    Position<>& position = timeline_position();
+    position.music_script().reset();
+    position.set_duration(static_cast<TimePoint>(pendingDurationResult_.durationMs));
+    position.set_stage_dimensions(stageW, stageH);
     ensureFontManifestLoaded();
     timeline::project::resetMerkle();
     timeline::project::applyTimeline(stageW, stageH);
-    NnueBrain::instance().on_project_loaded(*position);
+    NnueBrain::instance().on_project_loaded(position);
     resetPostLoadCaches();
     return true;
 }
@@ -317,8 +304,8 @@ DurationResult EngineManager::doProjectJsonMove(
         return pendingDurationResult_;
     }
     ensureFontManifestLoaded();
-    Position<>* position = timeline_position_get_instance();
-    const TimePoint savedTimeMs = position ? position->time() : 0;
+    Position<>& position = timeline_position();
+    const TimePoint savedTimeMs = position.time();
     timeline::project::CompileResult compiled =
         timeline::project::compileProject(
             timeline::project::projectJsonBuffer(), length,
@@ -330,9 +317,8 @@ DurationResult EngineManager::doProjectJsonMove(
     }
     timeline::project::configureCompiledAudioTracks(compiled.duration.durationMs);
     pendingDurationResult_ = compiled.duration;
-    position = timeline_position_get_instance();
-    position->set_duration(static_cast<TimePoint>(pendingDurationResult_.durationMs));
-    position->set_stage_dimensions(
+    position.set_duration(static_cast<TimePoint>(pendingDurationResult_.durationMs));
+    position.set_stage_dimensions(
         static_cast<float>(normalizedStageW),
         static_cast<float>(normalizedStageH));
     // PHA 2: INCREMENTAL MERKLE-AST COLD/WARM PATCH (ZERO NUCLEAR RESET!)
@@ -341,10 +327,9 @@ DurationResult EngineManager::doProjectJsonMove(
     // - No nuclear tt_clear() -> bump generation so untouched frames remain 100% TT hits!
     const auto patch = timeline::project::patchTimeline(
         normalizedStageW, normalizedStageH);
-    NnueBrain::instance().on_delta_move(*position);
-    const DefaultSlotMask dirtyTxt = patch.textShapeDirtyBB | patch.removedSlotsBB;
-    dirtyTxt.for_each_active([](u32 s) {
-        Render::invalidate_slot_text_cache(s);
+    NnueBrain::instance().on_delta_move(position);
+    (patch.textShapeDirtyBB | patch.removedSlotsBB).for_each_active([](u32 s) {
+        default_render().invalidate_slot_text_cache(s);
     });
     gpuQuadStream_.reset();
     activeDurationResult_ = pendingDurationResult_;
@@ -356,11 +341,11 @@ DurationResult EngineManager::doProjectJsonMove(
 }
 
 u64 EngineManager::advanceTimeline(i64 nowMs) {
-    Position<>* position = timeline_position_get_instance();
+    Position<>& position = timeline_position();
     const TimePoint target = static_cast<TimePoint>(nowMs);
-    const TimePoint current = position->time();
-    if (target < current && current - target <= REVERSE_SEEK_UNDO_WINDOW_MS && position->undo_step()) {
-        const TimePoint restored = position->time();
+    const TimePoint current = position.time();
+    if (target < current && current - target <= REVERSE_SEEK_UNDO_WINDOW_MS && position.undo_step()) {
+        const TimePoint restored = position.time();
         const TimePoint difference = restored < target ? target - restored : restored - target;
         if (difference > 1) {
             timeline_position_advance(target);
@@ -368,7 +353,7 @@ u64 EngineManager::advanceTimeline(i64 nowMs) {
     } else {
         timeline_position_advance(target);
     }
-    return position->active_items().word(0);
+    return position.active_items().word(0);
 }
 
 template <bool SceneValid>
@@ -393,7 +378,7 @@ u32 EngineManager::selectStaticCompositePrefix(u32 commandCount) const {
     const u32 limit = commandCount < available ? commandCount : available;
     u32 i = 0;
     for (const QuadMeta* m = gpuQuadStream_.meta_data(); m->opCode != static_cast<u8>(CMD_SENTINEL_END) && i < limit; ++m, ++i) {
-        const u32 stillN = g_slotTracker.get_state(m->slot, 0u).stillN;
+        const u32 stillN = slotTracker_.get_state(m->slot, 0u).stillN;
         if (stillN < STATIC_PREFIX_MIN_STILL) return i;
     }
     return i;
@@ -715,8 +700,13 @@ u32 EngineManager::projectGeneration() const {
 }
 
 timeline::runtime::Timeline<>& projectRuntime() {
-    static timeline::runtime::Timeline<> runtime;
-    return runtime;
+    static struct DefaultRuntime {
+        timeline::runtime::Timeline<> rt{};
+        DefaultRuntime() noexcept {
+            rt.bind_scene(timeline_position());
+        }
+    } instance{};
+    return instance.rt;
 }
 } // namespace stockcut
 
@@ -834,7 +824,7 @@ wasm_timeline_runtime_is_supported_render_plan() {
         return 1u;
     }
     const auto& rt = projectRuntime();
-    const bool hasScript = (stockcut::get_active_music_script()->totalSamples > 0u);
+    const bool hasScript = (stockcut::timeline_position().music_script().totalSamples > 0u);
     // Duyệt qua frame.items để kiểm tra effect hợp lệ nếu activeEffectCount > 0
     if (frame.activeEffectCount > 0) {
         for (stockcut::u32 index = 0; index < frame.itemCount; ++index) {

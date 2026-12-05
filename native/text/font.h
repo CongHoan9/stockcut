@@ -69,4 +69,15 @@ u32 text_font_shape(u32 utf8ByteCount, float pixelSize);
 u32 text_font_get_glyph_count();
 u32 text_font_get_status();
 float text_font_get_baseline_offset();
+u8* text_font_get_preview_rgba_buffer();
+u32 text_font_render_preview_rgba(
+    const char* familyName,
+    u32 fontWeight,
+    u32 isItalic,
+    u32 utf8ByteCount,
+    u32 w,
+    u32 h,
+    float pixelSize,
+    u32 textRgba,
+    u32 bgRgba);
 } // namespace stockcut

@@ -9,14 +9,7 @@
 
 namespace stockcut {
 
-struct alignas(16) Vec4 {
-    float x, y, z, w;
-    constexpr Vec4() : x(0.0f), y(0.0f), z(0.0f), w(0.0f) {}
-    constexpr Vec4(float _x, float _y, float _z, float _w) : x(_x), y(_y), z(_z), w(_w) {}
-    inline float dot(const Vec4& o) const {
-        return x * o.x + y * o.y + z * o.z + w * o.w;
-    }
-};
+using Vec4 = Vec4f;
 
 struct alignas(64) Matrix4 {
     Vec4 x;
@@ -52,10 +45,8 @@ public:
     void mul(const Matrix4& m);
 
 private:
-    alignas(64) MultiArray<Matrix4, MATRIX_STACK_DEPTH> m_stack;
-    u32 m_index;
+    alignas(64) MultiArray<Matrix4, MATRIX_STACK_DEPTH> stack_;
+    u32 index_;
 };
-
-extern MatrixStack g_matrixStack;
 
 } // namespace stockcut

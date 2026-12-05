@@ -45,12 +45,12 @@ constexpr u32 DEFAULT_PBO_STREAM_CAPACITY = 2048 * 2048; // 4 MB atlas buffer
 constexpr u32 PBO_RING_DEPTH = 5;
 
 template <u32 BufferCapacity = DEFAULT_PBO_STREAM_CAPACITY, u32 RingDepth = PBO_RING_DEPTH>
-class alignas(64) PboRing : public Ring<GLuint, RingDepth> {
+class alignas(64) Pbo : public Ring<GLuint, RingDepth> {
 public:
     static constexpr u32 CAPACITY = BufferCapacity;
     static constexpr u32 DEPTH = RingDepth;
 
-    PboRing() noexcept = default;
+    Pbo() noexcept = default;
 
     bool init(u32 capacityBytes = BufferCapacity) noexcept {
         capacity_ = (capacityBytes > 0) ? capacityBytes : BufferCapacity;
@@ -283,8 +283,6 @@ public:
 private:
     u32 capacity_ = BufferCapacity;
 };
-
-extern PboRing<DEFAULT_PBO_STREAM_CAPACITY> g_glyphPboRing;
 
 } // namespace render
 } // namespace stockcut

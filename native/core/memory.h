@@ -56,7 +56,7 @@ void memory_deleter(T* ptr, FREE_FUNC free_func) {
 template<typename T, typename FREE_FUNC>
 void memory_deleter_array(T* ptr, FREE_FUNC free_func) {
     if (!ptr) return;
-    const usize array_offset = std::max(sizeof(usize), alignof(T));
+    const usize array_offset = std::max<usize>(64u, alignof(T));
     char* raw_memory = reinterpret_cast<char*>(ptr) - array_offset;
     if constexpr (!std::is_trivially_destructible_v<T>) {
         const usize size = *reinterpret_cast<usize*>(raw_memory);
@@ -77,7 +77,7 @@ template<typename T, typename ALLOC_FUNC>
 inline std::enable_if_t<std::is_array_v<T>, std::remove_extent_t<T>*>
 memory_allocator(ALLOC_FUNC alloc_func, usize num) {
     using ElementType = std::remove_extent_t<T>;
-    const usize array_offset = std::max(sizeof(usize), alignof(ElementType));
+    const usize array_offset = std::max<usize>(64u, alignof(ElementType));
     const usize bytes = array_offset + num * sizeof(ElementType);
     char* raw_memory = reinterpret_cast<char*>(alloc_func(bytes));
     if (raw_memory == nullptr) return nullptr;
@@ -93,7 +93,7 @@ template<typename T, typename ALLOC_FUNC>
 inline std::enable_if_t<std::is_array_v<T>, std::remove_extent_t<T>*>
 memory_allocator_uninit(ALLOC_FUNC alloc_func, usize num) {
     using ElementType = std::remove_extent_t<T>;
-    const usize array_offset = std::max(sizeof(usize), alignof(ElementType));
+    const usize array_offset = std::max<usize>(64u, alignof(ElementType));
     const usize bytes = array_offset + num * sizeof(ElementType);
     char* raw_memory = reinterpret_cast<char*>(alloc_func(bytes));
     if (raw_memory == nullptr) return nullptr;

@@ -177,11 +177,6 @@ static_assert(sizeof(Spec) == 64 && alignof(Spec) == 64 &&
 
 class Specs {
 public:
-    static Specs& get() noexcept {
-        static Specs s;
-        return s;
-    }
-
     // O(1) Quantum-Entangled Clear: clearing mask_ & fxUsed_ invalidates all slots without touching slabs!
     inline void clear() noexcept {
         mask_.clear();

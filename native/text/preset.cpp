@@ -446,66 +446,69 @@ bool compose_motion_into_defaults(
 }
 
 const char* preset_catalog_json(u32& outLen) noexcept {
-    static char s_buf[16384]{};
-    static u32  s_len = 0u;
-    if (s_len != 0u) {
-        outLen = s_len;
-        return s_buf;
+    struct PresetCatalogCache {
+        char buf[16384]{};
+        u32  len = 0u;
+    };
+    static PresetCatalogCache cache{};
+    if (cache.len != 0u) {
+        outLen = cache.len;
+        return cache.buf;
     }
     u32 p = 0u;
-    constexpr u32 cap = static_cast<u32>(sizeof(s_buf));
-    append_json_lit(s_buf, cap, p, "{\"visuals\":[");
+    constexpr u32 cap = static_cast<u32>(sizeof(cache.buf));
+    append_json_lit(cache.buf, cap, p, "{\"visuals\":[");
     for (u32 i = 0u; i < kVisualCount; ++i) {
         const VisualPreset& vp = kVisualPresets[i];
-        if (i > 0u) append_json_lit(s_buf, cap, p, ",");
-        append_json_lit(s_buf, cap, p, "{\"id\":");
-        append_json_escaped(s_buf, cap, p, vp.key);
-        append_json_lit(s_buf, cap, p, ",\"label\":");
-        append_json_escaped(s_buf, cap, p, vp.label);
-        append_json_lit(s_buf, cap, p, ",\"category\":");
-        append_json_escaped(s_buf, cap, p, vp.category);
-        append_json_lit(s_buf, cap, p, ",\"fontFamily\":");
-        append_json_escaped(s_buf, cap, p, vp.fontFamily);
+        if (i > 0u) append_json_lit(cache.buf, cap, p, ",");
+        append_json_lit(cache.buf, cap, p, "{\"id\":");
+        append_json_escaped(cache.buf, cap, p, vp.key);
+        append_json_lit(cache.buf, cap, p, ",\"label\":");
+        append_json_escaped(cache.buf, cap, p, vp.label);
+        append_json_lit(cache.buf, cap, p, ",\"category\":");
+        append_json_escaped(cache.buf, cap, p, vp.category);
+        append_json_lit(cache.buf, cap, p, ",\"fontFamily\":");
+        append_json_escaped(cache.buf, cap, p, vp.fontFamily);
         char num[128]{};
         std::snprintf(num, sizeof(num), ",\"fontWeight\":%u,\"italic\":%s,\"uppercase\":%s,\"letterSpacing\":%.1f,\"fontSize\":%.0f",
                       static_cast<unsigned>(vp.fontWeight),
                       (vp.flags & vp_f::ITALIC) ? "true" : "false",
                       (vp.flags & vp_f::UPPERCASE) ? "true" : "false",
                       vp.letterSpacing, vp.fontSize);
-        append_json_lit(s_buf, cap, p, num);
-        append_json_lit(s_buf, cap, p, ",\"color\":");
-        append_json_escaped(s_buf, cap, p, vp.colorCss);
+        append_json_lit(cache.buf, cap, p, num);
+        append_json_lit(cache.buf, cap, p, ",\"color\":");
+        append_json_escaped(cache.buf, cap, p, vp.colorCss);
         if (vp.bgColorCss) {
-            append_json_lit(s_buf, cap, p, ",\"bg\":");
-            append_json_escaped(s_buf, cap, p, vp.bgColorCss);
+            append_json_lit(cache.buf, cap, p, ",\"bg\":");
+            append_json_escaped(cache.buf, cap, p, vp.bgColorCss);
         }
-        append_json_lit(s_buf, cap, p, ",\"accent\":");
-        append_json_escaped(s_buf, cap, p, vp.accentCss);
-        append_json_lit(s_buf, cap, p, ",\"hasFx\":");
-        append_json_lit(s_buf, cap, p, (vp.effectsJson && vp.effectsJson[0]) ? "true}" : "false}");
+        append_json_lit(cache.buf, cap, p, ",\"accent\":");
+        append_json_escaped(cache.buf, cap, p, vp.accentCss);
+        append_json_lit(cache.buf, cap, p, ",\"hasFx\":");
+        append_json_lit(cache.buf, cap, p, (vp.effectsJson && vp.effectsJson[0]) ? "true}" : "false}");
     }
-    append_json_lit(s_buf, cap, p, "],\"motions\":[");
+    append_json_lit(cache.buf, cap, p, "],\"motions\":[");
     for (u32 i = 0u; i < kMotionCount; ++i) {
         const MotionPreset& mp = kMotionPresets[i];
-        if (i > 0u) append_json_lit(s_buf, cap, p, ",");
+        if (i > 0u) append_json_lit(cache.buf, cap, p, ",");
         const char* phStr = (mp.phase == MotionPhase::In) ? "in"
                           : ((mp.phase == MotionPhase::Loop) ? "loop" : "out");
-        append_json_lit(s_buf, cap, p, "{\"id\":");
-        append_json_escaped(s_buf, cap, p, mp.key);
-        append_json_lit(s_buf, cap, p, ",\"label\":");
-        append_json_escaped(s_buf, cap, p, mp.label);
-        append_json_lit(s_buf, cap, p, ",\"phase\":");
-        append_json_escaped(s_buf, cap, p, phStr);
+        append_json_lit(cache.buf, cap, p, "{\"id\":");
+        append_json_escaped(cache.buf, cap, p, mp.key);
+        append_json_lit(cache.buf, cap, p, ",\"label\":");
+        append_json_escaped(cache.buf, cap, p, mp.label);
+        append_json_lit(cache.buf, cap, p, ",\"phase\":");
+        append_json_escaped(cache.buf, cap, p, phStr);
         char num[64]{};
         std::snprintf(num, sizeof(num), ",\"defaultDurMs\":%u,\"unit\":%s}",
                       static_cast<unsigned>(mp.defaultDurMs),
                       (mp.flags & mp_f::HAS_UNITS) ? "true" : "false");
-        append_json_lit(s_buf, cap, p, num);
+        append_json_lit(cache.buf, cap, p, num);
     }
-    append_json_lit(s_buf, cap, p, "]}");
-    s_len = p;
-    outLen = s_len;
-    return s_buf;
+    append_json_lit(cache.buf, cap, p, "]}");
+    cache.len = p;
+    outLen = cache.len;
+    return cache.buf;
 }
 
 // ============================================================================
@@ -808,27 +811,36 @@ struct alignas(64) VisualPreviewBank {
     }
 };
 
-MotionPreviewBank g_motionPreviewBank{};
-VisualPreviewBank g_visualPreviewBank{};
+inline MotionPreviewBank& motion_preview_bank() noexcept {
+    static MotionPreviewBank bank{};
+    return bank;
+}
+
+inline VisualPreviewBank& visual_preview_bank() noexcept {
+    static VisualPreviewBank bank{};
+    return bank;
+}
 
 } // namespace
 
 const float* eval_motion_previews(float nowMs) noexcept {
-    return g_motionPreviewBank.evaluate_all(nowMs);
+    return motion_preview_bank().evaluate_all(nowMs);
 }
 
 const char* visual_preview_glsl(u32 visualIdx, u32& outLen) noexcept {
     outLen = 0u;
     if (visualIdx >= kVisualCount || visualIdx >= PREVIEW_VIS_MAX) return "";
-    g_visualPreviewBank.ensure_compiled(visualIdx);
-    outLen = g_visualPreviewBank.glslLen[visualIdx];
-    return (outLen > 0u) ? &g_visualPreviewBank.glslBuf[visualIdx][0] : "";
+    auto& bank = visual_preview_bank();
+    bank.ensure_compiled(visualIdx);
+    outLen = bank.glslLen[visualIdx];
+    return (outLen > 0u) ? &bank.glslBuf[visualIdx][0] : "";
 }
 
 const float* visual_preview_tape(u32 visualIdx) noexcept {
     if (visualIdx >= kVisualCount || visualIdx >= PREVIEW_VIS_MAX) return nullptr;
-    g_visualPreviewBank.ensure_compiled(visualIdx);
-    return &g_visualPreviewBank.tapes[visualIdx][0];
+    auto& bank = visual_preview_bank();
+    bank.ensure_compiled(visualIdx);
+    return &bank.tapes[visualIdx][0];
 }
 
 } // namespace txt

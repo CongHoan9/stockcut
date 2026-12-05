@@ -15,6 +15,7 @@
 #include "cache/zobrist.h"
 #include "core/history.h"
 #include "core/mark.h"
+#include "audio/script.h"
 #include "effect/fuse.h"
 #include <limits>
 
@@ -33,6 +34,7 @@ constexpr u32 RUNTIME_INTERVAL_CHUNK_COUNT = 256u;
 constexpr u8 RUNTIME_FRAME_FLAG_ZOOM_TILT_BASS = 1u;
 constexpr u8 RUNTIME_FRAME_FLAG_LINEAR_TRANS   = 2u;
 constexpr u8 RUNTIME_FRAME_FLAG_POST_PROCESS   = 4u;
+constexpr u8 RUNTIME_FRAME_FLAG_SPLIT_LAYERS   = 8u;
 constexpr u8 RUNTIME_ITEM_FX_FLAG_HAS_EFFECT    = 4u;
 constexpr u8 RUNTIME_ITEM_FX_FLAG_BASS_REACTIVE = 8u;
 
@@ -313,19 +315,35 @@ static_assert(sizeof(FrameItem) == 32,
               "FrameItem must be 32 bytes with zero implicit padding");
 
 // ============================================================================
+// TẦNG TRAITS DÙNG CHUNG: TimelineTraits<Mask> (SSOT cho Frame & Timeline)
+// ============================================================================
+template <typename Mask>
+struct TimelineTraits
+{
+    static constexpr usize CAPACITY = Mask::BITS;
+    using SlotIdx = std::conditional_t<Mask::kIsDynamic, u16, SlotIdxOf<CAPACITY>>;
+    template <typename T>
+    using SlotArr = std::conditional_t<Mask::kIsDynamic, MultiArray<T[], CAPACITY>, MultiArray<T, CAPACITY>>;
+    using PassArr = std::conditional_t<Mask::kIsDynamic, MultiArray<RenderPass[], 128>, MultiArray<RenderPass, RUNTIME_RENDER_PASS_CAPACITY>>;
+    using ExtFxArr = std::conditional_t<Mask::kIsDynamic, MultiArray<GpuFxEntry[], 0>, MultiArray<GpuFxEntry, CAPACITY>>;
+    using StageFxArr = std::conditional_t<Mask::kIsDynamic, MultiArray<effect::FxCall[], 0>, MultiArray<effect::FxCall, effect::FUSION_MAX_INPUT_EFFECTS>>;
+    using BloomOpArr = std::conditional_t<Mask::kIsDynamic, MultiArray<BloomOp[], 0>, MultiArray<BloomOp, RUNTIME_MAX_BLOOM_OPS>>;
+};
+
+// ============================================================================
 // TẦNG RUNTIME FRAME CONTAINER: Frame (Zero Implicit Padding)
 // ============================================================================
 template <typename Mask = DefaultSlotMask>
-struct Frame
+struct Frame : public TimelineTraits<Mask>
 {
-    using SlotIdx = std::conditional_t<Mask::kIsDynamic, u16, SlotIdxOf<Mask::BITS>>;
-    template <typename T>
-    using SlotArr = std::conditional_t<Mask::kIsDynamic, MultiArray<T[], Mask::BITS>, MultiArray<T, Mask::BITS>>;
-    using PassArr = std::conditional_t<Mask::kIsDynamic, MultiArray<RenderPass[], 128>, MultiArray<RenderPass, RUNTIME_RENDER_PASS_CAPACITY>>;
-    using StageFxArr = std::conditional_t<Mask::kIsDynamic, MultiArray<effect::FxCall[], 0>, MultiArray<effect::FxCall, effect::FUSION_MAX_INPUT_EFFECTS>>;
-    using BloomOpArr = std::conditional_t<Mask::kIsDynamic, MultiArray<BloomOp[], 0>, MultiArray<BloomOp, RUNTIME_MAX_BLOOM_OPS>>;
+    using Traits = TimelineTraits<Mask>;
+    using typename Traits::SlotIdx;
+    using typename Traits::PassArr;
+    using typename Traits::StageFxArr;
+    using typename Traits::BloomOpArr;
     // --- Nhóm 8-byte ---
     double timeMs;                                                       // 0..7   (8B)
+    u64 ownerSeal = 0ULL;                                                // 8..15  (8B: Timeline seal contract — 0 = unsealed/reset, bit0 = FrameItems filled!)
     Mask activeMask;                                                     // Mask::BLOCK_COUNT * 8B
     u64 frameZobristKey;                                                 // 8B
     u64 effectDynamicZobrist;                                            // 8B
@@ -333,13 +351,13 @@ struct Frame
     Mask activeFusibleEffectsBB;                                         // Mask::BLOCK_COUNT * 8B
     MediaTypeBitboardMap byTypeMap;                                      // 64B (1 cacheline)
     // --- Các mảng dữ liệu (tĩnh cho Mask<u64[N]>, tự co giãn cho Mask<u64[], B>) ---
-    SlotArr<FrameItem> items;
+    typename Traits::template SlotArr<FrameItem> items;
     PassArr passes;
-    SlotArr<BlurKernel> kernels;
+    typename Traits::template SlotArr<BlurKernel> kernels;
     StageFxArr stageFxCalls;                                             // Pre-validated FxCall slab (0 float->u16!)
     BloomOpArr bloomOps;                                                 // Semantic BloomPyramid descriptors (0 peephole!)
     MultiArray<RenderTarget, RUNTIME_RENDER_TARGET_COUNT> targets;
-    SlotArr<SlotIdx> slotMap;
+    typename Traits::template SlotArr<SlotIdx> slotMap;
     // --- Nhóm trường nhỏ (24 bytes — ZERO padding!) ---
     u32 itemCount;                                                       // 4B
     u32 passCount;                                                       // 4B
@@ -389,6 +407,7 @@ struct Frame
         else return static_cast<u32>(Mask::BITS);
     }
     inline bool hasLinearTransition() const noexcept { return (hasZoomTiltBass & RUNTIME_FRAME_FLAG_LINEAR_TRANS) != 0u; }
+    inline bool hasSplitDrawLayers() const noexcept { return (hasZoomTiltBass & RUNTIME_FRAME_FLAG_SPLIT_LAYERS) != 0u; }
     inline bool hasPostProcessingEffect() const noexcept {
         return (hasZoomTiltBass & RUNTIME_FRAME_FLAG_POST_PROCESS) != 0u || stageFxCount > 0u || bloomOpCount > 0u;
     }
@@ -396,6 +415,7 @@ struct Frame
     [[gnu::always_inline]] inline void set_empty_visual_only(double t) noexcept
     {
         timeMs = t;
+        ownerSeal = 0ULL;
         effectDynamicZobrist = 0ULL;
         stageAuxMask = 0ULL;
         passCount = 0u;
@@ -413,6 +433,7 @@ struct Frame
     {
         ensure_slot_capacity(static_cast<u32>(Mask::BITS));
         timeMs = t;
+        ownerSeal = 0ULL;
         activeMask.clear();
         frameZobristKey = 0;
         effectDynamicZobrist = 0;
@@ -448,6 +469,18 @@ inline bool appendPass(
         }
     }
     frame.passKindMask.set(Kind);
+    if constexpr (Kind == RuntimePassKind::DrawLayer) {
+        if (outputTarget != 0u) {
+            frame.hasZoomTiltBass |= RUNTIME_FRAME_FLAG_SPLIT_LAYERS;
+        } else if (frame.passCount > 0u) {
+            const RuntimePassKind prevKind = frame.passes[frame.passCount - 1u].kind;
+            if (prevKind != RuntimePassKind::ClearScene && prevKind != RuntimePassKind::DrawLayer) {
+                frame.hasZoomTiltBass |= RUNTIME_FRAME_FLAG_SPLIT_LAYERS;
+            }
+        }
+    } else if constexpr (Kind == RuntimePassKind::BeginGroup || Kind == RuntimePassKind::PullGroup) {
+        frame.hasZoomTiltBass |= RUNTIME_FRAME_FLAG_SPLIT_LAYERS;
+    }
     frame.passes[frame.passCount++] = {
         Kind,
         static_cast<u8>(inputTarget),
@@ -475,21 +508,117 @@ inline bool appendPass(
 
 
 // ============================================================================
+// PER-INSTANCE PLAN TRANSPOSITION TABLE (ZERO MUTABLE GLOBALS — MULTI-VIDEO SAFE!)
+// ============================================================================
+constexpr u32 PLAN_TT_SETS        = 128u;
+constexpr u32 PLAN_TT_WAYS        = 2u;
+constexpr u32 PLAN_TT_TOTAL       = PLAN_TT_SETS * PLAN_TT_WAYS;
+constexpr u32 PLAN_TT_MAX_PASSES  = 64u;
+constexpr u32 PLAN_TT_MAX_KERNELS = 8u;
+constexpr u32 PLAN_TT_MAX_DYN_FX  = 64u;
+constexpr u32 PLAN_TT_MAX_ITEMS   = 64u;
+constexpr u32 PLAN_TT_ARENA_BYTES = 256u * 1024u;
+
+struct alignas(64) PlanTTPayloadArena {
+    u32 epoch = 0u;
+    u32 used  = 0u;
+    AlignedPtr<u8[]> buf{}; // Lazy 256KB contiguous L2-resident payload pool (0B until rendered!)
+
+    inline u32 alloc(u32 curEpoch, u32 bytes) noexcept {
+        if (!buf) [[unlikely]] {
+            buf = make_unique_aligned_uninit<u8[]>(PLAN_TT_ARENA_BYTES);
+            if (!buf) return INVALID_U32;
+        }
+        if (epoch != curEpoch) {
+            epoch = curEpoch;
+            used  = 0u;
+        }
+        const u32 aligned = (used + 63u) & ~63u;
+        if (aligned + bytes > PLAN_TT_ARENA_BYTES) return INVALID_U32;
+        used = aligned + bytes;
+        return aligned;
+    }
+    [[nodiscard]] [[gnu::always_inline]] inline u8* ptr(u32 off) noexcept { return buf.get() + off; }
+    [[nodiscard]] [[gnu::always_inline]] inline const u8* ptr(u32 off) const noexcept { return buf.get() + off; }
+};
+
+template <typename Mask>
+struct alignas(64) PlanTTEntry {
+    using SlotIdx = std::conditional_t<Mask::kIsDynamic, u16, SlotIdxOf<Mask::BITS>>;
+    u32 epoch = INVALID_U32;
+    u32 width = 0;
+    u32 height = 0;
+    u32 passCount = 0;
+    u32 kernelCount = 0;
+    u32 uniformPassCount = 0;
+    u32 dynFxJobCount = 0;
+    u32 regimeId = INVALID_U32;
+    u32 posEpoch = 0;
+    u32 payloadOff = INVALID_U32;
+    PassKindBitmask passKindMask;
+    u16 itemCount = 0;
+    u16 activeEffectCount = 0;
+    u16 stageFxCount = 0;
+    u16 bloomOpCount = 0;
+    u16 offBloomOps = 0;
+    u16 offBaseItems = 0;
+    u16 offDynFx = 0;
+    u16 offUniform = 0;
+    u16 offItemStartMs = 0;
+    u16 offPasses = 0;
+    u16 offKernels = 0;
+    u16 offTargets = 0;
+    u16 offActiveSlots = 0;
+    u8 hasPostProcessing = 0;
+    u8 hasZoomTiltBass = 0;
+    u8 hasBassReactiveItem = 0;
+    u8 allZeroStartMs = 0;
+    RuntimeGen runtimeGen = RuntimeGen::PURE_STATIC;
+    MultiArray<u16, 4> dynBucketCounts;
+    MultiArray<u16, 5> uniBucketCounts;
+    u64 staticFxZobrist = 0ULL;
+    u64 stageAuxMask = 0ULL;
+    double momentStartMs = 1.0;
+    double momentEndMs = -1.0;
+    Mask activeMask;
+    Mask activeFusibleEffectsBB;
+    MultiArray<u64, MEDIA_TYPE_NB> byTypeSummary;
+
+    [[nodiscard]] [[gnu::always_inline]] inline const effect::FxCall* stage_fx_ptr(const u8* p) const noexcept { return reinterpret_cast<const effect::FxCall*>(p); }
+    [[nodiscard]] [[gnu::always_inline]] inline const BloomOp*        bloom_ops_ptr(const u8* p) const noexcept { return reinterpret_cast<const BloomOp*>(p + offBloomOps); }
+    [[nodiscard]] [[gnu::always_inline]] inline const FrameItem*      base_items(const u8* p)    const noexcept { return reinterpret_cast<const FrameItem*>(p + offBaseItems); }
+    [[nodiscard]] [[gnu::always_inline]] inline const DynFxJob*       dyn_fx_jobs(const u8* p)   const noexcept { return reinterpret_cast<const DynFxJob*>(p + offDynFx); }
+    [[nodiscard]] [[gnu::always_inline]] inline const UniformJob*     uniform_passes(const u8* p)const noexcept { return reinterpret_cast<const UniformJob*>(p + offUniform); }
+    [[nodiscard]] [[gnu::always_inline]] inline const double*         item_start_ms(const u8* p) const noexcept { return reinterpret_cast<const double*>(p + offItemStartMs); }
+    [[nodiscard]] [[gnu::always_inline]] inline const RenderPass*     passes_ptr(const u8* p)    const noexcept { return reinterpret_cast<const RenderPass*>(p + offPasses); }
+    [[nodiscard]] [[gnu::always_inline]] inline const BlurKernel*     kernels_ptr(const u8* p)   const noexcept { return reinterpret_cast<const BlurKernel*>(p + offKernels); }
+    [[nodiscard]] [[gnu::always_inline]] inline const RenderTarget*   targets_ptr(const u8* p)   const noexcept { return reinterpret_cast<const RenderTarget*>(p + offTargets); }
+    [[nodiscard]] [[gnu::always_inline]] inline const SlotIdx*        active_slots(const u8* p)  const noexcept { return reinterpret_cast<const SlotIdx*>(p + offActiveSlots); }
+};
+
+template <typename Mask>
+struct alignas(64) PlanTTStore {
+    MultiArray<PlanTTEntry<Mask>, PLAN_TT_TOTAL> entries;
+    PlanTTPayloadArena arena;
+    u32 victimToggle = 0u;
+};
+
+// ============================================================================
 // RENDER PASS PLANNER (Thay thế Engine Timeline thứ 2 — đọc trực tiếp Position<>)
 // ============================================================================
 template <typename Mask = DefaultSlotMask>
-class Timeline {
+class Timeline : public TimelineTraits<Mask> {
 public:
-    static constexpr usize CAPACITY = Mask::BITS;
-    using SlotIdx = std::conditional_t<Mask::kIsDynamic, u16, SlotIdxOf<CAPACITY>>;
-    template <typename T>
-    using SlotArr = std::conditional_t<Mask::kIsDynamic, MultiArray<T[], CAPACITY>, MultiArray<T, CAPACITY>>;
-    using PassArr = std::conditional_t<Mask::kIsDynamic, MultiArray<RenderPass[], 128>, MultiArray<RenderPass, RUNTIME_RENDER_PASS_CAPACITY>>;
-    using ExtFxArr = std::conditional_t<Mask::kIsDynamic, MultiArray<GpuFxEntry[], 0>, MultiArray<GpuFxEntry, CAPACITY>>;
-    using StageFxArr = std::conditional_t<Mask::kIsDynamic, MultiArray<effect::FxCall[], 0>, MultiArray<effect::FxCall, effect::FUSION_MAX_INPUT_EFFECTS>>;
-    using BloomOpArr = std::conditional_t<Mask::kIsDynamic, MultiArray<BloomOp[], 0>, MultiArray<BloomOp, RUNTIME_MAX_BLOOM_OPS>>;
+    using Traits = TimelineTraits<Mask>;
+    using Traits::CAPACITY;
+    using typename Traits::SlotIdx;
+    using typename Traits::PassArr;
+    using typename Traits::ExtFxArr;
+    using typename Traits::StageFxArr;
+    using typename Traits::BloomOpArr;
 
     Timeline() noexcept {
+        activeSeal_ = next_output_seal();
         ensure_slot_capacity(static_cast<u32>(CAPACITY));
     }
 
@@ -537,8 +666,22 @@ public:
         else return static_cast<u32>(CAPACITY);
     }
 
+    // Bind per-video Position<> scene arenas (0 globals -> multi-video concurrent isolation!)
+    inline void bind_scene(Position<Mask>& pos) noexcept {
+        boundFxArena_     = &pos.fx_arena();
+        boundMusicScript_ = &pos.music_script();
+        boundScopes_      = &pos.scopes();
+    }
+    [[nodiscard]] inline Rcu<effect::RegimeTable<Mask>>& regime_rcu() const noexcept {
+        if (!regimeRcu_) [[unlikely]] regimeRcu_ = make_unique_aligned<Rcu<effect::RegimeTable<Mask>>>();
+        return *regimeRcu_;
+    }
+
     // Giao dịch 1 lượt trực tiếp từ Compiler (0 JSON re-parse)
-    void begin_slot_stage(double stageWidth, double stageHeight, double durationMs) noexcept;
+    void begin_slot_stage(
+        double stageWidth, double stageHeight, double durationMs,
+        effect_catalog::FxArena* fxArena = nullptr
+    ) noexcept;
     RuntimeLoadStatus stage_slot_fx(
         u32 slot, MediaType type, double startMs, double endMs, i32 zIndex, u32 resourceId,
         const project::JsonReader& json, u32 itemStart, u32 itemEnd,
@@ -562,9 +705,14 @@ public:
         u32 count, RuntimeLoadStatus pendingError = RUNTIME_LOAD_OK
     ) noexcept;
 
-    // Hot Path Evaluation đọc trực tiếp Position<>
-    bool evaluate_from_position(
-        const Position<Mask>* pos, double timeMs, Frame<Mask>& output
+    // Zero-size compile-time tag for time-only evaluation (eliminates nullable const Position*!)
+    struct NoPosition {};
+
+    // Hot Path Evaluation đọc trực tiếp Position<> theo tham chiếu bắt buộc (0 con trỏ null!)
+    template <typename Source>
+        requires (std::is_same_v<Source, Position<Mask>> || std::is_same_v<Source, NoPosition>)
+    bool evaluate_source(
+        const Source& src, double timeMs, Frame<Mask>& output
     ) const;
     bool renderFromPosition(
         const Position<Mask>& pos, double timeMs, u32 width, u32 height, Frame<Mask>& output
@@ -604,7 +752,8 @@ public:
         cachedStageAuxMask_ = 0ULL;
         cachedPassKindMask_.clear();
         cachedHasPostProcessing_ = 0;
-        lastOutputToken_ = 0;
+        activeSeal_ = next_output_seal();
+        lastDimKey_ = 0ULL;
         activePlanTTIdx_ = INVALID_U32;
         activeUniformJobs_ = nullptr;
         activeDynFxJobs_ = nullptr;
@@ -624,7 +773,7 @@ public:
         momentEndMs_ = -1.0;
         lastRenderedTimeMs_ = -1.0;
         lastExtRegGen_ = 0u;
-        planEpoch_ = nextPlanEpoch();
+        bump_plan_epoch();
     }
 
     bool setBassEnvelopeChunk(
@@ -658,16 +807,17 @@ public:
             return (slot < CAPACITY) ? &stagedExtFxMeta_[slot] : nullptr;
         }
     }
-    [[nodiscard]] const SlotArr<FxComp>& itemsArena() const noexcept {
+    [[nodiscard]] const typename Traits::template SlotArr<FxComp>& itemsArena() const noexcept {
         return items_;
     }
     [[nodiscard]] u64 lastStructKey() const noexcept { return lastStructKey_; }
     [[nodiscard]] inline const Mask& dynamic_fx_slots_bb() const noexcept { return dynamicFxSlotsBB_; }
     [[nodiscard]] inline const Mask& post_fx_slots_bb() const noexcept { return postFxSlotsBB_; }
     inline void invalidate_plan_epoch() noexcept {
-        planEpoch_ = nextPlanEpoch();
+        bump_plan_epoch();
         lastEvalEpoch_ = 0u;
-        lastOutputToken_ = 0u;
+        activeSeal_ = next_output_seal();
+        lastDimKey_ = 0ULL;
         regimeMapEpoch_ = 0u;
         activePlanTTIdx_ = INVALID_U32;
         momentStartMs_ = 1.0;
@@ -675,32 +825,68 @@ public:
     }
 
 private:
-    template <bool FromPosition = true, bool NeedFrameItems = true>
-    bool renderFromMaskAndSource(
-        const Position<Mask>* pos, double timeMs, u32 width, u32 height, Frame<Mask>& output
+    template <bool NeedFrameItems, typename Source>
+        requires (std::is_same_v<Source, Position<Mask>> || std::is_same_v<Source, NoPosition>)
+    bool renderFromSource(
+        const Source& src, double timeMs, u32 width, u32 height, Frame<Mask>& output
     ) const;
 
     template <RuntimeGen Gen, bool NeedFrameItems = true>
     void step_same_frame_T(
-        double timeMs, u32 width, u32 height, Frame<Mask>& output
+        double timeMs, u32 width, u32 height, const AudioMap& script, Frame<Mask>& output
     ) const noexcept;
 
-    template <bool NeedFrameItems = true>
+    template <bool WriteFrameItems = true>
     [[nodiscard]] u64 execute_dyn_fx_jobs(
         const DynFxJob* jobs, const MultiArray<u16, 4>& counts, u8 allZeroStartMs,
-        u64 staticFxZobrist, double timeMs, Frame<Mask>& output
+        u64 staticFxZobrist, double timeMs, const AudioMap& script, Frame<Mask>& output
+    ) const noexcept;
+
+    inline void stamp_output_seal(bool sameOutputObj, bool fullItems, Frame<Mask>& output) const noexcept {
+        if (!sameOutputObj) [[unlikely]] {
+            activeSeal_ = next_output_seal();
+        }
+        output.ownerSeal = activeSeal_ | (fullItems ? 1ULL : 0ULL);
+    }
+
+    inline void bind_regime_to_plan_tt(u32 rId, u32 posEpoch, u32 width, u32 height, u32 ttIdx) const noexcept {
+        if (regimeMapEpoch_ != planEpoch_ ||
+            regimeMapPosEpoch_ != posEpoch ||
+            regimeMapW_ != width ||
+            regimeMapH_ != height)
+        {
+            regimeToPlanTT_.fill(INVALID_U16);
+            regimeMapEpoch_    = planEpoch_;
+            regimeMapPosEpoch_ = posEpoch;
+            regimeMapW_        = width;
+            regimeMapH_        = height;
+        }
+        regimeToPlanTT_[rId & (REGIME_MAP_CAP - 1u)] = static_cast<u16>(ttIdx);
+    }
+
+    [[gnu::noinline]] void update_moment_horizon(
+        double timeMs, bool fromPosition, double srcRegLo, double srcRegHi, const Frame<Mask>& output
+    ) const noexcept;
+
+    [[gnu::noinline]] bool finalize_plan_miss(
+        double timeMs, u32 width, u32 height, u64 dimKey, bool sameOutputObj,
+        const timeline::ScopeArena<Mask>& scopesRef,
+        bool fromPosition, u64 srcRegimeToken, u32 srcRegimeId, u32 srcPosEpoch,
+        double srcRegLo, double srcRegHi, Frame<Mask>& output
     ) const noexcept;
 
     [[gnu::noinline]] void rebind_external_fx_meta() const noexcept;
     void publish_effect_regime_table() const noexcept;
 
     // Hot Cacheline 0-2: ALL per-frame sameOutputFrame + step_same_frame_T + regimeToPlanTT gate scalars packed together!
-    alignas(64) mutable u32 planEpoch_ = nextPlanEpoch();
+    alignas(64) mutable u64 activeSeal_ = 2ULL;
+    mutable u64 lastDimKey_ = 0ULL;
+    mutable u64 lastPosRegimeToken_ = 0ULL;
+    mutable u64 cachedStaticFxZobrist_ = 0ULL;
+    mutable double lastRenderedTimeMs_ = -1.0;
+    mutable u32 planEpoch_ = 1u;
     mutable u32 lastExtRegGen_ = 0u;
     mutable u32 lastEvalEpoch_ = 0;
-    mutable u32 lastOutputToken_ = 0;
-    mutable u32 lastW_ = 0;
-    mutable u32 lastH_ = 0;
     mutable u32 cachedPassCount_ = 0;
     mutable u32 cachedItemCount_ = 0;
     mutable u32 cachedKernelCount_ = 0;
@@ -716,15 +902,11 @@ private:
     mutable u32 regimeMapH_        = 0u;
     mutable u8 cachedHasPostProcessing_ = 0;
     mutable u8 cachedMomentEligible_ = 0;
-    mutable u8 lastFilledFrameItems_ = 0;
     mutable u8 allZeroStartMs_ = 0;
     mutable u8 lastTargetsFull_ = 1;
     mutable RuntimeGen cachedRuntimeGen_ = RuntimeGen::PURE_STATIC;
     mutable MultiArray<u16, 4> dynBucketCounts_;
     mutable MultiArray<u16, 5> uniBucketCounts_;
-    mutable double lastRenderedTimeMs_ = -1.0;
-    mutable u64 lastPosRegimeToken_ = 0ULL;
-    mutable u64 cachedStaticFxZobrist_ = 0ULL;
     mutable u64 cachedStageAuxMask_ = 0ULL;
     mutable const UniformJob* activeUniformJobs_ = nullptr;
     mutable const DynFxJob* activeDynFxJobs_ = nullptr;
@@ -736,12 +918,12 @@ private:
     static constexpr u32 REGIME_MAP_CAP = 256u;
     mutable MultiArray<u16, REGIME_MAP_CAP> regimeToPlanTT_;
 
-    mutable SlotArr<FxComp> items_;         // KHONG CO {}
-    SlotArr<FxComp> stagedItems_;   // KHONG CO {}
+    mutable typename Traits::template SlotArr<FxComp> items_;         // KHONG CO {}
+    typename Traits::template SlotArr<FxComp> stagedItems_;   // KHONG CO {}
     mutable ExtFxArr extFxMeta_;       // Lazy 0B unless External stage FX exists (pre-validated GpuFxEntry!)
     ExtFxArr        stagedExtFxMeta_; // Lazy 0B unless External stage FX exists!
     u8              stagedHasExtFx_ = 0u;
-    SlotArr<BassMeta> bassMeta_; // KHONG CO {}
+    typename Traits::template SlotArr<BassMeta> bassMeta_; // KHONG CO {}
     AlignedPtr<float[]> bassLevels_;
     AlignedPtr<u16[]> bassHits_;
     u32 bassCap_ = 0;
@@ -752,10 +934,10 @@ private:
     Mask postFxSlotsBB_;                                   // KHONG CO {}
     Mask dynamicFxSlotsBB_;                                // KHONG CO {} (active Fx varying with time/bass)
     Mask extFxSlotsBB_;                                    // KHONG CO {} (External .shader.glsl slots bitboard!)
-    SlotArr<SlotIdx> zOrderedSlots_;        // KHONG CO {}
-    SlotArr<SlotIdx> slotToZRank_;          // KHONG CO {} (O(1) inverse map baked at load())
-    SlotArr<i32>     slotOrderKeys_;        // KHONG CO {} (Monotonic hierarchical zRank order key)
-    SlotArr<i32>     stagedOrderKeys_;      // KHONG CO {}
+    typename Traits::template SlotArr<SlotIdx> zOrderedSlots_;        // KHONG CO {}
+    typename Traits::template SlotArr<SlotIdx> slotToZRank_;          // KHONG CO {} (O(1) inverse map baked at load())
+    typename Traits::template SlotArr<i32>     slotOrderKeys_;        // KHONG CO {} (Monotonic hierarchical zRank order key)
+    typename Traits::template SlotArr<i32>     stagedOrderKeys_;      // KHONG CO {}
 
     u32 itemCount_ = 0;
     double durationMs_ = 0.0;
@@ -767,19 +949,66 @@ private:
     double stagedDurationMs_ = 0.0;
     mutable u64 lastStructKey_ = 0;
 
-    mutable SlotArr<UniformJob> uniformPasses_;           // KHONG CO {}
-    mutable SlotArr<DynFxJob> dynFxJobs_;                 // KHONG CO {}
-    mutable SlotArr<double> cachedItemStartMs_;           // KHONG CO {}
+    mutable typename Traits::template SlotArr<UniformJob> uniformPasses_;           // KHONG CO {}
+    mutable typename Traits::template SlotArr<DynFxJob> dynFxJobs_;                 // KHONG CO {}
+    mutable typename Traits::template SlotArr<double> cachedItemStartMs_;           // KHONG CO {}
     mutable Mask cachedActiveDynFxBB_;                    // KHONG CO {}
     mutable PassArr cachedPasses_;                        // Dynamic 5KB -> inf (saves 241KB BSS!)
     mutable StageFxArr cachedStageFxCalls_;               // Lazy 0B unless stage FuseFxChain exists!
     mutable BloomOpArr cachedBloomOps_;                   // Lazy 0B unless BloomPyramid exists!
     mutable MultiArray<RenderTarget, RUNTIME_RENDER_TARGET_COUNT> cachedTargets_; // KHONG CO {}
-    mutable SlotArr<BlurKernel> cachedKernels_;           // KHONG CO {}
+    mutable typename Traits::template SlotArr<BlurKernel> cachedKernels_;           // KHONG CO {}
+    mutable AlignedPtr<PlanTTStore<Mask>> planTT_{};
+    mutable AlignedPtr<Rcu<effect::RegimeTable<Mask>>> regimeRcu_{};
+    mutable AlignedPtr<effect_catalog::FxArena> localFxArena_{};
+    effect_catalog::FxArena* boundFxArena_ = nullptr;
+    const AudioMap* boundMusicScript_ = nullptr;
+    const timeline::ScopeArena<Mask>* boundScopes_ = nullptr;
+    mutable u64 sealSeq_ = 0ULL;
 
-    static inline u32 nextPlanEpoch() noexcept {
-        static u32 s_epoch = 1;
-        return ++s_epoch;
+    [[nodiscard]] [[gnu::always_inline]] inline PlanTTStore<Mask>& plan_tt_store() const noexcept {
+        if (!planTT_) [[unlikely]] planTT_ = make_unique_aligned<PlanTTStore<Mask>>();
+        return *planTT_;
+    }
+
+    [[nodiscard]] inline effect_catalog::FxArena& active_fx_arena() const noexcept {
+        if (boundFxArena_) return *boundFxArena_;
+        if (!localFxArena_) [[unlikely]] {
+            localFxArena_ = make_unique_aligned<effect_catalog::FxArena>();
+            localFxArena_->clear();
+        }
+        return *localFxArena_;
+    }
+
+    [[nodiscard]] static inline const AudioMap& empty_audio_map() noexcept {
+        static const AudioMap kEmpty{};
+        return kEmpty;
+    }
+
+    [[nodiscard]] static inline const timeline::ScopeArena<Mask>& empty_scopes() noexcept {
+        static const timeline::ScopeArena<Mask> kEmpty{};
+        return kEmpty;
+    }
+
+    [[nodiscard]] [[gnu::always_inline]] inline const AudioMap& active_music_script() const noexcept {
+        return boundMusicScript_ ? *boundMusicScript_ : empty_audio_map();
+    }
+
+    [[nodiscard]] [[gnu::always_inline]] inline const timeline::ScopeArena<Mask>& active_scopes() const noexcept {
+        return boundScopes_ ? *boundScopes_ : empty_scopes();
+    }
+
+    inline void bump_plan_epoch() const noexcept {
+        ++planEpoch_;
+        if (planEpoch_ == 0u || planEpoch_ == INVALID_U32) planEpoch_ = 1u;
+    }
+
+    // Per-instance seal mixed with `this`: globally unique across concurrent Timeline instances with 0 global state!
+    [[nodiscard]] inline u64 next_output_seal() const noexcept {
+        ++sealSeq_;
+        const u64 h = hzobrist_mix64(
+            static_cast<u64>(reinterpret_cast<uintptr_t>(this)) ^ (sealSeq_ * HASH_GOLDEN_64));
+        return (h & ~1ULL) | 2ULL; // Always even & >= 2ULL (never 0ULL; bit 0 encodes FrameItems filled!)
     }
 };
 
@@ -933,8 +1162,8 @@ struct alignas(64) ZPyramid {
         return isRootTainted != 0u;
     }
 
-    template <typename PositionT, typename StateInfoT>
-    void build_leaf_hashes(const PositionT& pos, const StateInfoT& st, const Mask& activeDynamicFxBB = Mask{}) noexcept {
+    template <typename PositionT, typename StateInfoT, typename FxMaskT = Mask>
+    void build_leaf_hashes(const PositionT& pos, const StateInfoT& st, const FxMaskT& activeDynamicFxBB = Mask{}) noexcept {
         if (leaves.capacity() < pos.capacity_slots()) [[unlikely]] {
             leaves.ensure_zeroed(pos.capacity_slots());
         }
@@ -950,8 +1179,8 @@ struct alignas(64) ZPyramid {
         });
     }
 
-    template <typename FramePlanT>
-    void build_pyramid(const FramePlanT& plan, Key envKey) noexcept {
+    template <typename FramePlanT, typename ScopeArenaT = timeline::ScopeArena<Mask>>
+    void build_pyramid(const FramePlanT& plan, Key envKey, const ScopeArenaT& scopes) noexcept {
         targetKeys.fill(0ULL);
         Key rootXor = 0ULL;
         Key prefixAccum = envKey;
@@ -976,7 +1205,6 @@ struct alignas(64) ZPyramid {
             Key slotKey = 0ULL;
             bool slotTainted = false;
             if (isGroupPass) {
-                const auto& scopes = timeline::project_scope_arena();
                 assert(pass.slot < scopes.groupCount);
                 slotKey = scopes.eval[pass.slot].liveSubtreeKey ^
                           (static_cast<Key>(pass.slot + 1u) * ZOBRIST_MUL_B);

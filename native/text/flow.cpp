@@ -94,10 +94,9 @@ inline SpanStyle make_neutral_span_style(const TextBlock& parentBlock) noexcept 
     return s;
 }
 
-inline void classify_span_fx(SpanMeta& sp) noexcept {
+inline void classify_span_fx(SpanMeta& sp, const effect_catalog::FxArena& fxArena) noexcept {
     sp.flags &= static_cast<u8>(~(SF_HAS_FX | SF_FX_TIER2));
     if (sp.fxHead == INVALID_U16 || sp.fxCount == 0u) return;
-    const auto& fxArena = effect_catalog::global_effect_arena();
     const auto& fxReg   = effect_registry::EffectRegistry::instance();
     u16 cur = sp.fxHead;
     u32 guard = 0u;
@@ -130,11 +129,6 @@ inline void classify_span_fx(SpanMeta& sp) noexcept {
 // ============================================================================
 // 1. StepArena IMPLEMENTATION (PURE OVERWRITE CONTENT KEYFRAMES)
 // ============================================================================
-StepArena& StepArena::instance() noexcept {
-    static StepArena s_inst;
-    return s_inst;
-}
-
 void StepArena::clear() noexcept {
     tracks_.clear();
     stepUsed_ = 0u;
@@ -239,11 +233,6 @@ void StepArena::set_last_applied_step(u32 slot, i16 stepIdx) noexcept {
 // ============================================================================
 // 2. FlowArena IMPLEMENTATION (AUTONOMOUS TEXT-SPAN ENGINE)
 // ============================================================================
-FlowArena& FlowArena::instance() noexcept {
-    static FlowArena s_inst;
-    return s_inst;
-}
-
 void FlowArena::clear() noexcept {
     slots_.clear();
     spanKfArena_.reset_cursor();
@@ -331,7 +320,7 @@ void FlowArena::clear_slot_spans(u32 slot) noexcept {
     fs.lastFlowSig  = ~0ULL;
 }
 
-u32 FlowArena::add_span(u32 parentSlot, const SpanDesc& desc) noexcept {
+u32 FlowArena::add_span(u32 parentSlot, const SpanDesc& desc, const effect_catalog::FxArena* fxArena) noexcept {
     if (parentSlot >= slots_.capacity()) return INVALID_U32;
     FlowSlot& fs = slots_[parentSlot];
     if (!fs.active) return INVALID_U32;
@@ -395,7 +384,7 @@ u32 FlowArena::add_span(u32 parentSlot, const SpanDesc& desc) noexcept {
     if (sp.splitMode > 0u || sp.unitTape != 0u) {
         sp.flags |= SF_HAS_UNITS;
     }
-    classify_span_fx(sp);
+    if (fxArena != nullptr) classify_span_fx(sp, *fxArena);
 
     fs.spanCount++;
     if (sp.flags & SF_FLOW_ANIM) fs.hasFlowAnim  = 1u;
@@ -462,13 +451,13 @@ const SpanTrack* FlowArena::get_span_track(u32 trackIdx) const noexcept {
     return &tracks_[trackIdx];
 }
 
-void FlowArena::refresh_slot_flags(u32 slot) noexcept {
+void FlowArena::refresh_slot_flags(u32 slot, const effect_catalog::FxArena& fxArena) noexcept {
     if (!spans_.data() || slot >= slots_.capacity() || !slots_[slot].active) return;
     FlowSlot& fs = slots_[slot];
     u8 anyFlow = 0u, anyUnits = 0u;
     for (u32 i = 0u; i < fs.spanCount; ++i) {
         SpanMeta& sp = spans_[fs.spanBegin + i];
-        classify_span_fx(sp);
+        classify_span_fx(sp, fxArena);
         if (sp.spanTape != 0u) {
             if (const vm::Tape* tp = vm::VM::get().at(sp.spanTape); tp && (tp->flags & vm::tf::FLOW)) {
                 sp.flags |= SF_FLOW_ANIM;
@@ -781,7 +770,9 @@ void FlowArena::invalidate_slot(u32 slot) noexcept {
 // CROSS-SPAN CONTINUOUS HARFBUZZ SHAPING + CONTINUOUS FLOW_WEIGHT SOLVER
 // ============================================================================
 bool FlowArena::solve_flow(
-    u32 slot, double nowMs, float scaleX, const TextBlock& parentBlock, float bass
+    u32 slot, double nowMs, float scaleX, const TextBlock& parentBlock,
+    unit::Arena& ua, Specs& specs, effect_catalog::FxArena& fxArena,
+    float bass
 ) noexcept {
     if (!spans_.data() || slot >= slots_.capacity()) return false;
     FlowSlot& fs = slots_[slot];
@@ -1489,8 +1480,8 @@ bool FlowArena::solve_flow(
     fs.dirty             = 0u;
     ++fs.reflowCount;
 
-    if (unit::Arena::get().has_rules(slot) || fs.hasSpanUnits != 0u) {
-        emit_units(slot, 0u, nullptr);
+    if (ua.has_rules(slot) || fs.hasSpanUnits != 0u) {
+        emit_units(slot, ua, specs, fxArena, 0u, nullptr);
     }
     return true;
 }
@@ -1507,12 +1498,15 @@ void FlowArena::ensure_dyn_slice(u32 slot, u32 glyphCnt) noexcept {
     }
 }
 
-u32 FlowArena::emit_units(u32 slot, u16 ctrlTypeId, void* posPtr) noexcept {
+u32 FlowArena::emit_units(
+    u32 slot,
+    unit::Arena& ua, Specs& specs, effect_catalog::FxArena& fxArena,
+    u16 ctrlTypeId, void* posPtr
+) noexcept {
     if (!glyphs_.data() || slot >= slots_.capacity()) return 0u;
     FlowSlot& fs = slots_[slot];
     if (!fs.active || fs.ownGlyphCap == 0u) return 0u;
 
-    auto& ua     = unit::Arena::get();
     auto& engine = vm::VM::get();
     const bool hasSlotRules = ua.has_rules(slot);
     const unit::Slot* sd0 = ua.slot(slot);
@@ -1670,30 +1664,30 @@ u32 FlowArena::emit_units(u32 slot, u16 ctrlTypeId, void* posPtr) noexcept {
 
         if (hasAddHook && pushed != nullptr) {
             HookCtx ctx{};
-            ctx.pos  = posPtr;
-            ctx.fx   = &effect_catalog::global_effect_arena();
-            ctx.arg  = pushed;
-            ctx.slot = slot;
-            ctx.sub  = localIdx;
+            ctx.pos   = posPtr;
+            ctx.fx    = &fxArena;
+            ctx.specs = &specs;
+            ctx.arg   = pushed;
+            ctx.slot  = slot;
+            ctx.sub   = localIdx;
             CtrlReg::get().call(ctrlTypeId, HK_ADD, ctx);
         }
     }
 
     ua.finalize(slot);
     if (const unit::Slot* fsd = ua.slot(slot)) {
-        const auto& fxA = effect_catalog::global_effect_arena();
         bool allSettle = (fsd->bucketCount > 0u) && (maxSettle > 0.0f);
         const unit::Bucket* bks = ua.buckets(fsd->bucketBegin);
         for (u32 b = 0u; b < fsd->bucketCount && allSettle; ++b) {
             const vm::Tape* tp = engine.at(bks[b].tape);
             if (!tp || !(tp->flags & vm::tf::SETTLE) ||
-                (bks[b].fxSlot != INVALID_U16 && fxA.has_sub(bks[b].fxSlot))) {
+                (bks[b].fxSlot != INVALID_U16 && fxArena.has_sub(bks[b].fxSlot))) {
                 allSettle = false;
             }
         }
         ua.set_horizon(slot, maxSettle, allSettle);
         if ((fsd->flags & (unit::sf::HAS_BLEND | unit::sf::HAS_GPU)) != 0u) {
-            Spec& spec = Specs::get().mut(slot);
+            Spec& spec = specs.mut(slot);
             if (fsd->flags & unit::sf::HAS_BLEND) spec.flags |= spec_f::UNIT_BLEND;
             if (fsd->flags & unit::sf::HAS_GPU)   spec.flags |= spec_f::UNIT_GPU;
             spec.settleMs = max(spec.settleMs, maxSettle);
@@ -1711,9 +1705,11 @@ bool FlowArena::eval_units_to_glyph_dyn(
     double startMs,
     double durMs,
     float bass,
-    float itemX, float itemY, float itemW, float itemH
+    float itemX, float itemY, float itemW, float itemH,
+    unit::Arena& ua,
+    effect_catalog::FxArena& fxArena,
+    const AudioMap* audio
 ) noexcept {
-    auto& ua = unit::Arena::get();
     if (!ua.has(slot)) return false;
     if (slot >= slots_.capacity()) return false;
 
@@ -1725,7 +1721,6 @@ bool FlowArena::eval_units_to_glyph_dyn(
     const unit::Slot* sd = ua.slot(slot);
     if (!sd || sd->count == 0u) return false;
 
-    auto& fxArena = effect_catalog::global_effect_arena();
     const float localMs = static_cast<float>(nowMs - startMs);
     const bool extLive  = !(sd->flags & unit::sf::CAN_SETTLE) && (bass != 0.0f || fxArena.has_sub());
     if (ua.can_skip_eval(slot, localMs, extLive)) return true;
@@ -1755,7 +1750,7 @@ bool FlowArena::eval_units_to_glyph_dyn(
             bk.tape, ua, sd->begin, bk,
             localTimeSec, durSec, nowSec, bass,
             itemX, itemY, itemW, itemH,
-            pPtr, pCnt, unitDynBase
+            pPtr, pCnt, unitDynBase, audio
         );
     }
 
@@ -1810,7 +1805,7 @@ u32 SpanBuilder::add(const SpanDesc& desc) noexcept {
     }
 
     const u32 localIdx = span_count();
-    const u32 gIdx = arena->add_span(slot, eff);
+    const u32 gIdx = arena->add_span(slot, eff, fxArena);
     if (gIdx == INVALID_U32) return INVALID_U32;
 
     if (eff.keyframes != nullptr && eff.kfCount > 0u) {
@@ -1823,18 +1818,20 @@ u32 SpanBuilder::add(const SpanDesc& desc) noexcept {
             SpanMeta* sp = arena->get_span_mut(gIdx);
             SpanStyle* st = (sp && sp->styleIdx != INVALID_U32) ? arena->get_span_style_mut(sp->styleIdx) : nullptr;
             HookCtx ctx{};
-            ctx.pos  = posPtr;
-            ctx.fx   = &effect_catalog::global_effect_arena();
-            ctx.blk  = st;
-            ctx.arg  = sp;
-            ctx.t    = parentStart;
-            ctx.lt   = static_cast<double>(sp ? sp->startRelMs : 0);
-            ctx.slot = slot;
-            ctx.sub  = localIdx;
+            ctx.pos   = posPtr;
+            ctx.fx    = fxArena;
+            ctx.specs = specs;
+            ctx.blk   = st;
+            ctx.arg   = sp;
+            ctx.t     = parentStart;
+            ctx.lt    = static_cast<double>(sp ? sp->startRelMs : 0);
+            ctx.slot  = slot;
+            ctx.sub   = localIdx;
             CtrlReg::get().call(ctrlTypeId, HK_ADD, ctx);
         }
     }
-    arena->refresh_slot_flags(slot);
+    assert(fxArena != nullptr && "SpanBuilder contract: fxArena must point to owning Position::fx_arena()");
+    arena->refresh_slot_flags(slot, *fxArena);
     return gIdx;
 }
 
@@ -1865,7 +1862,10 @@ bool SpanBuilder::set_keyframes(u32 localIdx, const Keyframe<SpanMedia>* kfs, u3
     const FlowSlot* fs = arena->get_slot(slot);
     if (!fs || localIdx >= fs->spanCount) return false;
     const bool ok = arena->set_span_keyframes(fs->spanBegin + localIdx, *parentStyle, kfs, kfCount, defaultEasing);
-    if (ok) arena->refresh_slot_flags(slot);
+    if (ok) {
+        assert(fxArena != nullptr);
+        arena->refresh_slot_flags(slot, *fxArena);
+    }
     return ok;
 }
 

@@ -17,43 +17,35 @@
 #include "position.h"
 namespace stockcut {
 namespace {
-constexpr u32 STATE_HISTORY_RING_SIZE = 256u;
-static_assert((STATE_HISTORY_RING_SIZE & (STATE_HISTORY_RING_SIZE - 1u)) == 0u,
-              "STATE_HISTORY_RING_SIZE must be a power of two");
-alignas(64) Position<> g_timelinePosition;
-alignas(64) MultiArray<StateInfo<>, STATE_HISTORY_RING_SIZE> g_stateHistory;
-u32 g_historyIndex = 0;
-u32 g_positionResetEpoch = 0;
+struct alignas(64) DefaultPositionShell {
+    alignas(64) Position<> position{};
+    u32 resetEpoch = 0u;
+};
+
+inline DefaultPositionShell& default_position_shell() noexcept {
+    static DefaultPositionShell shell{};
+    return shell;
 }
-alignas(64) BassHitArena g_bassHits{};
-// Returns the single native timeline instance used by Wasm and shared-state adapters.
-Position<>* position_get_instance() {
-    return &g_timelinePosition;
 }
-Position<>* timeline_position_get_instance() {
-    return position_get_instance();
+// Returns the default native WASM-shell timeline instance by non-null reference.
+Position<>& timeline_position() noexcept {
+    return default_position_shell().position;
 }
-// Clears timeline state and resets the history cursor without allocating memory.
+// Clears timeline state and resets Position's owned history ring without allocating memory.
 void timeline_position_reset() {
-    g_timelinePosition.clear();
-    g_bassHits.clear();
-    g_historyIndex = 0;
-    ++g_positionResetEpoch;
+    DefaultPositionShell& sh = default_position_shell();
+    sh.position.clear();
+    ++sh.resetEpoch;
 }
 u32 timeline_position_reset_epoch() noexcept {
-    return g_positionResetEpoch;
+    return default_position_shell().resetEpoch;
 }
-// Reserves the next slot in the fixed-size history ring for a timeline state.
+// Reserves the next slot in Position's owned L1-hot history ring.
 StateInfo<>* timeline_position_alloc_state() {
-    StateInfo<>* st = &g_stateHistory[g_historyIndex & (STATE_HISTORY_RING_SIZE - 1u)];
-    ++g_historyIndex;
-    return st;
+    return &default_position_shell().position.next_state_slot();
 }
-// Advances native playback state, reusing the current state for an unchanged time/epoch.
+// Advances native playback state cleanly inside Position's owned history ring (0 external ring, 0 copy!).
 StateInfo<>* timeline_position_advance(TimePoint timeMs) {
-    if (g_timelinePosition.is_current(timeMs)) return g_timelinePosition.state();
-    StateInfo<>* next = timeline_position_alloc_state();
-    g_timelinePosition.step_to(timeMs, *next);
-    return next;
+    return &default_position_shell().position.advance(timeMs);
 }
 } // namespace stockcut

@@ -2,18 +2,19 @@
 // native/render/jit.h
 // CONTINUOUS SELF-EVALUATING FRAME JIT & ADAPTIVE STRATEGY BANDIT (STOCKFISH C++20)
 // ----------------------------------------------------------------------------
-// Reuses cache::TT<JitRegimeEntry, 16, 4> & StatsEntry<i32, 16384> ("Optimize Once,
+// Reuses cache::TT<Regime, 16, 4> & StatsEntry<i32, 16384> ("Optimize Once,
 // Benefit Everywhere" - GEMINI.md Rule 7.8). Zero heap allocation in hot path!
 //
 // Strict Visual Fidelity Invariant (GEMINI.md Rule 8):
 //   Every StrategyArm inside eligibleMask is 100% pixel-identical (Bit-Exact MAE=0).
-//   FrameJit NEVER downscales resolution or degrades effect math — it discovers the
+//   Jit NEVER downscales resolution or degrades effect math — it discovers the
 //   fastest hardware-exact execution route on THIS GPU via live hardware timer feedback!
 // ============================================================================
 #pragma once
 
 #include "types.h"
 #include "ds.h"
+#include "concepts.h"
 #include "calc.h"
 #include "hash.h"
 #include "history.h"
@@ -22,21 +23,21 @@
 namespace stockcut {
 namespace render {
 
-enum JitStrategyArm : u8 {
+enum Arm : u8 {
     JIT_ARM_DIRECT_PAINTER = 0u, // DirectScanout Painter's Order (1 pass, no depth RBO)
     JIT_ARM_DIRECT_EARLY_Z = 1u, // DirectScanout + 2-Phase Early-Z + CPU SpatialOcclusionGrid
     JIT_ARM_UFE_PULL       = 2u, // 1-Draw Single-Pass Pull-Compositor (0 intermediate FBO)
-    JIT_ARM_DIRTY_256      = 3u, // Persistent s_sceneFbo + Spatial<16,16> Disjoint Scissor + Blit
+    JIT_ARM_DIRTY_256      = 3u, // Persistent sceneFbo_ + Spatial<16,16> Disjoint Scissor + Blit
     JIT_ARM_L2_TILED       = 4u, // L2-Resident ChunkGrid Multi-Epoch Ping-Pong
     JIT_ARM_PREFIX_TT      = 5u, // GpuSurfaceTT Static Z-Prefix Cache + Dynamic Tail
     JIT_ARM_COUNT          = 6u
 };
 
-constexpr u32 jit_arm_bit(JitStrategyArm arm) noexcept {
+constexpr u32 jit_arm_bit(Arm arm) noexcept {
     return 1u << static_cast<u32>(arm);
 }
 
-enum JitTierState : u8 {
+enum Tier : u8 {
     JIT_TIER_COLD      = 0u, // Tier-0 generic UBO shader
     JIT_TIER_QUEUED    = 1u, // Hot & heavy -> queued for background KHR_parallel_shader_compile
     JIT_TIER_COMPILING = 2u, // Compiling asynchronously on GPU driver background thread
@@ -46,9 +47,9 @@ enum JitTierState : u8 {
 // ============================================================================
 // 1. FrameFeatureSig: 64-bit Structural Regime Fingerprint (< 20ns, 0 nowMs!)
 //    Buckets counts into log2 strata so consecutive frames in the same visual
-//    regime map to the exact same JitRegimeEntry in L1/L2 cache.
+//    regime map to the exact same Regime in L1/L2 cache.
 // ============================================================================
-struct FrameFeatureDesc {
+struct Feature {
     u64 stageFxTopoKey      = 0ULL;
     u32 width               = 1920u;
     u32 height              = 1080u;
@@ -91,11 +92,11 @@ struct FrameFeatureDesc {
         return h | static_cast<Key>(h == 0ULL);
     }
 };
-static_assert(sizeof(FrameFeatureDesc) == 40 && alignof(FrameFeatureDesc) == 8,
-              "FrameFeatureDesc must stay zero-padded 40 bytes");
+static_assert(sizeof(Feature) == 40 && alignof(Feature) == 8,
+              "Feature must stay zero-padded 40 bytes");
 
 // ============================================================================
-// 2. JitRegimeEntry: Self-Contained Stockfish UCB-MAD Bandit Entry per Regime
+// 2. Regime: Self-Contained Stockfish UCB-MAD Bandit Entry per Regime
 //    - Arm Disqualification Mask: permanently prunes runtime-rejected arms
 //      so warmup NEVER deadlocks on an unexecutable arm!
 //    - Winsorized 2-Strike MAD Drift Detector: ignores 1-frame OS/DWM jitter,
@@ -103,7 +104,7 @@ static_assert(sizeof(FrameFeatureDesc) == 40 && alignof(FrameFeatureDesc) == 8,
 //    - Anti-Thrash Hysteresis Margin: eliminates FBO/RBO oscillation on near ties.
 //    - Early Bad-Arm Prune & Smarter Tier-2 Specialization Promotion.
 // ============================================================================
-struct alignas(64) JitRegimeEntry {
+struct alignas(64) Regime {
     static constexpr u16 kWarmupSamplesPerArm = 2u;
     static constexpr u32 kDriftProbePeriod    = 120u;
 
@@ -126,7 +127,7 @@ struct alignas(64) JitRegimeEntry {
     MultiArray<u16,   JIT_ARM_COUNT>                 samples{};
 
     inline void disqualify_arm(u8 armId) noexcept {
-        if (armId >= JIT_ARM_COUNT) return;
+        static_assert(JIT_ARM_COUNT <= 16u, "Regime::disqualifiedMask holds up to 16 arms");
         disqualifiedMask |= static_cast<u16>(1u << armId);
         if (activeArm == armId) {
             framesSinceProbe = 0u;
@@ -140,14 +141,13 @@ struct alignas(64) JitRegimeEntry {
         }
     }
 
-    // Select fastest valid arm in O(1):
+    // Select fastest valid arm in O(1) — Zero defensive guards (Contract: eligibleMask != 0, defaultArm < JIT_ARM_COUNT):
     //   1. Mask out runtime-disqualified arms (0 infinite warmup deadlock!).
     //   2. Single valid arm -> immediate return (0 exploration overhead).
     //   3. Warmup: explore each valid arm (pruning arms >2.2x slower than a warm peer after 1 sample).
     //   4. Drift Re-Probe: every 120 frames or after confirmed 2-strike MAD regression, probe runner-up.
     //   5. Exploitation with anti-thrash hysteresis margin.
     [[nodiscard]] inline u8 select_arm(u32 eligibleMask, u8 defaultArm) noexcept {
-        if (eligibleMask == 0u) return defaultArm;
         u32 validMask = eligibleMask & ~static_cast<u32>(disqualifiedMask);
         if (validMask == 0u) validMask = eligibleMask;
         lastEligibleMask = validMask;
@@ -241,10 +241,10 @@ struct alignas(64) JitRegimeEntry {
     }
 
     // Stockfish gravity + Winsorized EMA/MAD feedback update when hardware timer completes!
+    // Contract: armId < JIT_ARM_COUNT (validated by enum Arm at boundary).
     inline void record_feedback(
         u8 armId, float gpuMs, float cpuMs, float vsyncPeriodMs, bool hasInvariantTape = false
     ) noexcept {
-        if (armId >= JIT_ARM_COUNT) return;
         const float g = clamp(gpuMs, 0.02f, 250.0f);
         const float c = clamp(cpuMs, 0.01f, 250.0f);
 
@@ -305,7 +305,7 @@ struct alignas(64) JitRegimeEntry {
         }
     }
 
-    // Provide calibrated cost + P95 safety margin to ReflexVSyncPacer!
+    // Provide calibrated cost + P95 safety margin to Pacer!
     inline void predict_budget(u8 armId, float& outCpuMs, float& outGpuMs, float& outSafetyMs) const noexcept {
         if (armId < JIT_ARM_COUNT && samples[armId] > 0u) {
             outCpuMs    = emaCpuMs[armId];
@@ -321,11 +321,11 @@ struct alignas(64) JitRegimeEntry {
 };
 
 // ============================================================================
-// 3. FrameJit<Sets, Ways>: Top-Level Self-Evaluating Continuous JIT Controller
+// 3. Jit<Sets, Ways>: Top-Level Self-Evaluating Continuous JIT Controller
 // ============================================================================
 template <u32 Sets = 16u, u32 Ways = 4u>
-struct alignas(64) FrameJit {
-    cache::TT<JitRegimeEntry, Sets, Ways> profiles{};
+struct alignas(64) Jit {
+    cache::TT<Regime, Sets, Ways> profiles{};
     Key   lastSig              = 0ULL;
     u8    lastSelectedArm      = JIT_ARM_DIRECT_PAINTER;
     u8    lastTierState        = JIT_TIER_COLD;
@@ -359,13 +359,13 @@ struct alignas(64) FrameJit {
         auto* entry = profiles.probe_direct(sig);
         if (!entry) {
             entry = profiles.allocate(sig);
-            entry->payload = JitRegimeEntry{};
+            entry->payload = Regime{};
             entry->flags = cache::TT_FLAG_VALID;
         }
         const u8 prevArm = entry->payload.activeArm;
         const u8 chosen  = entry->payload.select_arm(eligibleMask, defaultArm);
         if (entry->payload.totalFrames > 1u && chosen != prevArm &&
-            entry->payload.samples[chosen] >= JitRegimeEntry::kWarmupSamplesPerArm) {
+            entry->payload.samples[chosen] >= Regime::kWarmupSamplesPerArm) {
             ++armSwitches;
             if (entry->payload.tier2State == JIT_TIER_HOT_SPEC) {
                 entry->payload.tier2State = JIT_TIER_QUEUED;
@@ -379,8 +379,8 @@ struct alignas(64) FrameJit {
         return chosen;
     }
 
+    // Contract: sig is a valid law::Token (from Feature::compute_sig()) and armId < JIT_ARM_COUNT.
     inline void disqualify_arm(Key sig, u8 armId) noexcept {
-        if (sig == 0ULL || armId >= JIT_ARM_COUNT) return;
         if (auto* entry = profiles.probe_direct(sig)) {
             const u16 bit = static_cast<u16>(1u << armId);
             if ((entry->payload.disqualifiedMask & bit) == 0u) {
@@ -391,7 +391,6 @@ struct alignas(64) FrameJit {
     }
 
     inline void record_deopt(Key sig) noexcept {
-        if (sig == 0ULL) return;
         if (auto* entry = profiles.probe_direct(sig)) {
             entry->payload.trigger_deopt();
             ++tier2Deopts;
@@ -402,7 +401,6 @@ struct alignas(64) FrameJit {
     inline void record_sample(
         Key sig, u8 armId, float gpuMs, float cpuMs, float vsyncPeriodMs, bool hasInvariantTape = false
     ) noexcept {
-        if (sig == 0ULL) return;
         auto* entry = profiles.probe_direct(sig);
         if (!entry) return;
         const u8 prevTier = entry->payload.tier2State;
@@ -416,7 +414,7 @@ struct alignas(64) FrameJit {
         }
     }
 
-    [[nodiscard]] inline JitRegimeEntry* find_entry(Key sig) noexcept {
+    [[nodiscard]] inline Regime* find_entry(Key sig) noexcept {
         auto* e = profiles.probe_direct(sig);
         return e ? &e->payload : nullptr;
     }

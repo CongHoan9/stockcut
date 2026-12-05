@@ -73,13 +73,22 @@ namespace stockcut
     using Huge   = std::integral_constant<usize, tier::Huge>;
 
     // Canonical 16-byte SIMD128 Vector-Plane element (4 elements / 64B L1 cacheline)
-    struct alignas(16) Vec4f {
-        float x, y, z, w;
-        [[nodiscard]] [[gnu::always_inline]] inline float* data() noexcept { return &x; }
-        [[nodiscard]] [[gnu::always_inline]] inline const float* data() const noexcept { return &x; }
+    template <typename T>
+    struct alignas(16) Vec4T {
+        T x, y, z, w;
+        [[nodiscard]] [[gnu::always_inline]] inline T* data() noexcept { return &x; }
+        [[nodiscard]] [[gnu::always_inline]] inline const T* data() const noexcept { return &x; }
+        [[nodiscard]] [[gnu::always_inline]] inline T dot(const Vec4T& o) const noexcept {
+            return x * o.x + y * o.y + z * o.z + w * o.w;
+        }
     };
+    using Vec4f = Vec4T<float>;
+    using Vec4u = Vec4T<u32>;
+    using Vec4i = Vec4T<i32>;
     static_assert(sizeof(Vec4f) == 16 && alignof(Vec4f) == 16 &&
                   std::is_standard_layout_v<Vec4f> && std::is_trivially_copyable_v<Vec4f>);
+    static_assert(sizeof(Vec4u) == 16 && alignof(Vec4u) == 16 && std::is_trivially_copyable_v<Vec4u>);
+    static_assert(sizeof(Vec4i) == 16 && alignof(Vec4i) == 16 && std::is_trivially_copyable_v<Vec4i>);
 
     // ------------------------------------------------------------------------
     // 2. Single-Source Math & Numerical Constants

@@ -2,7 +2,7 @@
   "id": "rain_drop_pro",
   "name": "Rain Drop Pro",
   "category": "Nature",
-  "aliases": ["rain_drop", "rain drop", "raindrop", "rain-drop", "raindrop_pro", "rain-drop-pro", "_raindroppro"],
+  "aliases": ["raindrop_pro", "rain-drop-pro", "_raindroppro"],
   "domains": ["D2", "D5"],
   "assets": {
     "noise":   { "file": "textures/noise.png",   "wrap": "repeat", "filter": "linear", "flip_y": true },
@@ -86,7 +86,7 @@
   "prepass": [
     {
       "out": ["uP[7]", "trailDistort"],
-      "expr": "let minDim = max(min(w, h), 1.0); let vpX = 1.0; let vpY = 1.0; let s1 = max(@opt.static1.scale, 0.05); let rx1 = w * s1; let ry1 = h * s1; let s2 = max(@opt.static2.scale, 0.05); let rx2 = w * s2; let ry2 = h * s2; let a3 = clamp((@opt.dynamic.amount - 0.25) / 0.5, 0.0, 1.0); let sm3 = a3 * a3 * (3.0 - 2.0 * a3); @out.uP[0] = w; @out.uP[1] = h; @out.uP[2] = vpX; @out.uP[3] = @opt.strength * env * 0.5; @out.uP[4] = rx1; @out.uP[5] = ry1; @out.uP[6] = 1.0 / max(rx1, 1.0); @out.uP[7] = 1.0 / max(ry1, 1.0); @out.uP[8] = @opt.static1.noise * 0.1; @out.uP[9] = @opt.static1.amount; @out.uP[10] = @opt.static1.intensity * 0.25; @out.uP[11] = t * @opt.static1.speed; @out.uP[12] = rx2; @out.uP[13] = ry2; @out.uP[14] = 1.0 / max(rx2, 1.0); @out.uP[15] = 1.0 / max(ry2, 1.0); @out.uP[16] = @opt.static2.noise * 0.1; @out.uP[17] = @opt.static2.amount; @out.uP[18] = @opt.static2.intensity * 0.25; @out.uP[19] = t * @opt.static2.speed; @out.uP[20] = @opt.dynamic.scale; @out.uP[21] = t * @opt.dynamic.speed; @out.uP[22] = sm3; @out.uP[23] = @opt.dynamic.intensity; @out.uP[24] = @opt.blur * env; @out.uP[25] = 1.0 / minDim; @out.uP[26] = vpY; @out.uP[27] = 0.0; @out.trailDistort = @opt.trail.intensity * @opt.strength * env;"
+      "expr": "let minDim = max(min(w, h), 1.0); let vpX = select(w >= h, w / max(h, 1.0), 1.0); let vpY = select(w >= h, 1.0, h / max(w, 1.0)); let s1 = max(@opt.static1.scale, 0.05); let rx1 = w * s1; let ry1 = h * s1; let s2 = max(@opt.static2.scale, 0.05); let rx2 = w * s2; let ry2 = h * s2; let a3 = clamp((@opt.dynamic.amount - 0.25) / 0.5, 0.0, 1.0); let sm3 = a3 * a3 * (3.0 - 2.0 * a3); @out.uP[0] = w; @out.uP[1] = h; @out.uP[2] = vpX; @out.uP[3] = @opt.strength * env * 0.5; @out.uP[4] = rx1; @out.uP[5] = ry1; @out.uP[6] = 1.0 / max(rx1, 1.0); @out.uP[7] = 1.0 / max(ry1, 1.0); @out.uP[8] = @opt.static1.noise * 0.1; @out.uP[9] = @opt.static1.amount; @out.uP[10] = @opt.static1.intensity * 0.25; @out.uP[11] = t * @opt.static1.speed; @out.uP[12] = rx2; @out.uP[13] = ry2; @out.uP[14] = 1.0 / max(rx2, 1.0); @out.uP[15] = 1.0 / max(ry2, 1.0); @out.uP[16] = @opt.static2.noise * 0.1; @out.uP[17] = @opt.static2.amount; @out.uP[18] = @opt.static2.intensity * 0.25; @out.uP[19] = t * @opt.static2.speed; @out.uP[20] = @opt.dynamic.scale; @out.uP[21] = t * @opt.dynamic.speed; @out.uP[22] = sm3; @out.uP[23] = @opt.dynamic.intensity; @out.uP[24] = @opt.blur * env; @out.uP[25] = 1.0 / minDim; @out.uP[26] = vpY; @out.uP[27] = 0.0; @out.trailDistort = @opt.trail.intensity * @opt.strength * env;"
     },
     {
       "cond_bit": "trail2",
@@ -98,17 +98,45 @@
     {
       "cond_bit": "trail2",
       "out": ["glassX[1]", "glassP0[1]", "glassP1[1]", "glassP2[1]", "diffLin[1]"],
-      "expr": "let diag = sqrt(w * w + h * h); let rad = diag * 60.0 * 0.000690533954; let fb = diag * 60.0 * 0.00138106791; let gi = @opt.trail2.strength * 0.1 * env; let ut = @bit.trail2.tint; let dr = select(ut, @opt.trail2.tint.r, 1.0); let dg = select(ut, @opt.trail2.tint.g, 1.0); let db = select(ut, @opt.trail2.tint.b, 1.0); let da = select(ut, @opt.trail2.tint.a, 1.0); @out.glassX[0] = rad; @out.glassX[1] = fb; @out.glassX[2] = 1.0 / max(w, 1.0); @out.glassX[3] = 0.0; @out.glassP0[0] = rad; @out.glassP0[1] = 1.0 / max(h, 1.0); @out.glassP0[2] = gi; @out.glassP0[3] = 0.25; @out.glassP1[0] = 0.316227704; @out.glassP1[1] = -0.316227821; @out.glassP1[2] = -0.894427191; @out.glassP1[3] = 20.0; @out.glassP2[0] = -0.4 * gi; @out.glassP2[1] = 1.4 * gi; @out.glassP2[2] = 0.0; @out.glassP2[3] = 0.0; @out.diffLin[0] = dr * (dr * (dr * 0.305306017 + 0.682171106) + 0.0125228781); @out.diffLin[1] = dg * (dg * (dg * 0.305306017 + 0.682171106) + 0.0125228781); @out.diffLin[2] = db * (db * (db * 0.305306017 + 0.682171106) + 0.0125228781); @out.diffLin[3] = da;"
+      "expr": "let diag = sqrt(w * w + h * h); let rad = diag * 60.0 * 0.000690533954; let fb = diag * 60.0 * 0.00138106791; let gi = @opt.trail2.strength * 0.1 * env; @out.glassX[0] = rad; @out.glassX[1] = fb; @out.glassX[2] = 1.0 / max(w, 1.0); @out.glassX[3] = 0.0; @out.glassP0[0] = rad; @out.glassP0[1] = 1.0 / max(h, 1.0); @out.glassP0[2] = gi; @out.glassP0[3] = 0.25; @out.glassP1[0] = 0.316227704; @out.glassP1[1] = -0.316227821; @out.glassP1[2] = -0.894427191; @out.glassP1[3] = 20.0; @out.glassP2[0] = -0.4 * gi; @out.glassP2[1] = 1.4 * gi; @out.glassP2[2] = 0.0; @out.glassP2[3] = 0.0; @out.diffLin[0] = 1.0; @out.diffLin[1] = 1.0; @out.diffLin[2] = 1.0; @out.diffLin[3] = 1.0;"
     }
   ],
   "emitters": [
     {
       "id": "rain_trail",
       "mode": "ribbon",
-      "hist_samples": 10,
-      "pre_steps": 8,
-      "max_particles": 160,
-      "taper_tip": true,
+      "hist_samples": 192,
+      "pre_steps": 16,
+      "max_particles": 320,
+      "taper_tip": false,
+      "mitered": true,
+      "size_affects_life": true,
+      "uv_along_x": true,
+      "const_trail_alpha": true,
+      "dir_x_random": true,
+      "fixed_step": true,
+      "curl_noise": true,
+      "keep_trail_on_death": false,
+      "arc_len_uv": true,
+      "uniform_trail_width": true,
+      "sort_oldest_first": true,
+      "sim_dt": 0.016666667,
+      "curl_gain": 1.2,
+      "spawn_box": [15.0, 20.0],
+      "vel_y": [-1.0, -0.5],
+      "speed_modifier": 3.0,
+      "radial_scale": 1.0,
+      "width_scale": 0.5,
+      "size_slopes": [0.22077817, 0.71690249],
+      "trail_span": 1.0,
+      "noise_freq": 3.0,
+      "noise_scroll": 1.0,
+      "noise_pos_amt": 1.5,
+      "noise_x": 1.0,
+      "noise_y": 1.0,
+      "fade_in": 0.0,
+      "fade_out": 0.5,
+      "size_cap_frac": 1.0,
       "prewarm": "trail.prewarm",
       "rate": "trail.amount",
       "speed_scale": "trail.speed",
@@ -158,7 +186,7 @@
       "in": { "uBumpMap": "asset:bump" },
       "out": "rt:trail_mask",
       "clear": "zero",
-      "blend": "max",
+      "blend": "none",
       "uniforms": {
         "uOrthoHalf": "builtin:ortho_half"
       }
@@ -192,6 +220,7 @@
       "out": "rt:streaks",
       "clear": "discard",
       "uniforms": {
+        "uVpRatio": "builtin:vp_ratio",
         "uS0": "scr_vec4_arr:uS0:10",
         "uS1": "scr_vec4_arr:uS1:10"
       }

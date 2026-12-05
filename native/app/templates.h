@@ -16,6 +16,8 @@
 
 namespace stockcut {
 
+class TemplateArena;
+
 // Compact 16-byte property payload stored lazily inside TemplateArena::propPool_
 // Index 0 is the immutable empty Sentinel entry (0-if direct lookup!).
 struct TemplatePropEntry {
@@ -38,13 +40,14 @@ public:
 
     // Never nullptr once initialized: rootless templates point to TemplateArena::root_sentinel()!
     TemplateNode* parent = nullptr;
+    TemplateArena* owner = nullptr;
     DefaultSlotMask assignedSlotsBB;
     DefaultSlotMask allDependentSlotsBB;
 
-    prop::PropMask definedMask;
-    prop::PropMask resolvedMask;
-    prop::PropMask importantMask;
-    prop::PropMask resolvedImportantMask;
+    prop::Bits definedMask;
+    prop::Bits resolvedMask;
+    prop::Bits importantMask;
+    prop::Bits resolvedImportantMask;
     alignas(16) MultiArray<u16, MAX_PROPS> definedEntryIdx;
     alignas(16) MultiArray<u16, MAX_PROPS> resolvedEntryIdx;
     EffectPipeline ownFxPipeline;
@@ -66,11 +69,12 @@ public:
         return bakedFxPipeline.group;
     }
 
-    inline void clear(TemplateNode* rootSentinel = nullptr) noexcept {
+    inline void clear(TemplateNode* rootSentinel = nullptr, TemplateArena* ownerArena = nullptr) noexcept {
         id[0] = '\0';
         type[0] = '\0';
         uid = 0;
         parent = rootSentinel ? rootSentinel : this;
+        owner = ownerArena;
         assignedSlotsBB.clear();
         allDependentSlotsBB.clear();
         definedMask.clear();
@@ -84,9 +88,9 @@ public:
     }
 
     template <bool IsNumeric>
-    void set_defined_property(prop::PropertyId propId, const char* propName, const char* propVal, double num = 0.0, bool isImportant = false) noexcept;
+    void set_defined_property(prop::Id propId, const char* propName, const char* propVal, double num = 0.0, bool isImportant = false) noexcept;
 
-    [[nodiscard]] inline bool is_resolved_important(prop::PropertyId propId) const noexcept {
+    [[nodiscard]] inline bool is_resolved_important(prop::Id propId) const noexcept {
         return (propId < MAX_PROPS) && resolvedImportantMask.test_bit(propId);
     }
 
@@ -94,7 +98,7 @@ public:
     // winDef = definedMask & (~p.resolvedImportantMask | importantMask): parent !important blocks normal child override.
     inline void overwrite_from_parent() noexcept {
         const TemplateNode& p = *this->parent;
-        const prop::PropMask winDef = definedMask & (~p.resolvedImportantMask | importantMask);
+        const prop::Bits winDef = definedMask & (~p.resolvedImportantMask | importantMask);
         resolvedMask = p.resolvedMask | definedMask;
         resolvedImportantMask = p.resolvedImportantMask | importantMask;
 #if defined(__wasm_simd128__)
@@ -122,12 +126,12 @@ public:
         }
     }
 
-    template <prop::PropertyId PropId>
+    template <prop::Id PropId>
     [[nodiscard]] const TemplatePropEntry& resolved_entry() const noexcept;
 
-    [[nodiscard]] const TemplatePropEntry* get_resolved(prop::PropertyId propId) const noexcept;
-    [[nodiscard]] const char* get_resolved_string(prop::PropertyId propId, const char* defaultVal = "") const noexcept;
-    [[nodiscard]] double get_resolved_number(prop::PropertyId propId, double defaultVal = 0.0) const noexcept;
+    [[nodiscard]] const TemplatePropEntry* get_resolved(prop::Id propId) const noexcept;
+    [[nodiscard]] const char* get_resolved_string(prop::Id propId, const char* defaultVal = "") const noexcept;
+    [[nodiscard]] double get_resolved_number(prop::Id propId, double defaultVal = 0.0) const noexcept;
 };
 
 class TemplateArena {
@@ -137,7 +141,7 @@ public:
     static constexpr u32 INITIAL_PROP_CAP = 512u;
     static constexpr u32 INITIAL_STR_CAP  = 16384u;
 
-    static TemplateArena& instance() noexcept;
+    TemplateArena() noexcept { reset(); }
 
     void reset() noexcept;
     TemplateNode* root_sentinel() noexcept { return &templates_[0]; }
@@ -147,7 +151,7 @@ public:
     bool link_parent(TemplateNode* child, TemplateNode* parent) noexcept;
     void bake_all_templates() noexcept;
     bool update_template_diff_core(TemplateNode* target, DefaultSlotMask& outMutatedSlots) noexcept;
-    template <typename MaskT = prop::PropMask>
+    template <typename MaskT = prop::Bits>
     inline bool update_template_diff(TemplateNode* target, const MaskT&, DefaultSlotMask& outMutatedSlots) noexcept {
         return update_template_diff_core(target, outMutatedSlots);
     }
@@ -169,7 +173,6 @@ public:
     const TemplateNode* get(u32 idx) const noexcept { return (idx < count_) ? &templates_[idx + 1u] : nullptr; }
 
 private:
-    TemplateArena() noexcept { reset(); }
     void rebuild_topo_order() noexcept;
     // Slot 0 = immutable Root Sentinel; user templates live in [1 .. count_].
     MultiArray<TemplateNode, MAX_TEMPLATES + 1u> templates_;
@@ -185,34 +188,34 @@ private:
 };
 
 template <bool IsNumeric>
-inline void TemplateNode::set_defined_property(prop::PropertyId propId, const char* /*propName*/, const char* propVal, double num, bool isImportant) noexcept {
-    if (propId >= MAX_PROPS) return;
+inline void TemplateNode::set_defined_property(prop::Id propId, const char* /*propName*/, const char* propVal, double num, bool isImportant) noexcept {
+    if (propId >= MAX_PROPS || !owner) return;
     if (definedMask.test_bit(propId) && importantMask.test_bit(propId) && !isImportant) return;
-    const u16 idx = TemplateArena::instance().alloc_prop_entry(propVal, IsNumeric, IsNumeric ? num : 0.0);
+    const u16 idx = owner->alloc_prop_entry(propVal, IsNumeric, IsNumeric ? num : 0.0);
     if (idx == 0u) return;
     definedMask.set_bit(propId);
     if (isImportant) importantMask.set_bit(propId);
     definedEntryIdx[propId] = idx;
 }
 
-template <prop::PropertyId PropId>
+template <prop::Id PropId>
 inline const TemplatePropEntry& TemplateNode::resolved_entry() const noexcept {
     static_assert(PropId < MAX_PROPS, "TemplateNode::resolved_entry PropId out of bounds");
-    return TemplateArena::instance().entry_direct(resolvedEntryIdx[PropId]);
+    return owner->entry_direct(resolvedEntryIdx[PropId]);
 }
 
-inline const TemplatePropEntry* TemplateNode::get_resolved(prop::PropertyId propId) const noexcept {
-    if (propId >= MAX_PROPS) return nullptr;
-    return TemplateArena::instance().entry_at(resolvedEntryIdx[propId]);
+inline const TemplatePropEntry* TemplateNode::get_resolved(prop::Id propId) const noexcept {
+    if (propId >= MAX_PROPS || !owner) return nullptr;
+    return owner->entry_at(resolvedEntryIdx[propId]);
 }
 
-inline const char* TemplateNode::get_resolved_string(prop::PropertyId propId, const char* defaultVal) const noexcept {
+inline const char* TemplateNode::get_resolved_string(prop::Id propId, const char* defaultVal) const noexcept {
     const TemplatePropEntry* e = get_resolved(propId);
-    if (!e || e->strOffset == INVALID_U32 || e->strLen == 0) return defaultVal;
-    return TemplateArena::instance().string_at(e->strOffset);
+    if (!e || e->strOffset == INVALID_U32 || e->strLen == 0 || !owner) return defaultVal;
+    return owner->string_at(e->strOffset);
 }
 
-inline double TemplateNode::get_resolved_number(prop::PropertyId propId, double defaultVal) const noexcept {
+inline double TemplateNode::get_resolved_number(prop::Id propId, double defaultVal) const noexcept {
     const TemplatePropEntry* e = get_resolved(propId);
     return (e && e->isNumeric) ? e->numVal : defaultVal;
 }

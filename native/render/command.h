@@ -104,16 +104,37 @@ public:
         lastHasActiveText_ = false;
         lastHasBgCandidate_ = false;
         lastFullMasksValid_ = false;
-        lastRegimeId_ = INVALID_U32;
-        lastActiveHash_ = 0ULL;
         regimePlanPosPtr_ = nullptr;
         bakedCmdUsed_ = 0u;
+        planSlotsUsed_ = 0u;
         ++curPlanGen_;
         if (curPlanGen_ == 0u) curPlanGen_ = 1u;
+        ++streamTopoGen_;
+        summary_ = Summary{};
         ensure_stream_capacity(64u);
         write_sentinel(0u);
         clear_soa_tail(0u);
     }
+
+    struct Area {
+        u32   opaqueCount        = 0u;
+        float opaqueArea         = 0.0f;
+        float totalArea          = 0.0f;
+        bool  hasFullCoverOpaque = false;
+    };
+
+    // Eager Monoid Summary updated ONLY at stream mutation points (0 lazy cache fields, 0 if-checks on read!)
+    struct Summary {
+        u64   auxMask            = 0ULL;
+        u32   opaqueNonRootCount = 0u;
+        float opaqueAreaNonRoot  = 0.0f;
+        float totalAreaNonRoot   = 0.0f;
+        float maxOpaqueFrom1     = 0.0f;
+        float maxOpaqueFrom2     = 0.0f;
+        float opaqueAreaRoot     = 0.0f;
+        float totalAreaRoot      = 0.0f;
+        u16   capsMask           = 0u;
+    };
 
     [[nodiscard]] inline bool has_sentinel() const noexcept {
         return meta_.capacity() > count_ && meta_[count_].opCode == static_cast<u8>(CMD_SENTINEL_END);
@@ -122,6 +143,10 @@ public:
     [[nodiscard]] inline u32 count() const noexcept { return count_; }
     [[nodiscard]] inline u32 culled_count() const noexcept { return culledCount_; }
     [[nodiscard]] inline u32 regime_plan_hits() const noexcept { return regimePlanHits_; }
+    [[nodiscard]] inline u32 topo_gen() const noexcept { return streamTopoGen_; }
+    [[nodiscard]] inline const SlotMask& emitted_bb() const noexcept { return lastEmittedBB_; }
+    [[nodiscard]] inline u16 cmd_index_of(u32 slot) const noexcept { return slotToCmd_[slot]; }
+    [[nodiscard]] inline u32 slot_to_cmd_cap() const noexcept { return slotToCmd_.capacity(); }
     [[nodiscard]] inline const Vec4f*    rect4_data() const noexcept { return rect4_.data(); }
     [[nodiscard]] inline const Vec4f*    xform4_data() const noexcept { return xform4_.data(); }
     [[nodiscard]] inline const Vec4f*    color4_data() const noexcept { return color4_.data(); }
@@ -141,107 +166,29 @@ public:
         return planes().viewport_aabb(idx);
     }
 
-    // Pure SIMD128 Reduction directly over SoA ground truth (flags_[] & texIds_[]) — ZERO shadow state!
-    [[nodiscard]] inline u16 stream_caps_mask() const noexcept {
-        const u32 n = count_;
-        if (n == 0u) return 0u;
-        const u8*  const fl  = flags_.data();
-        const u32* const tex = texIds_.data();
-#if defined(__wasm_simd128__)
-        v128_t accF = wasm_i32x4_splat(0);
-        for (u32 i = 0u; i < n; i += 16u) {
-            accF = wasm_v128_or(accF, wasm_v128_load(fl + i));
-        }
-        accF = wasm_v128_or(accF, wasm_i64x2_shuffle(accF, accF, 1, 0));
-        const u64 f64 = static_cast<u64>(wasm_i64x2_extract_lane(accF, 0));
-        const u32 f32 = static_cast<u32>(f64 | (f64 >> 32));
-        const u32 f16 = f32 | (f32 >> 16);
-        u16 caps = static_cast<u16>((f16 | (f16 >> 8)) & 0x7Fu);
+    // Pure Branchless O(1) Readers (Summary is maintained eagerly on rebuild/patch!)
+    [[nodiscard]] [[gnu::always_inline]] inline u16 stream_caps_mask() const noexcept { return summary_.capsMask; }
+    [[nodiscard]] [[gnu::always_inline]] inline u64 stream_aux_mask() const noexcept  { return summary_.auxMask; }
 
-        const v128_t vZero = wasm_i32x4_splat(0);
-        const v128_t vAllF = wasm_i32x4_splat(-1);
-        v128_t vMin = vAllF;
-        v128_t vMax = vZero;
-        for (u32 i = 0u; i < n; i += 4u) {
-            const v128_t vt = wasm_v128_load(tex + i);
-            const v128_t nz = wasm_i32x4_ne(vt, vZero);
-            vMin = wasm_u32x4_min(vMin, wasm_v128_bitselect(vt, vAllF, nz));
-            vMax = wasm_u32x4_max(vMax, vt);
+    [[nodiscard]] [[gnu::always_inline]] inline Area stream_area_stats(
+        float screenArea, bool rootFolded, u16 = 0u
+    ) const noexcept {
+        if ((summary_.capsMask & QCMD_OPAQUE) == 0u) return Area{};
+        const float thr = screenArea * 0.85f;
+        if (rootFolded) {
+            return Area{
+                summary_.opaqueNonRootCount,
+                summary_.opaqueAreaNonRoot,
+                summary_.totalAreaNonRoot,
+                summary_.maxOpaqueFrom2 >= thr
+            };
         }
-        vMin = wasm_u32x4_min(vMin, wasm_i32x4_shuffle(vMin, vMin, 2, 3, 0, 1));
-        vMin = wasm_u32x4_min(vMin, wasm_i32x4_shuffle(vMin, vMin, 1, 0, 3, 2));
-        vMax = wasm_u32x4_max(vMax, wasm_i32x4_shuffle(vMax, vMax, 2, 3, 0, 1));
-        vMax = wasm_u32x4_max(vMax, wasm_i32x4_shuffle(vMax, vMax, 1, 0, 3, 2));
-        const u32 minTex = static_cast<u32>(wasm_i32x4_extract_lane(vMin, 0));
-        const u32 maxTex = static_cast<u32>(wasm_i32x4_extract_lane(vMax, 0));
-        if (minTex < maxTex) caps |= static_cast<u16>(QCMD_MULTI_TEX);
-#else
-        u16 caps = 0u;
-        u32 minTex = 0xFFFFFFFFu;
-        u32 maxTex = 0u;
-        for (u32 i = 0u; i < n; ++i) {
-            caps |= static_cast<u16>(fl[i]);
-            const u32 t = tex[i];
-            if (t != 0u) {
-                if (t < minTex) minTex = t;
-                if (t > maxTex) maxTex = t;
-            }
-        }
-        caps &= 0x7Fu;
-        if (minTex < maxTex) caps |= static_cast<u16>(QCMD_MULTI_TEX);
-#endif
-        if ((caps & QCMD_HAS_SPEC) != 0u && Specs::get().any_project()) [[unlikely]] {
-            const auto& specs = Specs::get();
-            const QuadMeta* const mt = meta_.data();
-            for (u32 i = 0u; i < n; ++i) {
-                if ((fl[i] & QCMD_HAS_SPEC) != 0u && specs.at_unchecked(mt[i].slot).has_project()) {
-                    caps |= static_cast<u16>(QCMD_HAS_PROJ);
-                    break;
-                }
-            }
-        }
-        const QuadMeta& m0 = meta_[0];
-        if (m0.renderMode == QUAD_MODE_COLOR &&
-            (fl[0] & (QCMD_OPAQUE | QCMD_HAS_SPEC | QCMD_HW_BLEND | QCMD_HAS_UNITS | QCMD_HAS_SURFACE)) == QCMD_OPAQUE &&
-            (m0.slot == ROOT_SLOT_SENTINEL ||
-             (lastWidth_ > 0u && lastHeight_ > 0u &&
-              xform4_[0].z == 0.0f &&
-              rect4_[0].x <= 0.0f && rect4_[0].y <= 0.0f &&
-              (rect4_[0].x + rect4_[0].z) >= static_cast<float>(lastWidth_) &&
-              (rect4_[0].y + rect4_[0].w) >= static_cast<float>(lastHeight_)))) {
-            caps |= static_cast<u16>(QCMD_ROOT_FOLDED);
-        }
-        return caps;
-    }
-
-    // Pure SIMD128 Reduction directly over SoA flags_[] (QCMD_HAS_SPEC bit) — ZERO shadow state, ZERO extra bitboard!
-    [[nodiscard]] inline u64 stream_aux_mask() const noexcept {
-        const auto& specs = Specs::get();
-        if (__builtin_expect(!specs.any(), 1)) return 0ULL;
-        const u32 n = count_;
-        const u8* const fl = flags_.data();
-        const QuadMeta* const mt = meta_.data();
-        u64 aux = 0ULL;
-#if defined(__wasm_simd128__)
-        const v128_t vHasSpec = wasm_i8x16_splat(static_cast<i8>(QCMD_HAS_SPEC));
-        const v128_t vZero    = wasm_i8x16_splat(0);
-        for (u32 i = 0u; i < n; i += 16u) {
-            const v128_t vf = wasm_v128_load(fl + i);
-            u32 mask = static_cast<u32>(wasm_i8x16_bitmask(wasm_i8x16_ne(wasm_v128_and(vf, vHasSpec), vZero)));
-            while (mask != 0u) {
-                const u32 bit = static_cast<u32>(__builtin_ctz(mask));
-                mask &= (mask - 1u);
-                aux |= specs.at_unchecked(mt[i + bit].slot).auxMask;
-            }
-        }
-#else
-        for (u32 i = 0u; i < n; ++i) {
-            if ((fl[i] & QCMD_HAS_SPEC) != 0u) {
-                aux |= specs.at_unchecked(mt[i].slot).auxMask;
-            }
-        }
-#endif
-        return aux;
+        return Area{
+            summary_.opaqueNonRootCount + ((summary_.opaqueAreaRoot > 0.0f) ? 1u : 0u),
+            summary_.opaqueAreaNonRoot + summary_.opaqueAreaRoot,
+            summary_.totalAreaNonRoot  + summary_.totalAreaRoot,
+            summary_.maxOpaqueFrom1 >= thr
+        };
     }
 
     [[nodiscard]] inline u32 compute_static_key(
@@ -311,49 +258,51 @@ public:
         assert(width > 0u && height > 0u);
 
         const u64 curRegimeToken = pos.regime_token();
-        const u32 curSpecsEpoch  = Specs::get().epoch();
-        const u32 curUnitsEpoch  = unit::Arena::get().epoch();
+        const u32 curSpecsEpoch  = pos.specs().epoch();
+        const u32 curUnitsEpoch  = pos.units().epoch();
+        const u64 curDimKey      = (static_cast<u64>(width) << 32) | static_cast<u64>(height);
         const bool sameRegimeFast =
             (&pos == lastPosPtr_) &&
             (curRegimeToken == lastRegimeToken_) &&
             (curSpecsEpoch == lastSpecsEpoch_) &&
             (curUnitsEpoch == lastUnitsEpoch_) &&
-            (width == lastWidth_) &&
-            (height == lastHeight_);
+            (curDimKey == lastDimKey_);
 
         if (__builtin_expect(sameRegimeFast, 1)) {
-            if (__builtin_expect(!st.dirtyBB.any() &&
+            if (__builtin_expect((st.stateFlags & STATE_FLAG_HAS_DIRTY) == 0u &&
                                  !lastHasActiveText_ &&
-                                 st.visualExactKey != 0ULL &&
                                  st.visualExactKey == lastVisualExactKey_, 1)) {
-                return count_; // QuadGen::STATIC_REUSE
+                return count_; // QuadGen::STATIC_REUSE (0 dirtyBB 40B read — 1-bit Cacheline-0 contract!)
             }
             if (__builtin_expect(!lastHasActiveText_ &&
                                  !lastHasBgCandidate_ &&
                                  !(st.dirtyBB - lastEmittedBB_).any(), 1)) {
-                return patch_direct_inline(pos, st, width, height, nowMs, texLookup, isTexOpaque);
+                return patch_direct_inline(
+                    pos, st, width, height, nowMs, curSpecsEpoch, curUnitsEpoch, texLookup, isTexOpaque);
             }
             return execute_quad_gen<QuadGen::PATCH_GENERAL>(
-                pos, st, width, height, nowMs, curRegimeToken, textBinder, texLookup, isTexOpaque);
+                pos, st, width, height, nowMs, curRegimeToken, curSpecsEpoch, curUnitsEpoch, 0u,
+                textBinder, texLookup, isTexOpaque);
         }
         const u32 rId = pos.current_regime_id();
+        assert(st.regimeId == rId && "build_from_position contract: st must be the active StateInfo of pos");
+        const u32 curPosEpoch = pos.configuration_epoch();
+        const RegimeQuadPlan& candPlan = regimePlans_[rId & (REGIME_PLAN_CAP - 1u)];
         if (__builtin_expect(
                 (&pos == regimePlanPosPtr_) &&
-                (pos.topology_epoch() == regimePlanTopoEpoch_) &&
+                (curPosEpoch == regimePlanPosEpoch_) &&
                 (curSpecsEpoch == regimePlanSpecsEpoch_) &&
                 (curUnitsEpoch == regimePlanUnitsEpoch_) &&
-                (st.regimeId == rId) &&
-                (rId < REGIME_PLAN_CAP) &&
-                (rId != lastRegimeId_) &&
-                (pos.current_regime().activeHash != lastActiveHash_) &&
-                (regimePlans_[rId].gen == curPlanGen_), 1))
+                (candPlan.gen == curPlanGen_) &&
+                (candPlan.regimeId == rId), 1))
         {
             return execute_quad_gen_impl<QuadGen::REGIME_PLAN>(
-                pos, st, width, height, nowMs, curRegimeToken,
+                pos, st, width, height, nowMs, curRegimeToken, curSpecsEpoch, curUnitsEpoch, rId,
                 [](u32, float, u16&, u32&) noexcept {}, texLookup, isTexOpaque);
         }
         return execute_quad_gen<QuadGen::FULL_REBUILD>(
-            pos, st, width, height, nowMs, curRegimeToken, textBinder, texLookup, isTexOpaque);
+            pos, st, width, height, nowMs, curRegimeToken, curSpecsEpoch, curUnitsEpoch, rId,
+            textBinder, texLookup, isTexOpaque);
     }
 
 private:
@@ -389,6 +338,168 @@ private:
 #endif
     }
 
+    // Shared 128-bit SIMD Pure-Box Projection + 6-way Viewport Bounds Check (SSOT for REGIME_PLAN & PATCH_DIRECT!)
+    [[nodiscard]] [[gnu::always_inline]] static inline bool patch_pure_box_rect(
+        const Vec4f& srcBox,
+        Vec4f& dstRect,
+        float sx, float sy,
+        float widthF, float heightF,
+        bool& ioSizeChanged
+    ) noexcept {
+#if defined(__wasm_simd128__)
+        const v128_t sb  = wasm_f32x4_mul(wasm_v128_load(srcBox.data()), wasm_f32x4_make(sx, sy, sx, sy));
+        const v128_t xy0 = wasm_i32x4_shuffle(sb, sb, 0, 1, 0, 1);
+        const v128_t wh  = wasm_f32x4_sub(sb, xy0);
+        const v128_t gt0 = wasm_f32x4_gt(wasm_i32x4_shuffle(sb, wh, 2, 3, 6, 7), wasm_f32x4_splat(0.0f));
+        const v128_t ltV = wasm_f32x4_lt(sb, wasm_f32x4_make(widthF, heightF, 0.0f, 0.0f));
+        if (__builtin_expect((wasm_i32x4_bitmask(gt0) == 15) & ((wasm_i32x4_bitmask(ltV) & 3) == 3), 1)) {
+            const v128_t newRect = wasm_i32x4_shuffle(sb, wh, 0, 1, 6, 7);
+            const v128_t oldRect = wasm_v128_load(dstRect.data());
+            if (__builtin_expect((wasm_i32x4_bitmask(wasm_f32x4_eq(oldRect, newRect)) & 0xC) != 0xC, 0)) {
+                ioSizeChanged = true;
+            }
+            wasm_v128_store(dstRect.data(), newRect);
+            return true;
+        }
+        return false;
+#else
+        const float qX = srcBox.x * sx;
+        const float qY = srcBox.y * sy;
+        const float qW = stockcut::max(0.0f, (srcBox.z - srcBox.x) * sx);
+        const float qH = stockcut::max(0.0f, (srcBox.w - srcBox.y) * sy);
+        if (__builtin_expect(
+                ((qX + qW) > 0.0f) & (qX < widthF) & ((qY + qH) > 0.0f) & (qY < heightF) & (qW > 0.0f) & (qH > 0.0f), 1)) {
+            if (__builtin_expect((dstRect.z != qW) | (dstRect.w != qH), 0)) ioSizeChanged = true;
+            dstRect = Vec4f{qX, qY, qW, qH};
+            return true;
+        }
+        return false;
+#endif
+    }
+
+    inline void recompute_area_summary() noexcept {
+        summary_.opaqueNonRootCount = 0u;
+        summary_.opaqueAreaNonRoot  = 0.0f;
+        summary_.totalAreaNonRoot   = 0.0f;
+        summary_.maxOpaqueFrom1     = 0.0f;
+        summary_.maxOpaqueFrom2     = 0.0f;
+        summary_.opaqueAreaRoot     = 0.0f;
+        summary_.totalAreaRoot      = 0.0f;
+        const u32 n = count_;
+        if (n == 0u || (summary_.capsMask & QCMD_OPAQUE) == 0u) return;
+        const Vec4f* const rects = rect4_.data();
+        const u8*    const fl    = flags_.data();
+        const float a0 = rects[0].z * rects[0].w;
+        summary_.totalAreaRoot  = a0;
+        summary_.opaqueAreaRoot = ((fl[0] & QCMD_OPAQUE) != 0u) ? a0 : 0.0f;
+        u32 opCnt = 0u;
+        float opArea = 0.0f, totArea = 0.0f, max1 = 0.0f, max2 = 0.0f;
+        for (u32 ci = 1u; ci < n; ++ci) {
+            const float a = rects[ci].z * rects[ci].w;
+            totArea += a;
+            if ((fl[ci] & QCMD_OPAQUE) != 0u) {
+                ++opCnt;
+                opArea += a;
+                if (a > max1) max1 = a;
+                if (ci >= 2u && a > max2) max2 = a;
+            }
+        }
+        summary_.opaqueNonRootCount = opCnt;
+        summary_.opaqueAreaNonRoot  = opArea;
+        summary_.totalAreaNonRoot   = totArea;
+        summary_.maxOpaqueFrom1     = max1;
+        summary_.maxOpaqueFrom2     = max2;
+    }
+
+    // Eager Single-Pass Monoid Summary (called ONLY on rebuild / topology mutation — 0 lazy cache checks!)
+    inline void recompute_summary(const Specs& specs) noexcept {
+        const u32 n = count_;
+        if (n == 0u) { summary_ = Summary{}; return; }
+        const u8*       const fl  = flags_.data();
+        const u32*      const tex = texIds_.data();
+        const QuadMeta* const mt  = meta_.data();
+#if defined(__wasm_simd128__)
+        v128_t accF = wasm_i32x4_splat(0);
+        for (u32 i = 0u; i < n; i += 16u) accF = wasm_v128_or(accF, wasm_v128_load(fl + i));
+        accF = wasm_v128_or(accF, wasm_i64x2_shuffle(accF, accF, 1, 0));
+        const u64 f64 = static_cast<u64>(wasm_i64x2_extract_lane(accF, 0));
+        const u32 f32 = static_cast<u32>(f64 | (f64 >> 32));
+        const u32 f16 = f32 | (f32 >> 16);
+        u16 caps = static_cast<u16>((f16 | (f16 >> 8)) & 0x7Fu);
+
+        const v128_t vZero = wasm_i32x4_splat(0);
+        const v128_t vAllF = wasm_i32x4_splat(-1);
+        v128_t vMin = vAllF, vMax = vZero;
+        for (u32 i = 0u; i < n; i += 4u) {
+            const v128_t vt = wasm_v128_load(tex + i);
+            vMin = wasm_u32x4_min(vMin, wasm_v128_bitselect(vt, vAllF, wasm_i32x4_ne(vt, vZero)));
+            vMax = wasm_u32x4_max(vMax, vt);
+        }
+        vMin = wasm_u32x4_min(vMin, wasm_i32x4_shuffle(vMin, vMin, 2, 3, 0, 1));
+        vMin = wasm_u32x4_min(vMin, wasm_i32x4_shuffle(vMin, vMin, 1, 0, 3, 2));
+        vMax = wasm_u32x4_max(vMax, wasm_i32x4_shuffle(vMax, vMax, 2, 3, 0, 1));
+        vMax = wasm_u32x4_max(vMax, wasm_i32x4_shuffle(vMax, vMax, 1, 0, 3, 2));
+        if (static_cast<u32>(wasm_i32x4_extract_lane(vMin, 0)) < static_cast<u32>(wasm_i32x4_extract_lane(vMax, 0))) {
+            caps |= static_cast<u16>(QCMD_MULTI_TEX);
+        }
+#else
+        u16 caps = 0u;
+        u32 minTex = 0xFFFFFFFFu, maxTex = 0u;
+        for (u32 i = 0u; i < n; ++i) {
+            caps |= static_cast<u16>(fl[i]);
+            const u32 t = tex[i];
+            if (t != 0u) {
+                if (t < minTex) minTex = t;
+                if (t > maxTex) maxTex = t;
+            }
+        }
+        caps &= 0x7Fu;
+        if (minTex < maxTex) caps |= static_cast<u16>(QCMD_MULTI_TEX);
+#endif
+        u64 aux = 0ULL;
+        if ((caps & QCMD_HAS_SPEC) != 0u) [[unlikely]] {
+            const bool checkProj = specs.any_project();
+#if defined(__wasm_simd128__)
+            const v128_t vHasSpec = wasm_i8x16_splat(static_cast<i8>(QCMD_HAS_SPEC));
+            const v128_t vZ8      = wasm_i8x16_splat(0);
+            for (u32 i = 0u; i < n; i += 16u) {
+                u32 mask = static_cast<u32>(wasm_i8x16_bitmask(wasm_i8x16_ne(wasm_v128_and(wasm_v128_load(fl + i), vHasSpec), vZ8)));
+                while (mask != 0u) {
+                    const u32 bit = static_cast<u32>(__builtin_ctz(mask));
+                    mask &= (mask - 1u);
+                    const auto& sp = specs.at_unchecked(mt[i + bit].slot);
+                    aux |= sp.auxMask;
+                    if (checkProj && sp.has_project()) caps |= static_cast<u16>(QCMD_HAS_PROJ);
+                }
+            }
+#else
+            for (u32 i = 0u; i < n; ++i) {
+                if ((fl[i] & QCMD_HAS_SPEC) != 0u) {
+                    const auto& sp = specs.at_unchecked(mt[i].slot);
+                    aux |= sp.auxMask;
+                    if (checkProj && sp.has_project()) caps |= static_cast<u16>(QCMD_HAS_PROJ);
+                }
+            }
+#endif
+        }
+        const QuadMeta& m0 = mt[0];
+        const u32 lw = static_cast<u32>(lastDimKey_ >> 32);
+        const u32 lh = static_cast<u32>(lastDimKey_);
+        if (m0.renderMode == QUAD_MODE_COLOR &&
+            (fl[0] & (QCMD_OPAQUE | QCMD_HAS_SPEC | QCMD_HW_BLEND | QCMD_HAS_UNITS | QCMD_HAS_SURFACE)) == QCMD_OPAQUE &&
+            (m0.slot == ROOT_SLOT_SENTINEL ||
+             (lw > 0u && lh > 0u &&
+              xform4_[0].z == 0.0f &&
+              rect4_[0].x <= 0.0f && rect4_[0].y <= 0.0f &&
+              (rect4_[0].x + rect4_[0].z) >= static_cast<float>(lw) &&
+              (rect4_[0].y + rect4_[0].w) >= static_cast<float>(lh)))) {
+            caps |= static_cast<u16>(QCMD_ROOT_FOLDED);
+        }
+        summary_.capsMask = caps;
+        summary_.auxMask  = aux;
+        recompute_area_summary();
+    }
+
     template <typename Mask, typename TexLookupFn, typename TexOpaqueFn>
     [[gnu::always_inline]] inline u32 patch_direct_inline(
         Position<Mask>& pos,
@@ -396,11 +507,13 @@ private:
         u32 width,
         u32 height,
         double nowMs,
+        u32 curSpecsEpoch,
+        u32 curUnitsEpoch,
         TexLookupFn&& texLookup,
         TexOpaqueFn&& isTexOpaque
     ) noexcept {
         return execute_quad_gen<QuadGen::PATCH_DIRECT>(
-            pos, st, width, height, nowMs, lastRegimeToken_,
+            pos, st, width, height, nowMs, lastRegimeToken_, curSpecsEpoch, curUnitsEpoch, 0u,
             [](u32, float, u16&, u32&) noexcept {}, texLookup, isTexOpaque);
     }
 
@@ -412,16 +525,21 @@ private:
         u32 height,
         double nowMs,
         u64 curRegimeToken,
+        u32 curSpecsEpoch,
+        u32 curUnitsEpoch,
+        u32 rId,
         TextBinderFn&& textBinder,
         TexLookupFn&& texLookup,
         TexOpaqueFn&& isTexOpaque
     ) noexcept {
         if constexpr (Gen != QuadGen::PATCH_DIRECT) {
             return execute_quad_gen_slow<Gen>(
-                pos, st, width, height, nowMs, curRegimeToken, textBinder, texLookup, isTexOpaque);
+                pos, st, width, height, nowMs, curRegimeToken, curSpecsEpoch, curUnitsEpoch, rId,
+                textBinder, texLookup, isTexOpaque);
         }
         return execute_quad_gen_impl<QuadGen::PATCH_DIRECT>(
-            pos, st, width, height, nowMs, curRegimeToken, textBinder, texLookup, isTexOpaque);
+            pos, st, width, height, nowMs, curRegimeToken, curSpecsEpoch, curUnitsEpoch, rId,
+            textBinder, texLookup, isTexOpaque);
     }
 
     template <QuadGen Gen, typename Mask, typename TextBinderFn, typename TexLookupFn, typename TexOpaqueFn>
@@ -432,12 +550,16 @@ private:
         u32 height,
         double nowMs,
         u64 curRegimeToken,
+        u32 curSpecsEpoch,
+        u32 curUnitsEpoch,
+        u32 rId,
         TextBinderFn&& textBinder,
         TexLookupFn&& texLookup,
         TexOpaqueFn&& isTexOpaque
     ) noexcept {
         return execute_quad_gen_impl<Gen>(
-            pos, st, width, height, nowMs, curRegimeToken, textBinder, texLookup, isTexOpaque);
+            pos, st, width, height, nowMs, curRegimeToken, curSpecsEpoch, curUnitsEpoch, rId,
+            textBinder, texLookup, isTexOpaque);
     }
 
     template <QuadGen Gen, typename Mask, typename TextBinderFn, typename TexLookupFn, typename TexOpaqueFn>
@@ -448,11 +570,119 @@ private:
         u32 height,
         double nowMs,
         u64 curRegimeToken,
+        u32 curSpecsEpoch,
+        u32 curUnitsEpoch,
+        u32 rId,
         TextBinderFn&& textBinder,
         TexLookupFn&& texLookup,
         TexOpaqueFn&& isTexOpaque
     ) noexcept {
         static_assert(Gen != QuadGen::STATIC_REUSE, "STATIC_REUSE returns before execute_quad_gen");
+
+        // ULTRA-FAST PRE-BAKED REGIME SNAPSHOT (runs BEFORE float divides, Specs, unit::Arena, eval* loads!)
+        if constexpr (Gen == QuadGen::REGIME_PLAN) {
+            ++regimePlanHits_;
+            const u32 planIdx = rId & (REGIME_PLAN_CAP - 1u);
+            const RegimeQuadPlan& plan = regimePlans_[planIdx];
+            const u32 curRootColor = pos.active_root_color_packed();
+
+            if (__builtin_expect(
+                    plan.bakedCount != 0u &&
+                    width == static_cast<u32>(plan.bakedW) &&
+                    height == static_cast<u32>(plan.bakedH) &&
+                    curRootColor == plan.bakedRootColor, 1)) {
+                const u32 outCount = plan.bakedCount;
+                assert(rect4_.capacity() >= outCount + 2u && slotToCmd_.capacity() >= pos.capacity_slots());
+                const u32 b0 = plan.bakedBegin;
+                Vec4f*    const dRect  = rect4_.data();
+                Vec4f*    const dXform = xform4_.data();
+                Vec4f*    const dColor = color4_.data();
+                QuadMeta* const dMeta  = meta_.data();
+                u8*       const dFlags = flags_.data();
+                u32*      const dTex   = texIds_.data();
+                const Vec4f*    const sRect  = bakedRectPool_.data()  + b0;
+                const Vec4f*    const sXform = bakedXformPool_.data() + b0;
+                const Vec4f*    const sColor = bakedColorPool_.data() + b0;
+                const QuadMeta* const sMeta  = bakedMetaPool_.data()  + b0;
+                const u32*      const sTex   = bakedTexPool_.data()   + b0;
+#if defined(__wasm_simd128__)
+                const v128_t z = wasm_i32x4_splat(0);
+                wasm_v128_store(dFlags, z);
+                std::memcpy(dFlags, plan.bakedFlags.data(), 10u);
+                for (u32 k = 0u; k < outCount; ++k) {
+                    wasm_v128_store(dRect[k].data(),  wasm_v128_load(sRect[k].data()));
+                    wasm_v128_store(dXform[k].data(), wasm_v128_load(sXform[k].data()));
+                    wasm_v128_store(dColor[k].data(), wasm_v128_load(sColor[k].data()));
+                    dMeta[k] = sMeta[k];
+                    dTex[k]  = sTex[k];
+                }
+                wasm_v128_store(dTex + outCount, z);
+#else
+                std::memset(dFlags, 0, 16u);
+                std::memcpy(dFlags, plan.bakedFlags.data(), 10u);
+                for (u32 k = 0u; k < outCount; ++k) {
+                    dRect[k]  = sRect[k];
+                    dXform[k] = sXform[k];
+                    dColor[k] = sColor[k];
+                    dMeta[k]  = sMeta[k];
+                    dTex[k]   = sTex[k];
+                }
+                for (u32 k = 0u; k < 4u; ++k) dTex[outCount + k] = 0u;
+#endif
+                lastEmittedBB_.clear();
+                const u32 nSlots = plan.slotCount;
+                const u32 bgPos  = plan.bgInsertPos;
+                for (u32 i = 0u; i < nSlots; ++i) {
+                    const u32 s = plan.sortedSlots[i];
+                    slotToCmd_[s] = static_cast<u16>(i + static_cast<u32>(i >= bgPos));
+                    lastEmittedBB_.set_bit(s);
+                }
+
+                // Unified Baked Regime Commit:
+                // - vm == 0: 0 float divides, 0 eval* loads, 0 Specs/Arena, 0 Summary loops!
+                // - vm != 0: 16B SIMD128 rect4_ patch, STILL 0 Specs/Arena/evalMeta!
+                u32 vm = plan.varyingIdxMask;
+                bool allPureOk = true;
+                bool snapSizeChanged = false;
+                if (__builtin_expect(vm != 0u, 0)) {
+                    const float widthF = static_cast<float>(width);
+                    const float heightF = static_cast<float>(height);
+                    const float sx = widthF / pos.stage_w();
+                    const float sy = heightF / pos.stage_h();
+                    const Vec4f* const evalBox4 = pos.eval_box4_ptr();
+                    while (vm != 0u) {
+                        const u32 i = static_cast<u32>(__builtin_ctz(vm));
+                        vm &= (vm - 1u);
+                        const u32 cmdIdx = i + static_cast<u32>(i >= bgPos);
+                        if (__builtin_expect((dFlags[cmdIdx] & QFLAG_PURE_BOX) == 0u, 0) ||
+                            !patch_pure_box_rect(evalBox4[plan.sortedSlots[i]], dRect[cmdIdx], sx, sy, widthF, heightF, snapSizeChanged)) {
+                            allPureOk = false;
+                            break;
+                        }
+                    }
+                }
+                if (__builtin_expect(allPureOk, 1)) {
+                    write_sentinel(outCount);
+                    count_ = outCount;
+                    culledCount_ = 0u;
+                    lastPosPtr_ = &pos;
+                    lastRegimeToken_ = curRegimeToken;
+                    lastTopologyEpoch_ = pos.topology_epoch();
+                    lastSpecsEpoch_ = curSpecsEpoch;
+                    lastUnitsEpoch_ = curUnitsEpoch;
+                    lastDimKey_ = (static_cast<u64>(width) << 32) | static_cast<u64>(height);
+                    lastRootColor_ = curRootColor;
+                    lastVisualExactKey_ = st.visualExactKey;
+                    lastHasActiveText_ = false;
+                    lastHasBgCandidate_ = false;
+                    lastFullMasksValid_ = false;
+                    ++streamTopoGen_;
+                    summary_ = regimeSummaries_[planIdx];
+                    if (snapSizeChanged) [[unlikely]] { recompute_area_summary(); }
+                    return outCount;
+                }
+            }
+        }
 
         const float widthF = static_cast<float>(width);
         const float heightF = static_cast<float>(height);
@@ -468,9 +698,6 @@ private:
         const Mask& evalVisBB            = pos.eval_visible_bb();
         const Mask& evalCustPivotBB      = pos.eval_custom_pivot_bb();
         const Mask& evalNonZeroRotBB     = pos.eval_non_zero_rot_bb();
-        const bool anySpecs = Specs::get().any();
-        const bool anyProj  = Specs::get().any_project();
-        const bool anyUnits = unit::Arena::get().any();
 
         const auto compute_slot_caps_flags = [&](
             u32 slot, u8 baseFlags, u8 renderMode, u32 texId, float quadW, float quadH, float alpha
@@ -478,21 +705,21 @@ private:
             u8 f = baseFlags;
             if (renderMode == QUAD_MODE_TEXT) f |= QCMD_NO_PULL;
             bool canOpaque = true;
-            if (anySpecs) [[unlikely]] {
-                if (const Spec* sp = Specs::get().at(slot)) {
+            if (pos.specs().any()) [[unlikely]] {
+                if (const Spec* sp = pos.specs().at(slot)) {
                     if ((sp->flags & spec_f::CANCEL) != 0u || sp->has_any_gpu_fx() || sp->auxMask != 0ULL) f |= QCMD_HAS_SPEC;
                     if (sp->hw_blend()) f |= QCMD_HW_BLEND;
                     if (sp->needs_backdrop() || sp->gridN > 1u || sp->has_project()) f |= QCMD_NO_PULL;
                     if ((sp->flags & spec_f::CANCEL) != 0u || sp->hw_blend() || sp->needs_backdrop() ||
                         sp->gridN > 1u || sp->padPx != 0u || sp->has_project() ||
                         (sp->auxMask & (effect_algebra::AUX_MIP_PYRAMID | effect_algebra::AUX_HISTORY_RING)) != 0ULL ||
-                        (sp->has_shader() && !Specs::get().is_spec_opaque_out(*sp))) {
+                        (sp->has_shader() && !pos.specs().is_spec_opaque_out(*sp))) {
                         canOpaque = false;
                     }
                 }
             }
-            if (anyUnits) [[unlikely]] {
-                if (unit::Arena::get().has(slot)) {
+            if (pos.units().any()) [[unlikely]] {
+                if (pos.units().has(slot)) {
                     canOpaque = false;
                     f |= static_cast<u8>(QCMD_HAS_UNITS | QCMD_NO_PULL);
                 }
@@ -543,8 +770,8 @@ private:
 
             rotRad = xf.x * DEG_TO_RAD_F32;
 
-            if (__builtin_expect(anyProj, 0)) {
-                if (const Spec* sp = Specs::get().at(slot); sp && sp->has_project()) {
+            if (__builtin_expect(pos.specs().any_project(), 0)) {
+                if (const Spec* sp = pos.specs().at(slot); sp && sp->has_project()) {
                     return (quadW > 0.0f) & (quadH > 0.0f);
                 }
             }
@@ -601,7 +828,13 @@ private:
                 color4_[cmdIdx] = Vec4f{1.0f, 1.0f, 1.0f, op};
 #endif
                 texIds_[cmdIdx] = texId;
-                flags_[cmdIdx]  = compute_slot_caps_flags(slot, 0u, QUAD_MODE_TEXTURE, texId, quadW, quadH, op);
+                u8 fl = compute_slot_caps_flags(slot, 0u, QUAD_MODE_TEXTURE, texId, quadW, quadH, op);
+                if ((fl & (QCMD_HAS_SURFACE | QCMD_HAS_SPEC | QCMD_HAS_UNITS)) == 0u &&
+                    texId != 0u && quadW > 0.0f && quadH > 0.0f &&
+                    pos.pure_box_slots_bb().test_bit(slot)) {
+                    fl |= QFLAG_PURE_BOX;
+                }
+                flags_[cmdIdx] = fl;
                 return;
             }
 
@@ -611,29 +844,22 @@ private:
             u16 gSlot = 0u;
             u8 hasTextBg = 0u;
             float cr = 1.0f, cg = 1.0f, cb = 1.0f, ca = op;
+            bool handledText = false;
             if constexpr (Gen != QuadGen::PATCH_DIRECT && Gen != QuadGen::REGIME_PLAN) {
                 if (mt.opCode == CMD_DRAW_TEXT) {
                     gSlot = glyphSlot;
                     texId = atlasTex;
                     rMode = QUAD_MODE_TEXT;
-                    baseFlags = txt::FlowArena::instance().is_flow(slot) ? QCMD_FLOW_TEXT : 0u;
+                    baseFlags = pos.flows().is_flow(slot) ? QCMD_FLOW_TEXT : 0u;
                     const ColorRGBA pm = pos.resolve_slot_color(slot, nowTp).premultiply_alpha(op);
                     cr = pm.r; cg = pm.g; cb = pm.b; ca = pm.a;
                     hasTextBg = ((pos.resolve_text_bg_color(slot) >> 24) != 0u) ? 1u : 0u;
-                } else if (mt.opCode == CMD_DRAW_PATH) {
-                    texId = texLookup(slot, 0u);
-                    rMode = (texId != 0u) ? QUAD_MODE_TEXTURE : QUAD_MODE_COLOR;
-                    const bool hasStroke = pos.slot_block(slot).template get_value<bool, path_bit::HAS_STROKE, 1>();
-                    if (!(hasStroke && texId != 0u)) {
-                        const ColorRGBA pm = pos.resolve_slot_color(slot, nowTp).premultiply_alpha(op);
-                        cr = pm.r; cg = pm.g; cb = pm.b; ca = pm.a;
-                    }
-                } else {
-                    const ColorRGBA pm = pos.resolve_slot_color(slot, nowTp).premultiply_alpha(op);
-                    cr = pm.r; cg = pm.g; cb = pm.b; ca = pm.a;
+                    handledText = true;
                 }
             } else {
-                assert(mt.opCode != CMD_DRAW_TEXT && "CMD_DRAW_TEXT unreachable in QuadGen::PATCH_DIRECT");
+                assert(mt.opCode != CMD_DRAW_TEXT && "CMD_DRAW_TEXT unreachable in PATCH_DIRECT/REGIME_PLAN");
+            }
+            if (!handledText) {
                 if (mt.opCode == CMD_DRAW_PATH) {
                     texId = texLookup(slot, 0u);
                     rMode = (texId != 0u) ? QUAD_MODE_TEXTURE : QUAD_MODE_COLOR;
@@ -654,13 +880,7 @@ private:
 #endif
             meta_[cmdIdx]   = QuadMeta{ static_cast<u16>(slot), gSlot, static_cast<u8>(mt.opCode), rMode, 1u, hasTextBg };
             texIds_[cmdIdx] = (rMode != QUAD_MODE_COLOR) ? texId : 0u;
-            u8 fl = compute_slot_caps_flags(slot, baseFlags, rMode, texId, quadW, quadH, ca);
-            if (rMode == QUAD_MODE_TEXTURE && texId != 0u && quadW > 0.0f && quadH > 0.0f &&
-                !pos.has_surface(slot) &&
-                pos.pure_box_slots_bb().test_bit(slot)) {
-                fl |= QFLAG_PURE_BOX;
-            }
-            flags_[cmdIdx] = fl;
+            flags_[cmdIdx]  = compute_slot_caps_flags(slot, baseFlags, rMode, texId, quadW, quadH, ca);
         };
 
         constexpr u32 kDrawableOpMask =
@@ -669,32 +889,26 @@ private:
 
         // ULTRA-FAST 16B-ONLY PATCH_DIRECT (3 L1 cacheline touches: slotToCmd_, flags_, evalBox4 -> 1 v128_store rect4_!):
         // ZERO loads of evalMeta, evalXform4, meta_, color4_, texIds_, or prior rect4_ for QFLAG_PURE_BOX slots!
+        bool patchTopoChanged = false;
+        bool patchSizeChanged = false;
         const auto patchSlotInPlace = [&](u32 slot) noexcept {
             const u16 cmdIdx = slotToCmd_[slot];
             assert(cmdIdx < count_);
             if (__builtin_expect((flags_[cmdIdx] & QFLAG_PURE_BOX) != 0u, 1)) {
-                const Vec4f& bx = evalBox4[slot];
-                const float qX = bx.x * sx;
-                const float qY = bx.y * sy;
-                const float qW = stockcut::max(0.0f, (bx.z - bx.x) * sx);
-                const float qH = stockcut::max(0.0f, (bx.w - bx.y) * sy);
-                if (__builtin_expect(
-                        ((qX + qW) > 0.0f) & (qX < widthF) & ((qY + qH) > 0.0f) & (qY < heightF) & (qW > 0.0f) & (qH > 0.0f), 1)) {
-#if defined(__wasm_simd128__)
-                    wasm_v128_store(rect4_[cmdIdx].data(), wasm_f32x4_make(qX, qY, qW, qH));
-#else
-                    rect4_[cmdIdx] = Vec4f{qX, qY, qW, qH};
-#endif
+                if (patch_pure_box_rect(evalBox4[slot], rect4_[cmdIdx], sx, sy, widthF, heightF, patchSizeChanged)) {
                     return;
                 }
                 flags_[cmdIdx] &= static_cast<u8>(~QFLAG_PURE_BOX);
+                patchTopoChanged = true;
             }
+            if (__builtin_expect(cmdIdx == 0u, 0)) patchTopoChanged = true;
             const QuadMeta& qm = meta_[cmdIdx];
+            const bool nonTextOp = (Gen == QuadGen::PATCH_DIRECT) ? true : (qm.opCode != CMD_DRAW_TEXT);
             if (__builtin_expect(
                     pos.anim_plane_mask(slot) == Plane::Opacity &&
                     evalVisBB.test_bit(slot) &&
                     qm.visible != 0u &&
-                    qm.opCode != CMD_DRAW_TEXT, 0)) {
+                    nonTextOp, 0)) {
                 const float newAlpha = evalXform4[slot].y;
                 const float oldAlpha = color4_[cmdIdx].w;
                 if (newAlpha > OPACITY_EPSILON &&
@@ -728,6 +942,7 @@ private:
                 if (__builtin_expect(((qX + qW) > 0.0f) & (qX < widthF) & ((qY + qH) > 0.0f) & (qY < heightF), 1)) {
                     Vec4f& dstRect = rect4_[cmdIdx];
                     const bool oldZeroArea = (dstRect.z <= 0.0f) | (dstRect.w <= 0.0f);
+                    if (__builtin_expect((dstRect.z != qW) | (dstRect.w != qH), 0)) patchSizeChanged = true;
 #if defined(__wasm_simd128__)
                     wasm_v128_store(dstRect.data(), wasm_f32x4_make(qX, qY, qW, qH));
 #else
@@ -746,16 +961,20 @@ private:
                         texIds_[cmdIdx] = newTex;
                         u8 fl = compute_slot_caps_flags(
                             slot, 0u, QUAD_MODE_TEXTURE, newTex, qW, qH, newAlpha);
-                        if (newTex != 0u && qW > 0.0f && qH > 0.0f && pos.pure_box_slots_bb().test_bit(slot)) {
+                        if ((fl & (QCMD_HAS_SURFACE | QCMD_HAS_SPEC | QCMD_HAS_UNITS)) == 0u &&
+                            newTex != 0u && qW > 0.0f && qH > 0.0f && pos.pure_box_slots_bb().test_bit(slot)) {
                             fl |= QFLAG_PURE_BOX;
                         }
                         flags_[cmdIdx] = fl;
+                        patchTopoChanged = true;
                     }
                     return;
                 }
                 commit_quad_sink(cmdIdx, slot);
+                patchTopoChanged = true;
                 return;
             }
+            patchTopoChanged = true;
             const bool preVis = evalVisBB.test_bit(slot) &
                                 (evalXform4[slot].y > OPACITY_EPSILON) &
                                 ((kDrawableOpMask & (1u << mt.opCode)) != 0u);
@@ -776,103 +995,17 @@ private:
         if constexpr (Gen == QuadGen::PATCH_DIRECT) {
             st.dirtyBB.for_each_active(patchSlotInPlace);
             lastVisualExactKey_ = st.visualExactKey;
+            if (patchTopoChanged) [[unlikely]] { ++streamTopoGen_; recompute_summary(pos.specs()); }
+            else if (patchSizeChanged) [[unlikely]] { recompute_area_summary(); }
             return count_;
         }
 
         if constexpr (Gen == QuadGen::REGIME_PLAN) {
-            ++regimePlanHits_;
-            const u32 rId = pos.current_regime_id();
-            const RegimeQuadPlan& plan = regimePlans_[rId];
+            // Unbaked / resized / non-pure-box fallback for REGIME_PLAN (baked fast path already returned at top!)
+            const u32 planIdx = rId & (REGIME_PLAN_CAP - 1u);
+            const RegimeQuadPlan& plan = regimePlans_[planIdx];
             ensure_stream_capacity(static_cast<u32>(plan.slotCount) + 1u);
-            const u32 curRootColor = pos.active_root_color_packed();
-
-            // Pre-Baked Regime SoA Snapshot Fast Path (compact 44B L1-resident plan + inline SIMD128 restore!)
-            if (__builtin_expect(
-                    plan.bakedCount != 0u &&
-                    width == static_cast<u32>(plan.bakedW) &&
-                    height == static_cast<u32>(plan.bakedH) &&
-                    curRootColor == plan.bakedRootColor, 1)) {
-                const u32 outCount = plan.bakedCount;
-                const u32 b0 = plan.bakedBegin;
-                Vec4f*    const dRect  = rect4_.data();
-                Vec4f*    const dXform = xform4_.data();
-                Vec4f*    const dColor = color4_.data();
-                QuadMeta* const dMeta  = meta_.data();
-                u8*       const dFlags = flags_.data();
-                u32*      const dTex   = texIds_.data();
-                const Vec4f*    const sRect  = bakedRectPool_.data()  + b0;
-                const Vec4f*    const sXform = bakedXformPool_.data() + b0;
-                const Vec4f*    const sColor = bakedColorPool_.data() + b0;
-                const QuadMeta* const sMeta  = bakedMetaPool_.data()  + b0;
-                const u32*      const sTex   = bakedTexPool_.data()   + b0;
-#if defined(__wasm_simd128__)
-                const v128_t z = wasm_i32x4_splat(0);
-                wasm_v128_store(dFlags, z);
-                std::memcpy(dFlags, plan.bakedFlags.data(), 10u);
-                for (u32 k = 0u; k < outCount; ++k) {
-                    wasm_v128_store(dRect[k].data(),  wasm_v128_load(sRect[k].data()));
-                    wasm_v128_store(dXform[k].data(), wasm_v128_load(sXform[k].data()));
-                    wasm_v128_store(dColor[k].data(), wasm_v128_load(sColor[k].data()));
-                    dMeta[k] = sMeta[k];
-                    dTex[k]  = sTex[k];
-                }
-                wasm_v128_store(dTex + outCount, z);
-#else
-                std::memset(dFlags, 0, 16u);
-                std::memcpy(dFlags, plan.bakedFlags.data(), 10u);
-                for (u32 k = 0u; k < outCount; ++k) {
-                    dRect[k]  = sRect[k];
-                    dXform[k] = sXform[k];
-                    dColor[k] = sColor[k];
-                    dMeta[k]  = sMeta[k];
-                    dTex[k]   = sTex[k];
-                }
-                for (u32 k = 0u; k < 4u; ++k) dTex[outCount + k] = 0u;
-#endif
-                bool snapshotOk = true;
-                lastEmittedBB_.clear();
-                u32 vm = plan.varyingIdxMask;
-                while (vm != 0u) {
-                    const u32 i = static_cast<u32>(__builtin_ctz(vm));
-                    vm &= (vm - 1u);
-                    const u32 slot = plan.sortedSlots[i];
-                    if (__builtin_expect(!evalVisBB.test_bit(slot) | (evalXform4[slot].y <= OPACITY_EPSILON), 0)) {
-                        snapshotOk = false;
-                        break;
-                    }
-                    float qX = 0.0f, qY = 0.0f, qW = 0.0f, qH = 0.0f, pX = 0.0f, pY = 0.0f, rot = 0.0f;
-                    u16 gSlot = 0u;
-                    u32 aTex = 0u;
-                    if (__builtin_expect(!resolve_quad_step1(slot, qX, qY, qW, qH, pX, pY, rot, gSlot, aTex), 0)) {
-                        snapshotOk = false;
-                        break;
-                    }
-                    const u32 cmdIdx = i + static_cast<u32>(i >= plan.bgInsertPos);
-                    commit_quad_step2(cmdIdx, slot, qX, qY, qW, qH, pX, pY, rot, gSlot, aTex);
-                    slotToCmd_[slot] = static_cast<u16>(cmdIdx);
-                    lastEmittedBB_.set_bit(slot);
-                }
-                if (__builtin_expect(snapshotOk, 1)) {
-                    write_sentinel(outCount);
-                    count_ = outCount;
-                    culledCount_ = 0u;
-                    lastPosPtr_ = &pos;
-                    lastRegimeToken_ = curRegimeToken;
-                    lastTopologyEpoch_ = pos.topology_epoch();
-                    lastSpecsEpoch_ = Specs::get().epoch();
-                    lastUnitsEpoch_ = unit::Arena::get().epoch();
-                    lastWidth_ = width;
-                    lastHeight_ = height;
-                    lastRootColor_ = curRootColor;
-                    lastVisualExactKey_ = st.visualExactKey;
-                    lastHasActiveText_ = false;
-                    lastHasBgCandidate_ = false;
-                    lastFullMasksValid_ = false;
-                    lastRegimeId_ = rId;
-                    lastActiveHash_ = pos.current_regime().activeHash;
-                    return outCount;
-                }
-            }
+            assert(slotToCmd_.capacity() >= pos.capacity_slots());
 
             u32 outCount = 0u;
             u32 culled = 0u;
@@ -895,9 +1028,16 @@ private:
             };
             const u32 n = plan.slotCount;
             const u32 bgPos = plan.bgInsertPos;
+            const u16* const slots = (n <= 8u) ? plan.sortedSlots.data() : (planSlotsPool_.data() + plan.poolBegin);
             for (u32 i = 0u; i < n; ++i) {
                 if (i == bgPos) emitBgFast();
-                const u32 slot = plan.sortedSlots[i];
+                if (i + 4u < n) [[likely]] {
+                    const u32 pfSlot = slots[i + 4u];
+                    __builtin_prefetch(&evalBox4[pfSlot], 0, 1);
+                    __builtin_prefetch(&evalXform4[pfSlot], 0, 1);
+                    __builtin_prefetch(&evalMeta[pfSlot], 0, 1);
+                }
+                const u32 slot = slots[i];
                 if (!evalVisBB.test_bit(slot) | (evalXform4[slot].y <= OPACITY_EPSILON)) continue;
                 float qX = 0.0f, qY = 0.0f, qW = 0.0f, qH = 0.0f, pX = 0.0f, pY = 0.0f, rot = 0.0f;
                 u16 gSlot = 0u;
@@ -919,17 +1059,16 @@ private:
             lastPosPtr_ = &pos;
             lastRegimeToken_ = curRegimeToken;
             lastTopologyEpoch_ = pos.topology_epoch();
-            lastSpecsEpoch_ = Specs::get().epoch();
-            lastUnitsEpoch_ = unit::Arena::get().epoch();
-            lastWidth_ = width;
-            lastHeight_ = height;
+            lastSpecsEpoch_ = curSpecsEpoch;
+            lastUnitsEpoch_ = curUnitsEpoch;
+            lastDimKey_ = (static_cast<u64>(width) << 32) | static_cast<u64>(height);
             lastRootColor_ = pos.active_root_color_packed();
             lastVisualExactKey_ = st.visualExactKey;
             lastHasActiveText_ = false;
             lastHasBgCandidate_ = false;
             lastFullMasksValid_ = false;
-            lastRegimeId_ = pos.current_regime_id();
-            lastActiveHash_ = pos.current_regime().activeHash;
+            ++streamTopoGen_;
+            recompute_summary(pos.specs());
             return outCount;
         }
 
@@ -947,8 +1086,6 @@ private:
         const Mask& bgTypeBB = pos.template by_type_bb<MediaType::Background>();
         const bool hasBgCandidate = (active & bgTypeBB).any();
 
-        const u32 curSpecsEpoch = Specs::get().epoch();
-        const u32 curUnitsEpoch = unit::Arena::get().epoch();
         constexpr bool kSameRegimeKnown = (Gen == QuadGen::PATCH_GENERAL);
         const bool sameHeaderTopology = kSameRegimeKnown || (
             lastFullMasksValid_ &&
@@ -956,8 +1093,7 @@ private:
             (curTopologyEpoch == lastTopologyEpoch_) &&
             (curSpecsEpoch == lastSpecsEpoch_) &&
             (curUnitsEpoch == lastUnitsEpoch_) &&
-            (width == lastWidth_) &&
-            (height == lastHeight_) &&
+            (((static_cast<u64>(width) << 32) | static_cast<u64>(height)) == lastDimKey_) &&
             (curRootColor == lastRootColor_) &&
             (active == lastActiveBB_) &&
             (rawOccludedActive == lastRawOccludedBB_) &&
@@ -992,6 +1128,8 @@ private:
                 lastHasActiveText_ = hasActiveText;
                 lastHasBgCandidate_ = hasBgCandidate;
                 write_sentinel(count_);
+                if (patchTopoChanged) [[unlikely]] { ++streamTopoGen_; recompute_summary(pos.specs()); }
+                else if (patchSizeChanged) [[unlikely]] { recompute_area_summary(); }
                 return count_;
             }
         }
@@ -1190,14 +1328,14 @@ private:
         clear_soa_tail(outCount);
         count_ = outCount;
         culledCount_ = culled;
+        ++streamTopoGen_;
 
         lastPosPtr_ = &pos;
         lastRegimeToken_ = curRegimeToken;
         lastTopologyEpoch_ = curTopologyEpoch;
         lastSpecsEpoch_ = curSpecsEpoch;
         lastUnitsEpoch_ = curUnitsEpoch;
-        lastWidth_ = width;
-        lastHeight_ = height;
+        lastDimKey_ = (static_cast<u64>(width) << 32) | static_cast<u64>(height);
         lastRootColor_ = curRootColor;
         lastVisualExactKey_ = st.visualExactKey;
         lastActiveBB_ = active;
@@ -1206,84 +1344,148 @@ private:
         lastHasActiveText_ = hasActiveText;
         lastHasBgCandidate_ = hasBgCandidate;
         lastFullMasksValid_ = true;
+        recompute_summary(pos.specs());
 
-        // Populate O(1) Direct-Indexed 44B RegimeQuadPlan + Packed Pure SoA Snapshot
-        const u32 rId = pos.current_regime_id();
-        lastRegimeId_ = (st.regimeId == rId) ? rId : INVALID_U32;
-        lastActiveHash_ = (st.regimeId == rId) ? pos.current_regime().activeHash : 0ULL;
-        if (!hasActiveText && !hasBgCandidate && rawUpperOpaqueTiles == 0ULL &&
-            st.regimeId == rId && rId < REGIME_PLAN_CAP)
+        // Populate O(1) Direct-Mapped 64B Cacheline RegimeQuadPlan (<=8 inline + 9..65535 via planSlotsPool_!)
+        const u32 planRId = (Gen == QuadGen::FULL_REBUILD) ? rId : pos.current_regime_id();
+        const u32 curPosEpoch = pos.configuration_epoch();
+        if (!hasActiveText && !hasBgCandidate && rawUpperOpaqueTiles == 0ULL && st.regimeId == planRId)
         {
             const auto topoCand = ((active & pos.drawable_visual_bb()) - culledSlotsBB) - rawOccludedActive;
             const u32 candCnt = topoCand.popcount();
-            if (candCnt <= 8u) {
-                if (&pos != regimePlanPosPtr_ || curTopologyEpoch != regimePlanTopoEpoch_ ||
+            if (candCnt <= 0xFFFFu) {
+                if (&pos != regimePlanPosPtr_ || curPosEpoch != regimePlanPosEpoch_ ||
                     curSpecsEpoch != regimePlanSpecsEpoch_ || curUnitsEpoch != regimePlanUnitsEpoch_) {
                     regimePlanPosPtr_ = &pos;
-                    regimePlanTopoEpoch_ = curTopologyEpoch;
+                    regimePlanPosEpoch_ = curPosEpoch;
                     regimePlanSpecsEpoch_ = curSpecsEpoch;
                     regimePlanUnitsEpoch_ = curUnitsEpoch;
                     bakedCmdUsed_ = 0u;
+                    planSlotsUsed_ = 0u;
                     ++curPlanGen_;
                     if (curPlanGen_ == 0u) {
                         for (u32 i = 0u; i < REGIME_PLAN_CAP; ++i) regimePlans_[i].gen = 0u;
                         curPlanGen_ = 1u;
                     }
                 }
-                MultiArray<u32, 8> packed;
-                u32 n = 0u;
-                topoCand.for_each_active([&](u32 s) noexcept {
-                    const u32 key = (static_cast<u32>(pos.slot_to_z_rank(s)) << 16u) | s;
-                    u32 j = n++;
-                    while (j > 0u && packed[j - 1u] > key) {
-                        packed[j] = packed[j - 1u];
-                        --j;
+                const u32 planIdx = planRId & (REGIME_PLAN_CAP - 1u);
+                RegimeQuadPlan& plan = regimePlans_[planIdx];
+                if (candCnt <= 8u) {
+                    const bool reuseBakedSlot =
+                        (plan.gen == curPlanGen_) && (plan.regimeId == planRId) &&
+                        (plan.bakedCount != 0u) && (outCount <= static_cast<u32>(plan.bakedCount));
+                    const u32 existingBakedBegin = plan.bakedBegin;
+                    MultiArray<u32, 8> packed;
+                    u32 n = 0u;
+                    topoCand.for_each_active([&](u32 s) noexcept {
+                        const u32 key = (static_cast<u32>(pos.slot_to_z_rank(s)) << 16u) | s;
+                        u32 j = n++;
+                        while (j > 0u && packed[j - 1u] > key) {
+                            packed[j] = packed[j - 1u];
+                            --j;
+                        }
+                        packed[j] = key;
+                    });
+                    const u32 bgInsertRank = pos.base_bg_insert_rank();
+                    u16 bgPos = static_cast<u16>(n);
+                    u8 varMask = 0u;
+                    const auto& contBB = pos.continuous_tracks_bb();
+                    for (u32 i = 0u; i < n; ++i) {
+                        if (bgPos == n && (packed[i] >> 16u) >= bgInsertRank) bgPos = static_cast<u16>(i);
+                        const u16 s = static_cast<u16>(packed[i] & 0xFFFFu);
+                        plan.sortedSlots[i] = s;
+                        if (contBB.test_bit(s)) varMask |= static_cast<u8>(1u << i);
                     }
-                    packed[j] = key;
-                });
-                const u32 bgInsertRank = pos.base_bg_insert_rank();
-                u8 bgPos = static_cast<u8>(n);
-                u8 varMask = 0u;
-                const auto& contBB = pos.continuous_tracks_bb();
-                RegimeQuadPlan& plan = regimePlans_[rId];
-                for (u32 i = 0u; i < n; ++i) {
-                    if (bgPos == n && (packed[i] >> 16u) >= bgInsertRank) bgPos = static_cast<u8>(i);
-                    const u16 s = static_cast<u16>(packed[i] & 0xFFFFu);
-                    plan.sortedSlots[i] = s;
-                    if (contBB.test_bit(s)) varMask |= static_cast<u8>(1u << i);
+                    plan.regimeId = planRId;
+                    plan.poolBegin = 0u;
+                    plan.slotCount = static_cast<u16>(n);
+                    plan.bgInsertPos = bgPos;
+                    plan.varyingIdxMask = varMask;
+                    plan.bakedCount = 0u;
+                    const u32 bakeOffset = reuseBakedSlot ? existingBakedBegin : bakedCmdUsed_;
+                    if (outCount == n + 1u && outCount <= 9u && culled == 0u &&
+                        width <= 0xFFFFu && height <= 0xFFFFu &&
+                        (reuseBakedSlot || (bakedCmdUsed_ + outCount <= BAKED_CMD_POOL_MAX))) {
+                        const u32 needed = bakeOffset + outCount;
+                        if (needed > bakedRectPool_.capacity()) [[unlikely]] {
+                            bakedRectPool_.ensure_zeroed(needed);
+                            bakedXformPool_.ensure_zeroed(needed);
+                            bakedColorPool_.ensure_zeroed(needed);
+                            bakedMetaPool_.ensure_zeroed(needed);
+                            bakedTexPool_.ensure_zeroed(needed);
+                        }
+                        if (bakedRectPool_.data() && bakedTexPool_.data()) {
+                            plan.bakedBegin = static_cast<u16>(bakeOffset);
+                            plan.bakedCount = static_cast<u8>(outCount);
+                            plan.bakedW = static_cast<u16>(width);
+                            plan.bakedH = static_cast<u16>(height);
+                            plan.bakedRootColor = curRootColor;
+                            std::memcpy(bakedRectPool_.data()  + bakeOffset, rect4_.data(),  static_cast<usize>(outCount) * sizeof(Vec4f));
+                            std::memcpy(bakedXformPool_.data() + bakeOffset, xform4_.data(), static_cast<usize>(outCount) * sizeof(Vec4f));
+                            std::memcpy(bakedColorPool_.data() + bakeOffset, color4_.data(), static_cast<usize>(outCount) * sizeof(Vec4f));
+                            std::memcpy(bakedMetaPool_.data()  + bakeOffset, meta_.data(),   static_cast<usize>(outCount) * sizeof(QuadMeta));
+                            std::memcpy(bakedTexPool_.data()   + bakeOffset, texIds_.data(), static_cast<usize>(outCount) * sizeof(u32));
+                            plan.bakedFlags.fill(0u);
+                            std::memcpy(plan.bakedFlags.data(), flags_.data(), static_cast<usize>(outCount) * sizeof(u8));
+                            regimeSummaries_[planIdx] = summary_;
+                            if (!reuseBakedSlot) bakedCmdUsed_ += outCount;
+                        }
+                    }
+                    plan.gen = curPlanGen_;
+                } else {
+                    const bool reusePlanSlots =
+                        (plan.gen == curPlanGen_) && (plan.regimeId == planRId) &&
+                        (plan.slotCount > 8u) && (candCnt <= static_cast<u32>(plan.slotCount));
+                    const u32 slotOffset = reusePlanSlots ? plan.poolBegin : planSlotsUsed_;
+                    if (reusePlanSlots || (planSlotsUsed_ + candCnt <= PLAN_SLOTS_POOL_MAX)) {
+                        const u32 needed = slotOffset + candCnt;
+                        if (needed > planSlotsPool_.capacity()) [[unlikely]] {
+                            planSlotsPool_.ensure_zeroed(needed);
+                        }
+                        if (planSlotsPool_.data()) {
+                            u16* const dst = planSlotsPool_.data() + slotOffset;
+                            u32 n = 0u;
+                            u16 bgPos = static_cast<u16>(candCnt);
+                            if (bucketCount <= 8u || candCnt >= bucketCount) {
+                                constexpr i32 BASE_BACKGROUND_Z = -1;
+                                bool bgFound = false;
+                                for (u32 level = 0u; level < bucketCount; ++level) {
+                                    if (!bgFound && pos.z_bucket_level(level) >= BASE_BACKGROUND_Z) {
+                                        bgPos = static_cast<u16>(n);
+                                        bgFound = true;
+                                    }
+                                    (pos.z_bucket_view(level) & topoCand).for_each_active([&](u32 s) noexcept {
+                                        dst[n++] = static_cast<u16>(s);
+                                    });
+                                }
+                                if (!bgFound) bgPos = static_cast<u16>(n);
+                            } else {
+                                Mask zRankMask;
+                                topoCand.for_each_active([&](u32 s) noexcept {
+                                    zRankMask.set_bit(pos.slot_to_z_rank(s));
+                                });
+                                const u32 bgInsertRank = pos.base_bg_insert_rank();
+                                bool bgFound = false;
+                                zRankMask.for_each_active([&](u32 rank) noexcept {
+                                    if (!bgFound && rank >= bgInsertRank) {
+                                        bgPos = static_cast<u16>(n);
+                                        bgFound = true;
+                                    }
+                                    dst[n++] = static_cast<u16>(pos.z_rank_to_slot(rank));
+                                });
+                                if (!bgFound) bgPos = static_cast<u16>(n);
+                            }
+                            plan.regimeId = planRId;
+                            plan.poolBegin = slotOffset;
+                            plan.slotCount = static_cast<u16>(n);
+                            plan.bgInsertPos = bgPos;
+                            plan.varyingIdxMask = 0u;
+                            plan.bakedCount = 0u;
+                            plan.gen = curPlanGen_;
+                            if (!reusePlanSlots) planSlotsUsed_ += n;
+                        }
+                    }
                 }
-                plan.slotCount = static_cast<u8>(n);
-                plan.bgInsertPos = bgPos;
-                plan.varyingIdxMask = varMask;
-                plan.bakedCount = 0u;
-                if (outCount == n + 1u && outCount <= 9u && culled == 0u &&
-                    width <= 0xFFFFu && height <= 0xFFFFu &&
-                    bakedCmdUsed_ + outCount <= BAKED_CMD_POOL_MAX) {
-                    const u32 needed = bakedCmdUsed_ + outCount;
-                    if (needed > bakedRectPool_.capacity()) [[unlikely]] {
-                        bakedRectPool_.ensure_zeroed(needed);
-                        bakedXformPool_.ensure_zeroed(needed);
-                        bakedColorPool_.ensure_zeroed(needed);
-                        bakedMetaPool_.ensure_zeroed(needed);
-                        bakedTexPool_.ensure_zeroed(needed);
-                    }
-                    if (bakedRectPool_.data() && bakedTexPool_.data()) {
-                        plan.bakedBegin = static_cast<u16>(bakedCmdUsed_);
-                        plan.bakedCount = static_cast<u8>(outCount);
-                        plan.bakedW = static_cast<u16>(width);
-                        plan.bakedH = static_cast<u16>(height);
-                        plan.bakedRootColor = curRootColor;
-                        std::memcpy(bakedRectPool_.data()  + bakedCmdUsed_, rect4_.data(),  static_cast<usize>(outCount) * sizeof(Vec4f));
-                        std::memcpy(bakedXformPool_.data() + bakedCmdUsed_, xform4_.data(), static_cast<usize>(outCount) * sizeof(Vec4f));
-                        std::memcpy(bakedColorPool_.data() + bakedCmdUsed_, color4_.data(), static_cast<usize>(outCount) * sizeof(Vec4f));
-                        std::memcpy(bakedMetaPool_.data()  + bakedCmdUsed_, meta_.data(),   static_cast<usize>(outCount) * sizeof(QuadMeta));
-                        std::memcpy(bakedTexPool_.data()   + bakedCmdUsed_, texIds_.data(), static_cast<usize>(outCount) * sizeof(u32));
-                        plan.bakedFlags.fill(0u);
-                        std::memcpy(plan.bakedFlags.data(), flags_.data(), static_cast<usize>(outCount) * sizeof(u8));
-                        bakedCmdUsed_ += outCount;
-                    }
-                }
-                plan.gen = curPlanGen_;
             }
         }
         return outCount;
@@ -1329,43 +1531,45 @@ public:
             // Ensure next frame re-reads unmodified base geometry from Position<> (no double-transform!)
             lastRegimeToken_ = 0ULL;
             lastVisualExactKey_ = 0ULL;
+            ++streamTopoGen_;
+            recompute_area_summary();
         }
     }
 
 private:
 
-    static constexpr u32 BAKED_CMD_POOL_MAX = 2048u;
+    static constexpr u32 BAKED_CMD_POOL_MAX  = 2048u;
+    static constexpr u32 PLAN_SLOTS_POOL_MAX = 65536u;
 
-    struct RegimeQuadPlan {
+    struct alignas(64) RegimeQuadPlan {
         u32 gen            = 0u;           //  0.. 3
-        u32 bakedRootColor = 0u;           //  4.. 7
-        u16 bakedBegin     = 0u;           //  8.. 9
-        u16 bakedW         = 0u;           // 10..11
-        u16 bakedH         = 0u;           // 12..13
-        u8  slotCount      = 0u;           // 14
-        u8  bgInsertPos    = 0u;           // 15
-        u8  bakedCount     = 0u;           // 16
-        u8  varyingIdxMask = 0u;           // 17
-        MultiArray<u16, 8> sortedSlots;    // 18..33
-        MultiArray<u8, 10> bakedFlags;     // 34..43 (zero-padded inline SoA flags for <=9 quads)
+        u32 regimeId       = INVALID_U32;  //  4.. 7 (exact tag for unbounded rId!)
+        u32 bakedRootColor = 0u;           //  8..11
+        u32 poolBegin      = 0u;           // 12..15 (offset in planSlotsPool_ when slotCount > 8)
+        u16 slotCount      = 0u;           // 16..17 (0..65535!)
+        u16 bgInsertPos    = 0u;           // 18..19 (0..65535!)
+        u16 bakedBegin     = 0u;           // 20..21
+        u16 bakedW         = 0u;           // 22..23
+        u16 bakedH         = 0u;           // 24..25
+        u8  bakedCount     = 0u;           // 26
+        u8  varyingIdxMask = 0u;           // 27
+        MultiArray<u16, 8> sortedSlots;    // 28..43 (inline fast path for <=8 slots)
+        MultiArray<u8, 10> bakedFlags;     // 44..53 (zero-padded inline SoA flags for <=9 quads)
     };
-    static_assert(sizeof(RegimeQuadPlan) == 44,
-                  "RegimeQuadPlan must stay compact 44B (L1-resident across 256 regimes)");
+    static_assert(sizeof(RegimeQuadPlan) == 64 && alignof(RegimeQuadPlan) == 64,
+                  "RegimeQuadPlan must stay exact 64B cacheline-aligned");
 
     // Hot Cacheline 0-2: ALL per-frame gate scalars + lastEmittedBB_ packed contiguously BEFORE large inline arrays!
     alignas(64) const void* lastPosPtr_ = nullptr;
     const void* regimePlanPosPtr_ = nullptr;
     u64 lastRegimeToken_ = 0ULL;
     Key lastVisualExactKey_ = 0ULL;
-    u64 lastActiveHash_ = 0ULL;
     u32 count_ = 0;
     u32 culledCount_ = 0;
     u32 regimePlanHits_ = 0u;
-    u32 lastWidth_ = 0u;
-    u32 lastHeight_ = 0u;
-    u32 lastRegimeId_ = INVALID_U32;
+    u64 lastDimKey_ = 0ULL;
     u32 lastTopologyEpoch_ = INVALID_U32;
-    u32 regimePlanTopoEpoch_ = INVALID_U32;
+    u32 regimePlanPosEpoch_ = INVALID_U32;
     u32 lastSpecsEpoch_ = 0u;
     u32 lastUnitsEpoch_ = 0u;
     u32 regimePlanSpecsEpoch_ = 0u;
@@ -1373,6 +1577,9 @@ private:
     u32 curPlanGen_ = 1u;
     u32 lastRootColor_ = 0u;
     u32 bakedCmdUsed_ = 0u;
+    u32 planSlotsUsed_ = 0u;
+    u32 streamTopoGen_ = 1u;
+    Summary summary_{};
     bool lastHasActiveText_ = false;
     bool lastHasBgCandidate_ = false;
     bool lastFullMasksValid_ = false;
@@ -1382,12 +1589,14 @@ private:
     SlotMask lastRawOccludedBB_;
     SlotMask lastResolvedOccludedBB_;
     MultiArray<u16[], MAX_TIMELINE_SLOTS> slotToCmd_;
+    MultiArray<u16[], 256> planSlotsPool_;
     MultiArray<Vec4f[], 256> bakedRectPool_;
     MultiArray<Vec4f[], 256> bakedXformPool_;
     MultiArray<Vec4f[], 256> bakedColorPool_;
     MultiArray<QuadMeta[], 256> bakedMetaPool_;
     MultiArray<u32[], 256> bakedTexPool_;
     MultiArray<RegimeQuadPlan, REGIME_PLAN_CAP> regimePlans_;
+    MultiArray<Summary, REGIME_PLAN_CAP> regimeSummaries_;
     MultiArray<Vec4f[], 64> rect4_;
     MultiArray<Vec4f[], 64> xform4_;
     MultiArray<Vec4f[], 64> color4_;

@@ -31,6 +31,16 @@ struct SuperFluxParams {
     double durationMs;
 };
 
+class AudioMap;
+
+u32 audio_analyze_pcm_into(
+    AudioMap& script,
+    const float* pcmSamples,
+    u32 numSamples,
+    u32 sampleRate,
+    const SuperFluxParams& params
+);
+
 u32 audio_analyze_pcm_and_bake(
     const float* pcmSamples,
     u32 numSamples,

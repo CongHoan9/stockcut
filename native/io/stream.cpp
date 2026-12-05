@@ -10,8 +10,6 @@ constexpr u32 STREAM_AUDIO_DEFAULT_BYTERATE = 24000u;
 constexpr u64 STREAM_DEFAULT_BYTERATE       = 256000ULL;
 constexpr u32 STREAM_FLAG_HEADER_PROBE      = 1u;
 
-alignas(64) DemuxPipeline g_streamPipeline;
-
 inline u32 read_be32(const u8* p) noexcept {
     return (static_cast<u32>(p[0]) << 24) |
            (static_cast<u32>(p[1]) << 16) |
@@ -37,7 +35,8 @@ inline u64 make_page_key(u32 resourceId, u32 chunkIdx) noexcept {
 } // namespace
 
 DemuxPipeline& stream_pipeline() noexcept {
-    return g_streamPipeline;
+    alignas(64) static DemuxPipeline pipeline{};
+    return pipeline;
 }
 
 void DemuxPipeline::reset() noexcept {
@@ -200,8 +199,7 @@ bool DemuxPipeline::request_byte_range(u32 resourceId, u32 slot, u64 byteStart, 
 }
 
 template <bool IsPlaying>
-u32 DemuxPipeline::schedule_at(TimePoint timeMs) noexcept {
-    const Position<>& pos = *timeline_position_get_instance();
+u32 DemuxPipeline::schedule_at(const Position<>& pos, TimePoint timeMs) noexcept {
     DefaultSlotMask mediaBB = pos.active_media_items();
     while (mediaBB) {
         const u32 slot = mediaBB.pop_lsb();
@@ -222,8 +220,8 @@ u32 DemuxPipeline::schedule_at(TimePoint timeMs) noexcept {
     }
     return static_cast<u32>(pendingCmds_.size());
 }
-template u32 DemuxPipeline::schedule_at<false>(TimePoint) noexcept;
-template u32 DemuxPipeline::schedule_at<true>(TimePoint) noexcept;
+template u32 DemuxPipeline::schedule_at<false>(const Position<>&, TimePoint) noexcept;
+template u32 DemuxPipeline::schedule_at<true>(const Position<>&, TimePoint) noexcept;
 
 void DemuxPipeline::parse_header_slice(StreamResourceDesc& desc, const u8* buf, u32 len) noexcept {
     if (!buf || len < 16u) return;
@@ -341,9 +339,10 @@ stockcut::u32 wasm_stream_register_resource(stockcut::u32 resourceId, stockcut::
 }
 stockcut::u32 wasm_stream_schedule_at(double timeMs, stockcut::u32 isPlaying) {
     const stockcut::TimePoint tp = static_cast<stockcut::TimePoint>(timeMs);
+    const stockcut::Position<>& pos = stockcut::timeline_position();
     return (isPlaying != 0u)
-        ? stockcut::stream_pipeline().schedule_at<true>(tp)
-        : stockcut::stream_pipeline().schedule_at<false>(tp);
+        ? stockcut::stream_pipeline().schedule_at<true>(pos, tp)
+        : stockcut::stream_pipeline().schedule_at<false>(pos, tp);
 }
 stockcut::u32 wasm_stream_get_request_count() {
     return stockcut::stream_pipeline().pending_request_count();

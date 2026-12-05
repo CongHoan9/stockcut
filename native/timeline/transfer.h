@@ -67,6 +67,7 @@ struct TransferQueue : public DynamicBatch<TransferCmd, 256u> {
         Base::clear_batch();
         totalBytesQueued = 0u;
     }
+    void flush(bool hasContext) noexcept;
 };
 
 // ----------------------------------------------------------------------------
@@ -85,9 +86,6 @@ struct DirtyMutation {
         };
     }
 };
-
-extern TransferQueue g_gpuQueue;
-void flush_gpu_transfer_queue() noexcept;
 
 // ============================================================================
 // SceneBuf: QUẢN LÝ VÙNG NHỚ SSBO THƯỜNG TRỰC TRÊN GPU (Mở rộng theo MAX_TIMELINE_SLOTS)
@@ -111,6 +109,7 @@ struct alignas(64) SceneBuf {
     // Ghi các dải bẩn vào SSBO trực tiếp từ mọi BitSource (0 pointer decay, 0 defensive null check!)
     template <detail::BitSource DirtySrc, typename EvaluatedT>
     inline u32 upload_delta(
+        TransferQueue& queue,
         const DirtySrc& dirtyBB,
         const EvaluatedT* sourceSlots
     ) noexcept {
@@ -122,7 +121,7 @@ struct alignas(64) SceneBuf {
         for (u32 i = 0; i < packer.rangeCount; ++i) {
             const auto& r = packer.ranges[i];
             const void* ptr = reinterpret_cast<const void*>(&sourceSlots[r.slotStart]);
-            g_gpuQueue.push_branchless(ssboId, r.byteOffset, r.byteSize, ptr);
+            queue.push_branchless(ssboId, r.byteOffset, r.byteSize, ptr);
             totalBytesUploaded += r.byteSize;
             ++totalUploadsCount;
         }
@@ -132,6 +131,7 @@ struct alignas(64) SceneBuf {
 
     template <typename EvaluatedT>
     inline u32 upload_delta(
+        TransferQueue& queue,
         u64 dirtyBB,
         const EvaluatedT* sourceSlots
     ) noexcept {
@@ -144,7 +144,7 @@ struct alignas(64) SceneBuf {
         for (u32 i = 0; i < packer.rangeCount; ++i) {
             const auto& r = packer.ranges[i];
             const void* ptr = reinterpret_cast<const void*>(&sourceSlots[r.slotStart]);
-            g_gpuQueue.push_branchless(ssboId, r.byteOffset, r.byteSize, ptr);
+            queue.push_branchless(ssboId, r.byteOffset, r.byteSize, ptr);
             totalBytesUploaded += r.byteSize;
             ++totalUploadsCount;
         }
@@ -155,6 +155,7 @@ struct alignas(64) SceneBuf {
     // Direct Pure SoA Sub-Data GPU Upload: pushes exact dirty bytes straight from SoA planes (box4/xform4/meta)!
     template <typename EvalPlanesViewT, typename DiffAccumulatorT>
     inline u32 upload_differential(
+        TransferQueue& queue,
         const DiffAccumulatorT& accum,
         const EvalPlanesViewT& planes
     ) noexcept {
@@ -165,7 +166,7 @@ struct alignas(64) SceneBuf {
             const u16 mask = accum.get_fields(slot) & 0x7Fu;
             if (mask == 0u) return;
             if (mask & DirtyField::TransformAABB) {
-                g_gpuQueue.push_branchless(ssboId, slot * 16u, 16u, &planes.box4[slot]);
+                queue.push_branchless(ssboId, slot * 16u, 16u, &planes.box4[slot]);
                 totalBytesUploaded += 16u;
                 ++queuedRanges;
             }
@@ -174,19 +175,19 @@ struct alignas(64) SceneBuf {
                 const u32 baseOff = capBytes16 + slot * 16u;
                 const u8* xPtr = reinterpret_cast<const u8*>(&planes.xform4[slot]);
                 if (xMask == DirtyField::Opacity) {
-                    g_gpuQueue.push_branchless(ssboId, baseOff + 4u, 4u, xPtr + 4u);
+                    queue.push_branchless(ssboId, baseOff + 4u, 4u, xPtr + 4u);
                     totalBytesUploaded += 4u;
                     ++queuedRanges;
                 } else if (xMask == DirtyField::TransformRot) {
-                    g_gpuQueue.push_branchless(ssboId, baseOff, 4u, xPtr);
+                    queue.push_branchless(ssboId, baseOff, 4u, xPtr);
                     totalBytesUploaded += 4u;
                     ++queuedRanges;
                 } else if (xMask == (DirtyField::TransformRot | DirtyField::Opacity)) {
-                    g_gpuQueue.push_branchless(ssboId, baseOff, 8u, xPtr);
+                    queue.push_branchless(ssboId, baseOff, 8u, xPtr);
                     totalBytesUploaded += 8u;
                     ++queuedRanges;
                 } else {
-                    g_gpuQueue.push_branchless(ssboId, baseOff, 16u, xPtr);
+                    queue.push_branchless(ssboId, baseOff, 16u, xPtr);
                     totalBytesUploaded += 16u;
                     ++queuedRanges;
                 }
@@ -196,15 +197,15 @@ struct alignas(64) SceneBuf {
                 const u32 baseOff = (capBytes16 * 2u) + slot * 16u;
                 const u8* mPtr = reinterpret_cast<const u8*>(&planes.meta[slot]);
                 if (mMask == DirtyField::Resource) {
-                    g_gpuQueue.push_branchless(ssboId, baseOff, 4u, mPtr);
+                    queue.push_branchless(ssboId, baseOff, 4u, mPtr);
                     totalBytesUploaded += 4u;
                     ++queuedRanges;
                 } else if (mMask == DirtyField::TextLayout) {
-                    g_gpuQueue.push_branchless(ssboId, baseOff + 4u, 12u, mPtr + 4u);
+                    queue.push_branchless(ssboId, baseOff + 4u, 12u, mPtr + 4u);
                     totalBytesUploaded += 12u;
                     ++queuedRanges;
                 } else {
-                    g_gpuQueue.push_branchless(ssboId, baseOff, 16u, mPtr);
+                    queue.push_branchless(ssboId, baseOff, 16u, mPtr);
                     totalBytesUploaded += 16u;
                     ++queuedRanges;
                 }

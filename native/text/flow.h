@@ -24,6 +24,8 @@
 #include "../core/ds.h"
 #include "../core/parse.h"
 #include "../core/unit.h"
+#include "../render/spec.h"
+#include "../effect/arena.h"
 #include "../property/block.h"
 #include "../property/media.h"
 #include "../property/text.h"
@@ -89,8 +91,6 @@ static_assert(sizeof(StepTrack) == 6);
 
 class StepArena {
 public:
-    static StepArena& instance() noexcept;
-
     void clear() noexcept;
     void clear_slot(u32 slot) noexcept;
 
@@ -273,8 +273,6 @@ struct FlowSlot {
 
 class FlowArena {
 public:
-    static FlowArena& instance() noexcept;
-
     void clear() noexcept;
     void clear_slot(u32 slot) noexcept;
 
@@ -291,7 +289,7 @@ public:
     ) noexcept;
 
     // Single low-level span allocation entry (called by SpanBuilder::add)
-    u32 add_span(u32 parentSlot, const SpanDesc& desc) noexcept;
+    u32 add_span(u32 parentSlot, const SpanDesc& desc, const effect_catalog::FxArena* fxArena = nullptr) noexcept;
 
     // Lazy SpanStyle allocation/lookup (0B if Span inherits parent style!)
     [[nodiscard]] SpanStyle*       ensure_span_style(u32 globalSpanIdx, const TextBlock& parentBlock) noexcept;
@@ -346,21 +344,32 @@ public:
     [[nodiscard]] u64 compute_state_hash(u32 slot, double nowMs, const TextBlock& parentBlock, float bass = 0.0f) const noexcept;
 
     // Cross-Span Continuous HarfBuzz Shaping + Continuous FLOW_WEIGHT Inline Flow Solver
-    bool solve_flow(u32 slot, double nowMs, float scaleX, const TextBlock& parentBlock, float bass = 0.0f) noexcept;
+    bool solve_flow(
+        u32 slot, double nowMs, float scaleX, const TextBlock& parentBlock,
+        unit::Arena& ua, Specs& specs, effect_catalog::FxArena& fxArena,
+        float bass = 0.0f
+    ) noexcept;
 
     // Unit Pipeline: slot-level + per-span split (Word/Char) -> 4-Wide SIMD128 eval into GlyphDyn[]
-    u32  emit_units(u32 slot, u16 ctrlTypeId = 0u, void* posPtr = nullptr) noexcept;
+    u32  emit_units(
+        u32 slot,
+        unit::Arena& ua, Specs& specs, effect_catalog::FxArena& fxArena,
+        u16 ctrlTypeId = 0u, void* posPtr = nullptr
+    ) noexcept;
     bool eval_units_to_glyph_dyn(
         u32 slot,
         double nowMs,
         double startMs,
         double durMs,
         float bass,
-        float itemX, float itemY, float itemW, float itemH
+        float itemX, float itemY, float itemW, float itemH,
+        unit::Arena& ua,
+        effect_catalog::FxArena& fxArena,
+        const AudioMap* audio = nullptr
     ) noexcept;
 
     // Sync span metadata flags (SF_FLOW_ANIM / SF_HAS_FX / SF_FX_TIER2 / SF_HAS_UNITS)
-    void refresh_slot_flags(u32 slot) noexcept;
+    void refresh_slot_flags(u32 slot, const effect_catalog::FxArena& fxArena) noexcept;
 
     void invalidate_all() noexcept;
     void invalidate_slot(u32 slot) noexcept;
@@ -397,9 +406,11 @@ private:
 //    OnInit can call: b.add("for", 0); b.add("get", 350); or b.add(SpanDesc{...})
 // ============================================================================
 struct SpanBuilder {
-    FlowArena*       arena       = nullptr;
-    void*            posPtr      = nullptr; // Position<>* (opaque to avoid circular include)
-    const TextBlock* parentStyle = nullptr;
+    FlowArena*                          arena       = nullptr;
+    effect_catalog::FxArena*  fxArena     = nullptr;
+    Specs*                              specs       = nullptr;
+    void*                               posPtr      = nullptr; // Position<>* (opaque to avoid circular include)
+    const TextBlock*                    parentStyle = nullptr;
     u32              slot        = 0u;
     u16              ctrlTypeId  = 0u;
     double           parentStart = 0.0;

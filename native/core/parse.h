@@ -130,12 +130,232 @@ namespace stockcut
         return s;
     }
 
-    // Shared CSS length parser (supports px, %, vw, vh, cqw, cqh, unitless, and strips !important).
-    [[nodiscard]] inline bool parse_scene_length(
+    // Universal CSS Length & Math Law (Zero-Allocation, Table-Driven 26 W3C Units + calc/min/max/clamp)
+    namespace detail {
+        enum class UnitRef : u8 {
+            Fixed = 0u, RefPct = 1u,
+            ContW = 2u, ContH = 3u, CqMin = 4u, CqMax = 5u,
+            StageW = 6u, StageH = 7u, VMin = 8u, VMax = 9u, Font = 10u
+        };
+        struct UnitRule { const char* name; UnitRef ref; double scale; };
+        inline constexpr UnitRule kLengthUnits[] = {
+            {"",      UnitRef::Fixed,  1.0},
+            {"px",    UnitRef::Fixed,  1.0},
+            {"%",     UnitRef::RefPct, 0.01},
+            {"cqw",   UnitRef::ContW,  0.01},
+            {"cqi",   UnitRef::ContW,  0.01},
+            {"cqh",   UnitRef::ContH,  0.01},
+            {"cqb",   UnitRef::ContH,  0.01},
+            {"cqmin", UnitRef::CqMin,  0.01},
+            {"cqmax", UnitRef::CqMax,  0.01},
+            {"vw",    UnitRef::StageW, 0.01},
+            {"dvw",   UnitRef::StageW, 0.01},
+            {"svw",   UnitRef::StageW, 0.01},
+            {"lvw",   UnitRef::StageW, 0.01},
+            {"vh",    UnitRef::StageH, 0.01},
+            {"dvh",   UnitRef::StageH, 0.01},
+            {"svh",   UnitRef::StageH, 0.01},
+            {"lvh",   UnitRef::StageH, 0.01},
+            {"vmin",  UnitRef::VMin,   0.01},
+            {"vmax",  UnitRef::VMax,   0.01},
+            {"em",    UnitRef::Font,   1.0},
+            {"rem",   UnitRef::Font,   1.0},
+            {"pt",    UnitRef::Fixed,  96.0 / 72.0},
+            {"pc",    UnitRef::Fixed,  16.0},
+            {"in",    UnitRef::Fixed,  96.0},
+            {"cm",    UnitRef::Fixed,  96.0 / 2.54},
+            {"mm",    UnitRef::Fixed,  96.0 / 25.4},
+            {"q",     UnitRef::Fixed,  96.0 / 101.6}
+        };
+
+        struct MathEval {
+            const char* p;
+            u32 len;
+            u32 pos;
+            double ref;
+            double contW;
+            double contH;
+            double stageW;
+            double stageH;
+            double fontPx;
+
+            inline void skip_ws() noexcept {
+                while (pos < len && is_ascii_space(p[pos])) ++pos;
+            }
+
+            inline bool match_fn(const char* name) noexcept {
+                u32 k = 0u;
+                while (name[k]) {
+                    if (pos + k >= len || ascii_lower(p[pos + k]) != name[k]) return false;
+                    ++k;
+                }
+                if (pos + k >= len || p[pos + k] != '(') return false;
+                pos += k + 1u;
+                return true;
+            }
+
+            inline bool resolve_unit(const char* unit, double& number) const noexcept {
+                for (const auto& u : kLengthUnits) {
+                    u32 k = 0u;
+                    while (unit[k] && u.name[k] && unit[k] == u.name[k]) ++k;
+                    if (unit[k] == u.name[k]) {
+                        double basis = 1.0;
+                        switch (u.ref) {
+                            case UnitRef::Fixed:  basis = 1.0; break;
+                            case UnitRef::RefPct: basis = ref; break;
+                            case UnitRef::ContW:  basis = contW; break;
+                            case UnitRef::ContH:  basis = contH; break;
+                            case UnitRef::CqMin:  basis = (contW < contH) ? contW : contH; break;
+                            case UnitRef::CqMax:  basis = (contW > contH) ? contW : contH; break;
+                            case UnitRef::StageW: basis = stageW; break;
+                            case UnitRef::StageH: basis = stageH; break;
+                            case UnitRef::VMin:   basis = (stageW < stageH) ? stageW : stageH; break;
+                            case UnitRef::VMax:   basis = (stageW > stageH) ? stageW : stageH; break;
+                            case UnitRef::Font:   basis = (fontPx > 0.0) ? fontPx : 16.0; break;
+                        }
+                        number *= basis * u.scale;
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            inline bool eval_expr(double& out, u32 depth) noexcept {
+                if (depth > 16u || !eval_term(out, depth + 1u)) return false;
+                for (;;) {
+                    skip_ws();
+                    if (pos >= len) break;
+                    const char op = p[pos];
+                    if (op != '+' && op != '-') break;
+                    ++pos;
+                    double rhs = 0.0;
+                    if (!eval_term(rhs, depth + 1u)) return false;
+                    out = (op == '+') ? (out + rhs) : (out - rhs);
+                }
+                return std::isfinite(out);
+            }
+
+            inline bool eval_term(double& out, u32 depth) noexcept {
+                if (depth > 16u || !eval_primary(out, depth + 1u)) return false;
+                for (;;) {
+                    skip_ws();
+                    if (pos >= len) break;
+                    const char op = p[pos];
+                    if (op != '*' && op != '/') break;
+                    ++pos;
+                    double rhs = 0.0;
+                    if (!eval_primary(rhs, depth + 1u)) return false;
+                    if (op == '*') {
+                        out *= rhs;
+                    } else {
+                        if (std::fabs(rhs) < 1e-12) return false;
+                        out /= rhs;
+                    }
+                }
+                return std::isfinite(out);
+            }
+
+            inline bool eval_primary(double& out, u32 depth) noexcept {
+                if (depth > 16u) return false;
+                skip_ws();
+                if (pos >= len) return false;
+                if (p[pos] == '(') {
+                    ++pos;
+                    if (!eval_expr(out, depth + 1u)) return false;
+                    skip_ws();
+                    if (pos >= len || p[pos] != ')') return false;
+                    ++pos;
+                    return true;
+                }
+                if (match_fn("calc")) {
+                    if (!eval_expr(out, depth + 1u)) return false;
+                    skip_ws();
+                    if (pos >= len || p[pos] != ')') return false;
+                    ++pos;
+                    return true;
+                }
+                const bool isMin = match_fn("min");
+                const bool isMax = !isMin && match_fn("max");
+                if (isMin || isMax) {
+                    if (!eval_expr(out, depth + 1u)) return false;
+                    for (;;) {
+                        skip_ws();
+                        if (pos < len && p[pos] == ',') {
+                            ++pos;
+                            double v = 0.0;
+                            if (!eval_expr(v, depth + 1u)) return false;
+                            out = isMin ? ((v < out) ? v : out) : ((v > out) ? v : out);
+                        } else break;
+                    }
+                    skip_ws();
+                    if (pos >= len || p[pos] != ')') return false;
+                    ++pos;
+                    return true;
+                }
+                if (match_fn("clamp")) {
+                    double lo = 0.0, mid = 0.0, hi = 0.0;
+                    if (!eval_expr(lo, depth + 1u)) return false;
+                    skip_ws(); if (pos >= len || p[pos] != ',') return false; ++pos;
+                    if (!eval_expr(mid, depth + 1u)) return false;
+                    skip_ws(); if (pos >= len || p[pos] != ',') return false; ++pos;
+                    if (!eval_expr(hi, depth + 1u)) return false;
+                    skip_ws(); if (pos >= len || p[pos] != ')') return false; ++pos;
+                    out = (mid < lo) ? lo : ((mid > hi) ? hi : mid);
+                    return true;
+                }
+
+                bool negative = false;
+                if (p[pos] == '-') { negative = true; ++pos; skip_ws(); }
+                else if (p[pos] == '+') { ++pos; skip_ws(); }
+                if (pos < len && (p[pos] == '(' || (ascii_lower(p[pos]) >= 'a' && ascii_lower(p[pos]) <= 'z'))) {
+                    double sub = 0.0;
+                    if (!eval_primary(sub, depth + 1u)) return false;
+                    out = negative ? -sub : sub;
+                    return true;
+                }
+
+                double number = 0.0;
+                bool hasDigits = false;
+                while (pos < len && p[pos] >= '0' && p[pos] <= '9') {
+                    number = number * 10.0 + static_cast<double>(p[pos++] - '0');
+                    hasDigits = true;
+                }
+                if (pos < len && p[pos] == '.') {
+                    ++pos;
+                    double factor = 0.1;
+                    while (pos < len && p[pos] >= '0' && p[pos] <= '9') {
+                        number += static_cast<double>(p[pos++] - '0') * factor;
+                        factor *= 0.1;
+                        hasDigits = true;
+                    }
+                }
+                if (!hasDigits) return false;
+                char unit[8]{};
+                u32 uLen = 0u;
+                while (pos < len && uLen + 1u < 8u &&
+                       (p[pos] == '%' || (ascii_lower(p[pos]) >= 'a' && ascii_lower(p[pos]) <= 'z'))) {
+                    unit[uLen++] = ascii_lower(p[pos++]);
+                }
+                unit[uLen] = '\0';
+                if (negative) number = -number;
+                if (!resolve_unit(unit, number)) return false;
+                out = number;
+                return true;
+            }
+        };
+    } // namespace detail
+
+    // Universal CSS length + math parser (26 W3C units incl. Container Query cqw/cqh/cqi/cqb/cqmin/cqmax + calc/min/max/clamp).
+    [[nodiscard]] inline bool parse_length(
         StringSpan raw,
         double reference,
+        double stageW,
+        double stageH,
+        double fontPx,
         double fallback,
-        double& result) noexcept
+        double& result,
+        double contW = -1.0,
+        double contH = -1.0) noexcept
     {
         bool isImp = false;
         const StringSpan s = strip_important_suffix(raw, isImp);
@@ -143,59 +363,31 @@ namespace stockcut
             result = fallback;
             return false;
         }
-        u32 pos = 0u;
-        bool negative = false;
-        if (s.data[pos] == '-') {
-            negative = true;
-            ++pos;
-        } else if (s.data[pos] == '+') {
-            ++pos;
-        }
-        double number = 0.0;
-        bool hasDigits = false;
-        while (pos < s.length && s.data[pos] >= '0' && s.data[pos] <= '9') {
-            number = number * 10.0 + static_cast<double>(s.data[pos++] - '0');
-            hasDigits = true;
-        }
-        if (pos < s.length && s.data[pos] == '.') {
-            ++pos;
-            double factor = 0.1;
-            while (pos < s.length && s.data[pos] >= '0' && s.data[pos] <= '9') {
-                number += static_cast<double>(s.data[pos++] - '0') * factor;
-                factor *= 0.1;
-                hasDigits = true;
-            }
-        }
-        if (!hasDigits) {
+        const double cw = (contW >= 0.0) ? contW : reference;
+        const double ch = (contH >= 0.0) ? contH : reference;
+        detail::MathEval ev{s.data, s.length, 0u, reference, cw, ch, stageW, stageH, fontPx};
+        double val = 0.0;
+        if (!ev.eval_primary(val, 0u)) {
             result = fallback;
             return false;
         }
-        while (pos < s.length && is_ascii_space(s.data[pos])) ++pos;
-        char unit[8]{};
-        u32 uLen = 0u;
-        while (pos < s.length && !is_ascii_space(s.data[pos]) && uLen + 1u < 8u) {
-            unit[uLen++] = ascii_lower(s.data[pos++]);
-        }
-        unit[uLen] = '\0';
-        while (pos < s.length && is_ascii_space(s.data[pos])) ++pos;
-        if (pos < s.length) {
+        ev.skip_ws();
+        if (ev.pos != ev.len || !std::isfinite(val)) {
             result = fallback;
             return false;
         }
-        if (negative) number = -number;
-        auto unitEq = [&](const char* u) noexcept -> bool {
-            u32 k = 0u;
-            while (unit[k] && u[k] && unit[k] == u[k]) ++k;
-            return unit[k] == u[k];
-        };
-        if (unitEq("%") || unitEq("cqw") || unitEq("cqh") || unitEq("vw") || unitEq("vh")) {
-            number *= reference / 100.0;
-        } else if (!unitEq("") && !unitEq("px")) {
-            result = fallback;
-            return false;
-        }
-        result = number;
+        result = val;
         return true;
+    }
+
+    // Shared CSS length parser (delegates to universal parse_length law — zero duplicate unit code).
+    [[nodiscard]] inline bool parse_scene_length(
+        StringSpan raw,
+        double reference,
+        double fallback,
+        double& result) noexcept
+    {
+        return parse_length(raw, reference, reference, reference, 16.0, fallback, result);
     }
 
     [[nodiscard]] inline double parse_leading_number(StringSpan raw, double fallback) noexcept
@@ -683,6 +875,67 @@ namespace stockcut
             return true;
         }
         return false;
+    }
+
+    // Shared CSS Angle Law (deg / rad / grad / turn -> radians)
+    [[nodiscard]] inline bool parse_angle_rad(StringSpan raw, double& outRad) noexcept
+    {
+        bool isImp = false;
+        const StringSpan s = strip_important_suffix(raw, isImp);
+        if (s.empty()) return false;
+        double val = 0.0;
+        u32 consumed = 0u;
+        if (!parse_css_number_prefix(s, val, &consumed)) return false;
+        const StringSpan unit = trim_span({s.data + consumed, s.length - consumed});
+        if (unit.empty() || span_equals_icase_n(unit, "deg", 3u))  { outRad = val * DEG_TO_RAD_F64; return true; }
+        if (span_equals_icase_n(unit, "rad", 3u))                  { outRad = val; return true; }
+        if (span_equals_icase_n(unit, "grad", 4u))                 { outRad = val * (PI_F64 / 200.0); return true; }
+        if (span_equals_icase_n(unit, "turn", 4u))                 { outRad = val * (2.0 * PI_F64); return true; }
+        return false;
+    }
+
+    // Parses skew(ax[, ay]), skewX(ax), skewY(ay) from CSS transform string (returns radians)
+    [[nodiscard]] inline bool parse_css_transform_skew(StringSpan transform, double& outSkewXRad, double& outSkewYRad) noexcept
+    {
+        bool found = false;
+        for (u32 i = 0u; i + 5u <= transform.length; ++i) {
+            if (i > 0u) {
+                const char prev = ascii_lower(transform.data[i - 1u]);
+                if ((prev >= 'a' && prev <= 'z') || prev == '-') continue;
+            }
+            if (!cstr_equal_icase_n(transform.data + i, "skew", 4u)) continue;
+            u32 pos = i + 4u;
+            u8 axis = 0u; // 0 = skew(x[,y]), 1 = skewX, 2 = skewY
+            if (pos < transform.length && ascii_lower(transform.data[pos]) == 'x') { axis = 1u; ++pos; }
+            else if (pos < transform.length && ascii_lower(transform.data[pos]) == 'y') { axis = 2u; ++pos; }
+            while (pos < transform.length && is_ascii_space(transform.data[pos])) ++pos;
+            if (pos >= transform.length || transform.data[pos] != '(') continue;
+            ++pos;
+            u32 close = pos;
+            while (close < transform.length && transform.data[close] != ')') ++close;
+            if (close >= transform.length) break;
+            const StringSpan args = trim_span({transform.data + pos, close - pos});
+            if (axis == 1u) {
+                double rad = 0.0;
+                if (parse_angle_rad(args, rad)) { outSkewXRad = rad; found = true; }
+            } else if (axis == 2u) {
+                double rad = 0.0;
+                if (parse_angle_rad(args, rad)) { outSkewYRad = rad; found = true; }
+            } else {
+                u32 comma = 0u;
+                while (comma < args.length && args.data[comma] != ',') ++comma;
+                double rx = 0.0, ry = 0.0;
+                if (parse_angle_rad(trim_span({args.data, comma}), rx)) {
+                    outSkewXRad = rx;
+                    found = true;
+                    if (comma < args.length && parse_angle_rad(trim_span({args.data + comma + 1u, args.length - comma - 1u}), ry)) {
+                        outSkewYRad = ry;
+                    }
+                }
+            }
+            i = close;
+        }
+        return found;
     }
 
     // ------------------------------------------------------------------------
@@ -1563,8 +1816,8 @@ namespace stockcut
 
         static JsonColorDiag& instance() noexcept
         {
-            static JsonColorDiag s_diag{};
-            return s_diag;
+            static JsonColorDiag diag{};
+            return diag;
         }
     };
 

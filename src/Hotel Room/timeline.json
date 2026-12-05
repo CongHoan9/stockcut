@@ -12,13 +12,13 @@
    {
     "type": "image",
     "src": "C:/Users/84352/Desktop/Video/Asset/image/HotelRoom.png",
-    "border-radius": "50%",
+    "border-radius": "100%",
     "left": "49%",
     "top": "49%",
-    "width": "80%",
-    "height": "80%",
-    "-webkit-mask-image": "radial-gradient(circle, transparent 28%)",
-    "mask-image": "radial-gradient(circle, transparent 28%)",
+    "width": "79%",
+    "height": "79%",
+    "-webkit-mask-image": "radial-gradient(circle, transparent 29%)",
+    "mask-image": "radial-gradient(circle, transparent 29%)",
     "keyframes": [
      {
       "offset": "0%",
@@ -53,7 +53,7 @@
   "effect": "camera",
   "speed": 12,
   "intensity": 12,
-  "z-index": 2
+  "z-index": 1
  },
  {
   "type": "effect",
@@ -160,6 +160,97 @@
   "width": "100vw",
   "height": "100vh",
   "z-index": 0
+ },
+ {
+  "type": "effect",
+  "effect": "rain_drop_pro",
+  "strength": 1,
+  "blur_type": "glass",
+  "blur": 0,
+  "inlines": [
+   {
+    "layer": "static1",
+    "enabled": false,
+    "amount": 0.5,
+    "intensity": 1,
+    "scale": 4,
+    "noise": 1.2,
+    "speed": 0.2
+   },
+   {
+    "layer": "static2",
+    "enabled": false,
+    "amount": 0.5,
+    "intensity": 1,
+    "scale": 1.5,
+    "noise": 1.2,
+    "speed": 0.1
+   },
+   {
+    "layer": "dynamic",
+    "enabled": false,
+    "amount": 0.6,
+    "intensity": 1,
+    "scale": 1,
+    "speed": 0.2
+   },
+   {
+    "layer": "trail",
+    "enabled": false,
+    "seed": 0,
+    "speed": 1,
+    "amount": 30,
+    "intensity": 0.8,
+    "scale": 1,
+    "start_size": [
+     0.3,
+     0.5
+    ],
+    "spread": 0.45,
+    "start_lifetime": [
+     1,
+     10
+    ],
+    "start_speed": [
+     0,
+     5
+    ],
+    "direction": 0,
+    "radial": 0.2,
+    "offset": 0,
+    "noise": 0.2,
+    "prewarm": true
+   },
+   {
+    "layer": "trail2",
+    "enabled": false,
+    "seed": 0,
+    "strength": 0.3,
+    "amount": 25,
+    "speed": [
+     5,
+     15
+    ],
+    "scale": [
+     2,
+     5
+    ],
+    "intensity": [
+     0.6,
+     1
+    ],
+    "rotation": 0,
+    "random_rotation": 0.1,
+    "random_pos": 1,
+    "tint": [
+     0,
+     0,
+     0,
+     1
+    ]
+   }
+  ],
+  "z-index": 2
  },
  {
   "type": "text",

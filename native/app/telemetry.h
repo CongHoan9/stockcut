@@ -59,10 +59,10 @@ struct alignas(64) Telemetry {
     float  presentFps;        // [41]   offset 164 (True display-presented VSync FPS)
     float  lateLatchMs;       // [42]   offset 168 (Active Reflex Late-Latch delay in ms)
     float  vsyncPeriodMs;     // [43]   offset 172 (Auto-detected display T_vsync period in ms)
-    u32    jitActiveArm;      // [44]   offset 176 (Active FrameJit StrategyArm 0..5)
-    u32    jitTierState;      // [45]   offset 180 (Active FrameJit Tier 0=Cold, 1=Queued, 2=Compiling, 3=HotSpec)
+    u32    jitActiveArm;      // [44]   offset 176 (Active Jit StrategyArm 0..5)
+    u32    jitTierState;      // [45]   offset 180 (Active Jit Tier 0=Cold, 1=Queued, 2=Compiling, 3=HotSpec)
     u32    jitArmSwitches;    // [46]   offset 184 (Cumulative JIT strategy regime switches)
-    u32    gpuInFlight;       // [47]   offset 188 (Current unretired GPU frames in GpuTimerRing)
+    u32    gpuInFlight;       // [47]   offset 188 (Current unretired GPU frames in Timer)
 };
 static_assert(sizeof(Telemetry) == 192, "Telemetry must be 192 bytes (3 cachelines, zero fake fields)");
 static_assert(alignof(Telemetry) == 64, "Telemetry must be 64-byte aligned");

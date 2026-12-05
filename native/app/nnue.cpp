@@ -355,14 +355,14 @@ void NnueBrain::sync_project_state(const Position<>& pos) noexcept {
     pos.populated_slots().for_each_active([&](u32 s) {
         bassReactiveCount += static_cast<u16>(pos.get_bass_params(s).isBassActive != 0);
     });
-    const auto* script = get_active_music_script();
-    if (script && script->totalSamples > 0) bassReactiveCount |= 1u;
+    const auto& script = pos.music_script();
+    if (script.totalSamples > 0) bassReactiveCount |= 1u;
 
     cachedArtCounts_.totalItems        = static_cast<u16>(pos.populated_slots().popcount());
     cachedArtCounts_.videoImageCount   = static_cast<u16>((pos.by_type_bb<MediaType::Video>() | pos.by_type_bb<MediaType::Image>()).popcount());
     cachedArtCounts_.textCount         = static_cast<u16>(pos.by_type_bb<MediaType::Text>().popcount());
     cachedArtCounts_.audioCount        = static_cast<u16>(pos.by_type_bb<MediaType::Audio>().popcount());
-    cachedArtCounts_.effectCount       = static_cast<u16>(effect_catalog::global_effect_arena().instanceCount);
+    cachedArtCounts_.effectCount       = static_cast<u16>(pos.fx_arena().instanceCount);
     cachedArtCounts_.keyframedCount    = static_cast<u16>(pos.by_dynamic_axis_bb<DynamicAxis::Keyframe>().popcount());
     cachedArtCounts_.bassReactiveCount = bassReactiveCount;
 
@@ -378,15 +378,14 @@ void NnueBrain::ensure_synced() const noexcept {
     const u32 epoch = pendingResetEpoch_;
     pendingSync_ = PendingSync::None;
     if (epoch != timeline_position_reset_epoch()) return;
-    const Position<>* pos = timeline_position_get_instance();
-    if (!pos) return;
+    const Position<>& pos = timeline_position();
     auto* self = const_cast<NnueBrain*>(this);
-    if (mode == PendingSync::FullLoad) self->sync_project_state<true>(*pos);
-    else self->sync_project_state<false>(*pos);
+    if (mode == PendingSync::FullLoad) self->sync_project_state<true>(pos);
+    else self->sync_project_state<false>(pos);
 }
 
 void NnueBrain::on_project_loaded(const Position<>& pos) noexcept {
-    if (&pos == timeline_position_get_instance()) {
+    if (&pos == &timeline_position()) {
         pendingSync_ = PendingSync::FullLoad;
         pendingResetEpoch_ = timeline_position_reset_epoch();
     } else {
@@ -396,7 +395,7 @@ void NnueBrain::on_project_loaded(const Position<>& pos) noexcept {
 }
 
 void NnueBrain::on_delta_move(const Position<>& pos) noexcept {
-    if (&pos == timeline_position_get_instance()) {
+    if (&pos == &timeline_position()) {
         const u32 curEpoch = timeline_position_reset_epoch();
         if (pendingSync_ != PendingSync::FullLoad || pendingResetEpoch_ != curEpoch) {
             pendingSync_ = PendingSync::Delta;

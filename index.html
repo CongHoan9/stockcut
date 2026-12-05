@@ -24,6 +24,7 @@
     <link href="css/timeline.css" rel="stylesheet"/> <!-- CSS nền của timeline engine -->
     <link href="css/legacy-lyrics.css" rel="stylesheet"/> <!-- CSS lyrics/silk cũ (xoá được nếu không dùng) -->
     <link href="css/debug-inspector.css?v=20261118_v5" rel="stylesheet"/> <!-- Bảng điều khiển debug -->
+    <link href="css/wiki-drawer.css?v=20261204_v1" rel="stylesheet"/> <!-- Ngăn kéo Wiki tra cứu JSON từ Header -->
 </head>
 <body>
 <!-- Trang chính (Dashboard View) theo ảnh media_1793799616513_f1f9c8d1.png -->
@@ -698,7 +699,38 @@
 <!-- Các input ẩn -->
 <button id="load-btn" style="display:none;" type="button"></button>
 <input directory="" id="fallback-folder-input" multiple="" style="display:none" type="file" webkitdirectory=""/>
-</header><div class="action-drawer" id="export-drawer">
+</header>
+<!-- Ngăn kéo WIKI trượt từ Header xuống dạng Overlay (tương xứng 1:1 với Debug Inspector ở đáy) -->
+<div class="wiki-drawer-body" id="wiki-drawer-body" aria-label="JSON Wiki Reference">
+<div class="wiki-drawer-header">
+<span class="wiki-brand-title">WIKI</span>
+<span class="tab-sep">|</span>
+<div class="tab-nav wiki-tabs-nav" role="tablist">
+<button class="tab-btn wiki-tab-btn active" data-wiki-tab="types" role="tab" type="button">Types</button>
+<span class="tab-sep">|</span>
+<button class="tab-btn wiki-tab-btn" data-wiki-tab="css" role="tab" type="button">Layout &amp; CSS</button>
+<span class="tab-sep">|</span>
+<button class="tab-btn wiki-tab-btn" data-wiki-tab="motion" role="tab" type="button">Motion &amp; FX</button>
+<span class="tab-sep">|</span>
+<button class="tab-btn wiki-tab-btn" data-wiki-tab="snippets" role="tab" type="button">Snippets</button>
+</div>
+<div aria-hidden="true" class="wiki-header-spacer"></div>
+<div class="wiki-search-wrap">
+<input autocomplete="off" class="wiki-search-input" id="wiki-search-input" placeholder="Filter..." spellcheck="false" type="text"/>
+<span class="wiki-match-count" id="wiki-match-count"></span>
+</div>
+</div>
+<div class="wiki-drawer-content">
+<div class="wiki-tab-pane active" id="wiki-pane-types"></div>
+<div class="wiki-tab-pane" id="wiki-pane-css"></div>
+<div class="wiki-tab-pane" id="wiki-pane-motion"></div>
+<div class="wiki-tab-pane" id="wiki-pane-snippets"></div>
+</div>
+</div>
+<div class="wiki-resizer" id="wiki-resizer">
+<div class="wiki-resizer-grip"></div>
+</div>
+<div class="action-drawer" id="export-drawer">
 <div class="export-drawer-layout">
 <!-- CỘT TRÁI: CÁC THIẾT LẬP KÈM LABEL VÀ COMBOBOX STYLE NHƯ ẢNH -->
 <div class="export-controls-col">
@@ -1381,6 +1413,7 @@
 <script defer src="js/selection-tool.js?v=20261202_v3"></script> <!-- Chế độ con trỏ chuột Pointer / Marquee Selection & Outline -->
 <script defer src="js/waveform.js?v=20261201_v3"></script> <!-- sóng âm, zoom, tua -->
 <script defer src="js/debug-inspector.js?v=20261202_v3"></script> <!-- Bảng điều khiển debug Stockfish -->
+<script defer src="js/wiki-drawer.js?v=20261204_v1"></script> <!-- Ngăn kéo Wiki tra cứu JSON từ Header -->
 <script defer src="js/tabs.js?v=20261202_v2"></script> <!-- tab Font/Effect (Virtualized 10,000+ catalog) -->
 <script defer src="js/editor.js?v=20261125_v3"></script> <!-- JSON editor + Ctrl+S -->
 <script defer src="js/ai-lyrics.js?v=20261118_v2"></script> <!-- AI tách vocal & sinh lyrics -->

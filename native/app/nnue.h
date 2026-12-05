@@ -137,6 +137,7 @@ public:
     static constexpr u32 FEATURE_BUCKETS   = 1024;
     static constexpr u32 EDIT_HISTORY_RING = 64;
 
+    NnueBrain() noexcept { init(); }
     static NnueBrain& instance() noexcept;
     void init() noexcept;
     void on_project_loaded(const Position<>& pos) noexcept;
@@ -160,8 +161,6 @@ public:
     EditInfo* alloc_edit_state() noexcept;
 
 private:
-    NnueBrain() noexcept { init(); }
-
     void ensure_synced() const noexcept;
 
     template <bool InitialLoad>

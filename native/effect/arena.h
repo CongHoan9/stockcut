@@ -657,22 +657,13 @@ struct alignas(64) EffectArena {
     }
 };
 
-using GlobalEffectArena = EffectArena<>;
-
-inline GlobalEffectArena& global_effect_arena() noexcept {
-    static AlignedPtr<GlobalEffectArena> s_arena;
-    if (!s_arena) [[unlikely]] {
-        s_arena = make_unique_aligned<GlobalEffectArena>();
-        s_arena->clear();
-    }
-    return *s_arena;
-}
+using FxArena = EffectArena<>;
 
 // ============================================================================
 // ZERO-ALLOC STACK VIEW FOR ctrl.effects[] (FxList — 0 HEAP, 0 OWNED DATA)
 // ============================================================================
 struct FxList {
-    GlobalEffectArena* arena;
+    FxArena* arena;
     CtrlNode*          owner;
     u16                ownerSlot;
 
@@ -680,26 +671,26 @@ struct FxList {
     [[nodiscard]] inline bool empty() const noexcept { return count() == 0u; }
 
     inline u16 push_hash(u32 canonHash) noexcept {
-        if (!arena || !owner) return GlobalEffectArena::kInvalidSlot;
+        if (!arena || !owner) return FxArena::kInvalidSlot;
         const u16 fxSlot = arena->instantiate_by_hash_or_builtin(canonHash, ownerSlot);
-        if (fxSlot == GlobalEffectArena::kInvalidSlot) return fxSlot;
+        if (fxSlot == FxArena::kInvalidSlot) return fxSlot;
         arena->attach(*owner, fxSlot, ownerSlot);
         return fxSlot;
     }
     inline u16 push(const char* name) noexcept { return push_hash(fnv1a_canon(name)); }
 
     inline u16 spawn(u16 tapeId, const float* initParams = nullptr, u32 initParamCnt = 0u) noexcept {
-        if (!arena || !owner) return GlobalEffectArena::kInvalidSlot;
+        if (!arena || !owner) return FxArena::kInvalidSlot;
         const u16 fxSlot = arena->spawn(tapeId, ownerSlot, initParams, initParamCnt);
-        if (fxSlot == GlobalEffectArena::kInvalidSlot) return fxSlot;
+        if (fxSlot == FxArena::kInvalidSlot) return fxSlot;
         arena->attach(*owner, fxSlot, ownerSlot);
         return fxSlot;
     }
 
     inline u16 insert_hash(u32 idx, u32 canonHash) noexcept {
-        if (!arena || !owner) return GlobalEffectArena::kInvalidSlot;
+        if (!arena || !owner) return FxArena::kInvalidSlot;
         const u16 fxSlot = arena->instantiate_by_hash_or_builtin(canonHash, ownerSlot);
-        if (fxSlot == GlobalEffectArena::kInvalidSlot) return fxSlot;
+        if (fxSlot == FxArena::kInvalidSlot) return fxSlot;
         arena->insert_at(*owner, idx, fxSlot, ownerSlot);
         return fxSlot;
     }
@@ -714,32 +705,32 @@ struct FxList {
     inline bool remove_hash(u32 canonHash) noexcept {
         if (!arena || !owner) return false;
         const u16 fxSlot = arena->find_in(*owner, canonHash);
-        return (fxSlot != GlobalEffectArena::kInvalidSlot) && arena->detach(*owner, fxSlot);
+        return (fxSlot != FxArena::kInvalidSlot) && arena->detach(*owner, fxSlot);
     }
     inline bool remove_name(const char* name) noexcept { return remove_hash(fnv1a_canon(name)); }
     inline void clear() noexcept { if (arena && owner) arena->detach_all(*owner); }
 
     [[nodiscard]] inline u16 at(u32 idx) const noexcept {
-        return (arena && owner) ? arena->at(*owner, idx) : GlobalEffectArena::kInvalidSlot;
+        return (arena && owner) ? arena->at(*owner, idx) : FxArena::kInvalidSlot;
     }
     [[nodiscard]] inline u16 find_hash(u32 canonHash) const noexcept {
-        return (arena && owner) ? arena->find_in(*owner, canonHash) : GlobalEffectArena::kInvalidSlot;
+        return (arena && owner) ? arena->find_in(*owner, canonHash) : FxArena::kInvalidSlot;
     }
     [[nodiscard]] inline u16 find(const char* name) const noexcept { return find_hash(fnv1a_canon(name)); }
 
     inline bool set(const char* fxName, const char* param, float v0, float v1 = 0.0f, float v2 = 0.0f, float v3 = 0.0f, u8 comps = 1u) noexcept {
         const u16 fxSlot = find(fxName);
-        return (fxSlot != GlobalEffectArena::kInvalidSlot) &&
+        return (fxSlot != FxArena::kInvalidSlot) &&
                arena->set_param_by_name(fxSlot, param, v0, v1, v2, v3, comps);
     }
     [[nodiscard]] inline float get(const char* fxName, const char* param, u8 lane = 0u) const noexcept {
         const u16 fxSlot = find(fxName);
-        return (fxSlot != GlobalEffectArena::kInvalidSlot)
+        return (fxSlot != FxArena::kInvalidSlot)
             ? arena->get_param_f32(fxSlot, fnv1a_canon(param), lane) : 0.0f;
     }
     inline bool set_hook(u32 idx, u16 hookId) noexcept {
         const u16 fxSlot = at(idx);
-        return (fxSlot != GlobalEffectArena::kInvalidSlot) && arena->set_hook(fxSlot, hookId);
+        return (fxSlot != FxArena::kInvalidSlot) && arena->set_hook(fxSlot, hookId);
     }
 
     template <typename Fn>

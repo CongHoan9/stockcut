@@ -142,7 +142,7 @@ void main() {
     vec2 combinedOff = max(max(offSt1, offDyn), offSt2);
     vec2 sampleUV = mirrorZoomUV(v_uv) + combinedOff * uP[0].w;
 #else
-    vec2 sampleUV = v_uv;
+    vec2 sampleUV = mirrorZoomUV(v_uv);
 #endif
 
 #if SPEC_TRAIL

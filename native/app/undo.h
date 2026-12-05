@@ -69,21 +69,24 @@ class ProjectHistory {
 public:
     static constexpr u32 MAX_HISTORY_STEPS = 64u;
 
+    ProjectHistory() noexcept { init(); }
+    ~ProjectHistory() noexcept;
+
     static ProjectHistory& instance() noexcept;
 
     void init() noexcept;
 
     template <EditAction Action>
-    UndoNode* allocate_step() noexcept {
-        UndoNode* st = &pool_[poolCursor_ & (MAX_HISTORY_STEPS - 1u)];
+    UndoNode& allocate_step() noexcept {
+        UndoNode& st = pool_[poolCursor_ & (MAX_HISTORY_STEPS - 1u)];
         ++poolCursor_;
-        st->clear();
-        st->action = Action;
-        st->stepId = nextStepId_++;
+        st.clear();
+        st.action = Action;
+        st.stepId = nextStepId_++;
         return st;
     }
 
-    void commit_step(UndoNode* st) noexcept;
+    void commit_step(UndoNode& st) noexcept;
 
     template <bool Forward>
     UndoNode* step() noexcept {
@@ -110,9 +113,6 @@ public:
     u32 step_count() const noexcept { return stepCount_; }
 
 private:
-    ProjectHistory() noexcept { init(); }
-    ~ProjectHistory() noexcept;
-
     MultiArray<UndoNode, MAX_HISTORY_STEPS> pool_; // KHONG CO {} (init() clears every slot)
     u32 poolCursor_ = 0;
     UndoNode* current_ = nullptr;

@@ -240,11 +240,6 @@ static_assert(sizeof(Slot) == 32);
 
 class Arena {
 public:
-    static Arena& get() noexcept {
-        static Arena s;
-        return s;
-    }
-
     // O(1) Quantum-Entangled Clear: clearing bitboards invalidates all slots without memset!
     inline void clear() noexcept {
         unitsBB_.clear();

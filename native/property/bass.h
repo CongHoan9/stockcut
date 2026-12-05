@@ -68,6 +68,4 @@ struct alignas(64) BassHitArena {
     }
 };
 
-extern BassHitArena g_bassHits;
-
 } // namespace stockcut

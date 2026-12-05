@@ -102,25 +102,82 @@ function exportDurationMs() {
     return d > 0 ? d : (typeof getProjectDurationMs === 'function' ? getProjectDurationMs() : 0);
 }
 /* =================================================================
-   VẼ 1 KHUNG
+   VẼ 1 KHUNG (100% WebGL2 GPU Blitter — Zero 2D Canvas, Zero 66MB CPU Copy)
 ================================================================= */
-function paintExportFadeOut(ctx, wCanvas, hCanvas, timeMs, ec) {
-    if (!ec.fadeOutEnabled) return;
+function computeExportFadeAlpha(timeMs, ec) {
+    if (!ec || !ec.fadeOutEnabled) return 0.0;
     const durationMs = ec.durationMs !== undefined ? ec.durationMs : exportDurationMs();
     const fadeMs = Math.max(1, ec.fadeOutDuration || 0);
     const fadeStart = durationMs - fadeMs;
     if (durationMs > 0 && timeMs >= fadeStart) {
-        const p = Math.min(1, (timeMs - fadeStart) / fadeMs);
-        ctx.fillStyle = `rgba(0, 0, 0, ${p})`;
-        ctx.fillRect(0, 0, wCanvas, hCanvas);
+        return Math.min(1.0, (timeMs - fadeStart) / fadeMs);
     }
+    return 0.0;
 }
-function prepareExportCtx(ctx, wCanvas, hCanvas) {
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
-    // Nền mặc định: đen (item "background" trong timeline sẽ phủ lên)
-    ctx.fillStyle = '#000000';
-    ctx.fillRect(0, 0, wCanvas, hCanvas);
+function createWebGl2ExportBlitter(canvas) {
+    const gl = canvas.getContext('webgl2', { alpha: false, preserveDrawingBuffer: true, powerPreference: 'high-performance' });
+    if (!gl) throw new Error('[Export] WebGL2 context unavailable on export canvas.');
+    const vs = gl.createShader(gl.VERTEX_SHADER);
+    gl.shaderSource(vs, `#version 300 es
+        const vec2 P[3] = vec2[3](vec2(-1.0,-1.0), vec2(3.0,-1.0), vec2(-1.0,3.0));
+        out vec2 v_uv;
+        void main() { vec2 p = P[gl_VertexID]; v_uv = vec2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5); gl_Position = vec4(p, 0.0, 1.0); }`);
+    gl.compileShader(vs);
+    const fs = gl.createShader(gl.FRAGMENT_SHADER);
+    gl.shaderSource(fs, `#version 300 es
+        precision highp float;
+        uniform sampler2D u_tex;
+        uniform float u_fade;
+        in vec2 v_uv;
+        out vec4 fragColor;
+        void main() { vec4 c = texture(u_tex, v_uv); fragColor = vec4(c.rgb * (1.0 - u_fade), 1.0); }`);
+    gl.compileShader(fs);
+    const prog = gl.createProgram();
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    const uTex = gl.getUniformLocation(prog, 'u_tex');
+    const uFade = gl.getUniformLocation(prog, 'u_fade');
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    const vao = gl.createVertexArray();
+    let hasValidTex = false;
+
+    return {
+        canvas,
+        hasValidFrame() { return hasValidTex; },
+        clearBlack(w, h) {
+            gl.viewport(0, 0, w, h);
+            gl.clearColor(0, 0, 0, 1);
+            gl.clear(gl.COLOR_BUFFER_BIT);
+        },
+        blitExportBitmap(bmp, w, h) {
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, tex);
+            gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
+            hasValidTex = true;
+            this.present(w, h, 0.0);
+        },
+        present(w, h, fadeAlpha) {
+            if (!hasValidTex) { this.clearBlack(w, h); return; }
+            gl.viewport(0, 0, w, h);
+            gl.useProgram(prog);
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, tex);
+            gl.uniform1i(uTex, 0);
+            gl.uniform1f(uFade, fadeAlpha);
+            gl.bindVertexArray(vao);
+            gl.drawArrays(gl.TRIANGLES, 0, 3);
+            gl.bindVertexArray(null);
+        }
+    };
 }
 function exportEngineOpts() {
     return {
@@ -129,17 +186,15 @@ function exportEngineOpts() {
         fontFamily: state.renderConfig.fontFamily
     };
 }
-// Bản đồng bộ (giữ lại cho các nơi khác đang gọi). KHÔNG đợi media -> chỉ dùng cho preview/thumbnail.
-function drawCanvasFrame(ctx, wCanvas, hCanvas, timeMs, ec) {
-    prepareExportCtx(ctx, wCanvas, hCanvas);
-    TimelineEngine.drawTextFrame(ctx, wCanvas, hCanvas, timeMs, exportEngineOpts());
-    paintExportFadeOut(ctx, wCanvas, hCanvas, timeMs, ec);
+function drawCanvasFrame(blitter, wCanvas, hCanvas, timeMs, ec) {
+    TimelineEngine.drawTextFrame(blitter, wCanvas, hCanvas, timeMs, exportEngineOpts());
+    const fade = computeExportFadeAlpha(timeMs, ec);
+    if (fade > 0 && blitter && typeof blitter.present === 'function') blitter.present(wCanvas, hCanvas, fade);
 }
-// Bản dùng khi xuất: đợi ảnh/video/font sẵn sàng. Trả về số media không kịp sẵn sàng (0 = hoàn hảo).
-async function drawCanvasFrameAsync(ctx, wCanvas, hCanvas, timeMs, ec) {
-    prepareExportCtx(ctx, wCanvas, hCanvas);
-    const notReady = await TimelineEngine.drawFrameAsync(ctx, wCanvas, hCanvas, timeMs, exportEngineOpts());
-    paintExportFadeOut(ctx, wCanvas, hCanvas, timeMs, ec);
+async function drawCanvasFrameAsync(blitter, wCanvas, hCanvas, timeMs, ec) {
+    const notReady = await TimelineEngine.drawFrameAsync(blitter, wCanvas, hCanvas, timeMs, exportEngineOpts());
+    const fade = computeExportFadeAlpha(timeMs, ec);
+    if (blitter && typeof blitter.present === 'function') blitter.present(wCanvas, hCanvas, fade);
     return notReady || 0;
 }
 /* =================================================================
@@ -520,12 +575,7 @@ async function encodeVideoOnce({ withAudio, audioBuffer, canvas, ctx, fps, bps, 
         let notReadyTotal = 0, lastYield = performance.now();
         const startTime = performance.now();
         const previewCanvas = document.getElementById('export-preview-canvas');
-        const pctx = previewCanvas ? previewCanvas.getContext('2d') : null;
-        // Zero-Redundant 4K Blit: only lazily allocate lastValidCanvas if a frame actually reports notReady > 0
-        // (eliminates 66.36 MB/frame 4K synchronous 2D copy on every valid frame!).
-        let lastValidCanvas = null;
-        let lastValidCtx = null;
-        let hasValidFrame = false;
+        const pctx = previewCanvas ? previewCanvas.getContext('bitmaprenderer') : null;
         for (let f = 0; f < totalFrames; f++) {
             checkExportAbort();
             if (audioError) throw audioError;
@@ -541,24 +591,17 @@ async function encodeVideoOnce({ withAudio, audioBuffer, canvas, ctx, fps, bps, 
                 totalPausedTime += (performance.now() - pauseStart);
             }
             const timeMs = (f * 1000) / fps;
-            // Vẽ frame hiện tại
+            // Render thẳng trên WebGL2 Export Blitter (0 bản copy 2D 66MB/frame!)
             const notReady = await drawCanvasFrameAsync(ctx, canvas.width, canvas.height, timeMs, exportConfig);
-            if (notReady > 0 && hasValidFrame && lastValidCanvas) {
-                ctx.drawImage(lastValidCanvas, 0, 0);
-            } else if (notReady > 0 && !hasValidFrame) {
-                if (!lastValidCanvas) {
-                    lastValidCanvas = document.createElement('canvas');
-                    lastValidCanvas.width = canvas.width;
-                    lastValidCanvas.height = canvas.height;
-                    lastValidCtx = lastValidCanvas.getContext('2d', { alpha: false });
-                }
-                lastValidCtx.drawImage(canvas, 0, 0);
-                hasValidFrame = true;
-            }
             const isLast = f === totalFrames - 1;
-            // [LIVE PREVIEW]: Cập nhật preview 1/4 số frame (giảm 75% lượng 4K->preview blit thừa)
+            // [LIVE PREVIEW]: Zero-2D-Canvas ImageBitmapRenderingContext preview (1/4 frame)
             if (pctx && (f === 0 || isLast || (f & 3) === 0)) {
-                pctx.drawImage(canvas, 0, 0, previewCanvas.width, previewCanvas.height);
+                const prevBmp = await createImageBitmap(canvas, {
+                    resizeWidth: previewCanvas.width,
+                    resizeHeight: previewCanvas.height,
+                    resizeQuality: 'medium'
+                });
+                pctx.transferFromImageBitmap(prevBmp);
             }
             // [TIẾN TRÌNH & THÔNG SỐ]: Cập nhật viền tiến trình, số frame, ETA, time badge
             if (f === 0 || isLast || (f & 3) === 0) {
@@ -614,7 +657,7 @@ async function exportVideo(opts = {}) {
         canvas.width += canvas.width % 2;
         canvas.height += canvas.height % 2;
     }
-    const ctx = canvas.getContext('2d', { alpha: false });
+    const ctx = canvas._glBlitter || (canvas._glBlitter = createWebGl2ExportBlitter(canvas));
     if (!state.renderConfig) await buildRenderConfig();
     const rc = state.renderConfig;
     const exportConfig = { fadeOutEnabled: !!rc.fadeOutEnabled, fadeOutDuration: rc.fadeOutDuration, durationMs };

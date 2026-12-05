@@ -8,7 +8,7 @@
 //   CL1 [ 16.. 31]: Manual Render / Interactive Scrub / Resize Target
 //   CL2 [ 32.. 47]: Playback Anchor (Cross-Thread Unified TimeOrigin Clock)
 //   CL3 [144..191]: Worker -> Main Telemetry (incl. real GPU ms, Present FPS,
-//                   Reflex Late-Latch, FrameJit Arm/Tier, Strictly Monotonic ACK)
+//                   Reflex Late-Latch, Jit Arm/Tier, Strictly Monotonic ACK)
 // ============================================================================
 (function (global) {
     'use strict';
@@ -82,14 +82,14 @@
     const TELEM_PRESENT_FPS_X100   = 23; // True VSync-presented FPS * 100
     const TELEM_LATE_LATCH_US      = 24; // Reflex Late-Latch delay (us)
     const TELEM_VSYNC_PERIOD_US    = 25; // Auto-detected T_vsync (us)
-    const TELEM_JIT_ARM            = 26; // FrameJit StrategyArm (0..5)
-    const TELEM_JIT_TIER           = 27; // FrameJit Tier (0..3)
+    const TELEM_JIT_ARM            = 26; // Jit StrategyArm (0..5)
+    const TELEM_JIT_TIER           = 27; // Jit Tier (0..3)
     const TELEM_JIT_SWITCHES       = 28; // Cumulative JIT arm switches
-    const TELEM_GPU_IN_FLIGHT      = 29; // Active GpuTimerRing in-flight count
+    const TELEM_GPU_IN_FLIGHT      = 29; // Active Timer in-flight count
     const TELEM_NON_RAF_RENDERS    = 30; // Architectural invariant counter (must be 0)
     const TELEM_BACKPRESSURE_SKIPS = 31; // Reflex GPU backpressure yields
 
-    // 1:1 with stockcut::TelemetryRenderMode & render::JitStrategyArm
+    // 1:1 with stockcut::TelemetryRenderMode & render::Arm
     const MODE_NAMES = ['DIRTY', 'FULL', 'ZOBRIST_SKIP', 'TT_HIT', 'NONE'];
     const JIT_ARM_NAMES = ['DIRECT_PAINTER', 'DIRECT_EARLY_Z', 'UFE_PULL', 'DIRTY_256', 'L2_TILED', 'PREFIX_TT'];
 

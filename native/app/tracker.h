@@ -29,6 +29,8 @@ struct alignas(16) SlotDelta {
     bool  active;
 };
 
+template <typename Mask> class Position;
+
 class SlotTrack {
 public:
     using SlotPair = MultiArray<SlotDelta, SLOT_TRACKER_SUBSLOTS>;
@@ -37,6 +39,7 @@ public:
     void reset();
 
     u32 evaluate_delta(
+        const Position<DefaultSlotMask>& pos,
         u32 frameTick,
         float stageW,
         float stageH,
@@ -46,17 +49,15 @@ public:
 
     const SlotDelta& get_state(u32 slot, u32 subSlot) const {
         static constexpr SlotDelta kZero{};
-        return (slot < m_states.capacity()) ? m_states[slot][subSlot & 1u] : kZero;
+        return (slot < states_.capacity()) ? states_[slot][subSlot & 1u] : kZero;
     }
 
     static void push_rect(double* buf, u32& count, u32 maxN, float x0, float y0, float x1, float y1);
 
 private:
-    MultiArray<SlotPair[], MAX_TIMELINE_SLOTS> m_states;
-    Mask<u64[], ((MAX_TIMELINE_SLOTS + 63u) / 64u)> m_activeMask;
-    u32 m_lastFrameTick = 0;
+    MultiArray<SlotPair[], MAX_TIMELINE_SLOTS> states_;
+    Mask<u64[], ((MAX_TIMELINE_SLOTS + 63u) / 64u)> activeMask_;
+    u32 lastFrameTick_ = 0;
 };
-
-extern SlotTrack g_slotTracker;
 
 } // namespace stockcut

@@ -5,9 +5,10 @@
 // Architectural Invariant ("One Contract for All UI Modules"):
 //   - UI modules (selection-tool, debug-inspector, timeline-engine, etc.) call
 //     ONLY `EngineClient` and NEVER branch on WorkerPresenter vs WasmBridge.
-//   - Both WorkerTransport and InlineTransport execute the EXACT same
-//     `EngineKernel.dispatch(op, payload)` logic, guaranteeing 100% parity
-//     between Worker execution and Main-Thread fallback / Node tests.
+//   - Both WorkerTransport (Browser) and InlineTransport (Headless Node tests)
+//     execute the EXACT same `EngineKernel.dispatch(op, payload)` contract.
+//   - Strict Single-Owner Contract: when WorkerTransport is active, ZERO reads or
+//     writes cross over to an inline main-thread instance.
 //   - 60 FPS telemetry reads remain zero-allocation (SAB seqlock on Worker,
 //     cached TypedArray views on Main).
 // ============================================================================
@@ -126,11 +127,7 @@
                 }
             },
             send(op, payload = {}) {
-                try {
-                    executeOp(op, payload);
-                } catch (_) {
-                    // Best-effort fire-and-forget parity with WorkerTransport
-                }
+                executeOp(op, payload);
             },
             readTelemetry(out) {
                 const kernel = getKernel();
@@ -258,24 +255,13 @@
             },
             telemetry: {
                 read(out) {
-                    const t = getTransport();
-                    const res = t.readTelemetry(out);
-                    if (res) return res;
-                    // Early boot grace: if WorkerTransport is active before first frame lands, allow Main fallback read
-                    if (!_customTransport && t.mode === 'worker') {
-                        return _defaultInlineTransport.readTelemetry(out);
-                    }
-                    return null;
+                    return getTransport().readTelemetry(out) || null;
                 },
                 getPresentMetrics() {
                     return getTransport().getPresentMetrics();
                 },
                 reset() {
                     getTransport().send('telemetry.reset', {});
-                    // Keep Main-Thread fallback telemetry clean too when WorkerTransport is active
-                    if (!_customTransport && getTransport().mode === 'worker' && _defaultInlineTransport.isReady()) {
-                        _defaultInlineTransport.send('telemetry.reset', {});
-                    }
                 }
             }
         };

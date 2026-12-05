@@ -7,7 +7,7 @@
 
 namespace stockcut {
     template <usize ItemCapacity = 1024, usize SpinAngles = 3600>
-    class ZobristEngineInternal
+    class ZobristTables
     {
     public:
         alignas(64) MultiArray<Key, ItemCapacity> itemsTable;
@@ -16,7 +16,7 @@ namespace stockcut {
         alignas(64) MultiArray<Key, ItemCapacity> fxTable;
         alignas(64) MultiArray<Key, 256> colorTable;
 
-        ZobristEngineInternal() noexcept { init(HASH_GOLDEN_64); }
+        ZobristTables() noexcept { init(HASH_GOLDEN_64); }
 
         void init(u64 seed = HASH_GOLDEN_64)
         {
@@ -56,26 +56,36 @@ namespace stockcut {
         }
     };
 
-alignas(64) static ZobristEngineInternal<1024, 3600> g_zobrist;
-alignas(64) static MultiArray<Key, ZOBRIST_ITEM_KEY_CAPACITY> g_itemKeys;
+namespace {
+struct alignas(64) ZobristShell {
+    alignas(64) ZobristTables<1024, 3600> tables{};
+    alignas(64) MultiArray<Key, ZOBRIST_ITEM_KEY_CAPACITY> itemKeys{};
+};
 
-void zobrist_init(u64 seed) { g_zobrist.init(seed); }
-Key* zobrist_get_item_keys_buf() { return g_itemKeys.data(); }
+inline ZobristShell& zobrist_shell() noexcept {
+    static ZobristShell shell{};
+    return shell;
+}
+} // namespace
+
+void zobrist_init(u64 seed) { zobrist_shell().tables.init(seed); }
+Key* zobrist_get_item_keys_buf() { return zobrist_shell().itemKeys.data(); }
 u32 zobrist_get_item_keys_capacity() { return ZOBRIST_ITEM_KEY_CAPACITY; }
 
 Key zobrist_compute(u32 W, u32 H, u32 styleEpoch, u32 fontsVer, u32 styleVer, u32 mediaVer, u32 bgHash, u32 count) {
     count = min(count, ZOBRIST_ITEM_KEY_CAPACITY);
-    return g_zobrist.computeFrameHash(W, H, styleEpoch, fontsVer, styleVer, mediaVer, bgHash, g_itemKeys.data(), count);
+    ZobristShell& sh = zobrist_shell();
+    return sh.tables.computeFrameHash(W, H, styleEpoch, fontsVer, styleVer, mediaVer, bgHash, sh.itemKeys.data(), count);
 }
 Key zobrist_item_key(u32 idx) {
-    const Key base = g_zobrist.itemsTable[idx & 1023u];
+    const Key base = zobrist_shell().tables.itemsTable[idx & 1023u];
     return (idx < 1024u) ? base : splitmix64_mix(base ^ (static_cast<u64>(idx >> 10) * HASH_GOLDEN_64));
 }
-Key zobrist_tier_key(u32 tier) { return g_zobrist.tiersTable[tier & 3u]; }
-Key zobrist_spin_key(u32 ang10) { return g_zobrist.spinTable[ang10 % 3600u]; }
+Key zobrist_tier_key(u32 tier) { return zobrist_shell().tables.tiersTable[tier & 3u]; }
+Key zobrist_spin_key(u32 ang10) { return zobrist_shell().tables.spinTable[ang10 % 3600u]; }
 Key zobrist_fx_key(u32 idx) {
-    const Key base = g_zobrist.fxTable[idx & 1023u];
+    const Key base = zobrist_shell().tables.fxTable[idx & 1023u];
     return (idx < 1024u) ? base : splitmix64_mix(base ^ (static_cast<u64>(idx >> 10) * ZOBRIST_MUL_A));
 }
-Key zobrist_color_key(u32 idx) { return g_zobrist.colorTable[idx & 255u]; }
+Key zobrist_color_key(u32 idx) { return zobrist_shell().tables.colorTable[idx & 255u]; }
 } // namespace stockcut

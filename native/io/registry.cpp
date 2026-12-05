@@ -9,9 +9,9 @@
 namespace stockcut {
 
 ResReg& resource_registry() noexcept {
-    static AlignedPtr<ResReg> s_registry;
-    if (!s_registry) s_registry = make_unique_aligned<ResReg>();
-    return *s_registry;
+    static AlignedPtr<ResReg> registry;
+    if (!registry) registry = make_unique_aligned<ResReg>();
+    return *registry;
 }
 
 void ResEntry::init(
@@ -347,10 +347,9 @@ bool ResReg::poll_event(RegistryEvent& outEvent) noexcept {
 
 extern "C" {
 
-static stockcut::MultiArray<char, stockcut::RES_WASM_INPUT_CAPACITY> g_wasmInputBuffer{};
-
 char* wasm_res_get_input_buffer_ptr() {
-    return g_wasmInputBuffer.data();
+    static stockcut::MultiArray<char, stockcut::RES_WASM_INPUT_CAPACITY> inputBuf{};
+    return inputBuf.data();
 }
 
 stockcut::u32 wasm_res_register(

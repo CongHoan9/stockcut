@@ -132,7 +132,7 @@ struct alignas(64) FrameDirty : public Differential<Mask<u64[], ((Slots + 63u) /
     [[nodiscard]] inline SpatialT accumulate_dirty(const ChangedSrc& movingSlots) noexcept {
         SpatialT acc{};
         const u32 cap = layerTilesBB.capacity();
-        const SlotMask changed = movingSlots | (touchedSlotsMask ^ prevTouchedMask);
+        const auto changed = movingSlots | (touchedSlotsMask ^ prevTouchedMask);
         changed.for_each_active([&](u32 s) noexcept {
             if (s < cap) {
                 acc |= layerTilesBB[s];
@@ -237,11 +237,5 @@ struct alignas(64) FrameDirty : public Differential<Mask<u64[], ((Slots + 63u) /
         this->epoch++;
     }
 };
-
-// Singleton / Global Spatial Frame Dirties Instance
-inline FrameDirty<MAX_TIMELINE_SLOTS>& frame_dirty() noexcept {
-    static FrameDirty<MAX_TIMELINE_SLOTS> instance;
-    return instance;
-}
 
 } // namespace stockcut

@@ -5,35 +5,52 @@
 
 namespace stockcut {
 
-alignas(64) static Telemetry g_telemetry{};
-static MultiArray<double, FPS_WINDOW_SIZE_CPP> s_fpsDeltas{};
-static u32    s_fpsHead  = 0;
-static u32    s_fpsCount = 0;
-static double s_fpsSum   = 0.0;
+struct TelemetryTracker {
+    alignas(64) Telemetry state{};
+    MultiArray<double, FPS_WINDOW_SIZE_CPP> fpsDeltas{};
+    u32    fpsHead  = 0u;
+    u32    fpsCount = 0u;
+    double fpsSum   = 0.0;
+
+    void reset() noexcept {
+        std::memset(&state, 0, sizeof(Telemetry));
+        fpsDeltas.clear();
+        fpsHead  = 0u;
+        fpsCount = 0u;
+        fpsSum   = 0.0;
+    }
+
+    double record_frame_time(double deltaMs) noexcept {
+        fpsSum -= fpsDeltas[fpsHead];
+        fpsDeltas[fpsHead] = deltaMs;
+        fpsSum += deltaMs;
+        fpsHead = (fpsHead + 1u) & (FPS_WINDOW_SIZE_CPP - 1u);
+        fpsCount += static_cast<u32>(fpsCount < FPS_WINDOW_SIZE_CPP);
+        state.fps = (MS_PER_SECOND * static_cast<double>(fpsCount)) / fpsSum;
+        state.frameTimeMs = deltaMs;
+        return state.fps;
+    }
+};
+
+namespace {
+inline TelemetryTracker& default_telemetry() noexcept {
+    static TelemetryTracker tracker{};
+    return tracker;
+}
+} // namespace
 
 Telemetry* telemetry_get_ptr() noexcept {
-    return &g_telemetry;
+    return &default_telemetry().state;
 }
 
 void telemetry_reset() noexcept {
-    std::memset(&g_telemetry, 0, sizeof(Telemetry));
-    s_fpsDeltas.clear();
-    s_fpsHead  = 0;
-    s_fpsCount = 0;
-    s_fpsSum   = 0.0;
+    default_telemetry().reset();
 }
 
 // Hot-Path Telemetry Record: Pure branchless O(1) execution
 // Input deltaMs is guaranteed positive and validated by the gatekeeper or internal timer.
 double telemetry_record_frame_time(double deltaMs) noexcept {
-    s_fpsSum -= s_fpsDeltas[s_fpsHead];
-    s_fpsDeltas[s_fpsHead] = deltaMs;
-    s_fpsSum += deltaMs;
-    s_fpsHead = (s_fpsHead + 1u) & (FPS_WINDOW_SIZE_CPP - 1u);
-    s_fpsCount += static_cast<u32>(s_fpsCount < FPS_WINDOW_SIZE_CPP);
-    g_telemetry.fps = (MS_PER_SECOND * static_cast<double>(s_fpsCount)) / s_fpsSum;
-    g_telemetry.frameTimeMs = deltaMs;
-    return g_telemetry.fps;
+    return default_telemetry().record_frame_time(deltaMs);
 }
 
 } // namespace stockcut

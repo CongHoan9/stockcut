@@ -195,9 +195,4 @@ public:
     }
 };
 
-AudioMap* get_active_music_script() noexcept;
-[[nodiscard]] [[gnu::always_inline]] inline AudioMap& active_audio_map() noexcept {
-    return *get_active_music_script();
-}
-
 } // namespace stockcut

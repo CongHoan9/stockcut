@@ -21,16 +21,51 @@ struct CacheEntry {
     u32 coldPersistState;
 };
 
-MultiArray<CacheEntry[], 0> g_entries;
-alignas(16) MultiArray<u8, COMPUTATION_CACHE_MAX_PAYLOAD> g_transferBuffer;
-alignas(16) MultiArray<u8, COMPUTATION_CACHE_MAX_PAYLOAD> g_lastPayload;
-CacheStat g_lastStatus;
+struct CompCache {
+    MultiArray<CacheEntry[], 0> entries_{};
+    alignas(16) MultiArray<u8, COMPUTATION_CACHE_MAX_PAYLOAD> transferBuffer_{};
+    alignas(16) MultiArray<u8, COMPUTATION_CACHE_MAX_PAYLOAD> lastPayload_{};
+    CacheStat lastStatus_{};
 
-inline CacheEntry* ensure_comp_entries() noexcept {
-    if (!g_entries.data()) [[unlikely]] {
-        g_entries.ensure_zeroed(CACHE_SLOT_COUNT);
+    inline CacheEntry* ensure_entries() noexcept {
+        if (!entries_.data()) [[unlikely]] {
+            entries_.ensure_zeroed(CACHE_SLOT_COUNT);
+        }
+        return entries_.data();
     }
-    return g_entries.data();
+
+    void publish_last_status(
+        u64 key, u32 domain, u32 size, u32 hitFlag, u32 persistFlag, const void* payload
+    ) noexcept {
+        lastStatus_.key = key;
+        lastStatus_.domain = domain;
+        lastStatus_.size = size;
+        lastStatus_.checksum = computation_cache_checksum(key, domain, size, payload);
+        lastStatus_.hit = hitFlag;
+        lastStatus_.persist = persistFlag;
+        if (size <= COMPUTATION_CACHE_MAX_PAYLOAD && payload) {
+            std::memcpy(lastPayload_.data(), payload, size);
+        }
+    }
+
+    void clear() noexcept {
+        if (CacheEntry* p = entries_.data()) {
+            for (u32 i = 0; i < CACHE_SLOT_COUNT; ++i) {
+                p[i].key = 0;
+                p[i].domain = 0;
+                p[i].size = 0;
+                p[i].checksum = 0;
+                p[i].accessCount = 0;
+                p[i].coldPersistState = 0;
+            }
+        }
+        lastStatus_ = {};
+    }
+};
+
+inline CompCache& default_comp_cache() noexcept {
+    static CompCache cache{};
+    return cache;
 }
 
 bool validatePayload(u32 domain, u32 size, const void* payload) {
@@ -65,20 +100,6 @@ u32 slotFor(u64 key, u32 domain) {
     const u64 mixed = key ^ (key >> 32) ^ (static_cast<u64>(domain) * HASH_GOLDEN_64);
     return static_cast<u32>(mixed) & (CACHE_SLOT_COUNT - 1);
 }
-
-void publish_last_status_impl(
-    u64 key, u32 domain, u32 size, u32 hitFlag, u32 persistFlag, const void* payload
-) {
-    g_lastStatus.key = key;
-    g_lastStatus.domain = domain;
-    g_lastStatus.size = size;
-    g_lastStatus.checksum = computation_cache_checksum(key, domain, size, payload);
-    g_lastStatus.hit = hitFlag;
-    g_lastStatus.persist = persistFlag;
-    if (size <= COMPUTATION_CACHE_MAX_PAYLOAD && payload) {
-        std::memcpy(g_lastPayload.data(), payload, size);
-    }
-}
 } // namespace
 
 u64 computation_cache_key(u32 domain, const u64* inputs, u32 inputCount) {
@@ -94,11 +115,12 @@ bool computation_cache_find(
     u64 key, u32 domain, void* outPayload, u32 size, bool* outPersist
 ) {
     if (outPersist) *outPersist = false;
-    if (!g_entries.data() || !outPayload || size != computation_cache_payload_size(domain) ||
+    auto& cc = default_comp_cache();
+    if (!cc.entries_.data() || !outPayload || size != computation_cache_payload_size(domain) ||
         size > COMPUTATION_CACHE_MAX_PAYLOAD) {
         return false;
     }
-    CacheEntry& entry = g_entries[slotFor(key, domain)];
+    CacheEntry& entry = cc.entries_[slotFor(key, domain)];
     if (entry.key != key || entry.domain != domain || entry.size != size ||
         entry.checksum != computation_cache_checksum(key, domain, size, entry.payload.data()) ||
         !validatePayload(domain, size, entry.payload.data())) {
@@ -115,11 +137,10 @@ bool computation_cache_find(
 
 bool computation_cache_store(u64 key, u32 domain, const void* payload, u32 size) {
     if (!key || !validatePayload(domain, size, payload)) return false;
-    CacheEntry* entries = ensure_comp_entries();
+    auto& cc = default_comp_cache();
+    CacheEntry* entries = cc.ensure_entries();
     if (!entries) return false;
     CacheEntry& entry = entries[slotFor(key, domain)];
-    // Ap dung dinh luat Nang luong Tu do Helmholtz F = U - T * S:
-    // Bao ve ban ghi dang cho cold persistence khong bi ghi de boi collision
     if (entry.key != 0 && entry.key != key && entry.coldPersistState == 1) {
         return false;
     }
@@ -141,7 +162,7 @@ bool computation_cache_import(
         return false;
     }
     if (!computation_cache_store(key, domain, payload, size)) return false;
-    g_entries[slotFor(key, domain)].coldPersistState = 2;
+    default_comp_cache().entries_[slotFor(key, domain)].coldPersistState = 2;
     return true;
 }
 
@@ -164,13 +185,13 @@ u32 computation_cache_payload_size(u32 domain) {
     return (domain < 6u) ? DOMAIN_PAYLOAD_SIZES[domain] : 0u;
 }
 
-u8* computation_cache_transfer_buffer() { return g_transferBuffer.data(); }
-const u8* computation_cache_last_payload() { return g_lastPayload.data(); }
-const CacheStat& computation_cache_last_status() { return g_lastStatus; }
+u8* computation_cache_transfer_buffer() { return default_comp_cache().transferBuffer_.data(); }
+const u8* computation_cache_last_payload() { return default_comp_cache().lastPayload_.data(); }
+const CacheStat& computation_cache_last_status() { return default_comp_cache().lastStatus_; }
 
 template <bool Hit, bool Persist>
 void computation_cache_set_last_status_T(u64 key, u32 domain, u32 size, const void* payload) {
-    publish_last_status_impl(key, domain, size, Hit ? 1u : 0u, Persist ? 1u : 0u, payload);
+    default_comp_cache().publish_last_status(key, domain, size, Hit ? 1u : 0u, Persist ? 1u : 0u, payload);
 }
 template void computation_cache_set_last_status_T<false, false>(u64, u32, u32, const void*);
 template void computation_cache_set_last_status_T<false, true>(u64, u32, u32, const void*);
@@ -179,8 +200,9 @@ template void computation_cache_set_last_status_T<true, true>(u64, u32, u32, con
 
 template <bool Succeeded>
 void computation_cache_persist_result_T(u64 key, u32 domain) {
-    if (!g_entries.data()) return;
-    CacheEntry& entry = g_entries[slotFor(key, domain)];
+    auto& cc = default_comp_cache();
+    if (!cc.entries_.data()) return;
+    CacheEntry& entry = cc.entries_[slotFor(key, domain)];
     if (entry.key == key && entry.domain == domain && entry.coldPersistState == 1) {
         entry.coldPersistState = Succeeded ? 2u : 0u;
     }
@@ -189,21 +211,12 @@ template void computation_cache_persist_result_T<false>(u64, u32);
 template void computation_cache_persist_result_T<true>(u64, u32);
 
 void computation_cache_clear() {
-    if (CacheEntry* p = g_entries.data()) {
-        for (u32 i = 0; i < CACHE_SLOT_COUNT; ++i) {
-            p[i].key = 0;
-            p[i].domain = 0;
-            p[i].size = 0;
-            p[i].checksum = 0;
-            p[i].accessCount = 0;
-            p[i].coldPersistState = 0;
-        }
-    }
-    g_lastStatus = {};
+    default_comp_cache().clear();
 }
 
 usize computation_cache_memory_bytes() {
-    return (sizeof(CacheEntry) * CACHE_SLOT_COUNT) + sizeof(g_transferBuffer) +
-        sizeof(g_lastPayload) + sizeof(g_lastStatus);
+    const auto& cc = default_comp_cache();
+    return (sizeof(CacheEntry) * CACHE_SLOT_COUNT) + sizeof(cc.transferBuffer_) +
+        sizeof(cc.lastPayload_) + sizeof(cc.lastStatus_);
 }
 } // namespace stockcut

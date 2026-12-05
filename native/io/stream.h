@@ -64,7 +64,7 @@ public:
     u32 register_resource(u32 resourceId, u32 mediaType, u64 fileSize) noexcept;
 
     template <bool IsPlaying>
-    u32 schedule_at(TimePoint timeMs) noexcept;
+    u32 schedule_at(const Position<>& pos, TimePoint timeMs) noexcept;
 
     bool request_byte_range(u32 resourceId, u32 slot, u64 byteStart, u32 byteLen, u32 flags) noexcept;
     void commit_chunk(u32 resourceId, u32 ringPageIdx, u64 byteStart, u32 actualBytes) noexcept;

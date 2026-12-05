@@ -1,0 +1,489 @@
+/* ============================================================================
+   css/wiki-drawer.css — TOP-DOWN OVERLAY JSON WIKI DRAWER
+   Mirror symmetry with css/debug-inspector.css:
+     1. Anchored beneath .studio-header (top: 60px), pure Overlay (position: absolute),
+        zero disturbance to #fullscreen-stage / #render-viewport.
+     2. Drag-to-resize handle (#wiki-resizer) along bottom edge (drag DOWN to expand,
+        UP to collapse) — no click-to-toggle, no helper hint strings.
+     3. Strict No-Icons / No-Emojis policy, flat inline typography, transparent
+        1px-divided rows, permanent scrollbars (scrollbar-gutter: stable), sticky
+        header + Top Clipping Barrier, right-aligned last column.
+   ============================================================================ */
+
+.wiki-drawer-body,
+.wiki-drawer-body * {
+    box-sizing: border-box;
+}
+
+/* 1. TOP RESIZER HANDLE (MIRROR OF .debug-resizer: SITS RIGHT BELOW HEADER / DRAWER EDGE) */
+.wiki-resizer {
+    position: absolute;
+    top: calc(60px + var(--wiki-h, 0px));
+    left: 0;
+    width: 100%;
+    height: 10px;
+    background: transparent;
+    cursor: ns-resize;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 960;
+    user-select: none !important;
+    -webkit-user-select: none !important;
+}
+
+.wiki-resizer-grip {
+    width: 40px;
+    height: 3px;
+    border-radius: 2px !important;
+    background: var(--text-dim, #545464);
+    border: 1px solid var(--border-default, #2d2d38);
+    transition: width 0.2s ease, background-color 0.2s ease;
+    pointer-events: none;
+}
+
+.wiki-resizer:hover .wiki-resizer-grip,
+.wiki-resizer.is-dragging .wiki-resizer-grip {
+    width: 52px;
+    background: #ffffff;
+}
+
+/* 2. TOP-DOWN OVERLAY DRAWER SHEET */
+.wiki-drawer-body {
+    position: absolute;
+    top: 60px;
+    left: 0;
+    width: 100%;
+    height: var(--wiki-h, 0px);
+    max-height: var(--wiki-avail-h, calc(100% - 85px));
+    overflow: hidden;
+    background: #141418 !important;
+    border-bottom: none !important;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48);
+    display: flex;
+    flex-direction: column;
+    z-index: 950;
+    pointer-events: none;
+    opacity: 0;
+    font-family: var(--font-main, 'Lexend', sans-serif) !important;
+    color: var(--text-secondary, #c4c4d4);
+}
+
+.wiki-drawer-body.is-open {
+    opacity: 1;
+    pointer-events: auto;
+    border-bottom: 1px solid var(--border-subtle, #24242c) !important;
+}
+
+/* 3. STICKY DRAWER HEADER (IDENTICAL METRICS TO .debug-drawer-header) */
+.wiki-drawer-header {
+    display: flex !important;
+    align-items: center !important;
+    gap: 8px;
+    padding: 0 16px !important;
+    height: 45px !important;
+    min-height: 45px !important;
+    background: #1f1f26 !important;
+    border-bottom: 1px solid var(--border-subtle, #24242c) !important;
+    flex-shrink: 0 !important;
+    overflow: hidden !important;
+    position: sticky !important;
+    top: 0 !important;
+    z-index: 30 !important;
+    font-family: var(--font-heading, 'Lexend', sans-serif) !important;
+    user-select: none !important;
+}
+
+.wiki-brand-title {
+    font-size: 0.70rem;
+    font-weight: 600;
+    letter-spacing: 0.8px;
+    text-transform: uppercase;
+    color: var(--text-accent, #43ad6a);
+    white-space: nowrap !important;
+    flex-shrink: 0;
+}
+
+.wiki-tabs-nav {
+    display: inline-grid;
+    grid-auto-flow: column;
+    grid-auto-columns: max-content;
+    align-items: center;
+    gap: 4px;
+    height: 100%;
+    width: max-content;
+    white-space: nowrap !important;
+    flex-shrink: 0;
+}
+
+.wiki-tab-btn {
+    background: transparent !important;
+    border: none !important;
+    border-bottom: 2px solid transparent !important;
+    color: #b1b2b5 !important;
+    font-size: 0.80rem !important;
+    font-weight: normal !important;
+    font-family: var(--font-heading, 'Lexend', sans-serif) !important;
+    letter-spacing: 0.2px;
+    cursor: pointer;
+    padding: 0 5px !important;
+    height: 100%;
+    display: inline-flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    white-space: nowrap !important;
+    transition: color 0.1s ease, border-color 0.1s ease;
+    outline: none;
+    flex-shrink: 0;
+}
+
+.wiki-tab-btn:hover {
+    color: var(--text-primary, #f2f2f8) !important;
+}
+
+.wiki-tab-btn.active {
+    color: #ffffff !important;
+    border-bottom: 2px solid var(--text-accent, #43ad6a) !important;
+}
+
+.wiki-header-spacer {
+    flex: 1 1 4px;
+    min-width: 4px;
+}
+
+/* Flat borderless-bottom inline search inside drawer header (zero box border, zero icon) */
+.wiki-search-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 80px;
+    max-width: 210px;
+    flex: 1 1 130px;
+    height: 28px;
+    border-bottom: 1px solid var(--border-default, #2d2d38);
+    transition: border-color 0.15s ease;
+}
+
+.wiki-search-wrap:focus-within {
+    border-bottom-color: var(--border-focus, #43ad6a);
+}
+
+.wiki-search-input {
+    width: 100%;
+    min-width: 0;
+    height: 100%;
+    background: transparent !important;
+    border: none !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    outline: none !important;
+    color: var(--text-primary, #f2f2f8) !important;
+    font-family: var(--font-main, 'Lexend', sans-serif) !important;
+    font-size: 0.78rem !important;
+    padding: 0 !important;
+    margin: 0 !important;
+}
+
+.wiki-search-input::placeholder {
+    color: var(--text-dim, #545464);
+}
+
+.wiki-match-count {
+    font-size: 0.72rem;
+    color: var(--text-muted, #828294);
+    white-space: nowrap !important;
+    flex-shrink: 0;
+    font-variant-numeric: tabular-nums;
+}
+
+/* 4. SCROLLABLE CONTENT BODY (PERMANENT SCROLLBAR, ZERO LAYOUT SHIFT) */
+.wiki-drawer-content {
+    flex: 1 1 auto;
+    overflow-y: scroll !important;
+    scrollbar-gutter: stable;
+    overflow-x: hidden;
+    padding: 0 20px 14px 20px;
+    min-height: 0;
+    min-width: 0;
+}
+
+.wiki-tab-pane {
+    display: none;
+    min-width: 0;
+    padding-top: 8px;
+}
+
+.wiki-tab-pane.active {
+    display: block;
+}
+
+/* 5. PURE CSS GRID REFERENCE TABLES (FLAT, STICKY HEADER + TOP CLIPPING BARRIER) */
+.wiki-grid-table {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+}
+
+.wiki-grid-row {
+    display: grid;
+    align-items: center;
+    gap: 10px;
+    min-height: 36px;
+    padding: 7px 6px;
+    border-bottom: 1px solid var(--border-subtle, #24242c);
+    min-width: 0;
+    background: transparent;
+    transition: background-color 0.12s ease;
+}
+
+/* Types tab: TYPE | PURPOSE | KEY FIELDS | ACTION (pure minmax(0, fr) -> zero horizontal overflow) */
+.wiki-types-row {
+    grid-template-columns: 96px minmax(0, 1fr) minmax(0, 1.35fr) 50px;
+}
+
+/* Properties tab: PROPERTY | GROUP | VALUES / UNITS | DESCRIPTION | ACTION */
+.wiki-props-row {
+    grid-template-columns: minmax(0, 1.05fr) 56px minmax(0, 1.05fr) minmax(0, 1.35fr) 50px;
+}
+
+/* Motion & FX tab: KEY / HOOK | SCOPE | VALUES / ARGS | DESCRIPTION | ACTION */
+.wiki-motion-row {
+    grid-template-columns: minmax(0, 0.95fr) 60px minmax(0, 1.15fr) minmax(0, 1.3fr) 50px;
+}
+
+.wiki-grid-header {
+    height: 34px;
+    min-height: 34px;
+    padding: 0 6px;
+    font-size: 0.72rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    color: #828294;
+    border-bottom: 1px solid var(--border-default, #2d2d38);
+    position: sticky;
+    top: 0;
+    background: #141418;
+    z-index: 20;
+    white-space: nowrap !important;
+}
+
+/* Top Clipping Barrier: scrolled items clip cleanly above sticky table header */
+.wiki-grid-header::before {
+    content: '';
+    position: absolute;
+    bottom: 100%;
+    left: -20px;
+    right: -20px;
+    height: 100px;
+    background: #141418;
+    z-index: 25;
+    pointer-events: none;
+}
+
+.wiki-grid-th {
+    white-space: nowrap !important;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+}
+
+.wiki-grid-data-row {
+    cursor: pointer;
+}
+
+.wiki-grid-data-row:hover {
+    background: rgba(255, 255, 255, 0.05);
+}
+
+.wiki-grid-data-row:last-child {
+    border-bottom: none;
+}
+
+/* Right-align last column strictly on every table */
+.wiki-grid-row > :last-child {
+    text-align: right;
+    justify-self: end;
+}
+
+.wiki-cell {
+    font-size: 0.78rem;
+    line-height: 1.38;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.wiki-cell-nowrap {
+    white-space: nowrap !important;
+}
+
+.wiki-key {
+    color: var(--text-primary, #f2f2f8);
+    font-weight: 600;
+    white-space: nowrap !important;
+}
+
+.wiki-cat {
+    font-size: 0.70rem;
+    text-transform: uppercase;
+    letter-spacing: 0.4px;
+    color: var(--text-muted, #828294);
+    white-space: nowrap !important;
+}
+
+.wiki-cat-accent { color: #43ad6a; }
+.wiki-cat-cyan   { color: #06b6d4; }
+.wiki-cat-amber  { color: #f59e0b; }
+
+.wiki-val {
+    color: #9ca3af;
+    font-size: 0.75rem;
+    white-space: nowrap !important;
+}
+
+.wiki-desc {
+    color: var(--text-secondary, #c4c4d4);
+    font-size: 0.76rem;
+    white-space: nowrap !important;
+}
+
+.wiki-action-lbl {
+    font-size: 0.70rem;
+    font-weight: 600;
+    letter-spacing: 0.5px;
+    text-transform: uppercase;
+    color: var(--text-muted, #828294);
+    white-space: nowrap !important;
+    transition: color 0.12s ease;
+}
+
+.wiki-grid-data-row:hover .wiki-action-lbl {
+    color: var(--text-primary, #f2f2f8);
+}
+
+.wiki-action-lbl.is-done {
+    color: var(--text-accent, #43ad6a) !important;
+}
+
+/* Flat Section Group Sub-Header (Inside Property / Motion Tables, zero boxes) */
+.wiki-group-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    height: 30px;
+    padding: 0 6px;
+    margin-top: 6px;
+    border-bottom: 1px solid var(--border-subtle, #24242c);
+    font-size: 0.70rem;
+    font-weight: 600;
+    letter-spacing: 0.7px;
+    text-transform: uppercase;
+    color: var(--text-accent, #43ad6a);
+    white-space: nowrap !important;
+}
+
+.wiki-group-sub {
+    color: var(--text-dim, #545464);
+    font-weight: 400;
+    letter-spacing: 0.2px;
+    text-transform: none;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+/* 6. SNIPPETS TAB (FLAT INLINE JSON RECIPES WITH COPY | INSERT) */
+.wiki-snippet-row {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 10px 6px;
+    border-bottom: 1px solid var(--border-subtle, #24242c);
+}
+
+.wiki-snippet-row:last-child {
+    border-bottom: none;
+}
+
+.wiki-snippet-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    white-space: nowrap !important;
+}
+
+.wiki-snippet-title {
+    font-size: 0.80rem;
+    font-weight: 600;
+    color: var(--text-primary, #f2f2f8);
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.wiki-snippet-target {
+    font-size: 0.68rem;
+    font-weight: 600;
+    letter-spacing: 0.5px;
+    text-transform: uppercase;
+    color: #06b6d4;
+}
+
+.wiki-snippet-actions {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+}
+
+.wiki-inline-btn {
+    background: transparent;
+    border: none;
+    padding: 2px 4px;
+    font-family: var(--font-main, 'Lexend', sans-serif);
+    font-size: 0.70rem;
+    font-weight: 600;
+    letter-spacing: 0.5px;
+    text-transform: uppercase;
+    color: var(--text-muted, #828294);
+    cursor: pointer;
+    white-space: nowrap !important;
+    transition: color 0.12s ease;
+}
+
+.wiki-inline-btn:hover {
+    color: #ffffff;
+}
+
+.wiki-inline-btn.is-accent {
+    color: var(--text-accent, #43ad6a);
+}
+
+.wiki-inline-btn.is-done {
+    color: #10b981 !important;
+}
+
+.wiki-snippet-code {
+    margin: 0;
+    padding: 8px 12px;
+    background: var(--bg-canvas, #0e0e12);
+    border-left: 2px solid var(--border-default, #2d2d38);
+    color: #d4d4e0;
+    font-family: var(--font-mono, 'JetBrains Mono', monospace);
+    font-size: 0.74rem;
+    line-height: 1.45;
+    overflow-x: auto;
+    white-space: pre;
+    user-select: text;
+    -webkit-user-select: text;
+}
+
+.wiki-empty-state {
+    padding: 26px 8px;
+    text-align: center;
+    color: var(--text-dim, #545464);
+    font-size: 0.80rem;
+    white-space: nowrap !important;
+}

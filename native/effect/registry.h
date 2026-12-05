@@ -9,7 +9,7 @@
 //   3. RtDecl (16B) + PassNode (64B) + SpecRule (16B) + UniformBind (16B)
 //                            : Anonymous multi-pass RenderGraph executed via
 //                              shared RtPool & PipeTT (0 hardcoded passes).
-//   4. EmitterDesc (64B)     : Stateless deterministic particle/ribbon/grid mesh.
+//   4. EmitterDesc (128B)    : Stateless deterministic particle/ribbon/grid mesh.
 //   5. BundleAsset (32B)     : Embedded .zip texture (synchronous PNG -> RGBA8).
 //   6. EffectSchema (64B)    : 1 L1 Cacheline routing automatically:
 //                                graphId == 0 -> Fast-Tier 3-Tier Shader Fusion
@@ -132,7 +132,6 @@ namespace opt_f {
     constexpr u16 AFFECTS_SPEC  = 1u << 3;
     constexpr u16 IDENTITY_GATE = 1u << 4;
     constexpr u16 BOUNDED_RAD   = 1u << 5;
-    constexpr u16 LEGACY_TOGGLE = 1u << 6;
     constexpr u16 DEFAULT_ON    = 1u << 7;
     constexpr u16 CLAMP_RANGE   = 1u << 8;
     constexpr u16 CUSTOM_FLAG   = 1u << 9; // Sets bitIdx in bitSlab when explicitly provided in JSON!
@@ -327,10 +326,11 @@ enum class EmitterGeomMode : u8 { BillboardQuad = 0u, MotionRibbon = 1u, GridMes
 
 struct alignas(64) EmitterDesc {
     u8    geomMode;      //  0 : EmitterGeomMode
-    u8    histSamples;   //  1 : Trail history samples (e.g. 10)
-    u8    preSteps;      //  2 : Pre-integration steps (e.g. 8)
-    u8    flags;         //  3 : bit0 = hasPrewarmBit, bit1 = taperTip
-    u16   maxParticles;  //  4.. 5 : Max simulated particles (e.g. 128)
+    u8    histSamples;   //  1 : Trail history samples (2..32)
+    u8    preSteps;      //  2 : Pre-integration steps (0..32)
+    u8    flags;         //  3 : bit0=hasPrewarmBit, bit1=taperTip, bit2=miteredRibbon, bit3=sizeAffectsLife,
+                         //     bit4=uvAlongX, bit5=fixedSpawnBox, bit6=hermiteSize, bit7=constTrailAlpha
+    u16   maxParticles;  //  4.. 5 : Max simulated particles (1..512)
     u16   prewarmBitIdx; //  6.. 7 : Bit index in bitSlab[0] (0xFFFF = always prewarm)
     // Register offsets in instance regSlab (0xFFFF = fallback default)
     u16   rRate;         //  8.. 9
@@ -348,15 +348,32 @@ struct alignas(64) EmitterDesc {
     u16   rOffsetY;      // 32..33
     u16   rNoiseAmp;     // 34..35
     u16   rSeed;         // 36..37
-    u16   reserved0;     // 38..39
-    float trailSpanSec;  // 40..43 : e.g. 0.62f
-    float noiseFreq;     // 44..47 : e.g. 0.85f
-    float noiseXWeight;  // 48..51 : e.g. 2.0f
-    float noiseYWeight;  // 52..55 : e.g. 0.25f
-    float fadeInFrac;    // 56..59 : e.g. 0.08f
-    float fadeOutFrac;   // 60..63 : e.g. 0.22f
+    u16   extraFlags;    // 38..39 : bit0=dirXRandom [0, dirX], bit1=fixedStepSim, bit2=curlNoise3D,
+                         //          bit3=keepTrailOnDeath, bit4=arcLenUV, bit5=uniformTrailWidth, bit6=sortOldestFirst
+    float trailSpanSec;  // 40..43 : trail span sec (or lifetime fraction when sizeAffectsLife)
+    float noiseFreq;     // 44..47 : spatial/temporal noise frequency
+    float noiseXWeight;  // 48..51 : X noise scale
+    float noiseYWeight;  // 52..55 : Y noise scale
+    float fadeInFrac;    // 56..59 : ColorOverLifetime fade-in fraction
+    float fadeOutFrac;   // 60..63 : ColorOverLifetime fade-out fraction
+    // Second 64B cacheline: generic data-driven physics/ribbon parameters (0 effect hardcode!)
+    float spawnBoxX;     // 64..67 : Fixed world spawn box width (when fixedSpawnBox)
+    float spawnBoxY;     // 68..71 : Fixed world spawn box height (when fixedSpawnBox)
+    float velYMin;       // 72..75 : Additional vertical velocity range min
+    float velYMax;       // 76..79 : Additional vertical velocity range max
+    float speedModifier; // 80..83 : Global particle velocity multiplier
+    float radialScale;   // 84..87 : Radial outward velocity scale
+    float widthScale;    // 88..91 : Ribbon half-width scale relative to particle size
+    float sizeSlope0;    // 92..95 : Cubic Hermite sizeOverLifetime outSlope at t=0
+    float sizeSlope1;    // 96..99 : Cubic Hermite sizeOverLifetime inSlope at t=1
+    float noiseScroll;   // 100..103 : Noise field scroll speed
+    float noisePosAmt;   // 104..107 : Noise position amplitude multiplier
+    float sizeCapFrac;   // 108..111 : Max particle size clamp as fraction of orthoH
+    float simDt;         // 112..115 : Fixed simulation timestep in seconds (when fixedStepSim)
+    float curlGain;      // 116..119 : Analytic 3D curl noise RMS gain (when curlNoise3D)
+    float reservedF[2];  // 120..127
 };
-static_assert(sizeof(EmitterDesc) == 64 && alignof(EmitterDesc) == 64 && std::is_standard_layout_v<EmitterDesc>);
+static_assert(sizeof(EmitterDesc) == 128 && alignof(EmitterDesc) == 64 && std::is_standard_layout_v<EmitterDesc>);
 
 struct alignas(32) BundleAsset {
     u32 nameHash;   //  0.. 3 : Asset key hash (e.g. fnv1a_canon("noise"))

@@ -5,6 +5,7 @@
 #include "manager.h"
 #include "templates.h"
 #include "parse.h"
+#include "timeline/project/compiler.h"
 #include "timeline/project/json.h"
 #include "property/props.h"
 #include <cstdlib>
@@ -23,8 +24,8 @@ inline bool isReservedTemplateKey(const char* key) noexcept {
 } // namespace
 
 CutProject& CutProject::instance() noexcept {
-    static CutProject s_instance;
-    return s_instance;
+    static CutProject project;
+    return project;
 }
 
 bool CutProject::can_undo() const noexcept {
@@ -42,11 +43,11 @@ bool CutProject::do_edit<CONFIG>(const char* payload, u32 len, HistDirty* outDir
     ConfigOptionsMap& cfg = engineManager().config_options();
     if (!cfg.load_json(payload, len)) return false;
 
-    UndoNode* newSt = ProjectHistory::instance().allocate_step<CONFIG>();
+    UndoNode& newSt = ProjectHistory::instance().allocate_step<CONFIG>();
     MultiArray<char, CONFIG_SNAPSHOT_BUF_BYTES> snapBuf;
     const u32 sLen = cfg.to_json(snapBuf.data(), CONFIG_SNAPSHOT_BUF_BYTES);
-    newSt->set_snapshot(snapBuf.data(), sLen);
-    newSt->dirty.clear();
+    newSt.set_snapshot(snapBuf.data(), sLen);
+    newSt.dirty.clear();
 
     ProjectHistory::instance().commit_step(newSt);
     if (outDirty) outDirty->clear();
@@ -64,13 +65,13 @@ bool CutProject::do_edit<TIMELINE>(const char* payload, u32 len, HistDirty* outD
     std::memcpy(buf, payload, len);
     buf[len] = '\0';
 
-    UndoNode* newSt = ProjectHistory::instance().allocate_step<TIMELINE>();
-    newSt->set_snapshot(payload, len);
-    newSt->dirty.mutatedSlotsBB = NnueBrain::instance().last_dirty_bb();
-    newSt->projectKey = NnueBrain::instance().project_key();
+    UndoNode& newSt = ProjectHistory::instance().allocate_step<TIMELINE>();
+    newSt.set_snapshot(payload, len);
+    newSt.dirty.mutatedSlotsBB = NnueBrain::instance().last_dirty_bb();
+    newSt.projectKey = NnueBrain::instance().project_key();
 
     ProjectHistory::instance().commit_step(newSt);
-    if (outDirty) *outDirty = newSt->dirty;
+    if (outDirty) *outDirty = newSt.dirty;
     return true;
 }
 
@@ -78,10 +79,10 @@ template<>
 bool CutProject::do_edit<TEMPLATE>(const char* payload, u32 len, HistDirty* outDirty) noexcept {
     if (!payload || len == 0u) return false;
 
-    UndoNode* newSt = ProjectHistory::instance().allocate_step<TEMPLATE>();
-    newSt->set_snapshot(payload, len);
-    newSt->dirty.clear();
-    newSt->dirty.configDirtyMask |= TEMPLATE_DIRTY_BIT;
+    UndoNode& newSt = ProjectHistory::instance().allocate_step<TEMPLATE>();
+    newSt.set_snapshot(payload, len);
+    newSt.dirty.clear();
+    newSt.dirty.configDirtyMask |= TEMPLATE_DIRTY_BIT;
 
     timeline::project::JsonReader json(payload, len);
     if (json.isObjectDocument()) {
@@ -94,9 +95,10 @@ bool CutProject::do_edit<TEMPLATE>(const char* payload, u32 len, HistDirty* outD
             json.readStringValue(nameStart, nameEnd, tmplName.data(), tmplName.size());
         }
 
-        TemplateNode* target = TemplateArena::instance().find_template(tmplName.data());
+        auto& tmplArena = timeline::project::defaultCompiler().templates();
+        TemplateNode* target = tmplArena.find_template(tmplName.data());
         if (target) {
-            prop::PropMask diffMask;
+            prop::Bits diffMask;
             u32 cursor = 1;
             while (cursor < len - 1) {
                 u32 kStart = 0, kEnd = 0, vStart = 0, vEnd = 0;
@@ -126,7 +128,7 @@ bool CutProject::do_edit<TEMPLATE>(const char* payload, u32 len, HistDirty* outD
                     }
                 }
 
-                const prop::PropertyId pId = prop::find_prop_id(key.data());
+                const prop::Id pId = prop::find_prop_id(key.data());
                 if (pId < TemplateNode::MAX_PROPS) {
                     if (isNum) {
                         target->set_defined_property<true>(pId, key.data(), val.data(), numVal, isImp);
@@ -138,13 +140,13 @@ bool CutProject::do_edit<TEMPLATE>(const char* payload, u32 len, HistDirty* outD
             }
 
             DefaultSlotMask mutatedSlots;
-            TemplateArena::instance().update_template_diff(target, diffMask, mutatedSlots);
-            newSt->dirty.mutatedSlotsBB |= mutatedSlots;
+            tmplArena.update_template_diff(target, diffMask, mutatedSlots);
+            newSt.dirty.mutatedSlotsBB |= mutatedSlots;
         }
     }
 
     ProjectHistory::instance().commit_step(newSt);
-    if (outDirty) *outDirty = newSt->dirty;
+    if (outDirty) *outDirty = newSt.dirty;
     return true;
 }
 
@@ -161,13 +163,13 @@ bool CutProject::do_edit<FULL_PROJECT>(const char* payload, u32 len, HistDirty* 
     std::memcpy(buf, payload, len);
     buf[len] = '\0';
 
-    UndoNode* newSt = ProjectHistory::instance().allocate_step<FULL_PROJECT>();
-    newSt->set_snapshot(payload, len);
-    newSt->dirty.mutatedSlotsBB = NnueBrain::instance().last_dirty_bb();
-    newSt->projectKey = NnueBrain::instance().project_key();
+    UndoNode& newSt = ProjectHistory::instance().allocate_step<FULL_PROJECT>();
+    newSt.set_snapshot(payload, len);
+    newSt.dirty.mutatedSlotsBB = NnueBrain::instance().last_dirty_bb();
+    newSt.projectKey = NnueBrain::instance().project_key();
 
     ProjectHistory::instance().commit_step(newSt);
-    if (outDirty) *outDirty = newSt->dirty;
+    if (outDirty) *outDirty = newSt.dirty;
     return true;
 }
 
@@ -188,9 +190,9 @@ bool CutProject::step_edit(HistDirty* outDirty) noexcept {
             const u32 copyLen = target->snapshotLen < cap ? target->snapshotLen : cap - 1u;
             std::memcpy(buf, target->snapshot, copyLen);
             buf[copyLen] = '\0';
-            Position<>* pos = timeline_position_get_instance();
-            const double stageW = (pos && pos->stage_w() > 0.0f) ? static_cast<double>(pos->stage_w()) : DEFAULT_STAGE_WIDTH;
-            const double stageH = (pos && pos->stage_h() > 0.0f) ? static_cast<double>(pos->stage_h()) : DEFAULT_STAGE_HEIGHT;
+            const Position<>& pos = timeline_position();
+            const double stageW = (pos.stage_w() > 0.0f) ? static_cast<double>(pos.stage_w()) : DEFAULT_STAGE_WIDTH;
+            const double stageH = (pos.stage_h() > 0.0f) ? static_cast<double>(pos.stage_h()) : DEFAULT_STAGE_HEIGHT;
             engineManager().doProjectJsonMove(copyLen, stageW, stageH);
         }
         if (outDirty) *outDirty = target->dirty;

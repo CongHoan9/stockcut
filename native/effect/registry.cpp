@@ -659,8 +659,8 @@ inline void assign_smart_default(const ParsedUniform& u, float* dst) noexcept {
 // EffectRegistry METHODS
 // ============================================================================
 EffectRegistry& EffectRegistry::instance() noexcept {
-    static EffectRegistry s_reg;
-    return s_reg;
+    static EffectRegistry reg;
+    return reg;
 }
 
 void EffectRegistry::ensure_storage() noexcept {
@@ -2431,7 +2431,6 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
         if (read_json_bool(jr, oStart, "srgb_to_lin", false))   oFlags |= opt_f::SRGB_TO_LIN;
         if (read_json_bool(jr, oStart, "affects_spec", false))  oFlags |= opt_f::AFFECTS_SPEC;
         if (read_json_bool(jr, oStart, "gate", false))          oFlags |= opt_f::IDENTITY_GATE;
-        if (read_json_bool(jr, oStart, "legacy_toggle", false)) oFlags |= opt_f::LEGACY_TOGGLE;
         if (read_json_bool(jr, oStart, "custom_flag", false))   oFlags |= opt_f::CUSTOM_FLAG;
 
         float mnV = -1e30f, mxV = 1e30f;
@@ -2818,15 +2817,32 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
                 ed.prewarmBitIdx = 0xFFFFu;
                 ed.trailSpanSec = 0.62f; ed.noiseFreq = 0.85f; ed.noiseXWeight = 2.0f;
                 ed.noiseYWeight = 0.25f; ed.fadeInFrac = 0.08f; ed.fadeOutFrac = 0.22f;
+                ed.spawnBoxX = 0.0f; ed.spawnBoxY = 0.0f;
+                ed.velYMin = 0.0f; ed.velYMax = 0.0f;
+                ed.speedModifier = 1.0f; ed.radialScale = 0.35f; ed.widthScale = 0.36f;
+                ed.sizeSlope0 = 0.0f; ed.sizeSlope1 = 0.0f;
+                ed.noiseScroll = 0.0f; ed.noisePosAmt = 1.0f; ed.sizeCapFrac = 0.32f;
+                ed.simDt = 1.0f / 60.0f; ed.curlGain = 3.5f;
                 if (jr.field(es, "mode", fS, fE) && jr.readStringValue(fS, fE, sB.data(), 32u)) {
                     if (std::strcmp(sB.data(), "billboard") == 0) ed.geomMode = static_cast<u8>(EmitterGeomMode::BillboardQuad);
                     else if (std::strcmp(sB.data(), "grid") == 0) ed.geomMode = static_cast<u8>(EmitterGeomMode::GridMesh);
                 }
                 double dv = 0.0;
-                if (jr.field(es, "hist_samples", fS, fE) && jr.valueNumber(fS, fE, dv)) ed.histSamples = static_cast<u8>(clamp<i32>(static_cast<i32>(dv), 2, 16));
-                if (jr.field(es, "pre_steps", fS, fE) && jr.valueNumber(fS, fE, dv)) ed.preSteps = static_cast<u8>(clamp<i32>(static_cast<i32>(dv), 0, 16));
-                if (jr.field(es, "max_particles", fS, fE) && jr.valueNumber(fS, fE, dv)) ed.maxParticles = static_cast<u16>(clamp<i32>(static_cast<i32>(dv), 1, 256));
-                if (read_json_bool(jr, es, "taper_tip", true)) ed.flags |= 2u;
+                if (jr.field(es, "hist_samples", fS, fE) && jr.valueNumber(fS, fE, dv)) ed.histSamples = static_cast<u8>(clamp<i32>(static_cast<i32>(dv), 2, 192));
+                if (jr.field(es, "pre_steps", fS, fE) && jr.valueNumber(fS, fE, dv)) ed.preSteps = static_cast<u8>(clamp<i32>(static_cast<i32>(dv), 0, 32));
+                if (jr.field(es, "max_particles", fS, fE) && jr.valueNumber(fS, fE, dv)) ed.maxParticles = static_cast<u16>(clamp<i32>(static_cast<i32>(dv), 1, 512));
+                if (read_json_bool(jr, es, "taper_tip", true))            ed.flags |= 2u;
+                if (read_json_bool(jr, es, "mitered", false))             ed.flags |= 4u;
+                if (read_json_bool(jr, es, "size_affects_life", false))   ed.flags |= 8u;
+                if (read_json_bool(jr, es, "uv_along_x", false))          ed.flags |= 16u;
+                if (read_json_bool(jr, es, "const_trail_alpha", false))   ed.flags |= 128u;
+                if (read_json_bool(jr, es, "dir_x_random", false))        ed.extraFlags |= 1u;
+                if (read_json_bool(jr, es, "fixed_step", false))          ed.extraFlags |= 2u;
+                if (read_json_bool(jr, es, "curl_noise", false))          ed.extraFlags |= 4u;
+                if (read_json_bool(jr, es, "keep_trail_on_death", false)) ed.extraFlags |= 8u;
+                if (read_json_bool(jr, es, "arc_len_uv", false))          ed.extraFlags |= 16u;
+                if (read_json_bool(jr, es, "uniform_trail_width", false)) ed.extraFlags |= 32u;
+                if (read_json_bool(jr, es, "sort_oldest_first", false))   ed.extraFlags |= 64u;
                 if (jr.field(es, "prewarm", fS, fE) && jr.readStringValue(fS, fE, sB.data(), 64u)) {
                     u8 ln = 0u;
                     if (const OptSym* osym = find_opt_sym(sB.data(), ln); osym && osym->bitIdx < 64u) {
@@ -2849,12 +2865,40 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
                 ed.rOffsetY    = opt_reg(es, "offset_y");
                 ed.rNoiseAmp   = opt_reg(es, "noise_amp");
                 ed.rSeed       = opt_reg(es, "seed");
-                if (jr.field(es, "trail_span", fS, fE) && jr.valueNumber(fS, fE, dv)) ed.trailSpanSec = static_cast<float>(dv);
-                if (jr.field(es, "noise_freq", fS, fE) && jr.valueNumber(fS, fE, dv)) ed.noiseFreq    = static_cast<float>(dv);
-                if (jr.field(es, "noise_x", fS, fE) && jr.valueNumber(fS, fE, dv))    ed.noiseXWeight = static_cast<float>(dv);
-                if (jr.field(es, "noise_y", fS, fE) && jr.valueNumber(fS, fE, dv))    ed.noiseYWeight = static_cast<float>(dv);
-                if (jr.field(es, "fade_in", fS, fE) && jr.valueNumber(fS, fE, dv))    ed.fadeInFrac   = static_cast<float>(dv);
-                if (jr.field(es, "fade_out", fS, fE) && jr.valueNumber(fS, fE, dv))   ed.fadeOutFrac  = static_cast<float>(dv);
+                if (jr.field(es, "trail_span", fS, fE) && jr.valueNumber(fS, fE, dv))     ed.trailSpanSec  = static_cast<float>(dv);
+                if (jr.field(es, "noise_freq", fS, fE) && jr.valueNumber(fS, fE, dv))     ed.noiseFreq     = static_cast<float>(dv);
+                if (jr.field(es, "noise_x", fS, fE) && jr.valueNumber(fS, fE, dv))        ed.noiseXWeight  = static_cast<float>(dv);
+                if (jr.field(es, "noise_y", fS, fE) && jr.valueNumber(fS, fE, dv))        ed.noiseYWeight  = static_cast<float>(dv);
+                if (jr.field(es, "fade_in", fS, fE) && jr.valueNumber(fS, fE, dv))        ed.fadeInFrac    = static_cast<float>(dv);
+                if (jr.field(es, "fade_out", fS, fE) && jr.valueNumber(fS, fE, dv))       ed.fadeOutFrac   = static_cast<float>(dv);
+                if (jr.field(es, "speed_modifier", fS, fE) && jr.valueNumber(fS, fE, dv)) ed.speedModifier = static_cast<float>(dv);
+                if (jr.field(es, "radial_scale", fS, fE) && jr.valueNumber(fS, fE, dv))   ed.radialScale   = static_cast<float>(dv);
+                if (jr.field(es, "width_scale", fS, fE) && jr.valueNumber(fS, fE, dv))    ed.widthScale    = static_cast<float>(dv);
+                if (jr.field(es, "noise_scroll", fS, fE) && jr.valueNumber(fS, fE, dv))   ed.noiseScroll   = static_cast<float>(dv);
+                if (jr.field(es, "noise_pos_amt", fS, fE) && jr.valueNumber(fS, fE, dv))  ed.noisePosAmt   = static_cast<float>(dv);
+                if (jr.field(es, "size_cap_frac", fS, fE) && jr.valueNumber(fS, fE, dv))  ed.sizeCapFrac   = static_cast<float>(dv);
+                if (jr.field(es, "sim_dt", fS, fE) && jr.valueNumber(fS, fE, dv))         ed.simDt         = clamp(static_cast<float>(dv), 0.004f, 0.1f);
+                if (jr.field(es, "curl_gain", fS, fE) && jr.valueNumber(fS, fE, dv))      ed.curlGain      = clamp(static_cast<float>(dv), 0.1f, 20.0f);
+                auto read_pair = [&](const char* key, float& outA, float& outB) noexcept -> bool {
+                    u32 aS = 0u, aE = 0u;
+                    if (!jr.field(es, key, aS, aE) || !jr.isArray(aS, aE)) return false;
+                    u32 ap = aS + 1u, vs = 0u, ve = 0u;
+                    double a = 0.0, b = 0.0;
+                    if (jr.nextArrayValue(ap, aE, vs, ve) && jr.valueNumber(vs, ve, a) &&
+                        jr.nextArrayValue(ap, aE, vs, ve) && jr.valueNumber(vs, ve, b)) {
+                        outA = static_cast<float>(a);
+                        outB = static_cast<float>(b);
+                        return true;
+                    }
+                    return false;
+                };
+                if (read_pair("spawn_box", ed.spawnBoxX, ed.spawnBoxY) && ed.spawnBoxX > 0.0f && ed.spawnBoxY > 0.0f) {
+                    ed.flags |= 32u;
+                }
+                read_pair("vel_y", ed.velYMin, ed.velYMax);
+                if (read_pair("size_slopes", ed.sizeSlope0, ed.sizeSlope1)) {
+                    ed.flags |= 64u;
+                }
 
                 if (emitterUsed_ + 1u > emitters_.capacity()) emitters_.ensure_zeroed(emitterUsed_ + 1u);
                 emitters_[emitterUsed_++] = ed;

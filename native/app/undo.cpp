@@ -6,8 +6,8 @@
 namespace stockcut {
 
 ProjectHistory& ProjectHistory::instance() noexcept {
-    static ProjectHistory s_instance;
-    return s_instance;
+    static ProjectHistory history;
+    return history;
 }
 
 void ProjectHistory::init() noexcept {
@@ -20,10 +20,10 @@ void ProjectHistory::init() noexcept {
     stepCount_ = 0;
     nextStepId_ = 1;
 
-    UndoNode* baseline = allocate_step<CONFIG>();
-    baseline->dirty.clear();
-    head_ = baseline;
-    current_ = baseline;
+    UndoNode& baseline = allocate_step<CONFIG>();
+    baseline.dirty.clear();
+    head_ = &baseline;
+    current_ = &baseline;
 }
 
 ProjectHistory::~ProjectHistory() noexcept {
@@ -32,28 +32,26 @@ ProjectHistory::~ProjectHistory() noexcept {
     }
 }
 
-void ProjectHistory::commit_step(UndoNode* st) noexcept {
-    if (!st) return;
-
+void ProjectHistory::commit_step(UndoNode& st) noexcept {
     if (!head_) {
-        head_ = st;
-        current_ = st;
-        st->previous = nullptr;
-        st->next = nullptr;
+        head_ = &st;
+        current_ = &st;
+        st.previous = nullptr;
+        st.next = nullptr;
         stepCount_ = 1;
         return;
     }
 
     if (current_) {
-        st->previous = current_;
-        st->next = nullptr;
-        current_->next = st;
-        current_ = st;
+        st.previous = current_;
+        st.next = nullptr;
+        current_->next = &st;
+        current_ = &st;
     } else {
-        st->previous = nullptr;
-        st->next = head_;
-        head_->previous = st;
-        current_ = st;
+        st.previous = nullptr;
+        st.next = head_;
+        head_->previous = &st;
+        current_ = &st;
     }
     ++stepCount_;
 }

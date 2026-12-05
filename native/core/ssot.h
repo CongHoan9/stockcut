@@ -28,6 +28,7 @@ struct Stage {
 
 struct Timeline {
     static constexpr uint32_t MAX_SLOTS             = 256u;
+    static constexpr uint32_t MAX_HIER_SLOTS        = 4096u; // 2-Level Mask<4096> ultra-heavy CSS ceiling
     static constexpr uint32_t MAX_DISPLAY_COMMANDS  = MAX_SLOTS + 64u;
     static constexpr uint32_t MAX_KEYFRAMES_PER_SLOT = 32u;
     static constexpr uint32_t TIME_CHUNK_SHIFT      = 8u;   // 256 ms per temporal chunk

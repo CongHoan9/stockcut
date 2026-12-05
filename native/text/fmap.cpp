@@ -101,12 +101,12 @@ u32 canonical_font_filename(const char* in, char* out, u32 maxOut) noexcept {
 }
 
 FontMap& FontMap::instance() noexcept {
-    static FontMap* s_instance = nullptr;
-    if (!s_instance) [[unlikely]] {
+    static FontMap* map = nullptr;
+    if (!map) [[unlikely]] {
         void* raw = std_aligned_alloc(alignof(FontMap), sizeof(FontMap));
-        s_instance = new (raw) FontMap();
+        map = new (raw) FontMap();
     }
-    return *s_instance;
+    return *map;
 }
 
 FontMap::FontMap() noexcept {

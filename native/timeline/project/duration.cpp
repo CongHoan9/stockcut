@@ -48,7 +48,7 @@ namespace stockcut::timeline::project
                 duration.maxAudio = value;
         }
         using TypedEndpointAccumulator = void (*)(double, DurationAcc &);
-        constexpr MultiArray<TypedEndpointAccumulator, MEDIA_TYPE_NB> endpointByType = {{
+        constexpr MultiArray<TypedEndpointAccumulator, MEDIA_TYPE_NB> kEndpointByType = {{
             &accumulateEndpoint<MediaType::None>,
             &accumulateEndpoint<MediaType::Background>,
             &accumulateEndpoint<MediaType::Video>,
@@ -150,7 +150,7 @@ namespace stockcut::timeline::project
                 }
                 if (!json.valueNumber(valueStart, valueEnd, value))
                     continue;
-                endpointByType[static_cast<usize>(Type)](value, duration);
+                kEndpointByType[static_cast<usize>(Type)](value, duration);
             }
             if constexpr (HasKeyframes)
             {
@@ -194,17 +194,17 @@ namespace stockcut::timeline::project
         using ProjectItemAccumulator = void (*)(const JsonReader &, u32, u32, u32,
                                                 DurationAcc &);
         template <MediaType Type>
-        constexpr MultiArray<ProjectItemAccumulator, KEYFRAME_MODE_NB> keyframeModes = {{
+        constexpr MultiArray<ProjectItemAccumulator, KEYFRAME_MODE_NB> kKeyframeModes = {{
             &accumulateProjectItem<Type, false>,
             &accumulateProjectItem<Type, true>}};
-        constexpr MultiArray<ProjectItemAccumulator, MEDIA_TYPE_NB, KEYFRAME_MODE_NB> byType = {{
-            keyframeModes<MediaType::None>,
-            keyframeModes<MediaType::Background>,
-            keyframeModes<MediaType::Video>,
-            keyframeModes<MediaType::Image>,
-            keyframeModes<MediaType::Path>,
-            keyframeModes<MediaType::Text>,
-            keyframeModes<MediaType::Audio>}};
+        constexpr MultiArray<ProjectItemAccumulator, MEDIA_TYPE_NB, KEYFRAME_MODE_NB> kByType = {{
+            kKeyframeModes<MediaType::None>,
+            kKeyframeModes<MediaType::Background>,
+            kKeyframeModes<MediaType::Video>,
+            kKeyframeModes<MediaType::Image>,
+            kKeyframeModes<MediaType::Path>,
+            kKeyframeModes<MediaType::Text>,
+            kKeyframeModes<MediaType::Audio>}};
     } // namespace
     // Computes configured or inferred project duration directly from a non-owning JSON span.
     DurationResult computeProjectDuration(const char *jsonData, u32 length)
@@ -242,7 +242,7 @@ namespace stockcut::timeline::project
             const usize hasKeyframes = static_cast<usize>(
                 json.field(itemStart, "keyframes", keyframesStart, keyframesEnd) &&
                 json.isArray(keyframesStart, keyframesEnd));
-            byType[mediaType][hasKeyframes](
+            kByType[mediaType][hasKeyframes](
                 json, itemStart, keyframesStart, keyframesEnd, duration);
         }
         result.durationMs = duration.maxItem > duration.maxAudio

@@ -13,6 +13,19 @@
 // ============================================================================
 #pragma once
 #include "duration.h"
+#include "core/memory.h"
+
+namespace stockcut {
+template <typename Mask> class Position;
+class TemplateArena;
+class EngineManager;
+class Render;
+namespace timeline::runtime {
+enum RuntimeLoadStatus : u32;
+template <typename Mask> class Timeline;
+}
+}
+
 namespace stockcut::timeline::project {
 enum ProjectCompileStatus : u32 {
     PROJECT_COMPILE_OK = 0,
@@ -49,16 +62,6 @@ struct CompNode {
 };
 static_assert(sizeof(CompileResult) == 32);
 static_assert(sizeof(CompNode) == 20);
-// Compiles project input metadata through the native project entry point.
-CompileResult compileProject(
-    const char* json,
-    u32 length,
-    const CompileOptions& options = {DEFAULT_STAGE_WIDTH, DEFAULT_STAGE_HEIGHT}
-);
-const CompNode* compiledSceneNodes();
-const char* compiledItemsJson();
-u32 compiledItemsJsonLength();
-void configureCompiledAudioTracks(double projectDurationMs);
 struct PatchInfo {
     DefaultSlotMask changedSlotsBB{};
     DefaultSlotMask removedSlotsBB{};
@@ -68,6 +71,64 @@ struct PatchInfo {
     u8  fullRebuild      = 0u;
 };
 
+// Self-contained per-video JSON -> Position/Timeline compiler (0 file-scope mutable globals).
+class ProjectCompiler {
+public:
+    ProjectCompiler() noexcept;
+    ~ProjectCompiler() noexcept;
+    ProjectCompiler(ProjectCompiler&&) noexcept;
+    ProjectCompiler& operator=(ProjectCompiler&&) noexcept;
+    ProjectCompiler(const ProjectCompiler&) = delete;
+    ProjectCompiler& operator=(const ProjectCompiler&) = delete;
+
+    CompileResult compile(
+        const char* json,
+        u32 length,
+        const CompileOptions& options = {DEFAULT_STAGE_WIDTH, DEFAULT_STAGE_HEIGHT}
+    );
+    const CompNode* scene_nodes() const noexcept;
+    const char* items_json() const noexcept;
+    u32 items_json_length() const noexcept;
+    void configure_audio_tracks(double projectDurationMs) const;
+    void reset_merkle() noexcept;
+    void apply(
+        Position<DefaultSlotMask>& pos,
+        runtime::Timeline<DefaultSlotMask>& rt,
+        EngineManager& mgr,
+        Render& render,
+        double stageWidth,
+        double stageHeight,
+        runtime::RuntimeLoadStatus* outStatus = nullptr
+    );
+    PatchInfo patch(
+        Position<DefaultSlotMask>& pos,
+        runtime::Timeline<DefaultSlotMask>& rt,
+        EngineManager& mgr,
+        Render& render,
+        double stageWidth,
+        double stageHeight,
+        runtime::RuntimeLoadStatus* outStatus = nullptr
+    );
+    TemplateArena& templates() noexcept;
+
+private:
+    struct Impl;
+    Impl& ensure_impl() noexcept;
+    Impl* impl_ = nullptr;
+};
+
+ProjectCompiler& defaultCompiler() noexcept;
+
+// Single-project shell entry points delegating to defaultCompiler()
+CompileResult compileProject(
+    const char* json,
+    u32 length,
+    const CompileOptions& options = {DEFAULT_STAGE_WIDTH, DEFAULT_STAGE_HEIGHT}
+);
+const CompNode* compiledSceneNodes();
+const char* compiledItemsJson();
+u32 compiledItemsJsonLength();
+void configureCompiledAudioTracks(double projectDurationMs);
 void resetMerkle() noexcept;
 void applyTimeline(double stageWidth, double stageHeight);
 PatchInfo patchTimeline(double stageWidth, double stageHeight);

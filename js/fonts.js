@@ -846,13 +846,11 @@ function syncTextMotionPreviewLoop() {
 }
 window.syncTextMotionPreviewLoop = syncTextMotionPreviewLoop;
 
-// Shared WebGL2 runner for REAL C++ EffectRegistry GLSL ES 3.00 VisualPreset thumbnails
+// Shared WebGL2 + Native C++ FreeType runner for REAL C++ EffectRegistry GLSL ES 3.00 VisualPreset thumbnails (Zero 2D Canvas!)
 const VisualPreviewGlRenderer = (() => {
     const W = 160, H = 160;
     let glCanvas = null;
     let gl = null;
-    let srcCanvas = null;
-    let srcCtx = null;
     let srcTex = null;
     let noiseTex = null;
     let quadVao = null;
@@ -866,18 +864,46 @@ const VisualPreviewGlRenderer = (() => {
         gl_Position = vec4(a_pos, 0.0, 1.0);
     }`;
 
+    const PASSTHROUGH_FS = `#version 300 es
+    precision highp float;
+    uniform sampler2D u_srcTex;
+    in vec2 v_uv;
+    out vec4 fragColor;
+    void main() {
+        fragColor = texture(u_srcTex, v_uv);
+    }`;
+
+    function parseCssHexOrRgbaU32(raw, defaultVal = 0xFFFFFFFF) {
+        if (!raw) return defaultVal >>> 0;
+        const s = String(raw).trim().toLowerCase();
+        if (s[0] === '#') {
+            const hex = s.slice(1);
+            if (hex.length === 6 || hex.length === 8) {
+                const r = parseInt(hex.slice(0, 2), 16) & 0xFF;
+                const g = parseInt(hex.slice(2, 4), 16) & 0xFF;
+                const b = parseInt(hex.slice(4, 6), 16) & 0xFF;
+                const a = hex.length === 8 ? (parseInt(hex.slice(6, 8), 16) & 0xFF) : 255;
+                return ((a << 24) | (b << 16) | (g << 8) | r) >>> 0;
+            }
+        }
+        const m = s.match(/^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/);
+        if (m) {
+            const r = Math.max(0, Math.min(255, Math.round(Number(m[1]))));
+            const g = Math.max(0, Math.min(255, Math.round(Number(m[2]))));
+            const b = Math.max(0, Math.min(255, Math.round(Number(m[3]))));
+            const a = m[4] !== undefined ? Math.max(0, Math.min(255, Math.round(Number(m[4]) * 255))) : 255;
+            return ((a << 24) | (b << 16) | (g << 8) | r) >>> 0;
+        }
+        return defaultVal >>> 0;
+    }
+
     function ensureGl() {
         if (gl) return gl;
-        glCanvas = document.createElement('canvas');
-        glCanvas.width = W;
-        glCanvas.height = H;
+        glCanvas = (typeof OffscreenCanvas !== 'undefined')
+            ? new OffscreenCanvas(W, H)
+            : Object.assign(document.createElement('canvas'), { width: W, height: H });
         gl = glCanvas.getContext('webgl2', { alpha: true, premultipliedAlpha: true, antialias: true });
         if (!gl) return null;
-
-        srcCanvas = document.createElement('canvas');
-        srcCanvas.width = W;
-        srcCanvas.height = H;
-        srcCtx = srcCanvas.getContext('2d');
 
         const buf = gl.createBuffer();
         gl.bindBuffer(gl.ARRAY_BUFFER, buf);
@@ -942,58 +968,33 @@ const VisualPreviewGlRenderer = (() => {
         return info;
     }
 
-    function drawBaseText(targetCtx, vp) {
-        targetCtx.clearRect(0, 0, W, H);
+    function renderToCanvas(outCanvas, vp, visualIdx) {
+        const outCtx = outCanvas._bmpCtx || (outCanvas._bmpCtx = outCanvas.getContext('bitmaprenderer'));
+        const ctx = ensureGl();
+        if (!outCtx || !ctx) return;
+
         const text = vp.uppercase ? String(vp.label || '').toUpperCase() : String(vp.label || '');
-        const weight = String(vp.fontWeight || 400);
-        const style = vp.italic ? 'italic ' : '';
         let pxSize = 28;
         if (text.length >= 10) pxSize = 21;
         else if (text.length >= 8) pxSize = 24;
 
-        targetCtx.save();
-        targetCtx.font = `${style}${weight} ${pxSize}px "${vp.fontFamily}", sans-serif`;
-        targetCtx.textAlign = 'center';
-        targetCtx.textBaseline = 'middle';
-        const metrics = targetCtx.measureText(text);
-        if (metrics.width > W - 18) {
-            const fit = (W - 18) / Math.max(1, metrics.width);
-            pxSize = Math.max(13, Math.floor(pxSize * fit));
-            targetCtx.font = `${style}${weight} ${pxSize}px "${vp.fontFamily}", sans-serif`;
-        }
-        targetCtx.fillStyle = vp.color || '#ffffff';
-        targetCtx.fillText(text, W * 0.5, H * 0.5);
-        targetCtx.restore();
-    }
+        const textRgba = parseCssHexOrRgbaU32(vp.color || '#ffffff', 0xFFFFFFFF);
+        const bgRgba = vp.bg ? parseCssHexOrRgbaU32(vp.bg, 0) : 0;
 
-    function renderToCanvas(outCanvas, vp, visualIdx) {
-        const outCtx = outCanvas.getContext('2d');
-        if (!outCtx) return;
-        outCtx.clearRect(0, 0, W, H);
-
-        if (vp.bg) {
-            outCtx.fillStyle = vp.bg;
-            outCtx.fillRect(10, Math.floor(H * 0.28), W - 20, Math.floor(H * 0.44));
-        }
+        const rgbaBytes = (window.WasmBridge && window.WasmBridge.nativeFont &&
+                           typeof window.WasmBridge.nativeFont.renderPreviewRgba === 'function')
+            ? window.WasmBridge.nativeFont.renderPreviewRgba(
+                vp.fontFamily || '', vp.fontWeight || 400, !!vp.italic, text, W, H, pxSize, textRgba, bgRgba)
+            : null;
+        if (!rgbaBytes) return;
 
         const shaderSpec = (vp.hasFx && window.WasmBridge && window.WasmBridge.textPresets &&
                             typeof window.WasmBridge.textPresets.getVisualPreviewShader === 'function')
             ? window.WasmBridge.textPresets.getVisualPreviewShader(visualIdx)
             : null;
+        const progInfo = compileProgram((shaderSpec && shaderSpec.glsl) ? shaderSpec.glsl : PASSTHROUGH_FS);
+        if (!progInfo) return;
 
-        if (!shaderSpec || !shaderSpec.glsl) {
-            drawBaseText(outCtx, vp);
-            return;
-        }
-
-        const ctx = ensureGl();
-        const progInfo = ctx ? compileProgram(shaderSpec.glsl) : null;
-        if (!ctx || !progInfo) {
-            drawBaseText(outCtx, vp);
-            return;
-        }
-
-        drawBaseText(srcCtx, vp);
         ctx.viewport(0, 0, W, H);
         ctx.clearColor(0, 0, 0, 0);
         ctx.clear(ctx.COLOR_BUFFER_BIT);
@@ -1002,8 +1003,8 @@ const VisualPreviewGlRenderer = (() => {
         ctx.activeTexture(ctx.TEXTURE0);
         ctx.bindTexture(ctx.TEXTURE_2D, srcTex);
         ctx.pixelStorei(ctx.UNPACK_FLIP_Y_WEBGL, true);
-        ctx.pixelStorei(ctx.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
-        ctx.texImage2D(ctx.TEXTURE_2D, 0, ctx.RGBA, ctx.RGBA, ctx.UNSIGNED_BYTE, srcCanvas);
+        ctx.pixelStorei(ctx.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+        ctx.texImage2D(ctx.TEXTURE_2D, 0, ctx.RGBA, W, H, 0, ctx.RGBA, ctx.UNSIGNED_BYTE, rgbaBytes);
         if (progInfo.uSrc) ctx.uniform1i(progInfo.uSrc, 0);
 
         if (progInfo.uNoise) {
@@ -1012,13 +1013,17 @@ const VisualPreviewGlRenderer = (() => {
             ctx.uniform1i(progInfo.uNoise, 1);
         }
         if (progInfo.uRes) ctx.uniform2f(progInfo.uRes, 360.0, 360.0);
-        if (progInfo.uTape) ctx.uniform4fv(progInfo.uTape, shaderSpec.tape);
+        if (progInfo.uTape && shaderSpec && shaderSpec.tape) ctx.uniform4fv(progInfo.uTape, shaderSpec.tape);
 
         ctx.bindVertexArray(quadVao);
         ctx.drawArrays(ctx.TRIANGLE_STRIP, 0, 4);
         ctx.bindVertexArray(null);
 
-        outCtx.drawImage(glCanvas, 0, 0, W, H);
+        if (typeof glCanvas.transferToImageBitmap === 'function') {
+            outCtx.transferFromImageBitmap(glCanvas.transferToImageBitmap());
+        } else if (typeof createImageBitmap === 'function') {
+            createImageBitmap(glCanvas).then((bmp) => outCtx.transferFromImageBitmap(bmp));
+        }
     }
 
     return { renderToCanvas };
@@ -1093,12 +1098,13 @@ function hydrateVisualTemplatePreviews(templatesGrid) {
         if (!vp || !canvas || canvas.dataset.glPreviewed === '1') return;
         canvas.dataset.glPreviewed = '1';
         VisualPreviewGlRenderer.renderToCanvas(canvas, vp, vIdx);
-        const fontAsset = NativeFontAssets.findByFontPath(vp.fontFamily);
-        if (fontAsset) {
-            NativeFontAssets.loadCssFont(fontAsset, vp.fontFamily).then(() => {
+        NativeFontAssets.ensureNativeBinary(vp.fontFamily, Number(vp.fontWeight) || 400, Boolean(vp.italic))
+            .then(() => {
                 VisualPreviewGlRenderer.renderToCanvas(canvas, vp, vIdx);
-            }).catch(() => {});
-        }
+            })
+            .catch((err) => {
+                console.warn(`[Fonts] Native preview font load failed (${vp.fontFamily}):`, err && err.message ? err.message : err);
+            });
     });
 }
 

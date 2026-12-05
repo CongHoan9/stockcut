@@ -799,6 +799,9 @@
             }, [bitmap]);
             return true;
         },
+        syncPlaybackState(playing, timeMs, invalidate = false) {
+            return this.setPlaybackAnchor(playing, timeMs, 1.0, 0, 0, invalidate);
+        },
         setPlaybackAnchor(playing, baseTimelineMs, rate = 1.0, durMs = 0, driftMs = 0, invalidate = false) {
             const isPlay = !!playing;
             const rc = (global.state && global.state.renderConfig) || {};
@@ -1155,7 +1158,7 @@
             if (!cv) return 0;
 
             // Dedicated Export Path: render cleanly into s_sceneFbo -> ImageBitmap WITHOUT touching preview SwapChain!
-            if (ctx && typeof ctx.drawImage === 'function' && ctx.canvas !== cv) {
+            if (ctx && (typeof ctx.blitExportBitmap === 'function' || (typeof ctx.drawImage === 'function' && ctx.canvas !== cv))) {
                 if (!WorkerPresenter.ready && !WorkerPresenter.failed && typeof global.addEventListener === 'function') {
                     await new Promise((resolve) => {
                         const timer = setTimeout(() => {
@@ -1178,8 +1181,12 @@
                     console.error('[CanvasCompositor] Export frame failed: RenderWorker did not produce ImageBitmap at', nowMs, 'ms');
                     return 0;
                 }
-                ctx.clearRect(0, 0, width, height);
-                ctx.drawImage(bmp, 0, 0, width, height);
+                if (typeof ctx.blitExportBitmap === 'function') {
+                    ctx.blitExportBitmap(bmp, width, height);
+                } else {
+                    ctx.clearRect(0, 0, width, height);
+                    ctx.drawImage(bmp, 0, 0, width, height);
+                }
                 if (typeof bmp.close === 'function') bmp.close();
                 return 1;
             }

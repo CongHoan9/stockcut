@@ -105,9 +105,10 @@ namespace stockcut::timeline::project
             const JsonReader& json,
             u32 objStartNode,
             AttachFn&& attachHashFn,
+            Position<>& ownerPos,
             u32 targetSlot = INVALID_U32,
             Position<>* position = nullptr,
-            u16 parentFxSlot = effect_catalog::GlobalEffectArena::kInvalidSlot,
+            u16 parentFxSlot = effect_catalog::FxArena::kInvalidSlot,
             u32 metaDepth = 0u,
             txt::SpanDesc* outSpanDesc = nullptr
         ) noexcept {
@@ -117,7 +118,7 @@ namespace stockcut::timeline::project
                 return;
             }
             auto& reg    = effect_registry::EffectRegistry::instance();
-            auto& arena  = effect_catalog::global_effect_arena();
+            auto& arena  = ownerPos.fx_arena();
             auto& engine = vm::VM::get();
 
             u32 cursor = fxArrStart + 1u;
@@ -164,7 +165,7 @@ namespace stockcut::timeline::project
 
             auto compileFxKeyframes = [&](u32 oStart, u16 fxSlot, bool namedSchema) noexcept -> bool {
                 if (!position || targetSlot == INVALID_U32 ||
-                    fxSlot == effect_catalog::GlobalEffectArena::kInvalidSlot) return false;
+                    fxSlot == effect_catalog::FxArena::kInvalidSlot) return false;
                 u32 kfArrS = 0u, kfArrE = 0u;
                 if (!json.field(oStart, "keyframes", kfArrS, kfArrE) || !json.isArray(kfArrS, kfArrE)) return false;
 
@@ -312,7 +313,7 @@ namespace stockcut::timeline::project
                         }
                     }
                     // Allow timeline item-level "p": [...] to override default parameters of inherited first effect
-                    if (parentFxSlot == effect_catalog::GlobalEffectArena::kInvalidSlot &&
+                    if (parentFxSlot == effect_catalog::FxArena::kInvalidSlot &&
                         curFxIdx == 0u && objStartNode != objStart &&
                         json.field(objStartNode, "p", pArrS, pArrE) && json.isArray(pArrS, pArrE)) {
                         u32 pc = pArrS + 1u, ps = 0u, pe = 0u, k = 0u;
@@ -385,7 +386,7 @@ namespace stockcut::timeline::project
                         ovOp = CtrlReg::parse_op(tokBuf.data());
                     }
 
-                    u8 hintHook = (parentFxSlot != effect_catalog::GlobalEffectArena::kInvalidSlot)
+                    u8 hintHook = (parentFxSlot != effect_catalog::FxArena::kInvalidSlot)
                                   ? static_cast<u8>(HK_FX_UPD)
                                   : static_cast<u8>(HK_NB);
                     logicBuf[0] = '\0';
@@ -410,12 +411,12 @@ namespace stockcut::timeline::project
                     }
                     const vm::Tape* tp = engine.at(tapeId);
 
-                    u16 anonFxSlot = effect_catalog::GlobalEffectArena::kInvalidSlot;
+                    u16 anonFxSlot = effect_catalog::FxArena::kInvalidSlot;
                     if (tapeId != 0u) {
                         const u16 ownerS = (targetSlot != INVALID_U32) ? static_cast<u16>(targetSlot) : INVALID_U16;
                         anonFxSlot = arena.spawn(tapeId, ownerS, initPCnt > 0u ? initP : nullptr, initPCnt);
-                        if (anonFxSlot != effect_catalog::GlobalEffectArena::kInvalidSlot) {
-                            if (parentFxSlot != effect_catalog::GlobalEffectArena::kInvalidSlot) {
+                        if (anonFxSlot != effect_catalog::FxArena::kInvalidSlot) {
+                            if (parentFxSlot != effect_catalog::FxArena::kInvalidSlot) {
                                 arena.attach_sub(parentFxSlot, anonFxSlot);
                             } else if (outSpanDesc && tp && tp->schema != 0u) {
                                 arena.attach_head(outSpanDesc->fxHead, outSpanDesc->fxCount, anonFxSlot, ownerS);
@@ -425,11 +426,11 @@ namespace stockcut::timeline::project
                             if (compileFxKeyframes(objStart, anonFxSlot, false)) {
                                 extraDeps |= DEP_TIME;
                             }
-                            compileEffectsArrayInto(json, objStart, attachHashFn, targetSlot, position, anonFxSlot, metaDepth + 1u);
+                            compileEffectsArrayInto(json, objStart, attachHashFn, ownerPos, targetSlot, position, anonFxSlot, metaDepth + 1u);
                         }
                     }
 
-                    if (parentFxSlot != effect_catalog::GlobalEffectArena::kInvalidSlot) {
+                    if (parentFxSlot != effect_catalog::FxArena::kInvalidSlot) {
                         if (tp) extraDeps |= tp->deps;
                         continue;
                     }
@@ -474,13 +475,13 @@ namespace stockcut::timeline::project
                         rule.gridY     = gridY;
                         rule.padPx     = tp ? tp->padPx : 0u;
                         rule.flags     = hasUnitTiming ? 1u : 0u;
-                        unit::Arena::get().add_rule(targetSlot, rule);
+                        ownerPos.units().add_rule(targetSlot, rule);
                         if (tp) extraDeps |= tp->deps;
                         extraDeps |= DEP_GLYPH;
                     } else if (targetSlot != INVALID_U32) {
                         const u8 effBlend = (explicitBlend != 0u) ? explicitBlend : (tp ? tp->blend : 0u);
                         if (effBlend != 0u || (tp && (tp->flags & (vm::tf::HW_BLEND | vm::tf::GPU)) != 0u)) {
-                            Spec& spec = Specs::get().mut(targetSlot);
+                            Spec& spec = ownerPos.specs().mut(targetSlot);
                             if (effBlend != 0u) spec.blendVal = effBlend;
                             if (tp && tp->schema != 0u) {
                                 u8 extraF = 0u;
@@ -490,6 +491,7 @@ namespace stockcut::timeline::project
                                 }
                                 if (tp->flags & vm::tf::SDF) extraF |= spec_f::SDF;
                                 effect::admit_item_gpu_fx(
+                                    ownerPos.specs(), arena,
                                     spec, tp->schema, anonFxSlot,
                                     tp->padPx, tp->haloPx, tp->gridN, extraF);
                             }
@@ -520,7 +522,7 @@ namespace stockcut::timeline::project
                             ur.gridY     = gridY;
                             ur.staggerMs = staggerMs;
                             ur.durMs     = unitDurMs;
-                            ur.fxSlot    = effect_catalog::GlobalEffectArena::kInvalidSlot;
+                            ur.fxSlot    = effect_catalog::FxArena::kInvalidSlot;
                             if (json.field(uelS, "when", fs, fe) && json.readStringValue(fs, fe, whenBuf.data(), static_cast<u32>(whenBuf.size()))) {
                                 ur.whenTape = engine.compile(whenBuf.data(), static_cast<u8>(HK_UNIT));
                             }
@@ -540,7 +542,7 @@ namespace stockcut::timeline::project
                                     extraDeps  |= utp->deps;
                                 }
                             }
-                            unit::Arena::get().add_rule(targetSlot, ur);
+                            ownerPos.units().add_rule(targetSlot, ur);
                             extraDeps |= DEP_GLYPH;
                         }
                     }
@@ -556,7 +558,7 @@ namespace stockcut::timeline::project
                     continue;
                 }
                 const u16 fxSlot = attachHashFn(h);
-                if (fxSlot == effect_catalog::GlobalEffectArena::kInvalidSlot || objStart == 0u) continue;
+                if (fxSlot == effect_catalog::FxArena::kInvalidSlot || objStart == 0u) continue;
 
                 auto applyObjParams = [&](u32 oStart, u32 oEnd) noexcept {
                     u32 oc = oStart + 1u;
@@ -616,11 +618,11 @@ namespace stockcut::timeline::project
                     extraDeps |= DEP_FX;
                 }
                 // Unify Path B named disk .shader.glsl / builtin effects attached to an item via Single Cold Admission Gate!
-                if (targetSlot != INVALID_U32 && parentFxSlot == effect_catalog::GlobalEffectArena::kInvalidSlot) {
+                if (targetSlot != INVALID_U32 && parentFxSlot == effect_catalog::FxArena::kInvalidSlot) {
                     if (const auto* sc = reg.get_schema(sid)) {
-                        Spec& spec = Specs::get().mut(targetSlot);
+                        Spec& spec = ownerPos.specs().mut(targetSlot);
                         const u16 halo = ((sc->algebraWord & (effect_algebra::ABI_SAMPLE | effect_algebra::DOM_D2_HALO)) != 0ULL) ? 24u : 0u;
-                        effect::admit_item_gpu_fx(spec, sid, fxSlot, 0u, halo, 0u, 0u);
+                        effect::admit_item_gpu_fx(ownerPos.specs(), arena, spec, sid, fxSlot, 0u, halo, 0u, 0u);
                         spec.rehash();
                         if (position) {
                             cn::set_spec(position->ctrl(targetSlot), true);
@@ -630,7 +632,7 @@ namespace stockcut::timeline::project
                         if (sc->algebraWord & effect_algebra::DOM_D6_AUDIO_SYNC) extraDeps |= DEP_AUDIO;
                     }
                 }
-                compileEffectsArrayInto(json, objStart, attachHashFn, targetSlot, position, fxSlot, metaDepth + 1u);
+                compileEffectsArrayInto(json, objStart, attachHashFn, ownerPos, targetSlot, position, fxSlot, metaDepth + 1u);
                 if (arena.has_sub(fxSlot)) {
                     extraDeps |= (DEP_TIME | DEP_AUDIO | DEP_FX);
                 }
@@ -653,9 +655,8 @@ namespace stockcut::timeline::project
             u32 itemStart,
             u32 itemEnd,
             u32 slot,
-            Position<>* position
+            Position<>& position
         ) noexcept {
-            if (!position) return;
             auto& engine = vm::VM::get();
 
             u16 cloneId = 0u;
@@ -669,7 +670,7 @@ namespace stockcut::timeline::project
 
             auto getClone = [&]() noexcept -> u16 {
                 if (cloneId != 0u) return cloneId;
-                const u16 curTid = position->ctrl_type(slot);
+                const u16 curTid = position.ctrl_type(slot);
                 const CtrlDef* cd = CtrlReg::get().def(curTid);
                 cloneId = (cd && cd->inst()) ? curTid : CtrlReg::get().clone(curTid);
                 return cloneId;
@@ -708,7 +709,7 @@ namespace stockcut::timeline::project
                 const Hook hk = parse_hook(keyBuf.data());
                 if (hk >= HK_NB) continue;
                 // On Text items, onInit & onAdd are compiled through SpanBuilder + CtrlAddDefaults (not raw VM item hooks)
-                if (position->item(slot).type == MediaType::Text && (hk == HK_INIT || hk == HK_ADD)) continue;
+                if (position.item(slot).type == MediaType::Text && (hk == HK_INIT || hk == HK_ADD)) continue;
                 CtrlReg::Op hkOp = itemOvOp;
                 if (json.isObject(hs, he)) {
                     u32 ls = 0u, le = 0u, os = 0u, oe = 0u;
@@ -728,7 +729,7 @@ namespace stockcut::timeline::project
                     unit::Rule ur{};
                     ur.cpuTape   = (tp->flags & vm::tf::CPU) ? tid : 0u;
                     ur.gpuSchema = tp->schema;
-                    ur.fxSlot    = effect_catalog::GlobalEffectArena::kInvalidSlot;
+                    ur.fxSlot    = effect_catalog::FxArena::kInvalidSlot;
                     ur.settleMs  = tp->settleMs;
                     ur.blend     = tp->blend;
                     ur.split     = 1u;
@@ -754,10 +755,10 @@ namespace stockcut::timeline::project
                     if (json.field(itemStart, "unitDuration", spS, spE) && json.valueNumber(spS, spE, stg)) {
                         ur.durMs = static_cast<float>(max(0.0, stg));
                     }
-                    unit::Arena::get().add_rule(slot, ur);
+                    position.units().add_rule(slot, ur);
                     extraDeps |= (tp->deps | DEP_GLYPH);
                 } else if (hk == HK_RENDER || hk == HK_SAMPLE) {
-                    Spec& spec = Specs::get().mut(slot);
+                    Spec& spec = position.specs().mut(slot);
                     if (tp->blend != 0u) spec.blendVal = tp->blend;
                     if (tp->schema != 0u) {
                         u8 extraF = 0u;
@@ -766,14 +767,15 @@ namespace stockcut::timeline::project
                             spec.blendVal = static_cast<u8>(Blend::Shader);
                         }
                         if (tp->flags & vm::tf::SDF) extraF |= spec_f::SDF;
-                        const u16 fxSlot = position->effects(slot).spawn(tid);
+                        const u16 fxSlot = position.effects(slot).spawn(tid);
                         effect::admit_item_gpu_fx(
+                            position.specs(), position.fx_arena(),
                             spec, tp->schema, fxSlot,
                             tp->padPx, tp->haloPx, tp->gridN, extraF);
                     }
                     spec.rehash();
-                    cn::set_spec(position->ctrl(slot), true);
-                    if (spec.has_time_fx()) position->mark_slot_intrinsic_visual(slot);
+                    cn::set_spec(position.ctrl(slot), true);
+                    if (spec.has_time_fx()) position.mark_slot_intrinsic_visual(slot);
                     extraDeps |= tp->deps;
                 } else {
                     const u16 cid = getClone();
@@ -787,10 +789,10 @@ namespace stockcut::timeline::project
 
             if (needBake && cloneId != 0u) {
                 CtrlReg::get().bake();
-                position->set_ctrl_type(slot, cloneId);
+                position.set_ctrl_type(slot, cloneId);
             }
             // Bind any inherited HK_UNIT rules baked on the slot's Control type
-            if (const CtrlDef* cd = CtrlReg::get().def(position->ctrl_type(slot))) {
+            if (const CtrlDef* cd = CtrlReg::get().def(position.ctrl_type(slot))) {
                 const u32 uh = static_cast<u32>(HK_UNIT);
                 if ((cd->hooks() & hk_bit(HK_UNIT)) != 0u && cd->chainLen[uh] > 0u) {
                     u8 splitCode = 1u, gridX = 1u, gridY = 1u;
@@ -818,7 +820,7 @@ namespace stockcut::timeline::project
                         unit::Rule ur{};
                         ur.cpuTape   = (tp->flags & vm::tf::CPU) ? bcId : 0u;
                         ur.gpuSchema = tp->schema;
-                        ur.fxSlot    = effect_catalog::GlobalEffectArena::kInvalidSlot;
+                        ur.fxSlot    = effect_catalog::FxArena::kInvalidSlot;
                         ur.staggerMs = staggerMs;
                         ur.durMs     = unitDurMs;
                         ur.settleMs  = tp->settleMs;
@@ -826,37 +828,36 @@ namespace stockcut::timeline::project
                         ur.split     = splitCode;
                         ur.gridX     = gridX;
                         ur.gridY     = gridY;
-                        unit::Arena::get().add_rule(slot, ur);
+                        position.units().add_rule(slot, ur);
                         extraDeps |= (tp->deps | DEP_GLYPH);
                     }
                 }
             }
             if (extraDeps != 0u) {
-                position->activate_hooks(slot, extraDeps);
+                position.activate_hooks(slot, extraDeps);
             }
         }
 
-        // Parse optional "effects" + inline hooks directly into pos->effects(slot) or pos->stage_effects()
+        // Parse optional "effects" + inline hooks directly into pos.effects(slot) or pos.stage_effects()
         inline void compileCtrlEffectsArray(
             const JsonReader& json,
             u32 itemStart,
             u32 itemEnd,
             u32 slot,
             bool isStageFx,
-            Position<>* position
+            Position<>& position
         ) noexcept {
-            if (!position) return;
-            auto fxList = isStageFx ? position->stage_effects() : position->effects(slot);
+            auto fxList = isStageFx ? position.stage_effects() : position.effects(slot);
             const u32 tgtSlot = isStageFx ? INVALID_U32 : slot;
             compileEffectsArrayInto(json, itemStart, [&](u32 h) noexcept -> u16 {
                 return fxList.push_hash(h);
-            }, tgtSlot, position);
+            }, position, tgtSlot, &position);
             if (!isStageFx) {
                 compile_hooks(json, itemStart, itemEnd, slot, position);
-                const auto *fs = txt::FlowArena::instance().get_slot(slot);
-                if (unit::Arena::get().has_rules(slot) || (fs && fs->hasSpanUnits != 0u) ||
-                    cn::has_hook(position->ctrl(slot), HK_EMIT)) {
-                    position->emit_units(slot);
+                const auto *fs = position.flows().get_slot(slot);
+                if (position.units().has_rules(slot) || (fs && fs->hasSpanUnits != 0u) ||
+                    cn::has_hook(position.ctrl(slot), HK_EMIT)) {
+                    position.emit_units(slot);
                 }
             }
         }
@@ -918,10 +919,10 @@ namespace stockcut::timeline::project
             bool surface = false;
             bool topLeft = false;
         };
-                inline constexpr const MultiArray<stockcut::prop::PropDescriptor, stockcut::prop::STANDARD_PROP_COUNT> &scenePropertyByEnum =
-            stockcut::prop::kPropSchemas;
+                inline constexpr const MultiArray<stockcut::prop::Schema, stockcut::prop::STANDARD_PROP_COUNT> &scenePropertyByEnum =
+            stockcut::prop::kSchemas;
         static_assert(stockcut::prop::STANDARD_PROP_COUNT == SCENE_PROPERTY_COUNT,
-                      "prop::kPropSchemas must stay aligned with SCENE_PROPERTY_COUNT");
+                      "prop::kSchemas must stay aligned with SCENE_PROPERTY_COUNT");
         struct SceneStyleValue
         {
             MultiArray<char, MAX_STYLE_VALUE_TEXT> text; // KHONG CO {}
@@ -934,7 +935,7 @@ namespace stockcut::timeline::project
             const JsonReader &json,
             u32 valueStart,
             u32 valueEnd,
-            const stockcut::prop::PropDescriptor &spec,
+            const stockcut::prop::Schema &spec,
             SceneStyleValue &output);
         // Generic axis track array reusing ds::List<double, 8> (0 heap <= 8 tracks)
         struct Tracks
@@ -1123,8 +1124,20 @@ namespace stockcut::timeline::project
             u32 keyframeCount;
             MultiArray<VolPt, MAX_AUDIO_VOL_KF> keyframes; // KHONG CO {}
         };
-        bool writeChar(char value);
-        bool writeJsonString(const char *value);
+    } // namespace
+
+    struct ProjectCompiler::Impl
+    {
+        AlignedPtr<TemplateArena> templateArena_{};
+        AlignedPtr<EngineManager> geomScratch_{};
+        inline TemplateArena& template_arena() noexcept {
+            if (!templateArena_) [[unlikely]] templateArena_ = make_unique_aligned<TemplateArena>();
+            return *templateArena_;
+        }
+        inline EngineManager& geom_scratch() noexcept {
+            if (!geomScratch_) [[unlikely]] geomScratch_ = make_unique_aligned<EngineManager>();
+            return *geomScratch_;
+        }
         MultiArray<CompNode[], 0> sceneNodes;
         MultiArray<SceneLayout[], 0> sceneLayouts;
         MultiArray<SceneGroupContext[], 0> sceneGroupContexts;
@@ -1188,15 +1201,15 @@ namespace stockcut::timeline::project
             u16 targetTypesBB;
             MultiArray<StyleRuleTargetOffset, MEDIA_TYPE_NB> byType;
         };
-        constexpr usize MAX_TEMPORAL_STYLE_SCOPES = 16;
-        MultiArray<TemporalStyleScope, MAX_TEMPORAL_STYLE_SCOPES> s_styleScopes;
-        u32 s_styleScopeCount = 0;
-        const char* s_sourceJsonPtr = nullptr;
-        u32 s_sourceJsonLen = 0;
+        static constexpr usize MAX_TEMPORAL_STYLE_SCOPES = 16;
+        MultiArray<TemporalStyleScope, MAX_TEMPORAL_STYLE_SCOPES> styleScopes_;
+        u32 styleScopeCount_ = 0;
+        const char* sourceJsonPtr_ = nullptr;
+        u32 sourceJsonLen_ = 0;
 
         void parseSingleRoleScope(const JsonReader &json, u32 itStart, u32 itEnd)
         {
-            if (s_styleScopeCount >= MAX_TEMPORAL_STYLE_SCOPES) return;
+            if (styleScopeCount_ >= MAX_TEMPORAL_STYLE_SCOPES) return;
             double sMs = 0.0, eMs = 0.0;
             json.numberField(itStart, "start", sMs);
             json.numberField(itStart, "end", eMs);
@@ -1224,7 +1237,7 @@ namespace stockcut::timeline::project
             {
                 eMs = 1e9; // Mặc định role/style bao phủ toàn bộ timeline nếu không giới hạn end
             }
-            TemporalStyleScope &scope = s_styleScopes[s_styleScopeCount];
+            TemporalStyleScope &scope = styleScopes_[styleScopeCount_];
             scope.startMs = sMs;
             scope.endMs = eMs;
             scope.targetTypesBB = 0;
@@ -1257,20 +1270,20 @@ namespace stockcut::timeline::project
             }
             if (scope.targetTypesBB != 0)
             {
-                ++s_styleScopeCount;
+                ++styleScopeCount_;
             }
         }
 
         void extractTemporalStyleScopes(const JsonReader &json, u32 /*timelineStart*/, u32 /*timelineEnd*/)
         {
-            s_styleScopeCount = 0;
+            styleScopeCount_ = 0;
             // Single canonical root contract: "style": [ ... ] (zero legacy aliases/fallbacks)
             u32 styleStart = 0, styleEnd = 0;
             if (json.field(0, "style", styleStart, styleEnd) &&
                 json.isArray(styleStart, styleEnd))
             {
                 u32 cursor = styleStart + 1;
-                while (cursor < styleEnd && s_styleScopeCount < MAX_TEMPORAL_STYLE_SCOPES)
+                while (cursor < styleEnd && styleScopeCount_ < MAX_TEMPORAL_STYLE_SCOPES)
                 {
                     u32 itStart = 0, itEnd = 0;
                     if (!json.nextArrayValue(cursor, styleEnd, itStart, itEnd) || !json.isObject(itStart, itEnd))
@@ -1286,17 +1299,17 @@ namespace stockcut::timeline::project
             const u16 targetBit = static_cast<u16>(1u << typeIdx);
             double bestSpan = DBL_MAX_VAL;
             const StyleRuleTargetOffset* bestRule = nullptr;
-            for (u32 s = 0; s < s_styleScopeCount; ++s)
+            for (u32 s = 0; s < styleScopeCount_; ++s)
             {
-                if (targetStartMs >= s_styleScopes[s].startMs && targetStartMs < s_styleScopes[s].endMs)
+                if (targetStartMs >= styleScopes_[s].startMs && targetStartMs < styleScopes_[s].endMs)
                 {
-                    if ((s_styleScopes[s].targetTypesBB & targetBit) != 0)
+                    if ((styleScopes_[s].targetTypesBB & targetBit) != 0)
                     {
-                        const double span = s_styleScopes[s].endMs - s_styleScopes[s].startMs;
+                        const double span = styleScopes_[s].endMs - styleScopes_[s].startMs;
                         if (span <= bestSpan)
                         {
                             bestSpan = span;
-                            bestRule = &s_styleScopes[s].byType[typeIdx];
+                            bestRule = &styleScopes_[s].byType[typeIdx];
                         }
                     }
                 }
@@ -1433,7 +1446,7 @@ namespace stockcut::timeline::project
             // Bake into Cold Property Plane (TemplateArena) at Cold Path
             if (entry.hasName)
             {
-                TemplateNode* node = TemplateArena::instance().allocate_template(entry.name.data(), entry.type.data());
+                TemplateNode* node = template_arena().allocate_template(entry.name.data(), entry.type.data());
                 if (node)
                 {
                     entry.propNodeIdx = static_cast<u16>(node->uid);
@@ -1472,7 +1485,7 @@ namespace stockcut::timeline::project
                                 isNum = true;
                             }
                         }
-                        const prop::PropertyId pId = prop::find_prop_id(key.data());
+                        const prop::Id pId = prop::find_prop_id(key.data());
                         if (pId < TemplateNode::MAX_PROPS)
                         {
                             if (isNum)
@@ -1653,7 +1666,7 @@ namespace stockcut::timeline::project
                     MultiArray<char, 64> tmpTok{};
                     std::memcpy(tmpTok.data(), tStart, tLen);
                     tmpTok[tLen] = '\0';
-                    if (TemplateArena::instance().find_template(tmpTok.data()) != nullptr) continue;
+                    if (template_arena().find_template(tmpTok.data()) != nullptr) continue;
 
                     const StringSpan sp{tStart, tLen};
                     if (const txt::VisualPreset *vp = txt::find_visual_preset(sp))
@@ -1748,32 +1761,32 @@ namespace stockcut::timeline::project
         inline void compileVisualPresetEffectsToSpan(
             const txt::VisualPreset *vp,
             u32 slot,
-            txt::SpanDesc &desc) noexcept
+            txt::SpanDesc &desc,
+            Position<> &ownerPos) noexcept
         {
             if (!vp || !vp->effectsJson || !vp->effectsJson[0]) return;
             MultiArray<char, 1024> fxWrap{};
             const int n = std::snprintf(fxWrap.data(), fxWrap.size(), "{\"effects\":%s}", vp->effectsJson);
             if (n <= 0 || static_cast<u32>(n) >= fxWrap.size()) return;
             const JsonReader fxJr(fxWrap.data(), static_cast<u32>(n));
-            auto &fxArena = effect_catalog::global_effect_arena();
+            auto &fxArena = ownerPos.fx_arena();
             compileEffectsArrayInto(fxJr, 0u, [&](u32 h) noexcept -> u16 {
                 const u16 fxSlot = fxArena.instantiate_by_hash(h);
-                if (fxSlot != effect_catalog::GlobalEffectArena::kInvalidSlot)
+                if (fxSlot != effect_catalog::FxArena::kInvalidSlot)
                 {
                     fxArena.attach_head(desc.fxHead, desc.fxCount, fxSlot, static_cast<u16>(slot));
                 }
                 return fxSlot;
-            }, INVALID_U32, nullptr, effect_catalog::GlobalEffectArena::kInvalidSlot, 0u, &desc);
+            }, ownerPos, INVALID_U32, nullptr, effect_catalog::FxArena::kInvalidSlot, 0u, &desc);
         }
 
-        i32 findGeneralTemplate(const char *name);
         bool buildTemplateIndex(
             const JsonReader &json,
             u32 projectStart,
             u32 &count)
         {
             CtrlReg::get().reset_json();
-            TemplateArena::instance().reset();
+            template_arena().reset();
             // Single canonical root contract: "controls" (zero legacy template/templates aliases!)
             u32 controlsStart = 0;
             u32 controlsEnd = 0;
@@ -1826,11 +1839,11 @@ namespace stockcut::timeline::project
                 if (entry.parentName[0])
                 {
                     entry.parentIndex = findGeneralTemplate(entry.parentName.data());
-                    TemplateNode* childNode = TemplateArena::instance().find_template(entry.name.data());
-                    TemplateNode* parentNode = TemplateArena::instance().find_template(entry.parentName.data());
+                    TemplateNode* childNode = template_arena().find_template(entry.name.data());
+                    TemplateNode* parentNode = template_arena().find_template(entry.parentName.data());
                     if (childNode && parentNode)
                     {
-                        TemplateArena::instance().link_parent(childNode, parentNode);
+                        template_arena().link_parent(childNode, parentNode);
                     }
                 }
                 if (entry.hasName)
@@ -1988,7 +2001,7 @@ namespace stockcut::timeline::project
             }
 
             // Bake flattened Cold Property Plane + flattened Hot CtrlDef hook chains ONCE at Cold Path
-            TemplateArena::instance().bake_all_templates();
+            template_arena().bake_all_templates();
             creg.bake();
 
             // Sync resolved built-in kind name back onto entry.type for derived controls
@@ -2412,9 +2425,9 @@ namespace stockcut::timeline::project
                     return &fields[index];
             return nullptr;
         }
-        constexpr u32 INHERITED_STYLE_COUNT =
+        static constexpr u32 INHERITED_STYLE_COUNT =
             static_cast<u32>(stockcut::prop::INHERITABLE_PROP_COUNT);
-        constexpr u32 INHERITED_MASK_WORDS =
+        static constexpr u32 INHERITED_MASK_WORDS =
             (INHERITED_STYLE_COUNT + 63u) / 64u;
         using InheritMask = Mask<u64[INHERITED_MASK_WORDS]>;
         struct InheritedStyleState
@@ -2456,11 +2469,11 @@ namespace stockcut::timeline::project
             const JsonReader &json,
             u32 objectStart,
             u32 objectEnd,
-            stockcut::prop::StandardPropId propId,
+            stockcut::prop::Key propId,
             InheritedStyleState &result,
             bool &outSourceOwned)
         {
-            const stockcut::prop::PropDescriptor &spec = scenePropertyByEnum[static_cast<u32>(propId)];
+            const stockcut::prop::Schema &spec = scenePropertyByEnum[static_cast<u32>(propId)];
             bool found = false;
             outSourceOwned = false;
             constexpr MultiArray<const char *, 3> containers = {{"", "style", "css"}};
@@ -2532,7 +2545,7 @@ namespace stockcut::timeline::project
             const JsonReader &json,
             u32 keyStart,
             u32 keyEnd,
-            const stockcut::prop::PropDescriptor &spec)
+            const stockcut::prop::Schema &spec)
         {
             return json.stringValueEquals(keyStart, keyEnd, spec.kebab) ||
                    (spec.camel && json.stringValueEquals(keyStart, keyEnd, spec.camel)) ||
@@ -2579,7 +2592,7 @@ namespace stockcut::timeline::project
             const JsonReader &json,
             u32 objectStart,
             u32 objectEnd,
-            const stockcut::prop::PropDescriptor &spec,
+            const stockcut::prop::Schema &spec,
             SceneStyleValue &output)
         {
             if (!json.isObject(objectStart, objectEnd))
@@ -2613,7 +2626,7 @@ namespace stockcut::timeline::project
             const JsonReader &json,
             u32 valueStart,
             u32 valueEnd,
-            const stockcut::prop::PropDescriptor &spec,
+            const stockcut::prop::Schema &spec,
             SceneStyleValue &output)
         {
             MultiArray<char, MAX_CSS_DECLARATION_TEXT> declarations;
@@ -2716,7 +2729,7 @@ namespace stockcut::timeline::project
             const JsonReader &json,
             u32 objectStart,
             u32 objectEnd,
-            const stockcut::prop::PropDescriptor &spec,
+            const stockcut::prop::Schema &spec,
             SceneStyleValue &output)
         {
             output.found = false;
@@ -2757,7 +2770,7 @@ namespace stockcut::timeline::project
             }
             return found;
         }
-        template <stockcut::prop::StandardPropId Prop>
+        template <stockcut::prop::Key Prop>
         bool findSceneStyleProperty(
             const JsonReader &json,
             u32 objectStart,
@@ -2907,13 +2920,6 @@ namespace stockcut::timeline::project
                 output[3] = sceneLength(tokens[3].data(), width, 0.0);
             }
         }
-        template <bool CaptureMeta, u8 BaseOrigin = prop::ORIGIN_ITEM>
-        inline void scanScenePropsSinglePass(
-            const JsonReader &json,
-            u32 objectStart,
-            u32 objectEnd,
-            prop::Bag &out);
-
         enum class DisplayMode : u8 { Default = 0, Block = 1, Flex = 2, Grid = 3, None = 4 };
         enum class PosMode     : u8 { Static = 0, Relative = 1, Absolute = 2, Fixed = 3 };
         enum class AlignMode   : u8 { Auto = 0, Start = 1, End = 2, Center = 3, Stretch = 4, Between = 5, Around = 6, Evenly = 7 };
@@ -2930,7 +2936,9 @@ namespace stockcut::timeline::project
             double stageW,
             double stageH,
             double fallback,
-            double &out) noexcept
+            double &out,
+            double contW = -1.0,
+            double contH = -1.0) noexcept
         {
             bool isImp = false;
             const StringSpan s = strip_important_suffix(raw, isImp);
@@ -2939,14 +2947,7 @@ namespace stockcut::timeline::project
                 out = fallback;
                 return false;
             }
-            if (s.length >= 2u)
-            {
-                const char u0 = ascii_lower(s.data[s.length - 2u]);
-                const char u1 = ascii_lower(s.data[s.length - 1u]);
-                if (u0 == 'v' && u1 == 'w') return stockcut::parse_scene_length(s, stageW, fallback, out);
-                if (u0 == 'v' && u1 == 'h') return stockcut::parse_scene_length(s, stageH, fallback, out);
-            }
-            return stockcut::parse_scene_length(s, ref, fallback, out);
+            return stockcut::parse_length(s, ref, stageW, stageH, 16.0, fallback, out, contW, contH);
         }
 
         [[nodiscard]] inline DisplayMode parseDisplayMode(const prop::Bag &bag) noexcept
@@ -2995,9 +2996,9 @@ namespace stockcut::timeline::project
 
         inline void parsePlacePair(
             const prop::Bag &bag,
-            prop::StandardPropId placeP,
-            prop::StandardPropId alignP,
-            prop::StandardPropId justP,
+            prop::Key placeP,
+            prop::Key alignP,
+            prop::Key justP,
             AlignMode defA,
             AlignMode defJ,
             AlignMode &outA,
@@ -3047,8 +3048,8 @@ namespace stockcut::timeline::project
         }
 
         // Single Unified CSS Edge Shorthand + Longhand Cascade Solver (padding, margin, inset)
-        template <prop::StandardPropId ShortP, prop::StandardPropId TopP, prop::StandardPropId RightP,
-                  prop::StandardPropId BottomP, prop::StandardPropId LeftP, bool PctAgainstWidth = true>
+        template <prop::Key ShortP, prop::Key TopP, prop::Key RightP,
+                  prop::Key BottomP, prop::Key LeftP, bool PctAgainstWidth = true>
         inline void resolveCssEdges(
             const prop::Bag &bag,
             double cbW,
@@ -3091,7 +3092,7 @@ namespace stockcut::timeline::project
                     else
                     {
                         outAuto[side] = false;
-                        (void)resolveStageLen(tok, ref, stageW, stageH, 0.0, outVal[side]);
+                        (void)resolveStageLen(tok, ref, stageW, stageH, 0.0, outVal[side], cbW, cbH);
                     }
                 };
                 if (tc == 1u)
@@ -3114,7 +3115,7 @@ namespace stockcut::timeline::project
                     for (u32 i = 0u; i < 4u; ++i) assignIdx(i, toks[i]);
                 }
             }
-            const prop::StandardPropId sideProps[4] = {TopP, RightP, BottomP, LeftP};
+            const prop::Key sideProps[4] = {TopP, RightP, BottomP, LeftP};
             for (u32 i = 0u; i < 4u; ++i)
             {
                 if (!bag.has(sideProps[i])) continue;
@@ -3130,7 +3131,7 @@ namespace stockcut::timeline::project
                 else
                 {
                     outAuto[i] = false;
-                    (void)resolveStageLen(sp, ref, stageW, stageH, 0.0, outVal[i]);
+                    (void)resolveStageLen(sp, ref, stageW, stageH, 0.0, outVal[i], cbW, cbH);
                 }
             }
         }
@@ -3625,13 +3626,13 @@ namespace stockcut::timeline::project
             sp.aspectRatio = bag.has(prop::PROP_ASPECT_RATIO) ? parseAspectRatio(bag.span(prop::PROP_ASPECT_RATIO)) : 0.0;
 
             if (bag.has(prop::PROP_MIN_WIDTH))
-                (void)resolveStageLen(bag.span(prop::PROP_MIN_WIDTH), cbW, stageW, stageH, 0.0, sp.minW);
+                (void)resolveStageLen(bag.span(prop::PROP_MIN_WIDTH), cbW, stageW, stageH, 0.0, sp.minW, cbW, cbH);
             if (bag.has(prop::PROP_MAX_WIDTH))
-                (void)resolveStageLen(bag.span(prop::PROP_MAX_WIDTH), cbW, stageW, stageH, 1e18, sp.maxW);
+                (void)resolveStageLen(bag.span(prop::PROP_MAX_WIDTH), cbW, stageW, stageH, 1e18, sp.maxW, cbW, cbH);
             if (bag.has(prop::PROP_MIN_HEIGHT))
-                (void)resolveStageLen(bag.span(prop::PROP_MIN_HEIGHT), cbH, stageW, stageH, 0.0, sp.minH);
+                (void)resolveStageLen(bag.span(prop::PROP_MIN_HEIGHT), cbH, stageW, stageH, 0.0, sp.minH, cbW, cbH);
             if (bag.has(prop::PROP_MAX_HEIGHT))
-                (void)resolveStageLen(bag.span(prop::PROP_MAX_HEIGHT), cbH, stageW, stageH, 1e18, sp.maxH);
+                (void)resolveStageLen(bag.span(prop::PROP_MAX_HEIGHT), cbH, stageW, stageH, 1e18, sp.maxH, cbW, cbH);
             sp.minW = std::max(0.0, sp.minW);
             sp.minH = std::max(0.0, sp.minH);
             if (sp.maxW < sp.minW) sp.maxW = sp.minW;
@@ -3643,14 +3644,14 @@ namespace stockcut::timeline::project
             sp.explicitH = defaultH;
             if (sp.hasW)
             {
-                if (!resolveStageLen(bag.span(prop::PROP_WIDTH), cbW, stageW, stageH, defaultW, sp.explicitW))
+                if (!resolveStageLen(bag.span(prop::PROP_WIDTH), cbW, stageW, stageH, defaultW, sp.explicitW, cbW, cbH))
                     sp.hasW = false;
                 else if (!sp.borderBox)
                     sp.explicitW += sp.padding[1] + sp.padding[3] + sp.bw * 2.0;
             }
             if (sp.hasH)
             {
-                if (!resolveStageLen(bag.span(prop::PROP_HEIGHT), cbH, stageW, stageH, defaultH, sp.explicitH))
+                if (!resolveStageLen(bag.span(prop::PROP_HEIGHT), cbH, stageW, stageH, defaultH, sp.explicitH, cbW, cbH))
                     sp.hasH = false;
                 else if (!sp.borderBox)
                     sp.explicitH += sp.padding[0] + sp.padding[2] + sp.bw * 2.0;
@@ -4428,7 +4429,7 @@ namespace stockcut::timeline::project
             const char *topText = frame.resolved ? "0px" : (top.found ? top.text.data() : "0px");
             const char *transformText = transform.found ? transform.text.data() : "";
             const char *translateText = translate.found ? translate.text.data() : (frame.resolved ? "0 0" : "");
-            EngineManager &manager = engineManager();
+            EngineManager &manager = geom_scratch();
             char *input = manager.timelineSetupInputBuffer();
             if (!input)
                 return false;
@@ -4600,23 +4601,23 @@ namespace stockcut::timeline::project
                 inheritance.hasGroups = false;
                 return true;
             }
-            static MultiArray<u32[], 0> s_chain{};
+            MultiArray<u32[], 0> chainBuf{};
             u32 chainLength = 0u;
             u32 context = groupContext;
             while (context != INVALID_U32)
             {
                 if (context >= sceneGroupContextCount || chainLength > sceneGroupContextCount)
                     return false;
-                if (chainLength >= s_chain.capacity()) [[unlikely]]
-                    s_chain.ensure_capacity(chainLength + 1u);
-                s_chain[chainLength++] = context;
+                if (chainLength >= chainBuf.capacity()) [[unlikely]]
+                    chainBuf.ensure_capacity(chainLength + 1u);
+                chainBuf[chainLength++] = context;
                 context = sceneGroupContexts[context].parent;
             }
             inheritance.hasGroups = chainLength != 0u;
             if (chainLength > 0u)
             {
                 // Scoped Stacking Context: outermost root div's Stage Z (NEVER additive!)
-                inheritance.rootZIndex = sceneGroupContexts[s_chain[chainLength - 1u]].stageRootZ;
+                inheritance.rootZIndex = sceneGroupContexts[chainBuf[chainLength - 1u]].stageRootZ;
             }
             InheritMask allInheritedMask;
             allInheritedMask.clear();
@@ -4624,7 +4625,7 @@ namespace stockcut::timeline::project
                 allInheritedMask.set_bit(idx);
             for (u32 chainIndex = 0u; chainIndex < chainLength; ++chainIndex)
             {
-                const SceneGroupContext &entry = sceneGroupContexts[s_chain[chainIndex]];
+                const SceneGroupContext &entry = sceneGroupContexts[chainBuf[chainIndex]];
                 if (!inheritance.hasStart && json.field(
                                                  entry.sourceStart, "start", inheritance.startStart,
                                                  inheritance.startEnd))
@@ -5276,15 +5277,15 @@ namespace stockcut::timeline::project
                 wroteField = true;
             }
             const StyleRuleTargetOffset* matchedRule = (itemMediaType != MediaType::None) ? findMatchingStyleRule(itemMediaType, startMs) : nullptr;
-            if (matchedRule != nullptr && s_sourceJsonPtr != nullptr && s_sourceJsonLen > 0)
+            if (matchedRule != nullptr && sourceJsonPtr_ != nullptr && sourceJsonLen_ > 0)
             {
-                const JsonReader srcJson(s_sourceJsonPtr, s_sourceJsonLen);
+                const JsonReader srcJson(sourceJsonPtr_, sourceJsonLen_);
                 u32 cursor = matchedRule->ruleStart + 1;
                 u32 keyStart = 0, keyEnd = 0, valStart = 0, valEnd = 0;
                 while (cursor < matchedRule->ruleEnd && srcJson.nextObjectField(cursor, matchedRule->ruleEnd, keyStart, keyEnd, valStart, valEnd))
                 {
                     const u32 keyLen = (keyEnd > keyStart) ? (keyEnd - keyStart) : 0;
-                    if (keyLen == 6 && std::memcmp(s_sourceJsonPtr + keyStart, "\"type\"", 6) == 0)
+                    if (keyLen == 6 && std::memcmp(sourceJsonPtr_ + keyStart, "\"type\"", 6) == 0)
                     {
                         continue;
                     }
@@ -5297,7 +5298,7 @@ namespace stockcut::timeline::project
                     const u32 rawKeyLen = (keyLen > 2) ? (keyLen - 2) : 0;
                     if (rawKeyLen > 0 && rawKeyLen < 60)
                     {
-                        const char* keyChars = s_sourceJsonPtr + keyStart + 1;
+                        const char* keyChars = sourceJsonPtr_ + keyStart + 1;
                         bool hasHyphen = false;
                         for (u32 k = 0; k < rawKeyLen; ++k)
                         {
@@ -5492,9 +5493,9 @@ namespace stockcut::timeline::project
             const StyleRuleTargetOffset* matchedStyleRule = (itemMediaType != MediaType::None)
                 ? findMatchingStyleRule(itemMediaType, startMs)
                 : nullptr;
-            if (matchedStyleRule != nullptr && s_sourceJsonPtr != nullptr && s_sourceJsonLen > 0)
+            if (matchedStyleRule != nullptr && sourceJsonPtr_ != nullptr && sourceJsonLen_ > 0)
             {
-                const JsonReader srcJson(s_sourceJsonPtr, s_sourceJsonLen);
+                const JsonReader srcJson(sourceJsonPtr_, sourceJsonLen_);
                 if (!mergeStyleRule(srcJson, matchedStyleRule->ruleStart, matchedStyleRule->ruleEnd,
                                     rootFields.data(), rootCount,
                                     cssFields.data(), cssCount,
@@ -5674,42 +5675,11 @@ namespace stockcut::timeline::project
                 return false;
             return writeChar('}');
         }
-        void reverseOutputRange(u32 start, u32 end)
-        {
-            while (start < end && start < --end)
-            {
-                const char value = outputJson[start];
-                outputJson[start] = outputJson[end];
-                outputJson[end] = value;
-                ++start;
-            }
-        }
-        bool outputItemBefore(const OutputItemSpan &left, const OutputItemSpan &right)
+        static bool outputItemBefore(const OutputItemSpan &left, const OutputItemSpan &right)
         {
             if (left.timelineStart != right.timelineStart)
                 return left.timelineStart < right.timelineStart;
             return left.zRank < right.zRank;
-        }
-        void swapAdjacentOutputItems(
-            OutputItemSpan *items,
-            u32 leftIndex)
-        {
-            const OutputItemSpan left = items[leftIndex];
-            const OutputItemSpan right = items[leftIndex + 1];
-            const u32 middle = left.end;
-            const u32 rightEnd = right.end;
-            reverseOutputRange(left.start, middle);
-            reverseOutputRange(middle, rightEnd);
-            reverseOutputRange(left.start, rightEnd);
-            const u32 rightLength = right.end - right.start;
-            items[leftIndex] = {
-                left.start, left.start + rightLength, right.timelineStart,
-                right.zRank, right.groupId, right.stageRootZ,
-                right.topLevelIndex, right.ownOpacity, right.isGroupChild};
-            items[leftIndex + 1] = {
-                left.start + rightLength, rightEnd, left.timelineStart,
-                left.zRank, left.groupId, left.stageRootZ,
-                left.topLevelIndex, left.ownOpacity, left.isGroupChild};
         }
         struct CompiledSpan {
             u32   start      = 0u;
@@ -5726,8 +5696,8 @@ namespace stockcut::timeline::project
             }
         };
         static_assert(sizeof(CompiledSpan) == 20, "CompiledSpan must be tightly packed 20B");
-        MultiArray<CompiledSpan[], 0> s_compiledSpans{};
-        u32 s_compiledItemCount = 0u;
+        MultiArray<CompiledSpan[], 0> compiledSpans_{};
+        u32 compiledItemCount_ = 0u;
         bool emitCompiledItems(
             const JsonReader &json,
             double projectDurationMs,
@@ -5809,96 +5779,68 @@ namespace stockcut::timeline::project
                     sceneNodes[i].topLevelIndex, ownOpacity,
                     (sceneNodes[i].depth > 0u) || (groupId >= 0 && !sceneLayout.surface)};
             }
-            if (!writeChar(']'))
+            if (sceneNodeCount == 0u)
             {
-                status = PROJECT_COMPILE_OUTPUT_CAPACITY_EXCEEDED;
-                return false;
-            }
-            for (u32 index = 1; index < sceneNodeCount; ++index)
-            {
-                u32 insertion = index;
-                while (insertion > 0 && outputItemBefore(
-                                            outputItems[insertion], outputItems[insertion - 1]))
-                {
-                    swapAdjacentOutputItems(outputItems.data(), insertion - 1);
-                    --insertion;
-                }
-            }
-            // O(N) single backward sweep to inject _nativeSlot/_topLevelIndex/_isGroupChild/_zRank/_groupId
-            u32 totalExtra = 0u;
-            for (u32 i = 0u; i < sceneNodeCount; ++i)
-            {
-                MultiArray<char, 128> slotField;
-                const int len = std::snprintf(
-                    slotField.data(), slotField.size(),
-                    ",\"_nativeSlot\":%u,\"_topLevelIndex\":%u,\"_isGroupChild\":%u,\"_zRank\":%u,\"_groupId\":%d",
-                    i, outputItems[i].topLevelIndex, outputItems[i].isGroupChild ? 1u : 0u,
-                    outputItems[i].zRank, outputItems[i].groupId);
-                if (len <= 0 || static_cast<u32>(len) >= slotField.size())
+                if (!writeChar(']'))
                 {
                     status = PROJECT_COMPILE_OUTPUT_CAPACITY_EXCEEDED;
                     return false;
                 }
-                totalExtra += static_cast<u32>(len);
+                compiledItemCount_ = 0u;
+                return true;
             }
-            if (!ensureOutputCapacity(outputLength + totalExtra + 1u))
+            // O(N log N) metadata-only sort (replaces O(N^2) in-place byte-reversal bubble sort!)
+            std::sort(outputItems.data(), outputItems.data() + sceneNodeCount, outputItemBefore);
+
+            // Single O(bytes) forward gather + native metadata tag injection + CompiledSpan recording
+            MultiArray<char[], 0> sortedScratchJson{};
+            const u32 worstNeeded = outputLength + sceneNodeCount * 128u + 4u;
+            sortedScratchJson.ensure_zeroed(worstNeeded);
+            compiledItemCount_ = sceneNodeCount;
+            if (sceneNodeCount > compiledSpans_.capacity()) [[unlikely]]
+            {
+                compiledSpans_.ensure_capacity(sceneNodeCount, CompiledSpan{});
+            }
+            char *const dst = sortedScratchJson.data();
+            const char *const src = outputJson.data();
+            u32 dstPos = 0u;
+            dst[dstPos++] = '[';
+            for (u32 i = 0u; i < sceneNodeCount; ++i)
+            {
+                const OutputItemSpan &it = outputItems[i];
+                const u32 bodyLen = (it.end - 2u) - it.start;
+                const u32 spanStart = dstPos;
+                std::memcpy(dst + dstPos, src + it.start, bodyLen);
+                dstPos += bodyLen;
+                const int tagLen = std::snprintf(
+                    dst + dstPos, 128u,
+                    ",\"_nativeSlot\":%u,\"_topLevelIndex\":%u,\"_isGroupChild\":%u,\"_zRank\":%u,\"_groupId\":%d}",
+                    i, it.topLevelIndex, it.isGroupChild ? 1u : 0u, it.zRank, it.groupId);
+                if (tagLen <= 0 || static_cast<u32>(tagLen) >= 128u)
+                {
+                    status = PROJECT_COMPILE_OUTPUT_CAPACITY_EXCEEDED;
+                    return false;
+                }
+                dstPos += static_cast<u32>(tagLen);
+                const u32 spanEnd = dstPos;
+                dst[dstPos++] = (i + 1u < sceneNodeCount) ? ',' : ']';
+                compiledSpans_[i] = CompiledSpan{
+                    spanStart,
+                    spanEnd,
+                    it.stageRootZ,
+                    it.ownOpacity,
+                    static_cast<u16>(it.zRank),
+                    static_cast<i16>(it.groupId)
+                };
+            }
+            if (!ensureOutputCapacity(dstPos + 1u))
             {
                 status = PROJECT_COMPILE_OUTPUT_CAPACITY_EXCEEDED;
                 return false;
             }
-            const u32 newTotalLen = outputLength + totalExtra;
-            outputJson[newTotalLen - 1u] = ']';
-            u32 writeEnd = newTotalLen - 1u;
-            for (u32 reverseIndex = sceneNodeCount; reverseIndex > 0u; --reverseIndex)
-            {
-                const u32 itemIndex = reverseIndex - 1u;
-                MultiArray<char, 128> slotField;
-                const int slotFieldLength = std::snprintf(
-                    slotField.data(), slotField.size(),
-                    ",\"_nativeSlot\":%u,\"_topLevelIndex\":%u,\"_isGroupChild\":%u,\"_zRank\":%u,\"_groupId\":%d",
-                    itemIndex, outputItems[itemIndex].topLevelIndex, outputItems[itemIndex].isGroupChild ? 1u : 0u,
-                    outputItems[itemIndex].zRank, outputItems[itemIndex].groupId);
-                const u32 tagLen   = static_cast<u32>(slotFieldLength);
-                const u32 oldStart = outputItems[itemIndex].start;
-                const u32 oldEnd   = outputItems[itemIndex].end;
-                const u32 bodyLen  = (oldEnd - 2u) - oldStart;
-                const u32 newLen   = bodyLen + tagLen + 2u;
-                const u32 newStart = writeEnd - newLen;
-                outputJson[writeEnd - 1u] = ',';
-                outputJson[writeEnd - 2u] = '}';
-                std::memcpy(outputJson.data() + newStart + bodyLen, slotField.data(), tagLen);
-                if (newStart != oldStart)
-                {
-                    std::memmove(outputJson.data() + newStart, outputJson.data() + oldStart, bodyLen);
-                }
-                outputItems[itemIndex].start = newStart;
-                outputItems[itemIndex].end   = writeEnd;
-                writeEnd = newStart;
-            }
-            outputLength = newTotalLen;
-            if (sceneNodeCount)
-            {
-                outputJson[outputLength - 2] = ']';
-                --outputLength;
-            }
-            // Record exact O(1) JSON object spans & Scope metadata for Incremental Merkle-AST
-            s_compiledItemCount = sceneNodeCount;
-            if (sceneNodeCount > s_compiledSpans.capacity()) [[unlikely]]
-                s_compiledSpans.ensure_capacity(sceneNodeCount, CompiledSpan{});
-            u32 spanPos = 1u;
-            for (u32 i = 0u; i < sceneNodeCount; ++i)
-            {
-                const u32 itemLenWithComma = outputItems[i].end - outputItems[i].start;
-                s_compiledSpans[i] = CompiledSpan{
-                    spanPos,
-                    spanPos + itemLenWithComma - 1u,
-                    outputItems[i].stageRootZ,
-                    outputItems[i].ownOpacity,
-                    static_cast<u16>(outputItems[i].zRank),
-                    static_cast<i16>(outputItems[i].groupId)
-                };
-                spanPos += itemLenWithComma;
-            }
+            std::memcpy(outputJson.data(), dst, dstPos);
+            outputJson[dstPos] = '\0';
+            outputLength = dstPos;
             return true;
         }
         bool countArrayValues(
@@ -6483,7 +6425,7 @@ namespace stockcut::timeline::project
             sceneLeafCount = leafCount;
             return true;
         }
-        bool parseCssNumber(const char *first, const char *last, double &result)
+        static bool parseCssNumber(const char *first, const char *last, double &result)
         {
             while (first < last && is_ascii_space(*first))
                 ++first;
@@ -6505,7 +6447,7 @@ namespace stockcut::timeline::project
             return end && end != text.data() && !*end && std::isfinite(result);
         }
         // Authoring values are normalized once, before configuring audio slots.
-        bool readAudioVolumeValue(const JsonReader& json, u32 start, u32 end, double& value)
+        static bool readAudioVolumeValue(const JsonReader& json, u32 start, u32 end, double& value)
         {
             if (json.valueIsPercent(start, end))
             {
@@ -6515,7 +6457,7 @@ namespace stockcut::timeline::project
             }
             return json.valueNumber(start, end, value) && std::isfinite(value);
         }
-        bool readAudioOffset(const JsonReader& json, u32 start, u32 end,
+        static bool readAudioOffset(const JsonReader& json, u32 start, u32 end,
                              double duration, bool explicitMs, double& value)
         {
             if (json.valueIsPercent(start, end))
@@ -6543,7 +6485,7 @@ namespace stockcut::timeline::project
                 value *= duration;
             return std::isfinite(value);
         }
-        void parseInlineVolumeDeclaration(
+        static void parseInlineVolumeDeclaration(
             const char *text,
             u32 start,
             u32 end,
@@ -6576,7 +6518,7 @@ namespace stockcut::timeline::project
             valid = parseCssNumber(text + colon + 1, text + valueEnd - (percent ? 1u : 0u), value);
             if (percent && valid) value *= 0.01;
         }
-        bool readInlineVolume(
+        static bool readInlineVolume(
             const JsonReader &json,
             u32 valueStart,
             u32 valueEnd,
@@ -6622,7 +6564,7 @@ namespace stockcut::timeline::project
             }
             return true;
         }
-        bool readStyleVolume(
+        static bool readStyleVolume(
             const JsonReader &json,
             u32 objectStart,
             const char *styleField,
@@ -6648,7 +6590,7 @@ namespace stockcut::timeline::project
             }
             return readInlineVolume(json, styleStart, styleEnd, found, valid, value);
         }
-        bool readKeyframeVolume(
+        static bool readKeyframeVolume(
             const JsonReader &json,
             u32 keyframeStart,
             bool &hasVolume,
@@ -6683,7 +6625,7 @@ namespace stockcut::timeline::project
             if (hasVolume && valid) volume = std::clamp(volume, 0.0, MAX_AUDIO_VOLUME);
             return !hasVolume || valid;
         }
-        bool readAudioKeyframes(
+        static bool readAudioKeyframes(
             const JsonReader &json,
             u32 itemStart,
             double durationMs,
@@ -6759,7 +6701,7 @@ namespace stockcut::timeline::project
             }
             return true;
         }
-        bool readOptionalNumber(
+        static bool readOptionalNumber(
             const JsonReader &json,
             u32 objectStart,
             const char *field,
@@ -6776,7 +6718,7 @@ namespace stockcut::timeline::project
             return json.valueNumber(valueStart, valueEnd, value) &&
                    std::isfinite(value);
         }
-        bool collectAudioTrackSetup(
+        static bool collectAudioTrackSetup(
             const JsonReader &json,
             u32 itemStart,
             u32 slot,
@@ -6901,7 +6843,7 @@ namespace stockcut::timeline::project
 
         // Maps a CSS prop::Bits (!important set) into Block registers & bits via SSOT Schema (0 manual switches)
         inline void mapPropMaskToRegAndBits(
-            const prop::PropMask &mask,
+            const prop::Bits &mask,
             MediaType mediaType,
             u32 &outRegMask,
             u64 &outBitMask) noexcept
@@ -7270,7 +7212,7 @@ namespace stockcut::timeline::project
             const double cornerRef = std::max(0.0, std::min(boxW, boxH));
             for (u32 ci = 0u; ci < 4u; ++ci)
             {
-                const prop::StandardPropId pid = static_cast<prop::StandardPropId>(prop::kSurfPropBase + surf::reg::RADIUS_TL + ci);
+                const prop::Key pid = static_cast<prop::Key>(prop::kSurfPropBase + surf::reg::RADIUS_TL + ci);
                 if (!allow(pid)) continue;
                 if (allow(prop::PROP_BORDER_RADIUS) &&
                     eff.best_of(prop::PROP_BORDER_RADIUS, pid) == prop::PROP_BORDER_RADIUS)
@@ -7321,6 +7263,51 @@ namespace stockcut::timeline::project
                 bCol = parseStagedTimelineColor(mgr, setupInput, eff.cstr(prop::PROP_BORDER_COLOR), bCol, "border-color");
                 hasC = true;
             }
+            // Table-driven per-side border & outline expansion (reuses parseCssBorderDecl — 0 duplicate parser!)
+            for (u32 side = 0u; side < 4u; ++side)
+            {
+                const prop::Key sideP = static_cast<prop::Key>(prop::PROP_BORDER_TOP + side);
+                if (allow(sideP))
+                {
+                    float sw = bw; surf::Stroke ss = bStyle; u32 sc = bCol;
+                    bool fw = false, fs = false, fc = false;
+                    parseCssBorderDecl(eff.span(sideP), boxW, boxH, stageW, stageH, sw, ss, sc, fw, fs, fc);
+                    if (fw) { bw = std::max(bw, sw); hasW = true; }
+                    if (fs) { bStyle = ss; hasS = true; }
+                    if (fc) { bCol = sc; hasC = true; }
+                }
+                const prop::Key sideW = static_cast<prop::Key>(prop::PROP_BORDER_TOP_WIDTH + side);
+                if (allow(sideW))
+                {
+                    double v = 0.0;
+                    (void)resolveStageLen(eff.span(sideW), std::min(boxW, boxH), stageW, stageH, 0.0, v);
+                    bw = std::max(bw, static_cast<float>(std::max(0.0, v)));
+                    hasW = true;
+                }
+            }
+            if (!hasW && !hasS && !hasC &&
+                (allow(prop::PROP_OUTLINE) || allow(prop::PROP_OUTLINE_WIDTH) || allow(prop::PROP_OUTLINE_STYLE) || allow(prop::PROP_OUTLINE_COLOR)))
+            {
+                if (allow(prop::PROP_OUTLINE))
+                {
+                    parseCssBorderDecl(eff.span(prop::PROP_OUTLINE), boxW, boxH, stageW, stageH,
+                                       bw, bStyle, bCol, hasW, hasS, hasC);
+                }
+                if (allow(prop::PROP_OUTLINE_WIDTH))
+                {
+                    double v = 0.0;
+                    (void)resolveStageLen(eff.span(prop::PROP_OUTLINE_WIDTH), std::min(boxW, boxH), stageW, stageH, 0.0, v);
+                    bw = static_cast<float>(std::max(0.0, v));
+                    hasW = true;
+                }
+                if (allow(prop::PROP_OUTLINE_STYLE) && parseCssStrokeKeyword(trim_span(eff.span(prop::PROP_OUTLINE_STYLE)), bStyle))
+                    hasS = true;
+                if (allow(prop::PROP_OUTLINE_COLOR))
+                {
+                    bCol = parseStagedTimelineColor(mgr, setupInput, eff.cstr(prop::PROP_OUTLINE_COLOR), bCol, "outline-color");
+                    hasC = true;
+                }
+            }
             if (hasW || hasS || hasC)
             {
                 if (hasW && !hasS && bStyle == surf::Stroke::None && bw > 0.0f)
@@ -7366,7 +7353,7 @@ namespace stockcut::timeline::project
             bool legacyShadowTouched = false;
             for (u32 si = 0u; si < 3u; ++si)
             {
-                const prop::StandardPropId pid = static_cast<prop::StandardPropId>(prop::kSurfPropBase + surf::reg::SHADOW_BLUR + si);
+                const prop::Key pid = static_cast<prop::Key>(prop::kSurfPropBase + surf::reg::SHADOW_BLUR + si);
                 if (!allow(pid)) continue;
                 if (allow(prop::PROP_BOX_SHADOW) && eff.best_of(prop::PROP_BOX_SHADOW, pid) == prop::PROP_BOX_SHADOW)
                     continue;
@@ -8134,7 +8121,7 @@ void main() {
             outDropShadowId = reg.find_or_builtin("shadow");
         }
 
-        // Compiles ALL W3C CSS `filter:` chains uniformly onto `Specs` (leaf item or container div) with 2-pass separable 1D Gaussian blur.
+        // Compiles ALL W3C CSS `filter:` chains + standalone grading longhands + `text-shadow` uniformly onto `Specs`.
         inline bool compileCssFilterToSpec(
             StringSpan rawFilter,
             u32 targetSlot,
@@ -8148,10 +8135,20 @@ void main() {
             double boxW,
             double boxH,
             double stageW,
-            double stageH) noexcept
+            double stageH,
+            const prop::Bag *optBag = nullptr,
+            bool allowTextShadow = false) noexcept
         {
             rawFilter = trim_span(rawFilter);
-            if (rawFilter.empty() || span_equals_icase_n(rawFilter, "none", 4u) || targetSlot == INVALID_U32)
+            const bool hasFilterStr = !rawFilter.empty() && !span_equals_icase_n(rawFilter, "none", 4u);
+            const bool hasBagGrading = optBag && (
+                optBag->has(prop::PROP_BRIGHTNESS) || optBag->has(prop::PROP_CONTRAST) ||
+                optBag->has(prop::PROP_SATURATE)   || optBag->has(prop::PROP_GRAYSCALE) ||
+                optBag->has(prop::PROP_SEPIA)      || optBag->has(prop::PROP_INVERT) ||
+                optBag->has(prop::PROP_HUE_ROTATE) ||
+                (allowTextShadow && optBag->has(prop::PROP_TEXT_SHADOW))
+            );
+            if ((!hasFilterStr && !hasBagGrading) || targetSlot == INVALID_U32)
                 return false;
 
             double mat[3][4] = {
@@ -8230,7 +8227,7 @@ void main() {
                 }
             };
             u32 pos = 0u;
-            while (pos < rawFilter.length)
+            while (hasFilterStr && pos < rawFilter.length)
             {
                 while (pos < rawFilter.length && (is_ascii_space(rawFilter.data[pos]) || rawFilter.data[pos] == ',')) ++pos;
                 if (pos >= rawFilter.length) break;
@@ -8358,6 +8355,89 @@ void main() {
                     JsonColorDiag::instance().report_invalid("filter", fn);
                 }
             }
+            // Unified Standalone CSS Color Grading & Text-Shadow Law (shares exact same 3x4 matrix + DropShadow GPU spec!)
+            if (optBag)
+            {
+                if (optBag->has(prop::PROP_BRIGHTNESS))
+                {
+                    const double p = std::max(0.0, parseUnitRatio(optBag->span(prop::PROP_BRIGHTNESS), 1.0));
+                    const double f[3][4] = {{p, 0.0, 0.0, 0.0}, {0.0, p, 0.0, 0.0}, {0.0, 0.0, p, 0.0}};
+                    mulLeft(f); hasColorMat = true;
+                }
+                if (optBag->has(prop::PROP_CONTRAST))
+                {
+                    const double p = std::max(0.0, parseUnitRatio(optBag->span(prop::PROP_CONTRAST), 1.0));
+                    const double b = 0.5 * (1.0 - p);
+                    const double f[3][4] = {{p, 0.0, 0.0, b}, {0.0, p, 0.0, b}, {0.0, 0.0, p, b}};
+                    mulLeft(f); hasColorMat = true;
+                }
+                if (optBag->has(prop::PROP_SATURATE))
+                {
+                    const double s = std::max(0.0, parseUnitRatio(optBag->span(prop::PROP_SATURATE), 1.0));
+                    const double f[3][4] = {
+                        {0.2126 + 0.7874 * s, 0.7152 - 0.7152 * s, 0.0722 - 0.0722 * s, 0.0},
+                        {0.2126 - 0.2126 * s, 0.7152 + 0.2848 * s, 0.0722 - 0.0722 * s, 0.0},
+                        {0.2126 - 0.2126 * s, 0.7152 - 0.7152 * s, 0.0722 + 0.9278 * s, 0.0}
+                    };
+                    mulLeft(f); hasColorMat = true;
+                }
+                if (optBag->has(prop::PROP_GRAYSCALE))
+                {
+                    const double s = 1.0 - std::clamp(parseUnitRatio(optBag->span(prop::PROP_GRAYSCALE), 0.0), 0.0, 1.0);
+                    const double f[3][4] = {
+                        {0.2126 + 0.7874 * s, 0.7152 - 0.7152 * s, 0.0722 - 0.0722 * s, 0.0},
+                        {0.2126 - 0.2126 * s, 0.7152 + 0.2848 * s, 0.0722 - 0.0722 * s, 0.0},
+                        {0.2126 - 0.2126 * s, 0.7152 - 0.7152 * s, 0.0722 + 0.9278 * s, 0.0}
+                    };
+                    mulLeft(f); hasColorMat = true;
+                }
+                if (optBag->has(prop::PROP_SEPIA))
+                {
+                    const double s = 1.0 - std::clamp(parseUnitRatio(optBag->span(prop::PROP_SEPIA), 0.0), 0.0, 1.0);
+                    const double f[3][4] = {
+                        {0.393 + 0.607 * s, 0.769 - 0.769 * s, 0.189 - 0.189 * s, 0.0},
+                        {0.349 - 0.349 * s, 0.686 + 0.314 * s, 0.168 - 0.168 * s, 0.0},
+                        {0.272 - 0.272 * s, 0.534 - 0.534 * s, 0.131 + 0.869 * s, 0.0}
+                    };
+                    mulLeft(f); hasColorMat = true;
+                }
+                if (optBag->has(prop::PROP_INVERT))
+                {
+                    const double p = std::clamp(parseUnitRatio(optBag->span(prop::PROP_INVERT), 0.0), 0.0, 1.0);
+                    const double d = 1.0 - 2.0 * p;
+                    const double f[3][4] = {{d, 0.0, 0.0, p}, {0.0, d, 0.0, p}, {0.0, 0.0, d, p}};
+                    mulLeft(f); hasColorMat = true;
+                }
+                if (optBag->has(prop::PROP_HUE_ROTATE))
+                {
+                    const double a = parseAngleRad(optBag->span(prop::PROP_HUE_ROTATE));
+                    const double c = std::cos(a), s = std::sin(a);
+                    const double f[3][4] = {
+                        {0.213 + 0.787 * c - 0.213 * s, 0.715 - 0.715 * c - 0.715 * s, 0.072 - 0.072 * c + 0.928 * s, 0.0},
+                        {0.213 - 0.213 * c + 0.143 * s, 0.715 + 0.285 * c + 0.140 * s, 0.072 - 0.072 * c - 0.283 * s, 0.0},
+                        {0.213 - 0.213 * c - 0.787 * s, 0.715 - 0.715 * c + 0.715 * s, 0.072 + 0.928 * c + 0.072 * s, 0.0}
+                    };
+                    mulLeft(f); hasColorMat = true;
+                }
+                if (allowTextShadow && optBag->has(prop::PROP_TEXT_SHADOW))
+                {
+                    const StringSpan ts = trim_span(optBag->span(prop::PROP_TEXT_SHADOW));
+                    if (!ts.empty() && !span_equals_icase_n(ts, "none", 4u))
+                    {
+                        float ox = 0.0f, oy = 0.0f, bl = 0.0f, sp = 0.0f;
+                        u32 sc = RGBA_OPAQUE_BLACK;
+                        bool inset = false, valid = false;
+                        parseCssBoxShadow(ts, boxW, boxH, stageW, stageH, ox, oy, bl, sp, sc, inset, valid);
+                        if (valid && (sc >> 24) != 0u && stepCount < 16u)
+                        {
+                            flushPendingLinear();
+                            FilterStep &s = steps[stepCount++];
+                            s.kind = FilterStepKind::DropShadow;
+                            s.u.ds.p0 = ox; s.u.ds.p1 = oy; s.u.ds.p2 = bl; s.u.ds.col = sc;
+                        }
+                    }
+                }
+            }
             (void)optSurf;
             (void)shadowLocked;
             flushPendingLinear();
@@ -8365,10 +8445,12 @@ void main() {
             if (stepCount == 0u) return false;
 
             (void)mgr; (void)setupInput;
+            assert(position != nullptr && "compileCssFilterToSpec requires owning Position<>");
             u16 sidColor = 0u, sidAlpha = 0u, sidBlur = 0u, sidDrop = 0u;
             ensureCssFilterSchemas(sidColor, sidAlpha, sidBlur, sidDrop);
-            auto &fxArena = effect_catalog::global_effect_arena();
-            Spec &spec = Specs::get().mut(targetSlot);
+            auto &fxArena = position->fx_arena();
+            auto &specs   = position->specs();
+            Spec &spec    = specs.mut(targetSlot);
             const u16 ownerArg = (positionSlot != INVALID_U32) ? static_cast<u16>(positionSlot) : 0xFFFFu;
             bool admittedAny = false;
 
@@ -8384,12 +8466,12 @@ void main() {
                     for (u32 axisIdx = 0u; axisIdx < 2u; ++axisIdx)
                     {
                         const u16 fxSlot = fxArena.instantiate_from_schema(sidBlur, ownerArg);
-                        if (fxSlot != effect_catalog::GlobalEffectArena::kInvalidSlot)
+                        if (fxSlot != effect_catalog::FxArena::kInvalidSlot)
                         {
                             fxArena.set_param_by_name(fxSlot, "axis", kAxes[axisIdx][0], kAxes[axisIdx][1], 0.0f, 0.0f, 2u);
                             fxArena.set_param_by_name(fxSlot, "radius", st.u.ds.p0);
-                            if (position && positionSlot != INVALID_U32) position->effects(positionSlot).attach(fxSlot);
-                            if (effect::admit_item_gpu_fx(spec, sidBlur, fxSlot, pad, halo, 0u, 0u))
+                            if (positionSlot != INVALID_U32) position->effects(positionSlot).attach(fxSlot);
+                            if (effect::admit_item_gpu_fx(specs, fxArena, spec, sidBlur, fxSlot, pad, halo, 0u, 0u))
                                 admittedAny = true;
                         }
                     }
@@ -8398,7 +8480,7 @@ void main() {
                 {
                     // Unified Surface Projection Law (parallel = 1, BehindSelf = 1, 2-pass separable Gaussian blur!)
                     const u16 fxSlot = fxArena.instantiate_from_schema(sidDrop, ownerArg);
-                    if (fxSlot != effect_catalog::GlobalEffectArena::kInvalidSlot)
+                    if (fxSlot != effect_catalog::FxArena::kInvalidSlot)
                     {
                         const ColorRGBA c = ColorRGBA::from_packed(st.u.ds.col);
                         fxArena.set_param_by_name(fxSlot, "offset", st.u.ds.p0, st.u.ds.p1, 0.0f, 0.0f, 2u);
@@ -8407,35 +8489,35 @@ void main() {
                         fxArena.set_param_by_name(fxSlot, "silhouette", 1.0f);
                         fxArena.set_param_by_name(fxSlot, "layer_mode", 1.0f);
                         fxArena.set_param_by_name(fxSlot, "color", c.r, c.g, c.b, c.a, 4u);
-                        if (position && positionSlot != INVALID_U32) position->effects(positionSlot).attach(fxSlot);
+                        if (positionSlot != INVALID_U32) position->effects(positionSlot).attach(fxSlot);
                         const double ext = std::max(0.0, static_cast<double>(st.u.ds.p2) * 1.6 + 2.0);
                         const u16 pad = static_cast<u16>(std::ceil(ext + std::max(std::fabs(st.u.ds.p0), std::fabs(st.u.ds.p1))));
                         const u16 halo = std::max<u16>(pad, 16u);
-                        if (effect::admit_item_gpu_fx(spec, sidDrop, fxSlot, pad, halo, 0u, 0u))
+                        if (effect::admit_item_gpu_fx(specs, fxArena, spec, sidDrop, fxSlot, pad, halo, 0u, 0u))
                             admittedAny = true;
                     }
                 }
                 else if (st.kind == FilterStepKind::ColorMat && sidColor != 0u)
                 {
                     const u16 fxSlot = fxArena.instantiate_from_schema(sidColor, ownerArg);
-                    if (fxSlot != effect_catalog::GlobalEffectArena::kInvalidSlot)
+                    if (fxSlot != effect_catalog::FxArena::kInvalidSlot)
                     {
                         fxArena.set_param_by_name(fxSlot, "m0", st.u.mat[0], st.u.mat[1], st.u.mat[2], st.u.mat[3], 4u);
                         fxArena.set_param_by_name(fxSlot, "m1", st.u.mat[4], st.u.mat[5], st.u.mat[6], st.u.mat[7], 4u);
                         fxArena.set_param_by_name(fxSlot, "m2", st.u.mat[8], st.u.mat[9], st.u.mat[10], st.u.mat[11], 4u);
-                        if (position && positionSlot != INVALID_U32) position->effects(positionSlot).attach(fxSlot);
-                        if (effect::admit_item_gpu_fx(spec, sidColor, fxSlot, 0u, 0u, 0u, 0u))
+                        if (positionSlot != INVALID_U32) position->effects(positionSlot).attach(fxSlot);
+                        if (effect::admit_item_gpu_fx(specs, fxArena, spec, sidColor, fxSlot, 0u, 0u, 0u, 0u))
                             admittedAny = true;
                     }
                 }
                 else if (st.kind == FilterStepKind::Alpha && sidAlpha != 0u)
                 {
                     const u16 fxSlot = fxArena.instantiate_from_schema(sidAlpha, ownerArg);
-                    if (fxSlot != effect_catalog::GlobalEffectArena::kInvalidSlot)
+                    if (fxSlot != effect_catalog::FxArena::kInvalidSlot)
                     {
                         fxArena.set_param_by_name(fxSlot, "alpha", st.u.ds.p0);
-                        if (position && positionSlot != INVALID_U32) position->effects(positionSlot).attach(fxSlot);
-                        if (effect::admit_item_gpu_fx(spec, sidAlpha, fxSlot, 0u, 0u, 0u, 0u))
+                        if (positionSlot != INVALID_U32) position->effects(positionSlot).attach(fxSlot);
+                        if (effect::admit_item_gpu_fx(specs, fxArena, spec, sidAlpha, fxSlot, 0u, 0u, 0u, 0u))
                             admittedAny = true;
                     }
                 }
@@ -8479,7 +8561,7 @@ void main() {
             u32 baseContentLen = 0;
             char *scratchBuf = nullptr;
             u32 scratchCap = 0;
-            prop::PropMask blockedKfProps{};
+            prop::Bits blockedKfProps{};
             Surface baseSurface{};
             bool hasBaseSurface = false;
         };
@@ -8488,14 +8570,14 @@ void main() {
         {
             u32 contentMask = 0;
             u32 hasSpatial = 0;
-            prop::PropMask kfProps{};
+            prop::Bits kfProps{};
         };
 
         inline void storeSceneJsonSpanValue(
             const JsonReader &json,
             u32 valueStart,
             u32 valueEnd,
-            prop::PropertyId propId,
+            prop::Id propId,
             prop::Bag &out,
             u8 origin)
         {
@@ -8590,7 +8672,21 @@ void main() {
                         continue;
                     }
                 }
-                const prop::PropertyId propId = prop::find_prop_id(StringSpan{keyBuf.data(), keyLen});
+                const StringSpan keySpan{keyBuf.data(), keyLen};
+                if (prop::is_custom_var_name(keySpan))
+                {
+                    if (!spanIsNull(json, vs, ve))
+                    {
+                        MultiArray<char, 512> vTmp;
+                        u32 used = 0u;
+                        if (json.readStringValue(vs, ve, vTmp.data(), static_cast<u32>(vTmp.size())))
+                            out.set_var(keySpan, StringSpan::from_cstr(vTmp.data()), Origin);
+                        else if (json.copySpan(vs, ve, vTmp.data(), static_cast<u32>(vTmp.size()), used) && used < vTmp.size())
+                            out.set_var(keySpan, StringSpan{vTmp.data(), used}, Origin);
+                    }
+                    continue;
+                }
+                const prop::Id propId = prop::find_prop_id(keySpan);
                 if (propId < prop::STANDARD_PROP_COUNT)
                     storeSceneJsonSpanValue(json, vs, ve, propId, out, Origin);
             }
@@ -8638,7 +8734,19 @@ void main() {
                     u32 ke = colon;
                     while (ke > ks && is_ascii_space(declarations[ke - 1])) --ke;
 
-                    prop::PropertyId propId = prop::find_prop_id(StringSpan{declarations.data() + ks, ke - ks});
+                    const StringSpan declKey{declarations.data() + ks, ke - ks};
+                    if (prop::is_custom_var_name(declKey))
+                    {
+                        u32 vs = colon + 1;
+                        while (vs < pos && is_ascii_space(declarations[vs])) ++vs;
+                        u32 ve = pos;
+                        while (ve > vs && is_ascii_space(declarations[ve - 1])) --ve;
+                        if (ve > vs)
+                            out.set_var(declKey, StringSpan{declarations.data() + vs, ve - vs}, Origin);
+                        declarationStart = pos + 1;
+                        continue;
+                    }
+                    prop::Id propId = prop::find_prop_id(declKey);
                     if (propId == prop::INVALID_PROPERTY_ID)
                     {
                         MultiArray<char, MAX_TEMPLATE_NAME> normalizedKey;
@@ -8678,7 +8786,7 @@ void main() {
             }
         }
 
-        template <bool CaptureMeta, u8 BaseOrigin>
+        template <bool CaptureMeta, u8 BaseOrigin = prop::ORIGIN_ITEM>
         inline void scanScenePropsSinglePass(
             const JsonReader &json,
             u32 objectStart,
@@ -8703,6 +8811,8 @@ void main() {
                 else
                     scanSceneCssDeclarations<CssOrig>(json, out.cssStart, out.cssEnd, out);
             }
+            if (out.varCount > 0u && !out.hasVarRef.empty())
+                out.resolve_vars_inplace();
         }
 
         inline void scanKeyframeSinglePass(
@@ -8719,7 +8829,7 @@ void main() {
         struct StagingKfFrame
         {
             i32 offsetMs;
-            prop::PropMask presentMask;
+            prop::Bits presentMask;
             UniversalKfMedia state;
             Surface surface;
             ColorRGBA fillColor;
@@ -8804,8 +8914,8 @@ void main() {
         inline void fuseStagingScalar(
             StagingKfFrame *frames,
             u32 count,
-            prop::StandardPropId reqA,
-            prop::StandardPropId reqB,
+            prop::Key reqA,
+            prop::Key reqB,
             Accessor &&acc,
             double baseVal) noexcept
         {
@@ -8818,15 +8928,15 @@ void main() {
                 acc, baseVal);
         }
 
-        static KeyframeCompileResult compileItemKeyframes(
+        KeyframeCompileResult compileItemKeyframes(
             KeyframeCompileContext &ctx,
             MediaType mediaType)
         {
             const bool hasSpatialGroup = (mediaType != MediaType::Audio && mediaType != MediaType::None);
             const bool hasStyleColorGroup = (mediaType != MediaType::Audio && mediaType != MediaType::None);
             const bool hasTypographyGroup = (mediaType == MediaType::Text);
-            const prop::PropMask &blocked = ctx.blockedKfProps;
-            auto isBlocked = [&](prop::PropertyId id) noexcept -> bool {
+            const prop::Bits &blocked = ctx.blockedKfProps;
+            auto isBlocked = [&](prop::Id id) noexcept -> bool {
                 return blocked.test_bit(id);
             };
             static const prop::Bits kSurfaceKfMask = []() noexcept {
@@ -8998,14 +9108,14 @@ void main() {
 
                     if (props.has(prop::PROP_ORIGIN_X) || props.has(prop::PROP_TRANSFORM_ORIGIN))
                     {
-                        const prop::PropertyId oId = props.has(prop::PROP_ORIGIN_X) ? prop::PROP_ORIGIN_X : prop::PROP_TRANSFORM_ORIGIN;
+                        const prop::Id oId = props.has(prop::PROP_ORIGIN_X) ? prop::PROP_ORIGIN_X : prop::PROP_TRANSFORM_ORIGIN;
                         parse_css_transform_origin(props.span(oId), frame.origin);
                     }
 
                     if (kfHasLeft || kfHasTop || kfHasWidth || kfHasHeight)
                     {
                         u32 kfInputOffset = 0;
-                        const auto stageKfText = [&](prop::PropertyId id) -> u32
+                        const auto stageKfText = [&](prop::Id id) -> u32
                         {
                             if (!props.has(id) || isBlocked(id)) return 0u;
                             const StringSpan sp = props.span(id);
@@ -9048,7 +9158,7 @@ void main() {
 
                 if (hasStyleColorGroup)
                 {
-                    prop::PropertyId fillId = prop::INVALID_PROPERTY_ID;
+                    prop::Id fillId = prop::INVALID_PROPERTY_ID;
                     if (props.has(prop::PROP_FILL)) fillId = prop::PROP_FILL;
                     else if (props.has(prop::PROP_COLOR)) fillId = prop::PROP_COLOR;
                     else if (!hasTypographyGroup && props.has(prop::PROP_BACKGROUND_COLOR)) fillId = prop::PROP_BACKGROUND_COLOR;
@@ -9065,14 +9175,14 @@ void main() {
                         (props.has(prop::PROP_BACKGROUND_COLOR) || props.has(prop::PROP_BACKGROUND)) &&
                         !isBlocked(prop::PROP_BACKGROUND_COLOR) && !isBlocked(prop::PROP_BACKGROUND))
                     {
-                        const prop::PropertyId bgId = props.has(prop::PROP_BACKGROUND_COLOR) ? prop::PROP_BACKGROUND_COLOR : prop::PROP_BACKGROUND;
+                        const prop::Id bgId = props.has(prop::PROP_BACKGROUND_COLOR) ? prop::PROP_BACKGROUND_COLOR : prop::PROP_BACKGROUND;
                         const u32 packed = parseStagedTimelineColor(
                             ctx.manager, ctx.setupInput, props.cstr(bgId), bSlot.get_value<u32, text_reg::BG_COLOR>());
                         frame.bgColor = ColorRGBA::from_packed(packed);
                         frame.presentMask.set_bit(prop::PROP_BACKGROUND_COLOR);
                     }
 
-                    prop::PropertyId strokeId = prop::INVALID_PROPERTY_ID;
+                    prop::Id strokeId = prop::INVALID_PROPERTY_ID;
                     if (props.has(prop::PROP_STROKE)) strokeId = prop::PROP_STROKE;
                     else if (props.has(prop::PROP_STROKE_COLOR)) strokeId = prop::PROP_STROKE_COLOR;
                     if (strokeId != prop::INVALID_PROPERTY_ID && !isBlocked(prop::PROP_STROKE_COLOR) && !isBlocked(prop::PROP_STROKE))
@@ -9246,7 +9356,7 @@ void main() {
                     if (isTypo && !hasTypographyGroup) continue;
                     const float baseV = (pid == prop::PROP_BLUR) ? 0.0f : baseSentinel.state.reg[sc.slot];
                     fuseStagingScalar(frames.data(), ctx.keyframeCount,
-                        static_cast<prop::StandardPropId>(pid), static_cast<prop::StandardPropId>(pid),
+                        static_cast<prop::Key>(pid), static_cast<prop::Key>(pid),
                         [slotR = sc.slot](StagingKfFrame &k) -> float& { return k.state.reg[slotR]; }, baseV);
                 }
 
@@ -9421,9 +9531,9 @@ void main() {
             }
 
             // Pure Step Content Keyframes for Leaf Text ONLY (ZERO reveal / STRICT overwrite!)
-            if (mediaType == MediaType::Text && ctx.hasKeyframeContent && ctx.scratchBuf)
+            if (mediaType == MediaType::Text && ctx.hasKeyframeContent && ctx.scratchBuf && ctx.position)
             {
-                auto &stepArena = txt::StepArena::instance();
+                auto &stepArena = ctx.position->steps();
                 stepArena.begin_slot(ctx.slot);
                 i32 earliestContentOff = std::numeric_limits<i32>::max();
                 for (u32 k = 0; k < ctx.keyframeCount; ++k)
@@ -9496,7 +9606,8 @@ void main() {
             char *scratchBuf,
             u32 scratchCap)
         {
-            auto &fa = txt::FlowArena::instance();
+            assert(position != nullptr);
+            auto &fa = position->flows();
             fa.begin_flow(slot, parentStartMs, parentEndMs, textAlign, flowFlags, explicitW, explicitH, wordGap, fontFamily);
 
             const double parentDurationMs = std::max(0.0, parentEndMs - parentStartMs);
@@ -9537,6 +9648,8 @@ void main() {
 
             txt::SpanBuilder builder{};
             builder.arena       = &fa;
+            builder.fxArena     = &position->fx_arena();
+            builder.specs       = &position->specs();
             builder.posPtr      = position;
             builder.parentStyle = &parentBlock;
             builder.slot        = slot;
@@ -10101,17 +10214,17 @@ void main() {
                 }
 
                 // 5. VisualPreset GPU FX + Per-span .effects[] attached into intrusive EffectArena head on SpanDesc
-                compileVisualPresetEffectsToSpan(spanVp, slot, desc);
+                compileVisualPresetEffectsToSpan(spanVp, slot, desc, *position);
                 {
-                    auto &fxArena = effect_catalog::global_effect_arena();
+                    auto &fxArena = position->fx_arena();
                     compileEffectsArrayInto(jr, rStart, [&](u32 h) noexcept -> u16 {
                         const u16 fxSlot = fxArena.instantiate_by_hash(h);
-                        if (fxSlot != effect_catalog::GlobalEffectArena::kInvalidSlot)
+                        if (fxSlot != effect_catalog::FxArena::kInvalidSlot)
                         {
                             fxArena.attach_head(desc.fxHead, desc.fxCount, fxSlot, static_cast<u16>(slot));
                         }
                         return fxSlot;
-                    }, INVALID_U32, nullptr, effect_catalog::GlobalEffectArena::kInvalidSlot, 0u,
+                    }, *position, INVALID_U32, nullptr, effect_catalog::FxArena::kInvalidSlot, 0u,
                        &desc);
                 }
 
@@ -10211,7 +10324,7 @@ void main() {
                     if (readNextNumArg(a3)) { d.flowBefore = static_cast<float>(std::clamp(a3, 0.0, 1.0)); d.hasFlowBefore = true; }
                     while (pos < n && s[pos] != ')') ++pos;
                     if (pos < n && s[pos] == ')') ++pos;
-                    compileVisualPresetEffectsToSpan(itemVisualPreset, slot, d);
+                    compileVisualPresetEffectsToSpan(itemVisualPreset, slot, d, *position);
                     builder.add(d);
                 }
             };
@@ -10267,7 +10380,7 @@ void main() {
                 d.text       = StringSpan{scratchBuf, utf8Len};
                 d.startRelMs = 0;
                 d.endRelMs   = static_cast<i32>(std::llround(parentDurationMs));
-                compileVisualPresetEffectsToSpan(itemVisualPreset, slot, d);
+                compileVisualPresetEffectsToSpan(itemVisualPreset, slot, d, *position);
 
                 MultiArray<Keyframe<txt::SpanMedia>, MAX_KEYFRAMES_PER_SLOT> implKfs;
                 if ((addDefaults.flags & 128u) != 0u && addDefaults.spanKfJsonEnd > addDefaults.spanKfJsonStart)
@@ -10297,11 +10410,10 @@ void main() {
                 builder.add(d);
             }
 
-            fa.refresh_slot_flags(slot);
+            fa.refresh_slot_flags(slot, position->fx_arena());
             (void)itemEnd;
             return builder.span_count();
         }
-    } // namespace
     CompileResult compileProject(
         const char *source,
         u32 length,
@@ -10334,8 +10446,8 @@ void main() {
             result.status = PROJECT_COMPILE_INVALID_TIMELINE;
             return result;
         }
-        s_sourceJsonPtr = source;
-        s_sourceJsonLen = length;
+        sourceJsonPtr_ = source;
+        sourceJsonLen_ = length;
         extractTemporalStyleScopes(json, timelineStart, timelineEnd);
         const double stageWidth = std::isfinite(options.stageWidth) &&
                                           options.stageWidth > 0.0
@@ -10345,10 +10457,8 @@ void main() {
                                            options.stageHeight > 0.0
                                        ? options.stageHeight
                                        : DEFAULT_STAGE_HEIGHT;
-        static AlignedPtr<CompileScratch> s_compileScratch;
-        if (!s_compileScratch)
-            s_compileScratch = make_unique_aligned<CompileScratch>();
-        CompileScratch &scratch = *s_compileScratch;
+        AlignedPtr<CompileScratch> compileScratch = make_unique_aligned<CompileScratch>();
+        CompileScratch &scratch = *compileScratch;
         if (!buildTemplateIndex(json, 0, result.templateCount))
         {
             result.status = PROJECT_COMPILE_TEMPLATE_CAPACITY_EXCEEDED;
@@ -10376,19 +10486,19 @@ void main() {
         result.status = PROJECT_COMPILE_OK;
         return result;
     }
-    const CompNode *compiledSceneNodes()
+    const CompNode *compiledSceneNodes() const noexcept
     {
         return sceneNodes.data();
     }
-    const char *compiledItemsJson()
+    const char *compiledItemsJson() const noexcept
     {
         return outputJson.data() ? outputJson.data() : "";
     }
-    u32 compiledItemsJsonLength()
+    u32 compiledItemsJsonLength() const noexcept
     {
         return outputLength;
     }
-    void configureCompiledAudioTracks(double projectDurationMs)
+    void configureCompiledAudioTracks(double projectDurationMs) const
     {
         if (!outputLength || !std::isfinite(projectDurationMs) ||
             projectDurationMs < 0.0 ||
@@ -10455,22 +10565,28 @@ void main() {
         }
     }
 
-    namespace {
-        MerkleDiff<MAX_TIMELINE_SLOTS> s_slotMerkle{};
-        MultiArray<u64[], MAX_TIMELINE_SLOTS> s_slotTextContentHash{};
-        double s_lastMerkleStageW = 0.0;
-        double s_lastMerkleStageH = 0.0;
-    } // namespace
+    MerkleDiff<MAX_TIMELINE_SLOTS> slotMerkle_{};
+    MultiArray<u64[], MAX_TIMELINE_SLOTS> slotTextContentHash_{};
+    double lastMerkleStageW_ = 0.0;
+    double lastMerkleStageH_ = 0.0;
 
     void resetMerkle() noexcept {
-        s_slotMerkle.reset_all();
-        s_slotTextContentHash.clear();
-        s_lastMerkleStageW = 0.0;
-        s_lastMerkleStageH = 0.0;
+        slotMerkle_.reset_all();
+        slotTextContentHash_.clear();
+        lastMerkleStageW_ = 0.0;
+        lastMerkleStageH_ = 0.0;
     }
 
     template <bool Incremental>
-    PatchInfo applyTimeline_T(double stageWidth, double stageHeight)
+    PatchInfo applyTimeline_T(
+        Position<DefaultSlotMask>& posRef,
+        runtime::Timeline<DefaultSlotMask>& rtRef,
+        EngineManager& manager,
+        Render& render,
+        double stageWidth,
+        double stageHeight,
+        runtime::RuntimeLoadStatus* outStatus
+    )
     {
         PatchInfo report{};
         if (!outputLength || !std::isfinite(stageWidth) ||
@@ -10479,23 +10595,21 @@ void main() {
         const JsonReader json(outputJson.data(), outputLength);
         if (!json.isArray(0, outputLength))
             return report;
-        EngineManager &manager = engineManager();
-        Position<> *position = timeline_position_get_instance();
+        Position<> *position = &posRef;
         char *setupInput = manager.timelineSetupInputBuffer();
         MultiArray<char, MAX_CSS_DECLARATION_TEXT> contentScratch;
         contentScratch[0] = '\0';
-        const JsonReader sourceJson(s_sourceJsonPtr ? s_sourceJsonPtr : outputJson.data(), s_sourceJsonPtr ? s_sourceJsonLen : outputLength);
+        const JsonReader sourceJson(sourceJsonPtr_ ? sourceJsonPtr_ : outputJson.data(), sourceJsonPtr_ ? sourceJsonLen_ : outputLength);
         u64 styleContextHash = hzobrist_mix64(
             static_cast<u64>(__builtin_bit_cast(u32, static_cast<float>(stageWidth))) ^
             (static_cast<u64>(__builtin_bit_cast(u32, static_cast<float>(stageHeight))) << 32)
         );
-        if (position)
         {
             prop::Bag ruleScanProps;
             position->clear_style_segments();
-            for (u32 s = 0; s < s_styleScopeCount; ++s)
+            for (u32 s = 0; s < styleScopeCount_; ++s)
             {
-                const auto &scope = s_styleScopes[s];
+                const auto &scope = styleScopes_[s];
                 MultiArray<TextBlock, MEDIA_TYPE_NB> presets;
                 MultiArray<Mask<u64[TextBlock::kRegBlocks]>, MEDIA_TYPE_NB> impRegMasks{};
                 MultiArray<u64, MEDIA_TYPE_NB> bitMasks{};
@@ -10628,19 +10742,19 @@ void main() {
         // or controls.json edits force clean recompilation while pure timeline edits preserve Incremental Merkle-AST!
         const u32 fxRegGen = effect_registry::EffectRegistry::instance().generation();
         styleContextHash = hzobrist_mix64(styleContextHash ^ (static_cast<u64>(fxRegGen) * 0xD6E8FEB86659FD93ULL));
-        if (s_sourceJsonPtr != nullptr && s_sourceJsonLen > 0u)
+        if (sourceJsonPtr_ != nullptr && sourceJsonLen_ > 0u)
         {
             u32 ctrlS = 0u, ctrlE = 0u;
-            if (sourceJson.field(0u, "controls", ctrlS, ctrlE) && ctrlE > ctrlS && ctrlE <= s_sourceJsonLen)
+            if (sourceJson.field(0u, "controls", ctrlS, ctrlE) && ctrlE > ctrlS && ctrlE <= sourceJsonLen_)
             {
                 styleContextHash = MerkleDiff<MAX_TIMELINE_SLOTS>::hash_span_64(
-                    s_sourceJsonPtr + ctrlS, ctrlE - ctrlS, styleContextHash);
+                    sourceJsonPtr_ + ctrlS, ctrlE - ctrlS, styleContextHash);
             }
         }
         // Mix composite div group topology & source spans into styleContextHash so any div edit
         // (opacity/effects/overflow/mix-blend-mode/transform/keyframes/z-index) triggers clean ScopeArena rebuild!
         styleContextHash = hzobrist_mix64(styleContextHash ^ (static_cast<u64>(sceneGroupContextCount) * SPLITMIX_MUL1));
-        if (s_sourceJsonPtr != nullptr && s_sourceJsonLen > 0u)
+        if (sourceJsonPtr_ != nullptr && sourceJsonLen_ > 0u)
         {
             for (u32 g = 0u; g < sceneGroupContextCount; ++g)
             {
@@ -10652,32 +10766,33 @@ void main() {
                     (static_cast<u64>(gc.blendMode) << 8) ^
                     static_cast<u64>(static_cast<u8>(gc.clipShape)));
                 styleContextHash = hzobrist_mix64(styleContextHash ^ gHash);
-                if (gc.sourceEnd > gc.sourceStart && gc.sourceEnd <= s_sourceJsonLen)
+                if (gc.sourceEnd > gc.sourceStart && gc.sourceEnd <= sourceJsonLen_)
                 {
                     styleContextHash = MerkleDiff<MAX_TIMELINE_SLOTS>::hash_span_64(
-                        s_sourceJsonPtr + gc.sourceStart, gc.sourceEnd - gc.sourceStart, styleContextHash);
+                        sourceJsonPtr_ + gc.sourceStart, gc.sourceEnd - gc.sourceStart, styleContextHash);
                 }
             }
         }
 
-        const bool contextChanged = s_slotMerkle.begin_diff(styleContextHash) ||
-                                    (s_lastMerkleStageW != stageWidth) ||
-                                    (s_lastMerkleStageH != stageHeight);
-        const bool canSkipUnchanged = Incremental && !contextChanged && (s_slotMerkle.prevCount > 0u);
+        const bool contextChanged = slotMerkle_.begin_diff(styleContextHash) ||
+                                    (lastMerkleStageW_ != stageWidth) ||
+                                    (lastMerkleStageH_ != stageHeight);
+        const bool canSkipUnchanged = Incremental && !contextChanged && (slotMerkle_.prevCount > 0u);
         report.fullRebuild = canSkipUnchanged ? 0u : 1u;
-        s_lastMerkleStageW = stageWidth;
-        s_lastMerkleStageH = stageHeight;
+        lastMerkleStageW_ = stageWidth;
+        lastMerkleStageH_ = stageHeight;
 
         timeline::runtime::RuntimeLoadStatus fxStatus = timeline::runtime::RUNTIME_LOAD_OK;
         const bool deferFxStage = canSkipUnchanged;
         bool fxStageBegun = false;
         if (!deferFxStage)
         {
-            txt::StepArena::instance().clear();
-            txt::FlowArena::instance().clear();
-            projectRuntime().begin_slot_stage(
+            position->steps().clear();
+            position->flows().clear();
+            rtRef.begin_slot_stage(
                 stageWidth, stageHeight,
-                position ? static_cast<double>(position->duration()) : 0.0);
+                static_cast<double>(position->duration()),
+                &position->fx_arena());
             fxStageBegun = true;
         }
         bool anyFxSlotChanged = !canSkipUnchanged;
@@ -10685,14 +10800,27 @@ void main() {
         prop::Bag ruleProps;
         prop::Bag effBag;
         const StyleRuleTargetOffset *lastMatchedRule = nullptr;
-        const u32 totalSpans = min(s_compiledItemCount, static_cast<u32>(ROOT_SLOT_SENTINEL));
-        static MultiArray<u32[], 0> s_slotToCompiledSpan{};
-        if (totalSpans > s_slotToCompiledSpan.capacity()) [[unlikely]]
-            s_slotToCompiledSpan.ensure_zeroed(totalSpans);
+        const u32 totalSpans = min(compiledItemCount_, static_cast<u32>(ROOT_SLOT_SENTINEL));
+        MultiArray<u32[], 0> slotToCompiledSpan{};
+        MultiArray<u32[], 0> topLevelParentSlot{};
+        const u32 topLevelCap = max(totalSpans, position->get_top_level_count());
+        if (totalSpans > 0u)
+            slotToCompiledSpan.ensure_zeroed(totalSpans);
+        if (topLevelCap > 0u)
+        {
+            topLevelParentSlot.ensure_capacity(topLevelCap, static_cast<u32>(ROOT_SLOT_SENTINEL));
+            std::memset(topLevelParentSlot.data(), 0xFF, static_cast<usize>(topLevelCap) * sizeof(u32));
+        }
+        if (totalSpans > 0u)
+        {
+            position->ensure_slot_capacity(totalSpans);
+            position->planes().ensure_capacity(totalSpans);
+        }
+        position->begin_batch();
         u32 slot = 0;
         for (u32 spanIdx = 0u; spanIdx < totalSpans && slot < static_cast<u32>(ROOT_SLOT_SENTINEL); ++spanIdx)
         {
-            const CompiledSpan &cSpan = s_compiledSpans[spanIdx];
+            const CompiledSpan &cSpan = compiledSpans_[spanIdx];
             const u32 itemStart = cSpan.start;
             const u32 itemEnd   = cSpan.end;
             if (!json.isObject(itemStart, itemEnd))
@@ -10702,29 +10830,33 @@ void main() {
             const u64 spanHash = MerkleDiff<MAX_TIMELINE_SLOTS>::hash_span_64(
                 outputJson.data() + itemStart, itemEnd - itemStart, styleContextHash
             );
-            const bool slotChanged = s_slotMerkle.update_slot(slot, spanHash);
+            const bool slotChanged = slotMerkle_.update_slot(slot, spanHash);
             if (canSkipUnchanged && !slotChanged)
             {
-                if (fxStageBegun) projectRuntime().stage_slot_reuse(slot);
-                s_slotToCompiledSpan[slot] = spanIdx;
+                if (!position->slot_is_group_child(slot))
+                {
+                    const u32 tl = position->slot_top_level(slot);
+                    if (tl < topLevelCap && topLevelParentSlot[tl] == INVALID_U32)
+                        topLevelParentSlot[tl] = slot;
+                }
+                if (fxStageBegun) rtRef.stage_slot_reuse(slot);
+                slotToCompiledSpan[slot] = spanIdx;
                 ++report.skippedSlotCount;
                 ++slot;
                 continue;
             }
-            if (position) {
-                position->ensure_slot_capacity(slot + 1u);
-                position->clear_slot_surface(slot);
-            }
-            Specs::get().clear_slot(slot);
-            txt::StepArena::instance().clear_slot(slot);
-            txt::FlowArena::instance().clear_slot(slot);
-            if (slot >= s_slotTextContentHash.capacity()) [[unlikely]] s_slotTextContentHash.ensure_zeroed(slot + 1u);
+            position->ensure_slot_capacity(slot + 1u);
+            position->clear_slot_surface(slot);
+            position->specs().clear_slot(slot);
+            position->steps().clear_slot(slot);
+            position->flows().clear_slot(slot);
+            if (slot >= slotTextContentHash_.capacity()) [[unlikely]] slotTextContentHash_.ensure_zeroed(slot + 1u);
             TextBlock oldTextBlk; // KHONG CO {}: populated & read exclusively under if constexpr (Incremental)
             if constexpr (Incremental)
             {
-                if (position) oldTextBlk = position->slot_text_block(slot);
+                oldTextBlk = position->slot_text_block(slot);
             }
-            const u64 oldContentHash = Incremental ? s_slotTextContentHash[slot] : 0ULL;
+            const u64 oldContentHash = Incremental ? slotTextContentHash_[slot] : 0ULL;
             ++report.updatedSlotCount;
 
             double topLevel = static_cast<double>(slot);
@@ -10755,7 +10887,7 @@ void main() {
             // Ghi nhận slot vào assignedSlotsBB của Cold Property Plane (CtrlMeta::propNodeIdx / class)
             if (const u16 pIdx = CtrlReg::get().prop_node(ctrlTypeId); pIdx > 0u)
             {
-                if (TemplateNode* tNode = TemplateArena::instance().get(static_cast<u32>(pIdx - 1u)))
+                if (TemplateNode* tNode = template_arena().get(static_cast<u32>(pIdx - 1u)))
                 {
                     tNode->assignedSlotsBB.set_bit(slot);
                 }
@@ -10764,7 +10896,7 @@ void main() {
             if (readFirstStringField(json, itemStart, "class", "className", itemClass.data(), static_cast<u32>(itemClass.size())))
             {
                 trim_cstr_inplace(itemClass.data());
-                TemplateNode* tNode = TemplateArena::instance().find_template(itemClass.data());
+                TemplateNode* tNode = template_arena().find_template(itemClass.data());
                 if (tNode)
                 {
                     tNode->assignedSlotsBB.set_bit(slot);
@@ -10825,7 +10957,9 @@ void main() {
                 (isText && itemVisualPreset && itemVisualPreset->fontSize > 0.0f)
                     ? static_cast<double>(itemVisualPreset->fontSize)
                     : DEFAULT_FONT_SIZE;
-            const double fontSize = eff.lead_num(prop::PROP_FONT_SIZE, defaultFontSizeForItem);
+            double fontSize = defaultFontSizeForItem;
+            if (eff.has(prop::PROP_FONT_SIZE))
+                (void)resolveStageLen(eff.span(prop::PROP_FONT_SIZE), defaultFontSizeForItem, stageWidth, stageHeight, defaultFontSizeForItem, fontSize);
             const double lineHeight = eff.lead_num(prop::PROP_LINE_HEIGHT, DEFAULT_LINE_HEIGHT);
             const bool hasEffFontFamily =
                 eff.has(prop::PROP_FONT_FAMILY) ||
@@ -10976,7 +11110,7 @@ void main() {
             measure.maxLineChars = std::max(
                 measure.maxLineChars, measure.currentLine);
 
-            // Parse CSS/Word flow rules cleanly via prop::PropertyId (ZERO layoutMode!)
+            // Parse CSS/Word flow rules cleanly via prop::Id (ZERO layoutMode!)
             const char *whiteSpaceText   = eff.has(prop::PROP_WHITE_SPACE)   ? eff.cstr(prop::PROP_WHITE_SPACE)   : "normal";
             const char *textOverflowText = eff.has(prop::PROP_TEXT_OVERFLOW) ? eff.cstr(prop::PROP_TEXT_OVERFLOW) : "clip";
             const double wordGapPx       = std::max(0.0, eff.lead_num(prop::PROP_WORD_GAP, 0.0));
@@ -11050,7 +11184,7 @@ void main() {
             }
 
             u32 inputOffset = 0;
-            const auto stageBagText = [&](prop::PropertyId id)
+            const auto stageBagText = [&](prop::Id id)
             {
                 if (!eff.has(id))
                     return 0u;
@@ -11338,8 +11472,26 @@ void main() {
                     const float fs = static_cast<float>(fontSize);
                     const float lh = static_cast<float>(lineHeight);
                     const double defaultLs = (itemVisualPreset != nullptr) ? static_cast<double>(itemVisualPreset->letterSpacing) : 0.0;
-                    const float ls = static_cast<float>(eff.lead_num(prop::PROP_LETTER_SPACING, defaultLs));
-                    const float sw = static_cast<float>(eff.lead_num(prop::PROP_STROKE_WIDTH, 0.0));
+                    double lsVal = defaultLs;
+                    if (eff.has(prop::PROP_LETTER_SPACING))
+                        (void)resolveStageLen(eff.span(prop::PROP_LETTER_SPACING), fontSize, stageWidth, stageHeight, defaultLs, lsVal);
+                    const float ls = static_cast<float>(lsVal);
+                    float sw = static_cast<float>(eff.lead_num(prop::PROP_STROKE_WIDTH, 0.0));
+                    u32 textStrokeShorthandCol = RGBA_OPAQUE_BLACK;
+                    bool hasTextStrokeShorthandCol = false;
+                    if (eff.has(prop::PROP_TEXT_STROKE))
+                    {
+                        float tsW = 0.0f; surf::Stroke tsSt = surf::Stroke::None; u32 tsC = RGBA_OPAQUE_BLACK;
+                        bool fW = false, fS = false, fC = false;
+                        parseCssBorderDecl(eff.span(prop::PROP_TEXT_STROKE), geometry[2], geometry[3], stageWidth, stageHeight, tsW, tsSt, tsC, fW, fS, fC);
+                        if (fW && (!eff.has(prop::PROP_STROKE_WIDTH) || eff.best_of(prop::PROP_TEXT_STROKE, prop::PROP_STROKE_WIDTH) == prop::PROP_TEXT_STROKE))
+                            sw = tsW;
+                        if (fC && (!hasStrokeColor || eff.best_of(prop::PROP_TEXT_STROKE, stkPid) == prop::PROP_TEXT_STROKE))
+                        {
+                            textStrokeShorthandCol = tsC;
+                            hasTextStrokeShorthandCol = true;
+                        }
+                    }
                     const float ax = static_cast<float>(geometry[4]);
                     const float ay = static_cast<float>(geometry[5]);
                     const u32 inheritedTextColor = RGBA_OPAQUE_WHITE;
@@ -11350,9 +11502,11 @@ void main() {
                                               ? parseStagedTimelineColor(manager, setupInput, itemVisualPreset->colorCss, inheritedTextColor)
                                               : inheritedTextColor);
                     const bool inheritCol = !eff.has(prop::PROP_COLOR) && !hasPresetColor;
-                    const u32 strkCol = parseStagedTimelineColor(
-                        manager, setupInput,
-                        hasStrokeColor ? strokeColorText : "#000000", RGBA_OPAQUE_BLACK, "stroke-color");
+                    const u32 strkCol = hasTextStrokeShorthandCol
+                        ? textStrokeShorthandCol
+                        : parseStagedTimelineColor(
+                              manager, setupInput,
+                              hasStrokeColor ? strokeColorText : "#000000", RGBA_OPAQUE_BLACK, "stroke-color");
                     const prop::Id tBgPid = eff.best_of(prop::PROP_BACKGROUND_COLOR, prop::PROP_BACKGROUND);
                     const char *presetBgText = (itemVisualPreset && itemVisualPreset->bgColorCss) ? itemVisualPreset->bgColorCss : nullptr;
                     const char *chosenTextBg = (tBgPid != prop::INVALID_PROPERTY_ID) ? eff.cstr(tBgPid) : presetBgText;
@@ -11445,9 +11599,9 @@ void main() {
                     position->set_slot_text_block(slot, bSlot);
                     if (useTextFlow)
                     {
-                        if (txt::FlowArena::instance().solve_flow(slot, startMs, 1.0f, bSlot))
+                        if (position->flows().solve_flow(slot, startMs, 1.0f, bSlot, position->units(), position->specs(), position->fx_arena()))
                         {
-                            if (const auto *fs = txt::FlowArena::instance().get_slot(slot))
+                            if (const auto *fs = position->flows().get_slot(slot))
                             {
                                 if (fs->resolvedBoxW > 0.0f && fs->resolvedBoxH > 0.0f)
                                 {
@@ -11534,7 +11688,7 @@ void main() {
 
                 position->slot_block(slot) = bSlot;
                 position->sync_slot_resolved_style(slot);
-                path::PathArena::instance().set_path(slot, preParsedPathData.data(), dLen);
+                position->paths().set_path(slot, preParsedPathData.data(), dLen);
             }
             prop::Bits defProps = eff.found;
             if (spin != 0.0)              defProps.set_bit(prop::PROP_SPIN_SPEED);
@@ -11548,31 +11702,47 @@ void main() {
             u32 impRegMask = 0u;
             u64 impBitMask = 0ULL;
             prop::project_masks(slotImpProps, mediaType == MediaType::Background, impRegMask, impBitMask);
-            if (position) {
-                position->set_slot_important_masks(slot, slotImpProps, impRegMask, impBitMask);
-                if (!keyframeCount) position->set_property_masks(slot, defProps, prop::Bits{});
-            }
+            position->set_slot_important_masks(slot, slotImpProps, impRegMask, impBitMask);
+            if (!keyframeCount) position->set_property_masks(slot, defProps, prop::Bits{});
 
             Surface slotSurface = surf::make_default();
             bool hasSlotSurface = false;
             if (mediaType != MediaType::Audio && mediaType != MediaType::None) {
                 populateSurfaceFromBag(eff, mediaType, geometry[2], geometry[3], stageWidth, stageHeight,
                                        manager, setupInput, nullptr, slotSurface, hasSlotSurface);
-                if (eff.has(prop::PROP_MASK_IMAGE) && position) {
+                if (eff.has(prop::PROP_MASK_IMAGE)) {
                     (void)parseCssMaskFromBag(eff, geometry[2], geometry[3], stageWidth, stageHeight,
                                               slotSurface, hasSlotSurface, position->mask_slab());
                 }
             }
-            const char *rawFilterText = eff.has(prop::PROP_FILTER) ? eff.cstr(prop::PROP_FILTER) : nullptr;
+            const char *rawFilterText = eff.has(prop::PROP_FILTER) ? eff.cstr(prop::PROP_FILTER) : "";
             bool filterCompiledViaSpec = false;
-            if (rawFilterText && rawFilterText[0] != '\0' && mediaType != MediaType::Audio && mediaType != MediaType::None) {
+            if (mediaType != MediaType::Audio && mediaType != MediaType::None) {
                 filterCompiledViaSpec = compileCssFilterToSpec(
                     StringSpan::from_cstr(rawFilterText), slot, slot, position,
                     &slotSurface, &hasSlotSurface, slotImpProps.test_bit(prop::PROP_BOX_SHADOW),
-                    manager, setupInput, geometry[2], geometry[3], stageWidth, stageHeight);
+                    manager, setupInput, geometry[2], geometry[3], stageWidth, stageHeight,
+                    &eff, isText);
             }
-            if (hasSlotSurface && position) {
+            if (hasSlotSurface) {
                 position->set_slot_surface(slot, slotSurface);
+            }
+            if (mediaType != MediaType::None) {
+                position->planes().sync_from_bag(
+                    slot, eff,
+                    static_cast<float>(geometry[0]), static_cast<float>(geometry[1]),
+                    static_cast<float>(geometry[2]), static_cast<float>(geometry[3]),
+                    static_cast<float>(stageWidth),  static_cast<float>(stageHeight),
+                    static_cast<float>(startMs),     static_cast<float>(endMs)
+                );
+                if (eff.has(prop::PROP_TRANSFORM)) {
+                    double skX = 0.0, skY = 0.0;
+                    if (parse_css_transform_skew(eff.span(prop::PROP_TRANSFORM), skX, skY)) {
+                        position->planes().ensure_plane(css::Plane::Scale, slot + 1u);
+                        position->planes().scale[slot].z = static_cast<float>(skX);
+                        position->planes().scale[slot].w = static_cast<float>(skY);
+                    }
+                }
             }
             if (keyframeCount)
             {
@@ -11608,7 +11778,7 @@ void main() {
 
                 const u32 contentMask = kfRes.contentMask;
                 const u32 hasSpatial = kfRes.hasSpatial;
-                const prop::PropMask &kfProps = kfRes.kfProps;
+                const prop::Bits &kfProps = kfRes.kfProps;
 
                 position->set_property_masks(slot, defProps, kfProps);
                 position->set_track_info(
@@ -11617,18 +11787,18 @@ void main() {
                 {
                     MultiArray<char, MAX_TEMPLATE_NAME> fontFamilyStr;
                     resolveItemFontFamilyCstr(json, itemStart, effFontFamilyStr, hasEffFontFamily, fontFamilyStr.data(), static_cast<u32>(fontFamilyStr.size()));
-                    const auto &stepArena = txt::StepArena::instance();
+                    const auto &stepArena = position->steps();
                     if (stepArena.has_steps(slot))
                     {
                         u32 initLen = 0u;
                         const char *initStr = stepArena.get_step_utf8(slot, 0u, initLen);
-                        Render::set_slot_text_source(slot, initStr, initLen, fontFamilyStr.data());
+                        render.set_slot_text_source(slot, initStr, initLen, fontFamilyStr.data());
                     }
                     else
                     {
-                        Render::set_slot_text_source(slot, baseTextBuf.data(), baseTextLen, fontFamilyStr.data());
+                        render.set_slot_text_source(slot, baseTextBuf.data(), baseTextLen, fontFamilyStr.data());
                     }
-                    Render::ensure_slot_text_shaped(slot, 1.0f);
+                    render.ensure_slot_text_shaped(slot, 1.0f);
                 }
             }
             else if (mediaType == MediaType::Text && !useTextFlow && hasContent)
@@ -11645,12 +11815,12 @@ void main() {
                     const u64 newContentHash = MerkleDiff<MAX_TIMELINE_SLOTS>::hash_span_64(
                         contentScratch.data(), len, hash31_str(fontFamilyStr.data())
                     );
-                    s_slotTextContentHash[slot] = newContentHash;
+                    slotTextContentHash_[slot] = newContentHash;
 
                     bool needsShape = true;
                     if constexpr (Incremental)
                     {
-                        if (canSkipUnchanged && position)
+                        if (canSkipUnchanged)
                         {
                             constexpr u64 kShapeRegMask =
                                 (1ULL << text_reg::FONT_SIZE) |
@@ -11680,8 +11850,8 @@ void main() {
                     if (needsShape)
                     {
                         report.textShapeDirtyBB.set_bit(slot);
-                        Render::set_slot_text_source(slot, contentScratch.data(), len, fontFamilyStr.data());
-                        Render::ensure_slot_text_shaped(slot, 1.0f);
+                        render.set_slot_text_source(slot, contentScratch.data(), len, fontFamilyStr.data());
+                        render.ensure_slot_text_shaped(slot, 1.0f);
                     }
                 }
             }
@@ -11746,16 +11916,16 @@ void main() {
                 {
                     stream_pipeline().register_resource(item.resourceId, static_cast<u32>(mediaType), 0ULL);
                 }
-                const u32 preloadedTex = Render::get_resource_texture(item.resourceId);
+                const u32 preloadedTex = render.get_resource_texture(item.resourceId);
                 if (preloadedTex != 0)
                 {
-                    Render::set_slot_texture(slot, preloadedTex);
+                    render.set_slot_texture(slot, preloadedTex);
                 }
             }
             if (fxStatus == timeline::runtime::RUNTIME_LOAD_OK)
             {
                 const char *filterText = (rawFilterText && !filterCompiledViaSpec) ? rawFilterText : nullptr;
-                const auto* prevFx = projectRuntime().item(slot);
+                const auto* prevFx = rtRef.item(slot);
                 const bool hadFx = (prevFx != nullptr && prevFx->effect != EffectKind::None);
                 const bool hasNewFx = isEffect || (filterText != nullptr && filterText[0] != '\0');
                 if (hasNewFx || hadFx)
@@ -11763,12 +11933,13 @@ void main() {
                     anyFxSlotChanged = true;
                     if (!fxStageBegun)
                     {
-                        projectRuntime().begin_slot_stage(
+                        rtRef.begin_slot_stage(
                             stageWidth, stageHeight,
-                            position ? static_cast<double>(position->duration()) : 0.0);
+                            static_cast<double>(position->duration()),
+                            &position->fx_arena());
                         for (u32 prev = 0u; prev < slot; ++prev)
                         {
-                            projectRuntime().stage_slot_reuse(prev);
+                            rtRef.stage_slot_reuse(prev);
                         }
                         fxStageBegun = true;
                     }
@@ -11778,17 +11949,17 @@ void main() {
                     const double finalEndMs = (static_cast<double>(item.endMs) > endMs)
                                                   ? static_cast<double>(item.endMs)
                                                   : endMs;
-                    const auto st = projectRuntime().stage_slot_fx(
+                    const auto st = rtRef.stage_slot_fx(
                         slot, mediaType, startMs, finalEndMs,
                         static_cast<i32>(zValue), resourceId,
                         json, itemStart, itemEnd, filterText, isEffect,
                         cSpan.order_key(), true);
                     if (st != timeline::runtime::RUNTIME_LOAD_OK)
                         fxStatus = st;
-                    else if (position) {
-                        const auto* sfx = projectRuntime().staged_item(slot);
+                    else {
+                        const auto* sfx = rtRef.staged_item(slot);
                         const auto* smeta = (sfx && sfx->effect == EffectKind::External)
-                            ? projectRuntime().staged_ext_fx_meta(slot) : nullptr;
+                            ? rtRef.staged_ext_fx_meta(slot) : nullptr;
                         if (smeta && smeta->instanceSlot != INVALID_U16) {
                             auto fxList = isEffect ? position->stage_effects() : position->effects(slot);
                             fxList.attach(smeta->instanceSlot);
@@ -11797,21 +11968,20 @@ void main() {
                 }
             }
             // Control Framework wiring: attach .effects[], link VisualTree, fire HK_CREATE
-            if (position)
+            compileCtrlEffectsArray(json, itemStart, itemEnd, slot, isEffect, *position);
             {
-                compileCtrlEffectsArray(json, itemStart, itemEnd, slot, isEffect, position);
+                const u32 tl = static_cast<u32>(static_cast<u16>(topLevel));
                 u32 parentSlot = ROOT_SLOT_SENTINEL;
                 if (isChild > 0.5)
                 {
-                    const u16 tl = static_cast<u16>(topLevel);
-                    for (u32 p = 0u; p < slot; ++p)
+                    if (tl < topLevelCap && topLevelParentSlot[tl] != INVALID_U32)
                     {
-                        if (position->slot_top_level(p) == tl && !position->slot_is_group_child(p))
-                        {
-                            parentSlot = p;
-                            break;
-                        }
+                        parentSlot = topLevelParentSlot[tl];
                     }
+                }
+                else if (tl < topLevelCap && topLevelParentSlot[tl] == INVALID_U32)
+                {
+                    topLevelParentSlot[tl] = slot;
                 }
                 position->link_child(parentSlot, slot);
                 if (!firedInitInTextFlow)
@@ -11819,35 +11989,38 @@ void main() {
                     position->fire_hook(slot, HK_CREATE, startMs);
                 }
             }
-            s_slotToCompiledSpan[slot] = spanIdx;
+            slotToCompiledSpan[slot] = spanIdx;
             ++slot;
         }
-        s_slotMerkle.finalize_count(slot);
-        report.changedSlotsBB = s_slotMerkle.entities;
-        report.removedSlotsBB = s_slotMerkle.removedMask;
+        slotMerkle_.finalize_count(slot);
+        report.changedSlotsBB = slotMerkle_.entities;
+        report.removedSlotsBB = slotMerkle_.removedMask;
         if constexpr (Incremental)
         {
-            if (position && report.removedSlotsBB.any())
+            if (report.removedSlotsBB.any())
             {
                 report.removedSlotsBB.for_each_active([&](u32 remSlot) {
                     position->remove_item(remSlot);
-                    s_slotTextContentHash[remSlot] = 0ULL;
+                    slotTextContentHash_[remSlot] = 0ULL;
                 });
             }
         }
+        position->end_batch();
         if (fxStageBegun || report.removedSlotsBB.any())
         {
             if (!fxStageBegun)
             {
-                projectRuntime().begin_slot_stage(
+                rtRef.begin_slot_stage(
                     stageWidth, stageHeight,
-                    position ? static_cast<double>(position->duration()) : 0.0);
+                    static_cast<double>(position->duration()),
+                    &position->fx_arena());
                 for (u32 prev = 0u; prev < slot; ++prev)
                 {
-                    projectRuntime().stage_slot_reuse(prev);
+                    rtRef.stage_slot_reuse(prev);
                 }
             }
-            projectRuntimeStatusRef() = projectRuntime().commit_staged_slots(slot, fxStatus);
+            const auto commitSt = rtRef.commit_staged_slots(slot, fxStatus);
+            if (outStatus) *outStatus = commitSt;
         }
         // ====================================================================
         // COMPOSITE ENTITY ALGEBRA (DIV) & UNLIMITED-DEPTH SCOPE ARENA BAKE
@@ -11855,12 +12028,12 @@ void main() {
         // ====================================================================
         if (!canSkipUnchanged || report.removedSlotsBB.any() || report.updatedSlotCount > 0u)
         {
-            auto &scopeArena = timeline::project_scope_arena();
+            auto &scopeArena = position->scopes();
             const u32 prevGroupCount = scopeArena.groupCount;
             scopeArena.clear();
-            const double projDurMs = position ? static_cast<double>(position->duration()) : 0.0;
+            const double projDurMs = static_cast<double>(position->duration());
             const auto &fxReg = effect_registry::EffectRegistry::instance();
-            auto &fxArena = effect_catalog::global_effect_arena();
+            auto &fxArena = position->fx_arena();
 
             for (u32 g = 0u; g < sceneGroupContextCount; ++g)
             {
@@ -11889,29 +12062,29 @@ void main() {
 
                 // Compile div-attached effects: [...] and CSS filter(...) into dedicated Spec slot (totalSpans + g)
                 const u32 divSpecSlot = slot + g;
-                Specs::get().clear_slot(divSpecSlot);
+                position->specs().clear_slot(divSpecSlot);
                 if ((gd.isoFlags & timeline::GRP_ISO_HAS_FX) != 0u &&
-                    s_sourceJsonPtr != nullptr && s_sourceJsonLen > 0u &&
-                    gc.sourceEnd > gc.sourceStart && gc.sourceEnd <= s_sourceJsonLen)
+                    sourceJsonPtr_ != nullptr && sourceJsonLen_ > 0u &&
+                    gc.sourceEnd > gc.sourceStart && gc.sourceEnd <= sourceJsonLen_)
                 {
                     compileEffectsArrayInto(
                         sourceJson, gc.sourceStart,
                         [&](u32 h) noexcept -> u16 { return fxArena.instantiate_by_hash_or_builtin(h); },
-                        divSpecSlot, nullptr);
+                        *position, divSpecSlot, nullptr);
                     SceneStyleValue divFiltVal{};
                     findSceneStyleProperty<prop::PROP_FILTER>(sourceJson, gc.sourceStart, gc.sourceEnd, divFiltVal);
                     if (divFiltVal.found && divFiltVal.text[0])
                     {
                         compileCssFilterToSpec(
                             StringSpan::from_cstr(divFiltVal.text.data()),
-                            divSpecSlot, INVALID_U32, nullptr, nullptr, nullptr, false,
+                            divSpecSlot, INVALID_U32, position, nullptr, nullptr, false,
                             manager, setupInput, gd.localW, gd.localH, stageWidth, stageHeight);
                     }
-                    const Spec *sp = Specs::get().at(divSpecSlot);
+                    const Spec *sp = position->specs().at(divSpecSlot);
                     if (sp && sp->gpuFxCount > 0u)
                     {
                         gd.ownerSlot = static_cast<u16>(divSpecSlot);
-                        const auto fxSpan = Specs::get().gpu_fx(*sp);
+                        const auto fxSpan = position->specs().gpu_fx(*sp);
                         bool allPullFusable = !sp->has_project();
                         u16 halo = max(sp->padPx, sp->haloPx);
                         for (u32 k = 0u; k < fxSpan.size(); ++k)
@@ -11957,8 +12130,8 @@ void main() {
                 // Compile div-level static/dynamic transform, spin, and keyframes into 32B GroupAnimTrack (SSOT: baseOpacity in GroupDesc)
                 if (((gd.isoFlags & timeline::GRP_ISO_DYNAMIC_XFORM) != 0u ||
                      (gd.extraFlags & timeline::GRP_EX_HAS_STATIC_XFORM) != 0u) &&
-                    s_sourceJsonPtr != nullptr && s_sourceJsonLen > 0u &&
-                    gc.sourceEnd > gc.sourceStart && gc.sourceEnd <= s_sourceJsonLen)
+                    sourceJsonPtr_ != nullptr && sourceJsonLen_ > 0u &&
+                    gc.sourceEnd > gc.sourceStart && gc.sourceEnd <= sourceJsonLen_)
                 {
                     timeline::GroupAnimTrack tr{};
                     GroupTimeWindow tw{};
@@ -12095,20 +12268,20 @@ void main() {
             // Bind every compiled leaf slot -> (groupId, zRank) in ScopeArena (SSOT: CompiledSpan)
             for (u32 s = 0u; s < slot; ++s)
             {
-                const CompiledSpan &cs = s_compiledSpans[s_slotToCompiledSpan[s]];
+                const CompiledSpan &cs = compiledSpans_[slotToCompiledSpan[s]];
                 const u16 uGid = (cs.groupId >= 0 && static_cast<u32>(cs.groupId) < scopeArena.groupCount)
                                      ? static_cast<u16>(cs.groupId)
                                      : INVALID_U16;
-                const bool isVisLeaf = position && !position->empty(s) &&
+                const bool isVisLeaf = !position->empty(s) &&
                                        position->item(s).type != MediaType::Audio &&
                                        position->item(s).type != MediaType::None;
                 scopeArena.bind_slot(s, uGid, cs.zRank, isVisLeaf);
             }
 
             // Run Pure Algebraic 3-Tier Classifier with STRICT Cold-Path Tier-1 Contract (ZERO runtime guessing!)
-            const auto &unitArena = unit::Arena::get();
+            const auto &unitArena = position->units();
             scopeArena.classify_all_tiers([&](u32 s, timeline::LeafClassifyInfo &info) noexcept {
-                if (!position || position->empty(s))
+                if (position->empty(s))
                     return;
                 const TimelineItem &it = position->item(s);
                 if (it.type == MediaType::Audio || it.type == MediaType::None)
@@ -12117,9 +12290,9 @@ void main() {
                 info.baseBox  = {it.baseX, it.baseY, it.baseX + it.baseW, it.baseY + it.baseH};
                 bool pullOk = (it.type != MediaType::Text) &&
                               (unitArena.slot(s) == nullptr) &&
-                              !(position && position->has_surface(s));
+                              !position->has_surface(s);
                 bool dynTex = (it.type == MediaType::Video || it.type == MediaType::Path);
-                if (const Spec *sp = Specs::get().at(s))
+                if (const Spec *sp = position->specs().at(s))
                 {
                     if (sp->needs_backdrop() || sp->gridN > 1u || sp->has_project())
                         pullOk = false;
@@ -12127,7 +12300,7 @@ void main() {
                     {
                         info.hasShaderFx = 1u;
                         info.fxChainKey  = sp->key;
-                        const auto fxSpan = Specs::get().gpu_fx(*sp);
+                        const auto fxSpan = position->specs().gpu_fx(*sp);
                         u32 sampleCount = 0u;
                         for (u32 k = 0u; k < fxSpan.size(); ++k)
                         {
@@ -12149,7 +12322,7 @@ void main() {
                         }
                     }
                 }
-                if (const auto *fxc = projectRuntime().item(s))
+                if (const auto *fxc = rtRef.item(s))
                 {
                     if (fxc->effect != EffectKind::None && !fxc->is_standalone_effect())
                         pullOk = false;
@@ -12158,12 +12331,9 @@ void main() {
                 info.needsDynTex = dynTex ? 1u : 0u;
             });
 
-            if (position)
-            {
-                position->set_non_occluder_mask(scopeArena.isolatedLeafSlotsBB);
-            }
+            position->set_non_occluder_mask(scopeArena.isolatedLeafSlotsBB);
             // Atomic Opacity Resolution: prevent double-multiplying opacity for leaves inside Tier 1/2 groups!
-            if (scopeArena.hasAnyIsolatedGroup != 0u && position)
+            if (scopeArena.hasAnyIsolatedGroup != 0u)
             {
                 for (u32 s = 0u; s < slot; ++s)
                 {
@@ -12182,7 +12352,7 @@ void main() {
                         tier0AncMul *= gd.baseOpacity;
                         curG = gd.parentGroup;
                     }
-                    const CompiledSpan &cs = s_compiledSpans[s_slotToCompiledSpan[s]];
+                    const CompiledSpan &cs = compiledSpans_[slotToCompiledSpan[s]];
                     const float atomicOp = clamp(cs.ownOpacity * tier0AncMul, 0.0f, 1.0f);
                     position->mutate_slot_reg_f32(s, 6u, atomicOp);
                 }
@@ -12190,36 +12360,132 @@ void main() {
 
             if (scopeArena.groupCount > 0u || prevGroupCount > 0u)
             {
-                projectRuntime().invalidate_plan_epoch();
+                rtRef.invalidate_plan_epoch();
             }
         }
-        if (position)
+        for (u32 s = 0u; s < slot; ++s)
         {
-            for (u32 s = 0u; s < slot; ++s)
+            if (cn::has_hook(position->ctrl(s), HK_READY))
             {
-                if (cn::has_hook(position->ctrl(s), HK_READY))
-                {
-                    position->fire_hook(s, HK_READY, 0.0);
-                }
+                position->fire_hook(s, HK_READY, 0.0);
             }
         }
         if (!canSkipUnchanged || report.removedSlotsBB.any())
         {
             // Nướng lại toàn bộ allDependentSlotsBB khi cấu trúc template/slot thay đổi
-            TemplateArena::instance().bake_all_templates();
+            template_arena().bake_all_templates();
             position->set_top_level_count(sceneRootCount);
             position->update_style_environment(0);
         }
         return report;
     }
+    }; // struct ProjectCompiler::Impl
 
-    void applyTimeline(double stageWidth, double stageHeight)
-    {
-        (void)applyTimeline_T<false>(stageWidth, stageHeight);
+    ProjectCompiler::ProjectCompiler() noexcept : impl_(nullptr) {}
+    ProjectCompiler::~ProjectCompiler() noexcept {
+        if (impl_) {
+            impl_->~Impl();
+            std_aligned_free(impl_);
+            impl_ = nullptr;
+        }
+    }
+    ProjectCompiler::ProjectCompiler(ProjectCompiler&& other) noexcept : impl_(other.impl_) {
+        other.impl_ = nullptr;
+    }
+    ProjectCompiler& ProjectCompiler::operator=(ProjectCompiler&& other) noexcept {
+        if (this != &other) {
+            if (impl_) { impl_->~Impl(); std_aligned_free(impl_); }
+            impl_ = other.impl_;
+            other.impl_ = nullptr;
+        }
+        return *this;
     }
 
-    PatchInfo patchTimeline(double stageWidth, double stageHeight)
-    {
-        return applyTimeline_T<true>(stageWidth, stageHeight);
+    ProjectCompiler::Impl& ProjectCompiler::ensure_impl() noexcept {
+        if (!impl_) [[unlikely]] {
+            void* raw = std_aligned_alloc(alignof(Impl), sizeof(Impl));
+            impl_ = new (raw) Impl();
+        }
+        return *impl_;
+    }
+
+    CompileResult ProjectCompiler::compile(const char* json, u32 length, const CompileOptions& options) {
+        return ensure_impl().compileProject(json, length, options);
+    }
+    const CompNode* ProjectCompiler::scene_nodes() const noexcept {
+        return impl_ ? impl_->compiledSceneNodes() : nullptr;
+    }
+    const char* ProjectCompiler::items_json() const noexcept {
+        return impl_ ? impl_->compiledItemsJson() : "";
+    }
+    u32 ProjectCompiler::items_json_length() const noexcept {
+        return impl_ ? impl_->compiledItemsJsonLength() : 0u;
+    }
+    void ProjectCompiler::configure_audio_tracks(double projectDurationMs) const {
+        if (impl_) impl_->configureCompiledAudioTracks(projectDurationMs);
+    }
+    void ProjectCompiler::reset_merkle() noexcept {
+        if (impl_) impl_->resetMerkle();
+    }
+    void ProjectCompiler::apply(
+        Position<DefaultSlotMask>& pos,
+        runtime::Timeline<DefaultSlotMask>& rt,
+        EngineManager& mgr,
+        Render& render,
+        double stageWidth,
+        double stageHeight,
+        runtime::RuntimeLoadStatus* outStatus
+    ) {
+        render.bind_scene(pos, rt, mgr);
+        (void)ensure_impl().applyTimeline_T<false>(pos, rt, mgr, render, stageWidth, stageHeight, outStatus);
+    }
+    PatchInfo ProjectCompiler::patch(
+        Position<DefaultSlotMask>& pos,
+        runtime::Timeline<DefaultSlotMask>& rt,
+        EngineManager& mgr,
+        Render& render,
+        double stageWidth,
+        double stageHeight,
+        runtime::RuntimeLoadStatus* outStatus
+    ) {
+        render.bind_scene(pos, rt, mgr);
+        return ensure_impl().applyTimeline_T<true>(pos, rt, mgr, render, stageWidth, stageHeight, outStatus);
+    }
+    TemplateArena& ProjectCompiler::templates() noexcept {
+        return ensure_impl().template_arena();
+    }
+
+    ProjectCompiler& defaultCompiler() noexcept {
+        static ProjectCompiler compiler{};
+        return compiler;
+    }
+
+    CompileResult compileProject(const char* source, u32 length, const CompileOptions& options) {
+        return defaultCompiler().compile(source, length, options);
+    }
+    const CompNode* compiledSceneNodes() {
+        return defaultCompiler().scene_nodes();
+    }
+    const char* compiledItemsJson() {
+        return defaultCompiler().items_json();
+    }
+    u32 compiledItemsJsonLength() {
+        return defaultCompiler().items_json_length();
+    }
+    void configureCompiledAudioTracks(double projectDurationMs) {
+        defaultCompiler().configure_audio_tracks(projectDurationMs);
+    }
+    void resetMerkle() noexcept {
+        defaultCompiler().reset_merkle();
+    }
+    void applyTimeline(double stageWidth, double stageHeight) {
+        defaultCompiler().apply(
+            timeline_position(), projectRuntime(), engineManager(), default_render(),
+            stageWidth, stageHeight, &projectRuntimeStatusRef());
+    }
+    PatchInfo patchTimeline(double stageWidth, double stageHeight) {
+        return defaultCompiler().patch(
+            timeline_position(), projectRuntime(), engineManager(), default_render(),
+            stageWidth, stageHeight, &projectRuntimeStatusRef());
     }
 } // namespace stockcut::timeline::project

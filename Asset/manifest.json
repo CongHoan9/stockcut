@@ -36,6 +36,12 @@
    "path": "/Asset/video/video6.mp4",
    "size": 31273404,
    "scope": "builtin"
+  },
+  {
+   "name": "video7.mp4",
+   "path": "/Asset/video/video7.mp4",
+   "size": 3814030,
+   "scope": "builtin"
   }
  ],
  "image": [
@@ -114,6 +120,15 @@
      "path": "/Asset/audio/Hotel Room (Best Part).mp3",
      "size": 176201,
      "duration": "00:13",
+     "artist": "Chill / Lo-Fi",
+     "scope": "builtin"
+    },
+    {
+     "type": "Chill",
+     "name": "Replay",
+     "path": "/Asset/audio/Replay.mp3",
+     "size": 285510,
+     "duration": "00:17",
      "artist": "Chill / Lo-Fi",
      "scope": "builtin"
     },

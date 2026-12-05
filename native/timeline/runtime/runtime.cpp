@@ -315,11 +315,11 @@ void applyOptionValue(
     u32 vStart,
     u32 vEnd,
     const effect_registry::EffectOption& opt,
-    u16 instSlot
+    u16 instSlot,
+    effect_catalog::FxArena& arena
 ) noexcept {
     if (opt.regOff == 0xFFFFu) return;
     const auto& reg = effect_registry::EffectRegistry::instance();
-    auto& arena = effect_catalog::global_effect_arena();
     const auto kind = static_cast<effect_registry::ParamKind>(opt.kind);
     const JsonSpan span{ vStart, vEnd, true };
     MultiArray<char, 64> valBuf;
@@ -466,11 +466,11 @@ void parseExternalEffectFields(
     u32 objEnd,
     u16 schemaId,
     u16 instSlot,
+    effect_catalog::FxArena& arena,
     u8 groupId = 0xFFu
 ) noexcept {
     if (objEnd <= objStart + 1u || schemaId == 0u || instSlot == 0xFFFFu) return;
     const auto& reg = effect_registry::EffectRegistry::instance();
-    auto& arena = effect_catalog::global_effect_arena();
 
     u32 pos = objStart + 1u;
     u32 kStart = 0u, kEnd = 0u, vStart = 0u, vEnd = 0u;
@@ -494,7 +494,7 @@ void parseExternalEffectFields(
 
         const effect_registry::EffectOption* opt = reg.find_option(schemaId, pHash, groupId);
         if (!opt) continue;
-        applyOptionValue(json, vStart, vEnd, *opt, instSlot);
+        applyOptionValue(json, vStart, vEnd, *opt, instSlot, arena);
     }
 }
 
@@ -505,11 +505,11 @@ void parseExternalInlines(
     u16 schemaId,
     u16 instSlot,
     bool hasParentFade,
-    double& ioFade
+    double& ioFade,
+    effect_catalog::FxArena& arena
 ) noexcept {
     if (!json.isArray(inlinesStart, inlinesEnd) || schemaId == 0u || instSlot == 0xFFFFu) return;
     const auto& reg = effect_registry::EffectRegistry::instance();
-    auto& arena = effect_catalog::global_effect_arena();
 
     // Clear all Group bits first: only groups explicitly listed & enabled in "inlines" are active
     u32 optCnt = 0u;
@@ -575,7 +575,7 @@ void parseExternalInlines(
                 ioFade = std::max(ioFade, childFade);
             }
         }
-        parseExternalEffectFields(json, cStart, cEnd, schemaId, instSlot, grpOpt->uiOrder);
+        parseExternalEffectFields(json, cStart, cEnd, schemaId, instSlot, arena, grpOpt->uiOrder);
     }
 }
 
@@ -587,7 +587,8 @@ bool parseSlotPostFxConfigImpl(
     MediaType mediaType,
     const char* filterCStr,
     FxComp& item,
-    GpuFxEntry& outExtFx
+    GpuFxEntry& outExtFx,
+    effect_catalog::FxArena* fxArena
 ) {
     (void)mediaType;
     outExtFx = {};
@@ -809,18 +810,19 @@ bool parseSlotPostFxConfigImpl(
         u32 blockRegOff = 0u;
         u16 blockFloatCount = 0u;
         if constexpr (AllocateArena) {
-            auto& arena = effect_catalog::global_effect_arena();
+            assert(fxArena != nullptr);
+            auto& arena = *fxArena;
             instSlot = arena.instantiate_from_schema(schemaId);
             if (instSlot != 0xFFFFu) {
-                parseExternalEffectFields(json, itemStart, itemEnd, schemaId, instSlot, 0xFFu);
+                parseExternalEffectFields(json, itemStart, itemEnd, schemaId, instSlot, arena, 0xFFu);
                 if (params.found) {
-                    parseExternalEffectFields(json, params.start, params.end, schemaId, instSlot, 0xFFu);
+                    parseExternalEffectFields(json, params.start, params.end, schemaId, instSlot, arena, 0xFFu);
                 }
                 // Anonymous JSON-A "inlines" group array (supports both clean {"layer":"..."} and legacy {"rain-trail":false})
                 JsonSpan inlinesSpan{};
                 if (readEffectField(json, itemStart, params, "inlines", inlinesSpan) &&
                     inlinesSpan.found && json.isArray(inlinesSpan.start, inlinesSpan.end)) {
-                    parseExternalInlines(json, inlinesSpan.start, inlinesSpan.end, schemaId, instSlot, hasParentFade, fade);
+                    parseExternalInlines(json, inlinesSpan.start, inlinesSpan.end, schemaId, instSlot, hasParentFade, fade, arena);
                 }
                 const auto& fxItem = arena.item(instSlot);
                 blockRegOff     = fxItem.roff();
@@ -902,12 +904,18 @@ bool parseSlotPostFxConfig(
     MediaType mediaType,
     const char* filterCStr,
     FxComp& item,
-    GpuFxEntry& outExtFx
+    GpuFxEntry& outExtFx,
+    effect_catalog::FxArena& fxArena
 ) {
-    return parseSlotPostFxConfigImpl<true>(json, itemStart, itemEnd, mediaType, filterCStr, item, outExtFx);
+    return parseSlotPostFxConfigImpl<true>(json, itemStart, itemEnd, mediaType, filterCStr, item, outExtFx, &fxArena);
 }
 
-void bakeSlotPostFxMetadata(u32 slot, FxComp& it, const GpuFxEntry& extFx) noexcept {
+void bakeSlotPostFxMetadata(
+    u32 slot,
+    FxComp& it,
+    const GpuFxEntry& extFx,
+    const effect_catalog::FxArena* fxArena
+) noexcept {
     const FxContract& fc = fx_contract(it.effect);
     const u8 fl = fc.flags;
     const bool bass = it.effectBassSource();
@@ -947,8 +955,8 @@ void bakeSlotPostFxMetadata(u32 slot, FxComp& it, const GpuFxEntry& extFx) noexc
             (static_cast<u64>(extFx.schemaId) << 16) ^
             static_cast<u64>(extFx.instanceSlot) ^
             (static_cast<u64>(effect_registry::EffectRegistry::instance().generation()) * 0xBF58476D1CE4E5B9ULL);
-        if (extFx.instanceSlot != 0xFFFFu) {
-            const auto& arena = effect_catalog::global_effect_arena();
+        if (extFx.instanceSlot != 0xFFFFu && fxArena != nullptr) {
+            const auto& arena = *fxArena;
             extParamMix ^= hzobrist_mix64(arena.get_bits(extFx.instanceSlot) ^ 0x517CC1B727220A95ULL);
             const u32 nF = extFx.blockFloatCount;
             if (nF > 0u && extFx.blockRegOff + nF <= arena.regSlab.capacity()) {
@@ -1208,6 +1216,7 @@ bool buildRenderPlan(
     u32 metaCap,
     const GpuFxEntry* extFxMeta,
     u32 extFxCap,
+    const timeline::ScopeArena<Mask>& scopes,
     double stageWidth, double stageHeight,
     u32 width, u32 height
 ) {
@@ -1220,7 +1229,6 @@ bool buildRenderPlan(
             frame, 0, PASS_NO_TARGET, 0, width, height))
         return false;
 
-    const auto& scopes = timeline::project_scope_arena();
     const bool hasIsolatedGroups = (scopes.hasAnyIsolatedGroup != 0u);
 
     if (frame.activeEffectCount == 0 && !hasIsolatedGroups) {
@@ -1287,10 +1295,8 @@ bool buildRenderPlan(
         return inv;
     };
 
-    static Stack<u16> s_openGroups{};
-    static Stack<u16> s_toOpen{};
-    s_openGroups.clear();
-    s_toOpen.clear();
+    Stack<u16> openGroups{};
+    Stack<u16> toOpen{};
 
     const FrameItem* const itemEnd = frame.items.data() + frame.itemCount;
     for (const FrameItem* itemPtr = frame.items.data(); itemPtr < itemEnd; ++itemPtr) {
@@ -1300,10 +1306,10 @@ bool buildRenderPlan(
 
         if (hasIsolatedGroups) {
             // 1. Close any open Tier-2 groups that no longer contain the current Z-ordered item (O(1) bitboard test!)
-            while (!s_openGroups.empty()) {
-                const u16 topG = s_openGroups.top();
+            while (!openGroups.empty()) {
+                const u16 topG = openGroups.top();
                 if (scopes.is_slot_in_group(item.slot, topG)) break;
-                (void)s_openGroups.pop();
+                (void)openGroups.pop();
                 if (!appendPass<RuntimePassKind::EndGroup>(frame, topG, 0u, 0u, width, height))
                     return false;
             }
@@ -1311,19 +1317,19 @@ bool buildRenderPlan(
             const u16 leafGroup = scopes.group_of(item.slot);
             if (leafGroup != INVALID_U16) {
                 assert(leafGroup < scopes.groupCount);
-                s_toOpen.clear();
+                toOpen.clear();
                 u16 g = leafGroup;
-                const u16 curTop = s_openGroups.empty() ? INVALID_U16 : s_openGroups.top();
+                const u16 curTop = openGroups.empty() ? INVALID_U16 : openGroups.top();
                 while (g != INVALID_U16 && g != curTop) {
                     assert(g < scopes.groupCount);
                     if (scopes.desc[g].tier != timeline::GroupExecTier::PassThrough) {
-                        s_toOpen.push(g);
+                        toOpen.push(g);
                     }
                     g = scopes.desc[g].parentGroup;
                 }
                 bool consumedByPullGroup = false;
-                while (!s_toOpen.empty()) {
-                    const u16 og = s_toOpen.pop();
+                while (!toOpen.empty()) {
+                    const u16 og = toOpen.pop();
                     const timeline::GroupDesc& gd = scopes.desc[og];
                     if (gd.tier == timeline::GroupExecTier::PullFused) {
                         if (!appendPass<RuntimePassKind::PullGroup>(frame, og, 0u, 0u, width, height))
@@ -1337,7 +1343,7 @@ bool buildRenderPlan(
                     } else if (gd.tier == timeline::GroupExecTier::IsolatedRt) {
                         if (!appendPass<RuntimePassKind::BeginGroup>(frame, og, 0u, 0u, width, height))
                             return false;
-                        s_openGroups.push(og);
+                        openGroups.push(og);
                     }
                 }
                 if (consumedByPullGroup) continue;
@@ -1392,110 +1398,12 @@ bool buildRenderPlan(
                 break;
         }
     }
-    while (!s_openGroups.empty()) {
-        const u16 topG = s_openGroups.pop();
+    while (!openGroups.empty()) {
+        const u16 topG = openGroups.pop();
         if (!appendPass<RuntimePassKind::EndGroup>(frame, topG, 0u, 0u, width, height))
             return false;
     }
     return true;
-}
-
-constexpr u32 PLAN_TT_SETS = 128;
-constexpr u32 PLAN_TT_WAYS = 2;
-constexpr u32 PLAN_TT_TOTAL = PLAN_TT_SETS * PLAN_TT_WAYS;
-constexpr u32 PLAN_TT_MAX_PASSES = 64;
-constexpr u32 PLAN_TT_MAX_KERNELS = 8;
-constexpr u32 PLAN_TT_MAX_DYN_FX = 64;
-constexpr u32 PLAN_TT_MAX_ITEMS = 64;
-constexpr u32 PLAN_TT_ARENA_BYTES = 256u * 1024u; // 256 KB contiguous L2-resident payload pool (vs 2.3 MB!)
-
-struct alignas(64) PlanTTPayloadArena {
-    u32 epoch = 0u;
-    u32 used  = 0u;
-    AlignedPtr<u8[]> buf{}; // Lazy 256KB contiguous L2-resident payload pool (0B BSS when idle!)
-
-    inline u32 alloc(u32 curEpoch, u32 bytes) noexcept {
-        if (!buf) [[unlikely]] {
-            buf = make_unique_aligned_uninit<u8[]>(PLAN_TT_ARENA_BYTES);
-            if (!buf) return INVALID_U32;
-        }
-        if (epoch != curEpoch) {
-            epoch = curEpoch;
-            used  = 0u;
-        }
-        const u32 aligned = (used + 63u) & ~63u; // 64B cacheline alignment for FxCall / BloomOp / SIMD
-        if (aligned + bytes > PLAN_TT_ARENA_BYTES) return INVALID_U32;
-        used = aligned + bytes;
-        return aligned;
-    }
-    [[nodiscard]] [[gnu::always_inline]] inline u8* ptr(u32 off) noexcept { return buf.get() + off; }
-    [[nodiscard]] [[gnu::always_inline]] inline const u8* ptr(u32 off) const noexcept { return buf.get() + off; }
-};
-
-inline PlanTTPayloadArena& plan_tt_arena() noexcept {
-    alignas(64) static PlanTTPayloadArena s_arena{};
-    return s_arena;
-}
-
-template <typename Mask>
-struct alignas(64) PlanTTEntry {
-    using SlotIdx = std::conditional_t<Mask::kIsDynamic, u16, SlotIdxOf<Mask::BITS>>;
-    u32 epoch = INVALID_U32;
-    u32 width = 0;
-    u32 height = 0;
-    u32 passCount = 0;
-    u32 kernelCount = 0;
-    u32 uniformPassCount = 0;
-    u32 dynFxJobCount = 0;
-    u32 regimeId = INVALID_U32;
-    u32 posEpoch = 0;
-    u32 payloadOff = INVALID_U32;
-    PassKindBitmask passKindMask;
-    u16 itemCount = 0;
-    u16 activeEffectCount = 0;
-    u16 stageFxCount = 0;
-    u16 bloomOpCount = 0;
-    u16 offBloomOps = 0;
-    u16 offBaseItems = 0;
-    u16 offDynFx = 0;
-    u16 offUniform = 0;
-    u16 offItemStartMs = 0;
-    u16 offPasses = 0;
-    u16 offKernels = 0;
-    u16 offTargets = 0;
-    u16 offActiveSlots = 0;
-    u8 hasPostProcessing = 0;
-    u8 hasZoomTiltBass = 0;
-    u8 hasBassReactiveItem = 0;
-    u8 allZeroStartMs = 0;
-    RuntimeGen runtimeGen = RuntimeGen::PURE_STATIC;
-    MultiArray<u16, 4> dynBucketCounts;
-    MultiArray<u16, 5> uniBucketCounts;
-    u64 staticFxZobrist = 0ULL;
-    u64 stageAuxMask = 0ULL;
-    double momentStartMs = 1.0;
-    double momentEndMs = -1.0;
-    Mask activeMask;
-    Mask activeFusibleEffectsBB;
-    MultiArray<u64, MEDIA_TYPE_NB> byTypeSummary;
-
-    [[nodiscard]] [[gnu::always_inline]] inline const effect::FxCall* stage_fx_ptr(const u8* p) const noexcept { return reinterpret_cast<const effect::FxCall*>(p); }
-    [[nodiscard]] [[gnu::always_inline]] inline const BloomOp*        bloom_ops_ptr(const u8* p) const noexcept { return reinterpret_cast<const BloomOp*>(p + offBloomOps); }
-    [[nodiscard]] [[gnu::always_inline]] inline const FrameItem*      base_items(const u8* p)    const noexcept { return reinterpret_cast<const FrameItem*>(p + offBaseItems); }
-    [[nodiscard]] [[gnu::always_inline]] inline const DynFxJob*       dyn_fx_jobs(const u8* p)   const noexcept { return reinterpret_cast<const DynFxJob*>(p + offDynFx); }
-    [[nodiscard]] [[gnu::always_inline]] inline const UniformJob*     uniform_passes(const u8* p)const noexcept { return reinterpret_cast<const UniformJob*>(p + offUniform); }
-    [[nodiscard]] [[gnu::always_inline]] inline const double*         item_start_ms(const u8* p) const noexcept { return reinterpret_cast<const double*>(p + offItemStartMs); }
-    [[nodiscard]] [[gnu::always_inline]] inline const RenderPass*     passes_ptr(const u8* p)    const noexcept { return reinterpret_cast<const RenderPass*>(p + offPasses); }
-    [[nodiscard]] [[gnu::always_inline]] inline const BlurKernel*     kernels_ptr(const u8* p)   const noexcept { return reinterpret_cast<const BlurKernel*>(p + offKernels); }
-    [[nodiscard]] [[gnu::always_inline]] inline const RenderTarget*   targets_ptr(const u8* p)   const noexcept { return reinterpret_cast<const RenderTarget*>(p + offTargets); }
-    [[nodiscard]] [[gnu::always_inline]] inline const SlotIdx*        active_slots(const u8* p)  const noexcept { return reinterpret_cast<const SlotIdx*>(p + offActiveSlots); }
-};
-
-template <typename Mask>
-inline MultiArray<PlanTTEntry<Mask>, PLAN_TT_TOTAL>& plan_tt_table() noexcept {
-    static AlignedPtr<MultiArray<PlanTTEntry<Mask>, PLAN_TT_TOTAL>> s_table;
-    if (!s_table) [[unlikely]] s_table = make_unique_aligned<MultiArray<PlanTTEntry<Mask>, PLAN_TT_TOTAL>>();
-    return *s_table;
 }
 
 template <typename Mask>
@@ -1526,10 +1434,6 @@ template <typename Mask>
     }
     return h;
 }
-
-static const void* s_lastGlobalOutputPtr = nullptr;
-static u32 s_lastGlobalToken = 0;
-static u32 s_planVictimToggle = 0;
 
 inline void copyPlanBuffers(
     RenderPass* dstPasses,
@@ -1838,14 +1742,21 @@ inline u64 evaluate_dynamic_fx_item(
 } // namespace
 
 template <typename Mask>
-void Timeline<Mask>::begin_slot_stage(double stageWidth, double stageHeight, double durationMs) noexcept {
+void Timeline<Mask>::begin_slot_stage(
+    double stageWidth, double stageHeight, double durationMs,
+    effect_catalog::FxArena* fxArena
+) noexcept {
     stagedStageW_ = stageWidth;
     stagedStageH_ = stageHeight;
     stagedDurationMs_ = durationMs;
     stagedHasExtFx_ = 0u;
-    if constexpr (std::is_same_v<Mask, DefaultSlotMask>) {
-        effect_catalog::global_effect_arena().clear();
-        effect_registry::EffectRegistry::instance().clear_missing();
+    if (fxArena != nullptr) {
+        boundFxArena_ = fxArena;
+        fxArena->clear();
+    } else if (boundFxArena_ != nullptr) {
+        boundFxArena_->clear();
+    } else if (localFxArena_) {
+        localFxArena_->clear();
     }
 }
 
@@ -1875,8 +1786,9 @@ RuntimeLoadStatus Timeline<Mask>::stage_slot_fx(
     it.set_fx_flag(FX_FLAG_STANDALONE_EFFECT, isStandaloneEffect);
     stagedOrderKeys_[slot] = hasOrderKey ? orderKey : zIndex;
 
+    auto& fxArena = active_fx_arena();
     GpuFxEntry extFx{};
-    if (!parseSlotPostFxConfig(json, itemStart, itemEnd, type, filterCStr, it, extFx)) {
+    if (!parseSlotPostFxConfig(json, itemStart, itemEnd, type, filterCStr, it, extFx, fxArena)) {
         it = {};
         return RUNTIME_LOAD_UNSUPPORTED_FEATURE;
     }
@@ -1885,7 +1797,7 @@ RuntimeLoadStatus Timeline<Mask>::stage_slot_fx(
         stagedExtFxMeta_[slot] = extFx;
         stagedHasExtFx_ = 1u;
     }
-    bakeSlotPostFxMetadata(slot, it, extFx);
+    bakeSlotPostFxMetadata(slot, it, extFx, &fxArena);
     return RUNTIME_LOAD_OK;
 }
 
@@ -1982,7 +1894,8 @@ RuntimeLoadStatus Timeline<Mask>::commit_staged_slots(
     cachedStageAuxMask_ = 0ULL;
     cachedPassKindMask_.clear();
     cachedHasPostProcessing_ = 0;
-    lastOutputToken_ = 0;
+    activeSeal_ = next_output_seal();
+    lastDimKey_ = 0ULL;
     activePlanTTIdx_ = INVALID_U32;
     activeUniformJobs_ = nullptr;
     activeDynFxJobs_ = nullptr;
@@ -2001,7 +1914,7 @@ RuntimeLoadStatus Timeline<Mask>::commit_staged_slots(
     momentEndMs_ = -1.0;
     lastRenderedTimeMs_ = -1.0;
     lastExtRegGen_ = effect_registry::EffectRegistry::instance().generation();
-    planEpoch_ = nextPlanEpoch();
+    bump_plan_epoch();
 
     publish_effect_regime_table();
     return RUNTIME_LOAD_OK;
@@ -2010,70 +1923,74 @@ RuntimeLoadStatus Timeline<Mask>::commit_staged_slots(
 template <typename Mask>
 void Timeline<Mask>::publish_effect_regime_table() const noexcept {
     // Pha 1 Live Edit-Layer Composite Effect RegimeTable (Sweep-Line + Radix-64 Group)
+    // Publishes into this Timeline's own per-instance RCU (and mirrors to external WebGL RCU ONLY if bound).
     if constexpr (std::is_same_v<Mask, DefaultSlotMask>) {
-        auto& regRcu = effect::regime_rcu();
-        auto& tbl = regRcu.staging();
-        tbl.reset();
-        const u32 w = static_cast<u32>(stageWidth_ > 0.0 ? stageWidth_ : 1920.0);
-        const u32 h = static_cast<u32>(stageHeight_ > 0.0 ? stageHeight_ : 1080.0);
-        const u32 count = itemCount_;
-        for (u32 z = 0u; z < count; ++z) {
-            const u32 slot = zOrderedSlots_[z];
-            const FxComp& it = items_[slot];
-            if (it.effect == EffectKind::None || it.endMs <= it.startMs) continue;
-            effect::FxSpan sp{};
-            sp.startMs = static_cast<TimePoint>(it.startMs);
-            sp.endMs   = static_cast<TimePoint>(it.endMs);
-            sp.slot    = slot;
-            sp.zRank   = z;
-            sp.baseCall.slot = slot;
-            sp.baseCall.env  = 1.0f;
-            if (it.effect == EffectKind::Zoom) {
-                sp.baseCall.algebraWord = effect_algebra::kKernelAlgebraWords[effect_algebra::KERNEL_ORD_AFFINE_2D];
-                sp.baseCall.effectHash  = effect_catalog::fnv1a_lower("zoom");
-                sp.baseCall.p0 = max(0.05f, 1.0f + it.effectAmplitude);
-                sp.baseCall.p1 = it.effectTilt;
-                sp.baseCall.p2 = 1.0f;
-                sp.baseCall.flags = 3u;
-            } else if (it.effect == EffectKind::Shake) {
-                sp.baseCall.algebraWord = effect_algebra::kKernelAlgebraWords[effect_algebra::KERNEL_ORD_AFFINE_2D];
-                sp.baseCall.effectHash  = effect_catalog::fnv1a_lower("shake");
-                sp.baseCall.p0 = 1.0f;
-                sp.baseCall.p1 = it.effectTilt;
-                sp.baseCall.extra0 = it.effectAmplitude;
-                sp.baseCall.extra1 = it.effectAmplitude;
-                sp.baseCall.flags = 0u;
-            } else if (it.effect == EffectKind::Flicker) {
-                sp.baseCall.algebraWord = effect_algebra::kKernelAlgebraWords[effect_algebra::KERNEL_ORD_AFFINE_COL];
-                sp.baseCall.effectHash  = effect_catalog::fnv1a_lower("flicker");
-                sp.baseCall.p0 = max(0.01f, it.effectBase + it.effectAmplitude);
-            } else if (it.effect == EffectKind::External) {
-                if (extFxSlotsBB_.test_bit(slot) && slot < extFxMeta_.capacity()) {
-                    const GpuFxEntry& ext = extFxMeta_[slot];
-                    if (ext.schemaId != 0u) {
-                        sp.baseCall.algebraWord     = ext.algebraWord;
-                        sp.baseCall.effectHash      = ext.effectHash;
-                        sp.baseCall.schemaId        = ext.schemaId;
-                        sp.baseCall.instanceSlot    = ext.instanceSlot;
-                        sp.baseCall.blockRegOff     = ext.blockRegOff;
-                        sp.baseCall.blockFloatCount = ext.blockFloatCount;
+        auto* fxPtr = boundFxArena_ ? boundFxArena_ : localFxArena_.get();
+        auto publishInto = [&](Rcu<effect::RegimeTable<Mask>>& regRcu) noexcept {
+            auto& tbl = regRcu.staging();
+            tbl.reset();
+            const u32 w = static_cast<u32>(stageWidth_ > 0.0 ? stageWidth_ : 1920.0);
+            const u32 h = static_cast<u32>(stageHeight_ > 0.0 ? stageHeight_ : 1080.0);
+            const u32 count = itemCount_;
+            for (u32 z = 0u; z < count; ++z) {
+                const u32 slot = zOrderedSlots_[z];
+                const FxComp& it = items_[slot];
+                if (it.effect == EffectKind::None || it.endMs <= it.startMs) continue;
+                effect::FxSpan sp{};
+                sp.startMs = static_cast<TimePoint>(it.startMs);
+                sp.endMs   = static_cast<TimePoint>(it.endMs);
+                sp.slot    = slot;
+                sp.zRank   = z;
+                sp.baseCall.slot = slot;
+                sp.baseCall.env  = 1.0f;
+                if (it.effect == EffectKind::Zoom) {
+                    sp.baseCall.algebraWord = effect_algebra::kKernelAlgebraWords[effect_algebra::KERNEL_ORD_AFFINE_2D];
+                    sp.baseCall.effectHash  = effect_catalog::fnv1a_lower("zoom");
+                    sp.baseCall.p0 = max(0.05f, 1.0f + it.effectAmplitude);
+                    sp.baseCall.p1 = it.effectTilt;
+                    sp.baseCall.p2 = 1.0f;
+                    sp.baseCall.flags = 3u;
+                } else if (it.effect == EffectKind::Shake) {
+                    sp.baseCall.algebraWord = effect_algebra::kKernelAlgebraWords[effect_algebra::KERNEL_ORD_AFFINE_2D];
+                    sp.baseCall.effectHash  = effect_catalog::fnv1a_lower("shake");
+                    sp.baseCall.p0 = 1.0f;
+                    sp.baseCall.p1 = it.effectTilt;
+                    sp.baseCall.extra0 = it.effectAmplitude;
+                    sp.baseCall.extra1 = it.effectAmplitude;
+                    sp.baseCall.flags = 0u;
+                } else if (it.effect == EffectKind::Flicker) {
+                    sp.baseCall.algebraWord = effect_algebra::kKernelAlgebraWords[effect_algebra::KERNEL_ORD_AFFINE_COL];
+                    sp.baseCall.effectHash  = effect_catalog::fnv1a_lower("flicker");
+                    sp.baseCall.p0 = max(0.01f, it.effectBase + it.effectAmplitude);
+                } else if (it.effect == EffectKind::External) {
+                    if (extFxSlotsBB_.test_bit(slot) && slot < extFxMeta_.capacity()) {
+                        const GpuFxEntry& ext = extFxMeta_[slot];
+                        if (ext.schemaId != 0u) {
+                            sp.baseCall.algebraWord     = ext.algebraWord;
+                            sp.baseCall.effectHash      = ext.effectHash;
+                            sp.baseCall.schemaId        = ext.schemaId;
+                            sp.baseCall.instanceSlot    = ext.instanceSlot;
+                            sp.baseCall.blockRegOff     = ext.blockRegOff;
+                            sp.baseCall.blockFloatCount = ext.blockFloatCount;
+                        }
                     }
+                } else {
+                    const u8 ord = static_cast<u8>(it.effect);
+                    sp.baseCall.algebraWord = effect_algebra::fx_word(ord);
+                    sp.baseCall.effectHash  = static_cast<u32>(ord) * 2654435761u;
+                    sp.baseCall.p0 = it.effectIntensity;
+                    sp.baseCall.p1 = it.effectSpeed;
+                    sp.baseCall.p2 = it.effectRadius;
+                    sp.baseCall.p3 = it.effectBase;
                 }
-            } else {
-                const u8 ord = static_cast<u8>(it.effect);
-                sp.baseCall.algebraWord = effect_algebra::fx_word(ord);
-                sp.baseCall.effectHash  = static_cast<u32>(ord) * 2654435761u;
-                sp.baseCall.p0 = it.effectIntensity;
-                sp.baseCall.p1 = it.effectSpeed;
-                sp.baseCall.p2 = it.effectRadius;
-                sp.baseCall.p3 = it.effectBase;
+                if (sp.baseCall.algebraWord != 0ULL) {
+                    tbl.add_span(z, sp);
+                }
             }
-            if (sp.baseCall.algebraWord != 0ULL) {
-                tbl.add_span(z, sp);
-            }
-        }
-        tbl.rebuild_sweep(w, h);
-        regRcu.publish();
+            tbl.rebuild_sweep(w, h, fxPtr);
+            regRcu.publish();
+        };
+        publishInto(regime_rcu());
     }
 }
 
@@ -2083,7 +2000,7 @@ template <typename Mask>
     lastExtRegGen_ = reg.generation();
     if (!extFxSlotsBB_.any() || !extFxMeta_.data()) return;
 
-    auto& arena = effect_catalog::global_effect_arena();
+    auto& arena = active_fx_arena();
     const u32 cap = extFxMeta_.capacity();
     bool anyChanged = false;
     // Pure Set-Theoretic Bitboard iteration: touches ONLY External FX slots via ctz (0 AoS scan!)
@@ -2129,13 +2046,14 @@ template <typename Mask>
                 (static_cast<u32>(sc->boundedRegIdx) << 16u) |
                 (static_cast<u32>(sc->flags) << 24u)
         };
-        bakeSlotPostFxMetadata(slot, it, ext);
+        bakeSlotPostFxMetadata(slot, it, ext, &arena);
         anyChanged = true;
     });
     if (anyChanged) {
-        planEpoch_ = nextPlanEpoch();
+        bump_plan_epoch();
         lastEvalEpoch_ = 0u;
-        lastOutputToken_ = 0u;
+        activeSeal_ = next_output_seal();
+        lastDimKey_ = 0ULL;
         regimeMapEpoch_ = 0u;
         activePlanTTIdx_ = INVALID_U32;
         momentStartMs_ = 1.0;
@@ -2193,21 +2111,30 @@ bool Timeline<Mask>::setBassEnvelopeChunk(
 }
 
 template <typename Mask>
-bool Timeline<Mask>::evaluate_from_position(
-    const Position<Mask>* pos, double timeMs, Frame<Mask>& output
+template <typename Source>
+    requires (std::is_same_v<Source, Position<Mask>> || std::is_same_v<Source, typename Timeline<Mask>::NoPosition>)
+bool Timeline<Mask>::evaluate_source(
+    const Source& src, double timeMs, Frame<Mask>& output
 ) const {
+    constexpr bool kFromPos = std::is_same_v<Source, Position<Mask>>;
     if (!std::isfinite(timeMs) || timeMs < 0.0)
         return false;
     output.resetHeader(timeMs);
     if (itemCount_ == 0) return true;
     output.ensure_slot_capacity(slot_capacity());
 
-    const bool usePosMask = (pos != nullptr) && (pos->time() == static_cast<TimePoint>(timeMs));
-    if (usePosMask && pos->active_items().empty()) {
-        return true;
+    if constexpr (kFromPos) {
+        assert(src.time() == static_cast<TimePoint>(timeMs) &&
+               "evaluate_source<Position> contract: Position must already be stepped to timeMs");
+        if (src.active_items().empty()) {
+            return true;
+        }
     }
 
-    const AudioMap &script = *stockcut::get_active_music_script();
+    const AudioMap &script = [&]() -> const AudioMap& {
+        if constexpr (kFromPos) return src.music_script();
+        else return active_music_script();
+    }();
     const bool hasScript = (script.totalSamples > 0u);
     DynFxFrameMemo fxMemo;
 
@@ -2239,9 +2166,9 @@ bool Timeline<Mask>::evaluate_from_position(
         output.hasBassReactiveItem |= static_cast<u8>((item.bakedEffectFlags & RUNTIME_ITEM_FX_FLAG_BASS_REACTIVE) != 0u);
     };
 
-    if (usePosMask) {
-        // Zero-copy reference + sparse-aware O(active) Z-rank bitboard traversal
-        const Mask& posActiveMask = pos->active_items();
+    if constexpr (kFromPos) {
+        // Zero-copy reference + sparse-aware O(active) Z-rank bitboard traversal (Contract: src.time() == timeMs!)
+        const Mask& posActiveMask = src.active_items();
         const u32 activeCnt = posActiveMask.popcount();
         if ((activeCnt << 2u) < itemCount_) {
             Mask activeRankMask;
@@ -2277,14 +2204,14 @@ bool Timeline<Mask>::evaluate_from_position(
 
 template <typename Mask>
 bool Timeline<Mask>::evaluate(double timeMs, Frame<Mask>& output) const {
-    return evaluate_from_position(nullptr, timeMs, output);
+    return evaluate_source(NoPosition{}, timeMs, output);
 }
 
 template <typename Mask>
-template <bool NeedFrameItems>
+template <bool WriteFrameItems>
 u64 Timeline<Mask>::execute_dyn_fx_jobs(
     const DynFxJob* jobs, const MultiArray<u16, 4>& counts, u8 allZeroStartMs,
-    u64 staticFxZobrist, double timeMs, Frame<Mask>& output
+    u64 staticFxZobrist, double timeMs, const AudioMap& script, Frame<Mask>& output
 ) const noexcept {
     assert(jobs != nullptr);
     u64 dynZ = staticFxZobrist;
@@ -2292,11 +2219,26 @@ u64 Timeline<Mask>::execute_dyn_fx_jobs(
     const FxComp* const items = items_.data();
     const DynFxJob* job = jobs;
 
-    // 0. FlickerPeriodic (0 switch, 0 call_indirect, counted sameRunLen 4-way scalar ILP unroll -> 0 flag checks!)
+    // Shared 4-way ILP Zobrist XOR run accumulator (zero duplicate unroll loops!)
+    auto xor_run_4way = [](const DynFxJob*& cur, const DynFxJob* rEnd, u64 qPack) noexcept -> u64 {
+        u64 z0 = 0ULL, z1 = 0ULL, z2 = 0ULL, z3 = 0ULL;
+        for (; cur + 4 <= rEnd; cur += 4) {
+            z0 ^= hzobrist_mix64(qPack ^ cur[0].hashSeed);
+            z1 ^= hzobrist_mix64(qPack ^ cur[1].hashSeed);
+            z2 ^= hzobrist_mix64(qPack ^ cur[2].hashSeed);
+            z3 ^= hzobrist_mix64(qPack ^ cur[3].hashSeed);
+        }
+        u64 acc = (z0 ^ z1) ^ (z2 ^ z3);
+        for (; cur < rEnd; ++cur) {
+            acc ^= hzobrist_mix64(qPack ^ cur->hashSeed);
+        }
+        return acc;
+    };
+
+    // 0. FlickerPeriodic (WriteFrameItems == false -> pure register-only Zobrist XOR, 0 FrameItem stores!)
     if (const u32 n = counts[0]; n > 0u) {
         const DynFxJob* const end = job + n;
         while (job < end) {
-            if constexpr (NeedFrameItems) { assert(job->itemIdx == output.slotMap[job->slot]); }
             const u32 run = job->sameRunLen;
             const FxComp& item = items[job->slot];
             const float cachedInt = ((job->flags & DYN_FX_FLAG_VARIANT) != 0u)
@@ -2307,30 +2249,33 @@ u64 Timeline<Mask>::execute_dyn_fx_jobs(
             const u64 cachedQInt = static_cast<u64>(static_cast<u16>(
                 hzobrist_quantize_midtread(cachedInt, FX_QUANT_INTENSITY)));
             const DynFxJob* const rEnd = job + run;
-            u64 z0 = 0ULL, z1 = 0ULL, z2 = 0ULL, z3 = 0ULL;
-            for (; job + 4 <= rEnd; job += 4) {
-                outItems[job[0].itemIdx].effectIntensity = cachedInt;
-                outItems[job[1].itemIdx].effectIntensity = cachedInt;
-                outItems[job[2].itemIdx].effectIntensity = cachedInt;
-                outItems[job[3].itemIdx].effectIntensity = cachedInt;
-                z0 ^= hzobrist_mix64(cachedQInt ^ job[0].hashSeed);
-                z1 ^= hzobrist_mix64(cachedQInt ^ job[1].hashSeed);
-                z2 ^= hzobrist_mix64(cachedQInt ^ job[2].hashSeed);
-                z3 ^= hzobrist_mix64(cachedQInt ^ job[3].hashSeed);
-            }
-            dynZ ^= (z0 ^ z1) ^ (z2 ^ z3);
-            for (; job < rEnd; ++job) {
-                outItems[job->itemIdx].effectIntensity = cachedInt;
-                dynZ ^= hzobrist_mix64(cachedQInt ^ job->hashSeed);
+            if constexpr (WriteFrameItems) {
+                u64 z0 = 0ULL, z1 = 0ULL, z2 = 0ULL, z3 = 0ULL;
+                for (; job + 4 <= rEnd; job += 4) {
+                    outItems[job[0].itemIdx].effectIntensity = cachedInt;
+                    outItems[job[1].itemIdx].effectIntensity = cachedInt;
+                    outItems[job[2].itemIdx].effectIntensity = cachedInt;
+                    outItems[job[3].itemIdx].effectIntensity = cachedInt;
+                    z0 ^= hzobrist_mix64(cachedQInt ^ job[0].hashSeed);
+                    z1 ^= hzobrist_mix64(cachedQInt ^ job[1].hashSeed);
+                    z2 ^= hzobrist_mix64(cachedQInt ^ job[2].hashSeed);
+                    z3 ^= hzobrist_mix64(cachedQInt ^ job[3].hashSeed);
+                }
+                dynZ ^= (z0 ^ z1) ^ (z2 ^ z3);
+                for (; job < rEnd; ++job) {
+                    outItems[job->itemIdx].effectIntensity = cachedInt;
+                    dynZ ^= hzobrist_mix64(cachedQInt ^ job->hashSeed);
+                }
+            } else {
+                dynZ ^= xor_run_4way(job, rEnd, cachedQInt);
             }
         }
     }
 
-    // 1. ZoomPeriodic (0 switch, 0 call_indirect, counted sameRunLen 4-way scalar ILP unroll -> 0 flag checks!)
+    // 1. ZoomPeriodic (WriteFrameItems == false -> pure register-only Zobrist XOR, 0 FrameItem stores!)
     if (const u32 n = counts[1]; n > 0u) {
         const DynFxJob* const end = job + n;
         while (job < end) {
-            if constexpr (NeedFrameItems) { assert(job->itemIdx == output.slotMap[job->slot]); }
             const u32 run = job->sameRunLen;
             const FxComp& item = items[job->slot];
             const float zElapsed = static_cast<float>(timeMs - item.startMs);
@@ -2351,32 +2296,36 @@ u64 Timeline<Mask>::execute_dyn_fx_jobs(
             const u64 qRot = static_cast<u64>(hzobrist_pack_rot16(cachedRot));
             const u64 cachedQPack = (qScale << 16) | (qRot << 32);
             const DynFxJob* const rEnd = job + run;
-            u64 z0 = 0ULL, z1 = 0ULL, z2 = 0ULL, z3 = 0ULL;
-            for (; job + 4 <= rEnd; job += 4) {
-                outItems[job[0].itemIdx].effectScale = cachedScale;
-                outItems[job[0].itemIdx].effectRotation = cachedRot;
-                outItems[job[1].itemIdx].effectScale = cachedScale;
-                outItems[job[1].itemIdx].effectRotation = cachedRot;
-                outItems[job[2].itemIdx].effectScale = cachedScale;
-                outItems[job[2].itemIdx].effectRotation = cachedRot;
-                outItems[job[3].itemIdx].effectScale = cachedScale;
-                outItems[job[3].itemIdx].effectRotation = cachedRot;
-                z0 ^= hzobrist_mix64(cachedQPack ^ job[0].hashSeed);
-                z1 ^= hzobrist_mix64(cachedQPack ^ job[1].hashSeed);
-                z2 ^= hzobrist_mix64(cachedQPack ^ job[2].hashSeed);
-                z3 ^= hzobrist_mix64(cachedQPack ^ job[3].hashSeed);
-            }
-            dynZ ^= (z0 ^ z1) ^ (z2 ^ z3);
-            for (; job < rEnd; ++job) {
-                FrameItem& active = outItems[job->itemIdx];
-                active.effectScale = cachedScale;
-                active.effectRotation = cachedRot;
-                dynZ ^= hzobrist_mix64(cachedQPack ^ job->hashSeed);
+            if constexpr (WriteFrameItems) {
+                u64 z0 = 0ULL, z1 = 0ULL, z2 = 0ULL, z3 = 0ULL;
+                for (; job + 4 <= rEnd; job += 4) {
+                    outItems[job[0].itemIdx].effectScale = cachedScale;
+                    outItems[job[0].itemIdx].effectRotation = cachedRot;
+                    outItems[job[1].itemIdx].effectScale = cachedScale;
+                    outItems[job[1].itemIdx].effectRotation = cachedRot;
+                    outItems[job[2].itemIdx].effectScale = cachedScale;
+                    outItems[job[2].itemIdx].effectRotation = cachedRot;
+                    outItems[job[3].itemIdx].effectScale = cachedScale;
+                    outItems[job[3].itemIdx].effectRotation = cachedRot;
+                    z0 ^= hzobrist_mix64(cachedQPack ^ job[0].hashSeed);
+                    z1 ^= hzobrist_mix64(cachedQPack ^ job[1].hashSeed);
+                    z2 ^= hzobrist_mix64(cachedQPack ^ job[2].hashSeed);
+                    z3 ^= hzobrist_mix64(cachedQPack ^ job[3].hashSeed);
+                }
+                dynZ ^= (z0 ^ z1) ^ (z2 ^ z3);
+                for (; job < rEnd; ++job) {
+                    FrameItem& active = outItems[job->itemIdx];
+                    active.effectScale = cachedScale;
+                    active.effectRotation = cachedRot;
+                    dynZ ^= hzobrist_mix64(cachedQPack ^ job->hashSeed);
+                }
+            } else {
+                dynZ ^= xor_run_4way(job, rEnd, cachedQPack);
             }
         }
     }
 
-    // 2. TimeOnly (0 FxComp load! When allZeroStartMs != 0: 0 FrameItem load + 4-way scalar ILP unroll!)
+    // 2. TimeOnly (0 FxComp load when allZeroStartMs != 0; shared xor_run_4way!)
     if (const u32 n = counts[2]; n > 0u) {
         const DynFxJob* const end = job + n;
         if (allZeroStartMs != 0u) {
@@ -2385,17 +2334,7 @@ u64 Timeline<Mask>::execute_dyn_fx_jobs(
             const u64 qTimeShifted =
                 (static_cast<u64>(qTime32 & INVALID_U16) << 48) ^
                 (static_cast<u64>(qTime32 >> 16) * ZOBRIST_MUL_D);
-            u64 z0 = 0ULL, z1 = 0ULL, z2 = 0ULL, z3 = 0ULL;
-            for (; job + 4 <= end; job += 4) {
-                z0 ^= hzobrist_mix64(qTimeShifted ^ job[0].hashSeed);
-                z1 ^= hzobrist_mix64(qTimeShifted ^ job[1].hashSeed);
-                z2 ^= hzobrist_mix64(qTimeShifted ^ job[2].hashSeed);
-                z3 ^= hzobrist_mix64(qTimeShifted ^ job[3].hashSeed);
-            }
-            dynZ ^= (z0 ^ z1) ^ (z2 ^ z3);
-            for (; job < end; ++job) {
-                dynZ ^= hzobrist_mix64(qTimeShifted ^ job->hashSeed);
-            }
+            dynZ ^= xor_run_4way(job, end, qTimeShifted);
         } else {
             while (job < end) {
                 const u32 run = job->sameRunLen;
@@ -2405,25 +2344,13 @@ u64 Timeline<Mask>::execute_dyn_fx_jobs(
                 const u64 qTimeShifted =
                     (static_cast<u64>(qTime32 & INVALID_U16) << 48) ^
                     (static_cast<u64>(qTime32 >> 16) * ZOBRIST_MUL_D);
-                const DynFxJob* const rEnd = job + run;
-                u64 z0 = 0ULL, z1 = 0ULL, z2 = 0ULL, z3 = 0ULL;
-                for (; job + 4 <= rEnd; job += 4) {
-                    z0 ^= hzobrist_mix64(qTimeShifted ^ job[0].hashSeed);
-                    z1 ^= hzobrist_mix64(qTimeShifted ^ job[1].hashSeed);
-                    z2 ^= hzobrist_mix64(qTimeShifted ^ job[2].hashSeed);
-                    z3 ^= hzobrist_mix64(qTimeShifted ^ job[3].hashSeed);
-                }
-                dynZ ^= (z0 ^ z1) ^ (z2 ^ z3);
-                for (; job < rEnd; ++job) {
-                    dynZ ^= hzobrist_mix64(qTimeShifted ^ job->hashSeed);
-                }
+                dynZ ^= xor_run_4way(job, job + run, qTimeShifted);
             }
         }
     }
 
     // 3. General (Bass-reactive / multi-field)
     if (const u32 n = counts[3]; n > 0u) {
-        const AudioMap& script = *stockcut::get_active_music_script();
         const bool hasScript = (script.totalSamples > 0u);
         DynFxFrameMemo fxMemo;
         for (const DynFxJob* const end = job + n; job < end; ++job) {
@@ -2446,7 +2373,7 @@ u64 Timeline<Mask>::execute_dyn_fx_jobs(
 template <typename Mask>
 template <RuntimeGen Gen, bool NeedFrameItems>
 void Timeline<Mask>::step_same_frame_T(
-    double timeMs, u32 width, u32 height, Frame<Mask>& output
+    double timeMs, u32 width, u32 height, const AudioMap& script, Frame<Mask>& output
 ) const noexcept {
     (void)width;
     (void)height;
@@ -2493,8 +2420,9 @@ void Timeline<Mask>::step_same_frame_T(
     }
 
     if constexpr (Gen == RuntimeGen::DYN_FX_ONLY || Gen == RuntimeGen::FULL_DYNAMIC_FX) {
-        output.effectDynamicZobrist = execute_dyn_fx_jobs<NeedFrameItems>(
-            activeDynFxJobs_, dynBucketCounts_, allZeroStartMs_, cachedStaticFxZobrist_, timeMs, output);
+        constexpr bool kWriteItems = NeedFrameItems || (Gen == RuntimeGen::FULL_DYNAMIC_FX);
+        output.effectDynamicZobrist = execute_dyn_fx_jobs<kWriteItems>(
+            activeDynFxJobs_, dynBucketCounts_, allZeroStartMs_, cachedStaticFxZobrist_, timeMs, script, output);
     } else {
         output.effectDynamicZobrist = cachedStaticFxZobrist_;
     }
@@ -2508,69 +2436,16 @@ void Timeline<Mask>::step_same_frame_T(
 }
 
 template <typename Mask>
-template <bool FromPosition, bool NeedFrameItems>
-bool Timeline<Mask>::renderFromMaskAndSource(
-    const Position<Mask>* pos, double timeMs, u32 width, u32 height, Frame<Mask>& output
-) const {
-    if (__builtin_expect(
-            extFxSlotsBB_.any() &&
-            effect_registry::EffectRegistry::instance().generation() != lastExtRegGen_, 0)) {
-        rebind_external_fx_meta();
-    }
-    if constexpr (!FromPosition) {
-        if (__builtin_expect(width == 0 || height == 0, 0)) {
-            return evaluate_from_position(nullptr, timeMs, output);
-        }
-    } else {
-        assert(pos != nullptr && width > 0u && height > 0u && std::isfinite(timeMs) && timeMs >= 0.0);
-    }
-
-    bool sameOutputFrame = false;
-    if constexpr (FromPosition) {
-        if (__builtin_expect(
-                lastEvalEpoch_ == planEpoch_ &&
-                (!NeedFrameItems || lastFilledFrameItems_ != 0u) &&
-                static_cast<const void*>(&output) == s_lastGlobalOutputPtr &&
-                lastOutputToken_ != 0u && lastOutputToken_ == s_lastGlobalToken &&
-                width == lastW_ && height == lastH_ &&
-                output.passCount == cachedPassCount_ &&
-                output.itemCount == cachedItemCount_ &&
-                output.timeMs == lastRenderedTimeMs_ &&
-                pos->time() == static_cast<TimePoint>(timeMs), 1))
-        {
-            sameOutputFrame =
-                (pos->regime_token() == lastPosRegimeToken_) ||
-                (pos->active_items() == lastActiveMask_);
-        }
-    }
-
-    if (__builtin_expect(sameOutputFrame, 1)) {
-        if constexpr (FromPosition) lastPosRegimeToken_ = pos->regime_token();
-        switch (cachedRuntimeGen_) {
-            case RuntimeGen::PURE_STATIC:
-                step_same_frame_T<RuntimeGen::PURE_STATIC, NeedFrameItems>(timeMs, width, height, output);
-                return true;
-            case RuntimeGen::DYN_FX_ONLY:
-                step_same_frame_T<RuntimeGen::DYN_FX_ONLY, NeedFrameItems>(timeMs, width, height, output);
-                return true;
-            case RuntimeGen::UNIFORM_JOBS_ONLY:
-                step_same_frame_T<RuntimeGen::UNIFORM_JOBS_ONLY, NeedFrameItems>(timeMs, width, height, output);
-                return true;
-            case RuntimeGen::FULL_DYNAMIC_FX:
-                step_same_frame_T<RuntimeGen::FULL_DYNAMIC_FX, NeedFrameItems>(timeMs, width, height, output);
-                return true;
-        }
-        assert(false && "Invalid RuntimeGen");
-        return true;
-    }
-
-    auto& planTT = plan_tt_table<Mask>();
-    auto& planArena = plan_tt_arena();
-
-    const auto updateMomentHorizon = [&]() noexcept {
-        cachedItemCount_ = output.itemCount;
-        lastRenderedTimeMs_ = timeMs;
-        if (uniformPassCount_ == 0u && dynFxJobCount_ == 0u) {
+void Timeline<Mask>::update_moment_horizon(
+    double timeMs, bool fromPosition, double srcRegLo, double srcRegHi, const Frame<Mask>& output
+) const noexcept {
+    cachedItemCount_ = output.itemCount;
+    lastRenderedTimeMs_ = timeMs;
+    if (uniformPassCount_ == 0u && dynFxJobCount_ == 0u) {
+        if (fromPosition) {
+            momentStartMs_ = (srcRegLo < srcRegHi) ? srcRegLo : 1.0;
+            momentEndMs_   = (srcRegLo < srcRegHi) ? srcRegHi : -1.0;
+        } else {
             double lo = 0.0;
             double hi = 1e15;
             output.activeMask.for_each_active([&](u32 slot) {
@@ -2590,219 +2465,27 @@ bool Timeline<Mask>::renderFromMaskAndSource(
             });
             momentStartMs_ = (lo < hi) ? lo : 1.0;
             momentEndMs_   = (lo < hi) ? hi : -1.0;
-        } else {
-            momentStartMs_ = 1.0;
-            momentEndMs_   = -1.0;
         }
-    };
+    } else {
+        momentStartMs_ = 1.0;
+        momentEndMs_   = -1.0;
+    }
+}
 
-    const auto bindRegimeToPlanTT = [&](u32 rId, u32 posEpoch, u32 ttIdx) noexcept {
-        if (rId >= REGIME_MAP_CAP) return;
-        if (regimeMapEpoch_ != planEpoch_ ||
-            regimeMapPosEpoch_ != posEpoch ||
-            regimeMapW_ != width ||
-            regimeMapH_ != height)
-        {
-            regimeToPlanTT_.fill(INVALID_U16);
-            regimeMapEpoch_    = planEpoch_;
-            regimeMapPosEpoch_ = posEpoch;
-            regimeMapW_        = width;
-            regimeMapH_        = height;
-        }
-        regimeToPlanTT_[rId] = static_cast<u16>(ttIdx);
-    };
-
-    const auto restorePlanTTWay = [&](u32 ttIdx, PlanTTEntry<Mask>& way, const Mask& posActive, u64 posRegimeToken) noexcept {
-        assert(way.payloadOff != INVALID_U32);
-        const u8* const pBase = planArena.ptr(way.payloadOff);
-        const bool sameOutputObj =
-            (static_cast<const void*>(&output) == s_lastGlobalOutputPtr &&
-             lastOutputToken_ != 0u && lastOutputToken_ == s_lastGlobalToken);
-        if (!sameOutputObj) [[unlikely]] {
-            output.ensure_slot_capacity(slot_capacity());
-        }
-        output.ensure_pass_capacity(way.passCount + 1u);
-        if (way.stageFxCount > 0u) output.ensure_stage_fx_capacity(way.stageFxCount);
-        if (way.bloomOpCount > 0u) output.ensure_bloom_op_capacity(way.bloomOpCount);
-        output.timeMs = timeMs;
-        output.itemCount = way.itemCount;
-        output.activeEffectCount = way.activeEffectCount;
-        output.stageFxCount = way.stageFxCount;
-        output.bloomOpCount = way.bloomOpCount;
-        output.stageAuxMask = way.stageAuxMask;
-        output.hasZoomTiltBass = way.hasZoomTiltBass | way.hasPostProcessing;
-        output.hasBassReactiveItem = way.hasBassReactiveItem;
-        output.activeMask = posActive;
-        output.activeFusibleEffectsBB = way.activeFusibleEffectsBB;
-        output.passCount = way.passCount;
-        output.kernelCount = way.kernelCount;
-        output.passKindMask = way.passKindMask;
-        for (usize t = 0; t < MEDIA_TYPE_NB; ++t) {
-            output.byTypeMap.set_direct(static_cast<MediaType>(t), way.byTypeSummary[t]);
-        }
-        // Zero-FxComp restore from compact contiguous arena slice (SKIP FrameItem[]/slotMap[] when !NeedFrameItems!)
-        const u32 itemCnt = way.itemCount;
-        if constexpr (NeedFrameItems) {
-            if (itemCnt > 0u) {
-                FrameItem* const outItems = output.items.data();
-                std::memcpy(outItems, way.base_items(pBase), static_cast<usize>(itemCnt) * sizeof(FrameItem));
-                const auto* const slotsArr = way.active_slots(pBase);
-                if (way.allZeroStartMs != 0u) {
-                    const float commonElapsedF = static_cast<float>(timeMs);
-                    for (u32 k = 0; k < itemCnt; ++k) {
-                        output.slotMap[slotsArr[k]] = static_cast<SlotIdx>(k);
-                        outItems[k].elapsedMsF = commonElapsedF;
-                    }
-                } else {
-                    const double* const startMsArr = way.item_start_ms(pBase);
-                    u32 k = 0;
-#if defined(__wasm_simd128__)
-                    const v128_t vTime = wasm_f64x2_splat(timeMs);
-                    for (; k + 4u <= itemCnt; k += 4u) {
-                        output.slotMap[slotsArr[k + 0u]] = static_cast<SlotIdx>(k + 0u);
-                        output.slotMap[slotsArr[k + 1u]] = static_cast<SlotIdx>(k + 1u);
-                        output.slotMap[slotsArr[k + 2u]] = static_cast<SlotIdx>(k + 2u);
-                        output.slotMap[slotsArr[k + 3u]] = static_cast<SlotIdx>(k + 3u);
-                        const v128_t f0 = wasm_f32x4_demote_f64x2_zero(wasm_f64x2_sub(vTime, wasm_v128_load(startMsArr + k)));
-                        const v128_t f1 = wasm_f32x4_demote_f64x2_zero(wasm_f64x2_sub(vTime, wasm_v128_load(startMsArr + k + 2u)));
-                        outItems[k + 0u].elapsedMsF = wasm_f32x4_extract_lane(f0, 0);
-                        outItems[k + 1u].elapsedMsF = wasm_f32x4_extract_lane(f0, 1);
-                        outItems[k + 2u].elapsedMsF = wasm_f32x4_extract_lane(f1, 0);
-                        outItems[k + 3u].elapsedMsF = wasm_f32x4_extract_lane(f1, 1);
-                    }
-#endif
-                    for (; k < itemCnt; ++k) {
-                        output.slotMap[slotsArr[k]] = static_cast<SlotIdx>(k);
-                        outItems[k].elapsedMsF = static_cast<float>(timeMs - startMsArr[k]);
-                    }
-                }
-            }
-        }
-        const DynFxJob* const wayDynFx = way.dyn_fx_jobs(pBase);
-        const UniformJob* const wayUniJobs = way.uniform_passes(pBase);
-        output.effectDynamicZobrist = (way.dynFxJobCount > 0u)
-            ? execute_dyn_fx_jobs<NeedFrameItems>(
-                wayDynFx, way.dynBucketCounts, way.allZeroStartMs,
-                way.staticFxZobrist, timeMs, output)
-            : way.staticFxZobrist;
-        copyPlanBuffers(
-            output.passes.data(), output.targets.data(), output.kernels.data(),
-            output.stageFxCalls.data(), output.bloomOps.data(),
-            way.passes_ptr(pBase), way.targets_ptr(pBase), way.kernels_ptr(pBase),
-            way.stage_fx_ptr(pBase), way.bloom_ops_ptr(pBase),
-            way.passCount, way.kernelCount, way.stageFxCount, way.bloomOpCount,
-            width, height, way.hasPostProcessing != 0u, sameOutputObj, lastTargetsFull_);
-        if (way.uniformPassCount > 0u) {
-            dispatchUniformJobs(wayUniJobs, way.uniBucketCounts, output, items_.data());
-        }
-        lastActiveMask_ = posActive;
-        lastPosRegimeToken_ = posRegimeToken;
-        lastW_ = width;
-        lastH_ = height;
-        cachedPassCount_ = way.passCount;
-        cachedKernelCount_ = way.kernelCount;
-        cachedStageFxCount_ = way.stageFxCount;
-        cachedBloomOpCount_ = way.bloomOpCount;
-        cachedStageAuxMask_ = way.stageAuxMask;
-        cachedPassKindMask_ = way.passKindMask;
-        cachedHasPostProcessing_ = way.hasPostProcessing;
-        uniformPassCount_ = way.uniformPassCount;
-        dynFxJobCount_ = way.dynFxJobCount;
-        dynBucketCounts_ = way.dynBucketCounts;
-        uniBucketCounts_ = way.uniBucketCounts;
-        cachedRuntimeGen_ = way.runtimeGen;
-        activePlanTTIdx_ = ttIdx;
-        activeUniformJobs_ = wayUniJobs;
-        activeDynFxJobs_ = wayDynFx;
-        activeItemStartMs_ = (way.allZeroStartMs != 0u) ? nullptr : way.item_start_ms(pBase);
-        cachedItemCount_ = itemCnt;
-        lastRenderedTimeMs_ = timeMs;
-        lastEvalEpoch_ = planEpoch_;
-        lastFilledFrameItems_ = NeedFrameItems ? 1u : 0u;
-        cachedStaticFxZobrist_ = way.staticFxZobrist;
-        allZeroStartMs_ = way.allZeroStartMs;
-        cachedMomentEligible_ = (way.runtimeGen == RuntimeGen::PURE_STATIC) ? 1u : 0u;
-        lastOutputToken_ = ++s_lastGlobalToken;
-        s_lastGlobalOutputPtr = static_cast<const void*>(&output);
-        if (cachedMomentEligible_ != 0u) {
-            if (timeMs >= way.momentStartMs && timeMs < way.momentEndMs) {
-                momentStartMs_ = way.momentStartMs;
-                momentEndMs_ = way.momentEndMs;
-            } else {
-                updateMomentHorizon();
-                way.momentStartMs = momentStartMs_;
-                way.momentEndMs = momentEndMs_;
-            }
-        } else {
-            momentStartMs_ = 1.0;
-            momentEndMs_ = -1.0;
-        }
-    };
-
+// Single shared cold PlanTT-miss / render-plan compiler (replaces 3 identical 590-line copies
+// across renderFromSource<NeedFrameItems, Source> — saves ~28 KB of duplicate cold WASM code!).
+template <typename Mask>
+bool Timeline<Mask>::finalize_plan_miss(
+    double timeMs, u32 width, u32 height, u64 dimKey, bool sameOutputObj,
+    const timeline::ScopeArena<Mask>& scopesRef,
+    bool fromPosition, u64 srcRegimeToken, u32 srcRegimeId, u32 srcPosEpoch,
+    double srcRegLo, double srcRegHi, Frame<Mask>& output
+) const noexcept {
+    auto& ttStore = plan_tt_store();
+    auto& planTT = ttStore.entries;
+    auto& planArena = ttStore.arena;
     const float widthF = static_cast<float>(width);
     const float heightF = static_cast<float>(height);
-
-    if constexpr (FromPosition) {
-        if (__builtin_expect(pos->time() == static_cast<TimePoint>(timeMs), 1)) {
-            const u32 rId = pos->current_regime_id();
-            const u32 posEpoch = pos->configuration_epoch();
-            // O(1) Direct-Indexed regimeId -> PlanTT hit (0 hash, 0 2-way probe, 0 Mask cmp!)
-            if (__builtin_expect(
-                    regimeMapEpoch_ == planEpoch_ &&
-                    regimeMapPosEpoch_ == posEpoch &&
-                    regimeMapW_ == width &&
-                    regimeMapH_ == height &&
-                    rId < REGIME_MAP_CAP, 1))
-            {
-                const u16 mappedIdx = regimeToPlanTT_[rId];
-                if (__builtin_expect(mappedIdx != INVALID_U16, 1)) {
-                    auto& way = planTT[mappedIdx];
-                    if (__builtin_expect(
-                            way.epoch == planEpoch_ &&
-                            way.posEpoch == posEpoch &&
-                            way.width == width &&
-                            way.height == height &&
-                            (way.regimeId == rId || way.activeMask == pos->active_items()), 1))
-                    {
-                        restorePlanTTWay(mappedIdx, way, pos->active_items(), pos->regime_token());
-                        return true;
-                    }
-                }
-            }
-
-            const Mask& posActive = pos->active_items();
-            const u64 activeHash = pos->current_regime().activeHash;
-            const u64 planHash = hzobrist_mix64(
-                activeHash ^
-                (static_cast<u64>(width) << 32) ^
-                static_cast<u64>(height) ^
-                (static_cast<u64>(planEpoch_) * HASH_GOLDEN_64));
-            const u32 setBase = (static_cast<u32>(planHash ^ (planHash >> 32)) & (PLAN_TT_SETS - 1)) * PLAN_TT_WAYS;
-            for (u32 w = 0; w < PLAN_TT_WAYS; ++w) {
-                const u32 ttIdx = setBase + w;
-                auto& way = planTT[ttIdx];
-                if (way.epoch == planEpoch_ &&
-                    way.activeMask == posActive &&
-                    way.width == width &&
-                    way.height == height)
-                {
-                    if (way.regimeId == INVALID_U32) {
-                        way.regimeId = rId;
-                        way.posEpoch = posEpoch;
-                    }
-                    bindRegimeToPlanTT(rId, posEpoch, ttIdx);
-                    restorePlanTTWay(ttIdx, way, posActive, pos->regime_token());
-                    return true;
-                }
-            }
-        }
-    }
-
-    if constexpr (FromPosition) {
-        if (!evaluate_from_position(pos, timeMs, output)) return false;
-    } else {
-        if (!evaluate_from_position(nullptr, timeMs, output)) return false;
-    }
 
     const auto clusterJobs = [](auto* base, u32 count, u8 sameFlag, auto&& eq) noexcept {
         constexpr u32 kMaxRun = (sizeof(base[0].sameRunLen) == 1u) ? 255u : 65535u;
@@ -2937,7 +2620,7 @@ bool Timeline<Mask>::renderFromMaskAndSource(
         cachedMomentEligible_ = (cachedRuntimeGen_ == RuntimeGen::PURE_STATIC) ? 1u : 0u;
     };
 
-    if (lastEvalEpoch_ == planEpoch_ && output.activeMask == lastActiveMask_ && width == lastW_ && height == lastH_) {
+    if (lastEvalEpoch_ == planEpoch_ && output.activeMask == lastActiveMask_ && dimKey == lastDimKey_) {
         output.passCount = cachedPassCount_;
         output.kernelCount = cachedKernelCount_;
         output.stageFxCount = cachedStageFxCount_;
@@ -2945,8 +2628,8 @@ bool Timeline<Mask>::renderFromMaskAndSource(
         output.stageAuxMask = cachedStageAuxMask_;
         output.passKindMask = cachedPassKindMask_;
         output.hasZoomTiltBass |= cachedHasPostProcessing_;
-        if constexpr (FromPosition) lastPosRegimeToken_ = pos->regime_token();
-        if (!(static_cast<const void*>(&output) == s_lastGlobalOutputPtr && lastOutputToken_ != 0 && lastOutputToken_ == s_lastGlobalToken)) {
+        if (fromPosition) lastPosRegimeToken_ = srcRegimeToken;
+        if (!sameOutputObj) {
             output.ensure_pass_capacity(cachedPassCount_ + 1u);
             if (cachedStageFxCount_ > 0u) output.ensure_stage_fx_capacity(cachedStageFxCount_);
             if (cachedBloomOpCount_ > 0u) output.ensure_bloom_op_capacity(cachedBloomOpCount_);
@@ -2969,21 +2652,20 @@ bool Timeline<Mask>::renderFromMaskAndSource(
                     cachedPassCount_, cachedKernelCount_, cachedStageFxCount_, cachedBloomOpCount_,
                     width, height, cachedHasPostProcessing_ != 0u, false, lastTargetsFull_);
             }
-            lastOutputToken_ = ++s_lastGlobalToken;
-            s_lastGlobalOutputPtr = static_cast<const void*>(&output);
         } else if (cachedPassCount_ > 0u) {
-            // evaluate_from_position() -> resetHeader() unconditionally clobbered passes[0].kind = Sentinel
+            // evaluate_source() -> resetHeader() unconditionally clobbered passes[0].kind = Sentinel
             output.passes[0].kind = (activePlanTTIdx_ < PLAN_TT_TOTAL)
                 ? planTT[activePlanTTIdx_].passes_ptr(planArena.ptr(planTT[activePlanTTIdx_].payloadOff))[0].kind
                 : cachedPasses_[0].kind;
         }
+        stamp_output_seal(sameOutputObj, true, output);
         if (uniformPassCount_ > 0) {
             assert(activeUniformJobs_ != nullptr);
             dispatchUniformJobs(activeUniformJobs_, uniBucketCounts_, output, items_.data());
         }
         populateEvalCache();
         if (cachedMomentEligible_ != 0u) {
-            if (!(momentStartMs_ < momentEndMs_)) updateMomentHorizon();
+            if (!(momentStartMs_ < momentEndMs_)) update_moment_horizon(timeMs, fromPosition, srcRegLo, srcRegHi, output);
         } else {
             momentStartMs_ = 1.0;
             momentEndMs_ = -1.0;
@@ -3007,12 +2689,8 @@ bool Timeline<Mask>::renderFromMaskAndSource(
             way.height == height)
         {
             const u8* const pBase = planArena.ptr(way.payloadOff);
-            const bool sameOutputObj =
-                (static_cast<const void*>(&output) == s_lastGlobalOutputPtr &&
-                 lastOutputToken_ != 0u && lastOutputToken_ == s_lastGlobalToken);
             lastActiveMask_ = output.activeMask;
-            lastW_ = width;
-            lastH_ = height;
+            lastDimKey_ = dimKey;
             cachedPassCount_ = way.passCount;
             cachedKernelCount_ = way.kernelCount;
             cachedStageFxCount_ = way.stageFxCount;
@@ -3041,19 +2719,18 @@ bool Timeline<Mask>::renderFromMaskAndSource(
                 way.passes_ptr(pBase), way.targets_ptr(pBase), way.kernels_ptr(pBase),
                 way.stage_fx_ptr(pBase), way.bloom_ops_ptr(pBase),
                 way.passCount, way.kernelCount, way.stageFxCount, way.bloomOpCount,
-                width, height, way.hasPostProcessing != 0u, sameOutputObj, lastTargetsFull_);
+                width, height, (way.hasPostProcessing & RUNTIME_FRAME_FLAG_POST_PROCESS) != 0u, sameOutputObj, lastTargetsFull_);
             if (way.uniformPassCount > 0) {
                 dispatchUniformJobs(wayUniJobs, way.uniBucketCounts, output, items_.data());
             }
-            lastOutputToken_ = ++s_lastGlobalToken;
-            s_lastGlobalOutputPtr = static_cast<const void*>(&output);
+            stamp_output_seal(sameOutputObj, true, output);
             populateEvalCache();
             if (cachedMomentEligible_ != 0u) {
                 if (timeMs >= way.momentStartMs && timeMs < way.momentEndMs) {
                     momentStartMs_ = way.momentStartMs;
                     momentEndMs_ = way.momentEndMs;
                 } else {
-                    updateMomentHorizon();
+                    update_moment_horizon(timeMs, fromPosition, srcRegLo, srcRegHi, output);
                     way.momentStartMs = momentStartMs_;
                     way.momentEndMs = momentEndMs_;
                 }
@@ -3066,7 +2743,7 @@ bool Timeline<Mask>::renderFromMaskAndSource(
     }
 
     const u8 evalZoomTiltBass = output.hasZoomTiltBass;
-    if (!buildRenderPlan(output, items_.data(), slot_capacity(), extFxMeta_.data(), extFxMeta_.capacity(), stageWidth_, stageHeight_, width, height))
+    if (!buildRenderPlan(output, items_.data(), slot_capacity(), extFxMeta_.data(), extFxMeta_.capacity(), scopesRef, stageWidth_, stageHeight_, width, height))
         return false;
 
     cachedPassCount_ = 0;
@@ -3229,24 +2906,21 @@ bool Timeline<Mask>::renderFromMaskAndSource(
         }
     }
     lastActiveMask_ = output.activeMask;
-    if constexpr (FromPosition) lastPosRegimeToken_ = pos->regime_token();
-    else lastPosRegimeToken_ = 0ULL;
-    lastW_ = width;
-    lastH_ = height;
+    lastPosRegimeToken_ = fromPosition ? srcRegimeToken : 0ULL;
+    lastDimKey_ = dimKey;
     cachedPassCount_ = output.passCount;
     cachedKernelCount_ = output.kernelCount;
     cachedStageFxCount_ = output.stageFxCount;
     cachedBloomOpCount_ = output.bloomOpCount;
     cachedStageAuxMask_ = output.stageAuxMask;
     cachedPassKindMask_ = output.passKindMask;
-    cachedHasPostProcessing_ = static_cast<u8>(output.hasZoomTiltBass & RUNTIME_FRAME_FLAG_POST_PROCESS);
-    lastTargetsFull_ = cachedHasPostProcessing_;
-    lastOutputToken_ = ++s_lastGlobalToken;
-    s_lastGlobalOutputPtr = static_cast<const void*>(&output);
+    cachedHasPostProcessing_ = static_cast<u8>(output.hasZoomTiltBass & (RUNTIME_FRAME_FLAG_POST_PROCESS | RUNTIME_FRAME_FLAG_SPLIT_LAYERS));
+    lastTargetsFull_ = (cachedHasPostProcessing_ & RUNTIME_FRAME_FLAG_POST_PROCESS) != 0u ? 1u : 0u;
+    stamp_output_seal(sameOutputObj, true, output);
     populateEvalCache();
     momentStartMs_ = 1.0;
     momentEndMs_ = -1.0;
-    if (cachedMomentEligible_ != 0u) updateMomentHorizon();
+    if (cachedMomentEligible_ != 0u) update_moment_horizon(timeMs, fromPosition, srcRegLo, srcRegHi, output);
 
     bool storedInPlanTT = false;
     if (output.passCount <= PLAN_TT_MAX_PASSES &&
@@ -3278,7 +2952,7 @@ bool Timeline<Mask>::renderFromMaskAndSource(
             if (planTT[setBase].epoch == planEpoch_) {
                 chosenIdx = (planTT[setBase + 1].epoch != planEpoch_)
                     ? (setBase + 1)
-                    : (setBase + ((++s_planVictimToggle) & 1u));
+                    : (setBase + ((++ttStore.victimToggle) & 1u));
             }
             auto& way = planTT[chosenIdx];
             u8* const pBase = planArena.ptr(payloadOff);
@@ -3302,18 +2976,10 @@ bool Timeline<Mask>::renderFromMaskAndSource(
             way.offKernels     = static_cast<u16>(offKernels);
             way.offTargets     = static_cast<u16>(offTargets);
             way.offActiveSlots = static_cast<u16>(offActiveSlots);
-            if constexpr (FromPosition) {
-                if (pos->time() == static_cast<TimePoint>(timeMs)) {
-                    way.regimeId = pos->current_regime_id();
-                    way.posEpoch = pos->configuration_epoch();
-                    bindRegimeToPlanTT(way.regimeId, way.posEpoch, chosenIdx);
-                } else {
-                    way.regimeId = INVALID_U32;
-                    way.posEpoch = 0u;
-                }
-            } else {
-                way.regimeId = INVALID_U32;
-                way.posEpoch = 0u;
+            way.regimeId = srcRegimeId;
+            way.posEpoch = srcPosEpoch;
+            if (fromPosition) {
+                bind_regime_to_plan_tt(srcRegimeId, srcPosEpoch, width, height, chosenIdx);
             }
             way.activeMask = output.activeMask;
             way.passKindMask = output.passKindMask;
@@ -3405,29 +3071,298 @@ bool Timeline<Mask>::renderFromMaskAndSource(
             output.passCount, output.kernelCount, output.stageFxCount, output.bloomOpCount,
             width, height, true, false, dummyTargetsFull);
     }
-    lastFilledFrameItems_ = 1u;
     return true;
+}
+
+template <typename Mask>
+template <bool NeedFrameItems, typename Source>
+    requires (std::is_same_v<Source, Position<Mask>> || std::is_same_v<Source, typename Timeline<Mask>::NoPosition>)
+bool Timeline<Mask>::renderFromSource(
+    const Source& src, double timeMs, u32 width, u32 height, Frame<Mask>& output
+) const {
+    constexpr bool FromPosition = std::is_same_v<Source, Position<Mask>>;
+    if (__builtin_expect(
+            extFxSlotsBB_.any() &&
+            effect_registry::EffectRegistry::instance().generation() != lastExtRegGen_, 0)) {
+        rebind_external_fx_meta();
+    }
+    if constexpr (!FromPosition) {
+        if (__builtin_expect(width == 0 || height == 0, 0)) {
+            return evaluate_source(NoPosition{}, timeMs, output);
+        }
+    } else {
+        assert(width > 0u && height > 0u && std::isfinite(timeMs) && timeMs >= 0.0);
+    }
+
+    const u64 dimKey = (static_cast<u64>(width) << 32) | static_cast<u64>(height);
+    const bool sameOutputObj = ((output.ownerSeal & ~1ULL) == activeSeal_);
+    const AudioMap& scriptRef = [&]() -> const AudioMap& {
+        if constexpr (FromPosition) return src.music_script();
+        else return active_music_script();
+    }();
+    const timeline::ScopeArena<Mask>& scopesRef = [&]() -> const timeline::ScopeArena<Mask>& {
+        if constexpr (FromPosition) return src.scopes();
+        else return active_scopes();
+    }();
+
+    if constexpr (FromPosition) {
+        assert(src.time() == static_cast<TimePoint>(timeMs) &&
+               "renderFromPosition contract: Position must already be stepped to timeMs");
+        bool sealOk = sameOutputObj;
+        if constexpr (NeedFrameItems) {
+            sealOk = (output.ownerSeal == (activeSeal_ | 1ULL));
+        }
+        bool sameOutputFrame = false;
+        if (__builtin_expect(sealOk && (dimKey == lastDimKey_), 1)) {
+            const u64 curTok = src.regime_token();
+            if (__builtin_expect(curTok == lastPosRegimeToken_, 1)) {
+                sameOutputFrame = true;
+            } else if (src.active_items() == lastActiveMask_) {
+                lastPosRegimeToken_ = curTok;
+                sameOutputFrame = true;
+            }
+        }
+        if (__builtin_expect(sameOutputFrame, 1)) {
+            if (__builtin_expect(cachedRuntimeGen_ == RuntimeGen::PURE_STATIC, 1)) {
+                if constexpr (NeedFrameItems) {
+                    if (cachedItemCount_ > 0u) {
+                        step_same_frame_T<RuntimeGen::PURE_STATIC, true>(timeMs, width, height, scriptRef, output);
+                        return true;
+                    }
+                }
+                output.timeMs = timeMs;
+                output.effectDynamicZobrist = cachedStaticFxZobrist_;
+                lastRenderedTimeMs_ = timeMs;
+                return true;
+            }
+            if (__builtin_expect(cachedRuntimeGen_ == RuntimeGen::FULL_DYNAMIC_FX, 1)) {
+                step_same_frame_T<RuntimeGen::FULL_DYNAMIC_FX, NeedFrameItems>(timeMs, width, height, scriptRef, output);
+            } else if (cachedRuntimeGen_ == RuntimeGen::DYN_FX_ONLY) {
+                step_same_frame_T<RuntimeGen::DYN_FX_ONLY, NeedFrameItems>(timeMs, width, height, scriptRef, output);
+            } else {
+                step_same_frame_T<RuntimeGen::UNIFORM_JOBS_ONLY, NeedFrameItems>(timeMs, width, height, scriptRef, output);
+            }
+            return true;
+        }
+
+        auto& ttStore = plan_tt_store();
+        auto& planTT = ttStore.entries;
+        auto& planArena = ttStore.arena;
+        const auto& reg = src.current_regime();
+        const double srcRegLo = (reg.tStart > 0) ? static_cast<double>(reg.tStart) : 0.0;
+        const double srcRegHi = (reg.tEnd < TIME_MAX_SENTINEL_I64) ? static_cast<double>(reg.tEnd) : 1e15;
+
+        const auto restorePlanTTWay = [&](u32 ttIdx, PlanTTEntry<Mask>& way, const Mask& posActive, u64 posRegimeToken) noexcept {
+            assert(way.payloadOff != INVALID_U32);
+            const u8* const pBase = planArena.ptr(way.payloadOff);
+            if (!sameOutputObj) [[unlikely]] {
+                output.ensure_slot_capacity(slot_capacity());
+            }
+            output.ensure_pass_capacity(way.passCount + 1u);
+            if (way.stageFxCount > 0u) output.ensure_stage_fx_capacity(way.stageFxCount);
+            if (way.bloomOpCount > 0u) output.ensure_bloom_op_capacity(way.bloomOpCount);
+            output.timeMs = timeMs;
+            output.itemCount = way.itemCount;
+            output.activeEffectCount = way.activeEffectCount;
+            output.stageFxCount = way.stageFxCount;
+            output.bloomOpCount = way.bloomOpCount;
+            output.stageAuxMask = way.stageAuxMask;
+            output.hasZoomTiltBass = way.hasZoomTiltBass | way.hasPostProcessing;
+            output.hasBassReactiveItem = way.hasBassReactiveItem;
+            output.activeMask = posActive;
+            output.activeFusibleEffectsBB = way.activeFusibleEffectsBB;
+            output.passCount = way.passCount;
+            output.kernelCount = way.kernelCount;
+            output.passKindMask = way.passKindMask;
+            for (usize t = 0; t < MEDIA_TYPE_NB; ++t) {
+                output.byTypeMap.set_direct(static_cast<MediaType>(t), way.byTypeSummary[t]);
+            }
+            // Zero-FxComp restore from compact contiguous arena slice (SKIP FrameItem[]/slotMap[] when !NeedFrameItems!)
+            const u32 itemCnt = way.itemCount;
+            if constexpr (NeedFrameItems) {
+                if (itemCnt > 0u) {
+                    FrameItem* const outItems = output.items.data();
+                    std::memcpy(outItems, way.base_items(pBase), static_cast<usize>(itemCnt) * sizeof(FrameItem));
+                    const auto* const slotsArr = way.active_slots(pBase);
+                    if (way.allZeroStartMs != 0u) {
+                        const float commonElapsedF = static_cast<float>(timeMs);
+                        for (u32 k = 0; k < itemCnt; ++k) {
+                            output.slotMap[slotsArr[k]] = static_cast<SlotIdx>(k);
+                            outItems[k].elapsedMsF = commonElapsedF;
+                        }
+                    } else {
+                        const double* const startMsArr = way.item_start_ms(pBase);
+                        u32 k = 0;
+#if defined(__wasm_simd128__)
+                        const v128_t vTime = wasm_f64x2_splat(timeMs);
+                        for (; k + 4u <= itemCnt; k += 4u) {
+                            output.slotMap[slotsArr[k + 0u]] = static_cast<SlotIdx>(k + 0u);
+                            output.slotMap[slotsArr[k + 1u]] = static_cast<SlotIdx>(k + 1u);
+                            output.slotMap[slotsArr[k + 2u]] = static_cast<SlotIdx>(k + 2u);
+                            output.slotMap[slotsArr[k + 3u]] = static_cast<SlotIdx>(k + 3u);
+                            const v128_t f0 = wasm_f32x4_demote_f64x2_zero(wasm_f64x2_sub(vTime, wasm_v128_load(startMsArr + k)));
+                            const v128_t f1 = wasm_f32x4_demote_f64x2_zero(wasm_f64x2_sub(vTime, wasm_v128_load(startMsArr + k + 2u)));
+                            outItems[k + 0u].elapsedMsF = wasm_f32x4_extract_lane(f0, 0);
+                            outItems[k + 1u].elapsedMsF = wasm_f32x4_extract_lane(f0, 1);
+                            outItems[k + 2u].elapsedMsF = wasm_f32x4_extract_lane(f1, 0);
+                            outItems[k + 3u].elapsedMsF = wasm_f32x4_extract_lane(f1, 1);
+                        }
+#endif
+                        for (; k < itemCnt; ++k) {
+                            output.slotMap[slotsArr[k]] = static_cast<SlotIdx>(k);
+                            outItems[k].elapsedMsF = static_cast<float>(timeMs - startMsArr[k]);
+                        }
+                    }
+                }
+            }
+            const DynFxJob* const wayDynFx = way.dyn_fx_jobs(pBase);
+            const UniformJob* const wayUniJobs = way.uniform_passes(pBase);
+            if (way.dynFxJobCount > 0u) {
+                if (NeedFrameItems || way.uniformPassCount > 0u) {
+                    output.effectDynamicZobrist = execute_dyn_fx_jobs<true>(
+                        wayDynFx, way.dynBucketCounts, way.allZeroStartMs,
+                        way.staticFxZobrist, timeMs, scriptRef, output);
+                } else {
+                    output.effectDynamicZobrist = execute_dyn_fx_jobs<false>(
+                        wayDynFx, way.dynBucketCounts, way.allZeroStartMs,
+                        way.staticFxZobrist, timeMs, scriptRef, output);
+                }
+            } else {
+                output.effectDynamicZobrist = way.staticFxZobrist;
+            }
+            copyPlanBuffers(
+                output.passes.data(), output.targets.data(), output.kernels.data(),
+                output.stageFxCalls.data(), output.bloomOps.data(),
+                way.passes_ptr(pBase), way.targets_ptr(pBase), way.kernels_ptr(pBase),
+                way.stage_fx_ptr(pBase), way.bloom_ops_ptr(pBase),
+                way.passCount, way.kernelCount, way.stageFxCount, way.bloomOpCount,
+                width, height, (way.hasPostProcessing & RUNTIME_FRAME_FLAG_POST_PROCESS) != 0u, sameOutputObj, lastTargetsFull_);
+            if (way.uniformPassCount > 0u) {
+                dispatchUniformJobs(wayUniJobs, way.uniBucketCounts, output, items_.data());
+            }
+            lastActiveMask_ = posActive;
+            lastPosRegimeToken_ = posRegimeToken;
+            lastDimKey_ = dimKey;
+            cachedPassCount_ = way.passCount;
+            cachedKernelCount_ = way.kernelCount;
+            cachedStageFxCount_ = way.stageFxCount;
+            cachedBloomOpCount_ = way.bloomOpCount;
+            cachedStageAuxMask_ = way.stageAuxMask;
+            cachedPassKindMask_ = way.passKindMask;
+            cachedHasPostProcessing_ = way.hasPostProcessing;
+            uniformPassCount_ = way.uniformPassCount;
+            dynFxJobCount_ = way.dynFxJobCount;
+            dynBucketCounts_ = way.dynBucketCounts;
+            uniBucketCounts_ = way.uniBucketCounts;
+            cachedRuntimeGen_ = way.runtimeGen;
+            activePlanTTIdx_ = ttIdx;
+            activeUniformJobs_ = wayUniJobs;
+            activeDynFxJobs_ = wayDynFx;
+            activeItemStartMs_ = (way.allZeroStartMs != 0u) ? nullptr : way.item_start_ms(pBase);
+            cachedItemCount_ = itemCnt;
+            lastRenderedTimeMs_ = timeMs;
+            lastEvalEpoch_ = planEpoch_;
+            cachedStaticFxZobrist_ = way.staticFxZobrist;
+            allZeroStartMs_ = way.allZeroStartMs;
+            cachedMomentEligible_ = (way.runtimeGen == RuntimeGen::PURE_STATIC) ? 1u : 0u;
+            stamp_output_seal(sameOutputObj, NeedFrameItems, output);
+            if (cachedMomentEligible_ != 0u) {
+                if (timeMs >= way.momentStartMs && timeMs < way.momentEndMs) {
+                    momentStartMs_ = way.momentStartMs;
+                    momentEndMs_ = way.momentEndMs;
+                } else {
+                    update_moment_horizon(timeMs, true, srcRegLo, srcRegHi, output);
+                    way.momentStartMs = momentStartMs_;
+                    way.momentEndMs = momentEndMs_;
+                }
+            } else {
+                momentStartMs_ = 1.0;
+                momentEndMs_ = -1.0;
+            }
+        };
+
+        const u32 rId = src.current_regime_id();
+        const u32 posEpoch = src.configuration_epoch();
+        // O(1) Direct-Mapped regimeId -> PlanTT hit (unbounded rId, 0 hash, 0 2-way probe, 0 Mask cmp!)
+        if (__builtin_expect(
+                regimeMapEpoch_ == planEpoch_ &&
+                regimeMapPosEpoch_ == posEpoch &&
+                regimeMapW_ == width &&
+                regimeMapH_ == height, 1))
+        {
+            const u16 mappedIdx = regimeToPlanTT_[rId & (REGIME_MAP_CAP - 1u)];
+            if (__builtin_expect(mappedIdx != INVALID_U16, 1)) {
+                auto& way = planTT[mappedIdx];
+                if (__builtin_expect(
+                        way.epoch == planEpoch_ &&
+                        way.posEpoch == posEpoch &&
+                        way.width == width &&
+                        way.height == height &&
+                        (way.regimeId == rId || way.activeMask == src.active_items()), 1))
+                {
+                    restorePlanTTWay(mappedIdx, way, src.active_items(), src.regime_token());
+                    return true;
+                }
+            }
+        }
+
+        const Mask& posActive = src.active_items();
+        const u64 activeHash = reg.activeHash;
+        const u64 planHash = hzobrist_mix64(
+            activeHash ^
+            (static_cast<u64>(width) << 32) ^
+            static_cast<u64>(height) ^
+            (static_cast<u64>(planEpoch_) * HASH_GOLDEN_64));
+        const u32 setBase = (static_cast<u32>(planHash ^ (planHash >> 32)) & (PLAN_TT_SETS - 1)) * PLAN_TT_WAYS;
+        for (u32 w = 0; w < PLAN_TT_WAYS; ++w) {
+            const u32 ttIdx = setBase + w;
+            auto& way = planTT[ttIdx];
+            if (way.epoch == planEpoch_ &&
+                way.activeMask == posActive &&
+                way.width == width &&
+                way.height == height)
+            {
+                if (way.regimeId == INVALID_U32) {
+                    way.regimeId = rId;
+                    way.posEpoch = posEpoch;
+                }
+                bind_regime_to_plan_tt(rId, posEpoch, width, height, ttIdx);
+                restorePlanTTWay(ttIdx, way, posActive, src.regime_token());
+                return true;
+            }
+        }
+
+        if (!evaluate_source(src, timeMs, output)) return false;
+        return finalize_plan_miss(
+            timeMs, width, height, dimKey, sameOutputObj, scopesRef,
+            true, src.regime_token(), rId, posEpoch, srcRegLo, srcRegHi, output);
+    }
+
+    if (!evaluate_source(src, timeMs, output)) return false;
+    return finalize_plan_miss(
+        timeMs, width, height, dimKey, sameOutputObj, scopesRef,
+        false, 0ULL, INVALID_U32, 0u, 1.0, -1.0, output);
 }
 
 template <typename Mask>
 bool Timeline<Mask>::renderFromPosition(
     const Position<Mask>& pos, double timeMs, u32 width, u32 height, Frame<Mask>& output
 ) const {
-    return renderFromMaskAndSource<true, true>(&pos, timeMs, width, height, output);
+    return renderFromSource<true>(pos, timeMs, width, height, output);
 }
 
 template <typename Mask>
 bool Timeline<Mask>::renderEffectsOnly(
     const Position<Mask>& pos, double timeMs, u32 width, u32 height, Frame<Mask>& output
 ) const {
-    return renderFromMaskAndSource<true, false>(&pos, timeMs, width, height, output);
+    return renderFromSource<false>(pos, timeMs, width, height, output);
 }
 
 template <typename Mask>
 bool Timeline<Mask>::renderAt(
     double timeMs, u32 width, u32 height, Frame<Mask>& output
 ) const {
-    return renderFromMaskAndSource<false, true>(nullptr, timeMs, width, height, output);
+    return renderFromSource<true>(NoPosition{}, timeMs, width, height, output);
 }
 
 bool build_standalone_effect_frame(
@@ -3546,13 +3481,13 @@ bool build_standalone_effect_frame(
     meta.active  = 1u;
     meta.zIndex  = 0;
     meta.set_fx_flag(FX_FLAG_STANDALONE_EFFECT, true);
-    if (!parseSlotPostFxConfigImpl<false>(jr, itemS, itemE, MediaType::Video, nullptr, meta, extFx)) {
+    if (!parseSlotPostFxConfigImpl<false>(jr, itemS, itemE, MediaType::Video, nullptr, meta, extFx, nullptr)) {
         return false;
     }
     if (meta.effect == EffectKind::External && extFx.schemaId == 0u) {
         return false;
     }
-    bakeSlotPostFxMetadata(0u, meta, extFx);
+    bakeSlotPostFxMetadata(0u, meta, extFx, nullptr);
 
     FrameItem active{};
     active.effectIntensity = (meta.effect == EffectKind::Flicker) ? meta.effectBase : meta.effectIntensity;

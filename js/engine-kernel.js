@@ -167,7 +167,9 @@
             if (!v) return null;
             if (_telemModule !== mod || !_telemPtr) {
                 const ptrFn = getFn('wasm_telemetry_get_ptr');
-                _telemPtr = ptrFn ? (ptrFn() >>> 0) : 0;
+                _telemPtr = (abi.pointers && abi.pointers.Telemetry)
+                    ? (abi.pointers.Telemetry >>> 0)
+                    : (ptrFn ? (ptrFn() >>> 0) : 0);
                 _telemModule = mod;
                 _telemViewsBuf = null;
                 _telemSubViews = null;

@@ -2,15 +2,9 @@
 // CoreEngine - Music & Audio Analysis Script Implementation
 // ============================================================================
 #include "script.h"
+#include "timeline/position.h"
 
 namespace stockcut {
-namespace {
-alignas(64) AudioMap g_musicScript{};
-} // namespace
-
-AudioMap* get_active_music_script() noexcept {
-    return &g_musicScript;
-}
 
 void AudioMap::ensure_sample_buffers(u32 needed) noexcept {
     const u32 want = min(max(needed, 64u), MAX_SCRIPT_SAMPLES);
@@ -226,17 +220,17 @@ stockcut::u32 wasm_music_script_bake(
     double hopSec,
     double durationMs
 ) {
-    return stockcut::get_active_music_script()->bake(levels, hits, sampleCount, hopSec, durationMs) ? 1u : 0u;
+    return stockcut::timeline_position().music_script().bake(levels, hits, sampleCount, hopSec, durationMs) ? 1u : 0u;
 }
 
 WASM_EXPORT(wasm_music_script_get_levels_ptr)
 float* wasm_music_script_get_levels_ptr() {
-    return stockcut::get_active_music_script()->levels_mut(stockcut::MAX_SCRIPT_SAMPLES);
+    return stockcut::timeline_position().music_script().levels_mut(stockcut::MAX_SCRIPT_SAMPLES);
 }
 
 WASM_EXPORT(wasm_music_script_get_hits_ptr)
 stockcut::u16* wasm_music_script_get_hits_ptr() {
-    return stockcut::get_active_music_script()->hits_mut(stockcut::MAX_SCRIPT_SAMPLES);
+    return stockcut::timeline_position().music_script().hits_mut(stockcut::MAX_SCRIPT_SAMPLES);
 }
 
 WASM_EXPORT(wasm_music_script_get_capacity)
@@ -250,38 +244,38 @@ stockcut::u32 wasm_music_script_bake_inplace(
     double hopSec,
     double durationMs
 ) {
-    auto& script = *stockcut::get_active_music_script();
+    auto& script = stockcut::timeline_position().music_script();
     return script.bake(script.levels_mut(sampleCount), script.hits_mut(sampleCount), sampleCount, hopSec, durationMs) ? 1u : 0u;
 }
 
 WASM_EXPORT(wasm_music_script_reset)
 void wasm_music_script_reset() {
-    stockcut::get_active_music_script()->reset();
+    stockcut::timeline_position().music_script().reset();
 }
 
 WASM_EXPORT(wasm_music_script_sample_level)
 float wasm_music_script_sample_level(double nowMs) {
-    return (nowMs >= 0.0) ? stockcut::get_active_music_script()->sample_level(nowMs) : 0.0f;
+    return (nowMs >= 0.0) ? stockcut::timeline_position().music_script().sample_level(nowMs) : 0.0f;
 }
 
 WASM_EXPORT(wasm_music_script_sample_hit)
 stockcut::u32 wasm_music_script_sample_hit(double nowMs) {
-    return (nowMs >= 0.0) ? stockcut::get_active_music_script()->sample_hit_index(nowMs) : 0u;
+    return (nowMs >= 0.0) ? stockcut::timeline_position().music_script().sample_hit_index(nowMs) : 0u;
 }
 
 WASM_EXPORT(wasm_music_script_has_hit)
 stockcut::u32 wasm_music_script_has_hit(double nowMs) {
-    return (nowMs >= 0.0 && stockcut::get_active_music_script()->has_hit_at(nowMs)) ? 1u : 0u;
+    return (nowMs >= 0.0 && stockcut::timeline_position().music_script().has_hit_at(nowMs)) ? 1u : 0u;
 }
 
 WASM_EXPORT(wasm_music_script_get_chunk_count)
 stockcut::u32 wasm_music_script_get_chunk_count() {
-    return stockcut::get_active_music_script()->chunkCount;
+    return stockcut::timeline_position().music_script().chunkCount;
 }
 
 WASM_EXPORT(wasm_music_script_get_spectrum_ptr)
 stockcut::u8* wasm_music_script_get_spectrum_ptr() {
-    return stockcut::get_active_music_script()->spectrum_mut(stockcut::MAX_SCRIPT_SAMPLES);
+    return stockcut::timeline_position().music_script().spectrum_mut(stockcut::MAX_SCRIPT_SAMPLES);
 }
 
 WASM_EXPORT(wasm_music_script_bake_spectrum)
@@ -290,13 +284,13 @@ stockcut::u32 wasm_music_script_bake_spectrum(
     double hopSec,
     double durationMs
 ) {
-    auto& script = *stockcut::get_active_music_script();
+    auto& script = stockcut::timeline_position().music_script();
     return script.bake_spectrum(script.spectrum_mut(sampleCount), sampleCount, hopSec, durationMs) ? 1u : 0u;
 }
 
 WASM_EXPORT(wasm_music_script_sample_band)
 float wasm_music_script_sample_band(double nowMs, stockcut::u32 band) {
-    return (nowMs >= 0.0) ? stockcut::get_active_music_script()->sample_band(nowMs, band) : 0.0f;
+    return (nowMs >= 0.0) ? stockcut::timeline_position().music_script().sample_band(nowMs, band) : 0.0f;
 }
 
 } // extern "C"
