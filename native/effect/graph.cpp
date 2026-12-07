@@ -1332,28 +1332,32 @@ void graph_exec_run(
             const auto sp = static_cast<UniformSpace>(ub.srcSpace);
             const auto ct = static_cast<UniformComp>(ub.compType);
             if (sp == UniformSpace::Builtin) {
-                switch (static_cast<BuiltinUniform>(ub.srcOff)) {
-                    case BuiltinUniform::InvRes:       glUniform2f(loc, 1.0f / wF, 1.0f / hF); break;
-                    case BuiltinUniform::Res:          glUniform2f(loc, wF, hF); break;
-                    case BuiltinUniform::VpRatio:      glUniform2f(loc, vpRatioX, vpRatioY); break;
-                    case BuiltinUniform::In0Texel:     glUniform2f(loc, 1.0f / max(static_cast<float>(in0W), 1.0f), 1.0f / max(static_cast<float>(in0H), 1.0f)); break;
-                    case BuiltinUniform::In0TexelX_MulScratch:
-                        glUniform1f(loc, scratch[min<u32>(ub.extra, GRAPH_FRAME_SCRATCH_FLOATS - 1u)] / max(static_cast<float>(in0W), 1.0f)); break;
-                    case BuiltinUniform::LoopSrcTexelY_MulScr: {
-                        const u32 mh = mipH[clamp<i32>(loopI, 0, 7)];
-                        glUniform1f(loc, scratch[min<u32>(ub.extra, GRAPH_FRAME_SCRATCH_FLOATS - 1u)] / max(static_cast<float>(mh), 1.0f)); break;
-                    }
-                    case BuiltinUniform::Mip0TexelY_MulScratch:
-                        glUniform1f(loc, scratch[min<u32>(ub.extra, GRAPH_FRAME_SCRATCH_FLOATS - 1u)] / max(static_cast<float>(mipH[0]), 1.0f)); break;
-                    case BuiltinUniform::AxisStepH:    glUniform2f(loc, 2.0f / wF, 0.0f); break;
-                    case BuiltinUniform::AxisStepV:    glUniform2f(loc, 0.0f, 2.0f / hF); break;
-                    case BuiltinUniform::OrthoHalf:    glUniform2f(loc, lastOrthoW, lastOrthoH); break;
-                    case BuiltinUniform::InvOrthoHalf: glUniform2f(loc, 1.0f / max(lastOrthoW, 1e-4f), 1.0f / max(lastOrthoH, 1e-4f)); break;
-                    case BuiltinUniform::ConstWhite:   glUniform4f(loc, 1.0f, 1.0f, 1.0f, 1.0f); break;
-                    case BuiltinUniform::ConstInt:     glUniform1i(loc, static_cast<GLint>(ub.extra)); break;
-                    case BuiltinUniform::TimeSec:      glUniform1f(loc, timeSec); break;
-                    case BuiltinUniform::Env:          glUniform1f(loc, env); break;
-                }
+                const float bctx[12] = {
+                    wF, hF, vpRatioX, vpRatioY,
+                    max(static_cast<float>(in0W), 1.0f), max(static_cast<float>(in0H), 1.0f),
+                    max(static_cast<float>(mipH[clamp<i32>(loopI, 0, 7)]), 1.0f),
+                    max(static_cast<float>(mipH[0]), 1.0f),
+                    lastOrthoW, lastOrthoH, timeSec, env
+                };
+                using BuiltinUploadFn = void (*)(GLint, u16, const float*, const float*) noexcept;
+                static constexpr MultiArray<BuiltinUploadFn, 15> kBuiltinUploadLut = {{
+                    [](GLint l, u16,    const float* c, const float*)  noexcept { glUniform2f(l, 1.0f / c[0], 1.0f / c[1]); },
+                    [](GLint l, u16,    const float* c, const float*)  noexcept { glUniform2f(l, c[0], c[1]); },
+                    [](GLint l, u16,    const float* c, const float*)  noexcept { glUniform2f(l, c[2], c[3]); },
+                    [](GLint l, u16,    const float* c, const float*)  noexcept { glUniform2f(l, 1.0f / c[4], 1.0f / c[5]); },
+                    [](GLint l, u16 ex, const float* c, const float* s) noexcept { glUniform1f(l, s[min<u32>(ex, GRAPH_FRAME_SCRATCH_FLOATS - 1u)] / c[4]); },
+                    [](GLint l, u16 ex, const float* c, const float* s) noexcept { glUniform1f(l, s[min<u32>(ex, GRAPH_FRAME_SCRATCH_FLOATS - 1u)] / c[6]); },
+                    [](GLint l, u16 ex, const float* c, const float* s) noexcept { glUniform1f(l, s[min<u32>(ex, GRAPH_FRAME_SCRATCH_FLOATS - 1u)] / c[7]); },
+                    [](GLint l, u16,    const float* c, const float*)  noexcept { glUniform2f(l, 2.0f / c[0], 0.0f); },
+                    [](GLint l, u16,    const float* c, const float*)  noexcept { glUniform2f(l, 0.0f, 2.0f / c[1]); },
+                    [](GLint l, u16,    const float* c, const float*)  noexcept { glUniform2f(l, c[8], c[9]); },
+                    [](GLint l, u16,    const float* c, const float*)  noexcept { glUniform2f(l, 1.0f / max(c[8], 1e-4f), 1.0f / max(c[9], 1e-4f)); },
+                    [](GLint l, u16,    const float*,   const float*)  noexcept { glUniform4f(l, 1.0f, 1.0f, 1.0f, 1.0f); },
+                    [](GLint l, u16 ex, const float*,   const float*)  noexcept { glUniform1i(l, static_cast<GLint>(ex)); },
+                    [](GLint l, u16,    const float* c, const float*)  noexcept { glUniform1f(l, c[10]); },
+                    [](GLint l, u16,    const float* c, const float*)  noexcept { glUniform1f(l, c[11]); }
+                }};
+                if (ub.srcOff < 15u) kBuiltinUploadLut[ub.srcOff](loc, ub.extra, bctx, scratch);
             } else {
                 const float* src = (sp == UniformSpace::RegSlab)
                     ? ((regs && ub.srcOff < regCnt) ? (regs + ub.srcOff) : nullptr)

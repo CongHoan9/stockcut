@@ -410,10 +410,27 @@
                 media._playPending = false;
                 if (media._pausePending) {
                     media._pausePending = false;
-                    try { media.pause(); } catch (e) {}
+                    media.pause();
                 }
-            }).catch(() => {
+            }).catch((err) => {
                 media._playPending = false;
+                // Browser autoplay policy blocked unmuted <video>: retry muted so video frames still decode & render!
+                if (media.tagName === 'VIDEO' && !media.muted && err && err.name === 'NotAllowedError') {
+                    media.muted = true;
+                    media._playPending = true;
+                    media.play().then(() => {
+                        media._playPending = false;
+                        if (media._pausePending) {
+                            media._pausePending = false;
+                            media.pause();
+                        }
+                    }).catch((err2) => {
+                        media._playPending = false;
+                        console.warn('[TimelineEngine] Video muted play rejected:', err2 && err2.message ? err2.message : err2);
+                    });
+                } else {
+                    console.warn('[TimelineEngine] Media play rejected:', err && err.message ? err.message : err);
+                }
             });
         } else {
             media._playPending = false;
@@ -425,7 +442,7 @@
             media._pausePending = true;
             return;
         }
-        try { media.pause(); } catch (e) {}
+        media.pause();
     }
     // C++ owns timing, drift correction and envelope interpolation. Browser code
     // applies its command to HTMLMediaElement, whose volume range is [0, 1].
@@ -467,6 +484,89 @@
             }
         }
     }
+    function captureAndSendVideoFrame(rec, force = false) {
+        if (!rec || !rec.video || rec._loadError) return false;
+        const video = rec.video;
+        if (video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) return false;
+        if (rec._bmpPending) return false;
+        const captureT = video.currentTime;
+        if (!force && rec._lastBmpTime === captureT) return false;
+        if (!global.CanvasCompositor || typeof global.CanvasCompositor.updateVideoBitmap !== 'function') return false;
+
+        const slot = rec._slot;
+        const src = (rec.item && rec.item.src) || rec.rawSrc || '';
+        const resId = (window.WasmBridge && window.WasmBridge.nativeRenderer && typeof window.WasmBridge.nativeRenderer.computeResourceId === 'function')
+            ? window.WasmBridge.nativeRenderer.computeResourceId(src)
+            : 0;
+
+        // Fast Path: Zero-Copy GPU VideoFrame (0 CPU decode copy, ~0.05ms transfer)
+        if (typeof global.VideoFrame === 'function') {
+            let vf = null;
+            try {
+                vf = new global.VideoFrame(video);
+            } catch (err) {
+                console.warn('[TimelineEngine] VideoFrame capture warning:', err && err.message ? err.message : err);
+                vf = null;
+            }
+            if (vf) {
+                const sent = global.CanvasCompositor.updateVideoBitmap(slot, resId, vf);
+                if (sent) {
+                    rec._lastBmpTime = captureT;
+                    return true;
+                }
+                return false;
+            }
+        }
+
+        // Standard Path: raw Y-down ImageBitmap (Zero-Flip Upload Law: 0 row flip on decode/upload!)
+        if (typeof createImageBitmap !== 'function') return false;
+        rec._bmpPending = true;
+        createImageBitmap(video, { premultiplyAlpha: 'premultiply' }).then((bmp) => {
+            rec._bmpPending = false;
+            if (global.CanvasCompositor && global.CanvasCompositor.updateVideoBitmap) {
+                const sent = global.CanvasCompositor.updateVideoBitmap(slot, resId, bmp);
+                if (sent) rec._lastBmpTime = captureT;
+            } else if (bmp && typeof bmp.close === 'function') {
+                bmp.close();
+            }
+        }).catch((err) => {
+            rec._bmpPending = false;
+            console.warn('[TimelineEngine] createImageBitmap(video) failed:', err && err.message ? err.message : err);
+        });
+        return true;
+    }
+
+    function attachVideoFramePump(rec) {
+        if (!rec || !rec.video || rec._pumpAttached) return;
+        rec._pumpAttached = true;
+        const v = rec.video;
+        const onFrameReady = () => {
+            captureAndSendVideoFrame(rec, true);
+        };
+        v.addEventListener('loadeddata', onFrameReady);
+        v.addEventListener('canplay', onFrameReady);
+        v.addEventListener('seeked', onFrameReady);
+        if (typeof v.requestVideoFrameCallback === 'function') {
+            const onRvfc = () => {
+                rec._rvfcHandle = 0;
+                if (!mediaPool.has(rec.uid)) return;
+                captureAndSendVideoFrame(rec, false);
+                rec._rvfcHandle = v.requestVideoFrameCallback(onRvfc);
+            };
+            rec._rvfcHandle = v.requestVideoFrameCallback(onRvfc);
+        }
+    }
+
+    if (typeof global.addEventListener === 'function') {
+        global.addEventListener('render-worker-ready', () => {
+            for (const rec of mediaPool.values()) {
+                if (rec && rec.video && !rec._loadError) {
+                    captureAndSendVideoFrame(rec, true);
+                }
+            }
+        });
+    }
+
     function syncMedia(nowMs, isPlaying) {
         // 0. Điều phối đường ống Streaming Random-Access 1:1 (C++ DemuxPipeline)
         if (window.WasmBridge && window.WasmBridge.stream) {
@@ -483,15 +583,18 @@
             if (isActive) {
                 if (!rec) {
                     const el = document.createElement(it.type);
-                    el.preload = 'metadata';
+                    el.preload = (it.type === 'video') ? 'auto' : 'metadata';
+                    el.crossOrigin = 'anonymous';
                     if (it.type === 'video') {
-                        el.muted = !!it.muted;
+                        el.muted = !!it.muted || (it.volume === 0 && !it.keyframes);
                         el.playsInline = true;
                     } else if (it.type === 'audio' && it.muted !== undefined) {
                         el.muted = !!it.muted;
                     }
                     const resolved = resolveSrc(it.src);
                     rec = {
+                        uid,
+                        _slot: slot,
                         item: it,
                         rawSrc: it.src,
                         el,
@@ -499,7 +602,9 @@
                         audio: it.type === 'audio' ? el : null,
                         _lastBmpTime: -1,
                         _bmpPending: false,
-                        _loadError: false
+                        _loadError: false,
+                        _pumpAttached: false,
+                        _rvfcHandle: 0
                     };
                     el.onerror = () => {
                         rec._loadError = true;
@@ -509,10 +614,12 @@
                             console.warn(`[ResourceSystem] Không tải được ${it.type} (file không tồn tại hoặc đã bị xóa):`, rec.rawSrc);
                         }
                     };
+                    if (it.type === 'video') attachVideoFramePump(rec);
                     if (resolved) el.src = resolved;
                     mediaPool.set(uid, rec);
                 } else {
                     rec.item = it;
+                    rec._slot = slot;
                     if (rec.rawSrc !== it.src) {
                         rec.rawSrc = it.src;
                         rec._lastBmpTime = -1;
@@ -523,24 +630,8 @@
                 }
                 if (rec._loadError) continue;
                 applyNativeAudioSync(rec.el, slot, nowMs, isPlaying);
-                if (rec.video && rec.video.readyState >= 2 && rec.video.videoWidth > 0 &&
-                    !rec._bmpPending && rec._lastBmpTime !== rec.video.currentTime &&
-                    global.CanvasCompositor && typeof global.CanvasCompositor.updateVideoBitmap === 'function' &&
-                    typeof createImageBitmap === 'function') {
-                    rec._bmpPending = true;
-                    const captureT = rec.video.currentTime;
-                    const resId = (window.WasmBridge && window.WasmBridge.nativeRenderer && typeof window.WasmBridge.nativeRenderer.computeResourceId === 'function')
-                        ? window.WasmBridge.nativeRenderer.computeResourceId(it.src || '')
-                        : 0;
-                    createImageBitmap(rec.video).then((bmp) => {
-                        rec._bmpPending = false;
-                        rec._lastBmpTime = captureT;
-                        if (global.CanvasCompositor && global.CanvasCompositor.updateVideoBitmap) {
-                            global.CanvasCompositor.updateVideoBitmap(slot, resId, bmp);
-                        } else if (bmp && typeof bmp.close === 'function') {
-                            bmp.close();
-                        }
-                    }).catch(() => { rec._bmpPending = false; });
+                if (rec.video) {
+                    captureAndSendVideoFrame(rec, false);
                 }
             } else if (rec && rec.el) {
                 safePause(rec.el);

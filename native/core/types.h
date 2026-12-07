@@ -410,12 +410,12 @@ namespace stockcut
 // Phân Tầng Chuyên Ngành Kỹ Thuật (Stockfish Architecture):
 // - memory.h: Continuous memory containers, MultiArray, ValueList, Span.
 // - history.h: Heuristic decay, RelaxedAtomic, StatsEntry, BoundedGravity, Envelopes.
-// - mark.h: Mask<Blocks> & Radix-64 Arena<T, Capacity> (Zero 64-slot limit).
+// - mask.h: Mask<Blocks> & Radix-64 Arena<T, Capacity> (Zero 64-slot limit).
 // - ds.h: Monoid algebra, Group, MonoidSeq, TrackBucket, BucketList, TypeMap.
 // - wave.h: 5 scientific pillars (Hamiltonian, Sheaf, Gibbs, Wavefront, Galois).
 // ============================================================================
 #include "memory.h"
 #include "history.h"
-#include "mark.h"
+#include "mask.h"
 #include "ds.h"
 #include "wave.h"

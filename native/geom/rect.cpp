@@ -4,7 +4,7 @@
 #include "rect.h"
 #include "ds.h"
 #include "calc.h"
-#include "timeline/bitboard.h"
+#include "geom/spatial.h"
 
 namespace stockcut {
 

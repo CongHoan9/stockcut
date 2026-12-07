@@ -22,14 +22,16 @@
 
 namespace stockcut {
 
+namespace geom {
+
 // ============================================================================
-// PRIMARY TEMPLATE: Spatial<Cols, Rows, CellT = bool> (Generic Payload Grid)
+// PRIMARY TEMPLATE: Grid<Cols, Rows, CellT = bool> (Generic Payload Grid)
 //   - Small payload (<= 16 KiB): inline MultiArray<CellT, kTotalCells> (L1 stack/POD)
 //   - Large payload (>  16 KiB): lazy 64B-aligned AlignedPtr<CellT[]> (0B until init!)
 // ============================================================================
 template <u32 Cols, u32 Rows, typename CellT = bool>
-struct alignas(64) Spatial {
-    static_assert(Cols > 0u && Rows > 0u, "Spatial dimensions must be positive");
+struct alignas(64) Grid {
+    static_assert(Cols > 0u && Rows > 0u, "Grid dimensions must be positive");
     static constexpr u32 kCols       = Cols;
     static constexpr u32 kRows       = Rows;
     static constexpr u32 kTotalCells = Cols * Rows;
@@ -149,10 +151,10 @@ struct alignas(64) Spatial {
 };
 
 // ============================================================================
-// SPECIALIZATION 1: Spatial<8, 8, bool> (8 BYTES = 1x u64, 1-IMUL FILE MAGIC)
+// SPECIALIZATION 1: Grid<8, 8, bool> (8 BYTES = 1x u64, 1-IMUL FILE MAGIC)
 // ============================================================================
 template <>
-struct alignas(8) Spatial<8u, 8u, bool> {
+struct alignas(8) Grid<8u, 8u, bool> {
     static constexpr u32 kCols = 8u;
     static constexpr u32 kRows = 8u;
     static constexpr u64 kNotCol0 = 0xFEFEFEFEFEFEFEFEULL;
@@ -160,25 +162,59 @@ struct alignas(8) Spatial<8u, 8u, bool> {
 
     u64 value = 0ULL;
 
-    constexpr Spatial() noexcept = default;
-    constexpr explicit Spatial(u64 v) noexcept : value(v) {}
+    constexpr Grid() noexcept = default;
+    constexpr Grid(u64 v) noexcept : value(v) {}
+    constexpr Grid(const Mask<u64[1]>& m) noexcept : value(m.word(0)) {}
+    constexpr Grid(const Mask<u64>& m) noexcept : value(m.word(0)) {}
+
+    constexpr Grid& operator=(u64 v) noexcept { value = v; return *this; }
+    constexpr Grid& operator=(const Mask<u64[1]>& m) noexcept { value = m.word(0); return *this; }
+    constexpr Grid& operator=(const Mask<u64>& m) noexcept { value = m.word(0); return *this; }
+    constexpr operator u64() const noexcept { return value; }
 
     constexpr void clear() noexcept { value = 0ULL; }
     [[nodiscard]] constexpr bool empty() const noexcept { return value == 0ULL; }
     [[nodiscard]] constexpr bool any() const noexcept { return value != 0ULL; }
     [[nodiscard]] constexpr bool is_full() const noexcept { return value == ~0ULL; }
-    [[nodiscard]] inline u32 popcount() const noexcept { return BitOps<u64>::popcount64(value); }
+    [[nodiscard]] inline i32 popcount() const noexcept { return static_cast<i32>(BitOps<u64>::popcount64(value)); }
+    [[nodiscard]] inline i32 lsb() const noexcept {
+        const u64 safe = value | 1ULL;
+        const i32 tz = static_cast<i32>(BitOps<u64>::lsb(safe));
+        const i32 isZero = static_cast<i32>(value == 0ULL);
+        return tz | (isZero << 6);
+    }
+    [[nodiscard]] inline i32 msb() const noexcept {
+        const u64 safe = value | 1ULL;
+        const i32 idx = static_cast<i32>(BitOps<u64>::msb(safe));
+        const i32 isZero = static_cast<i32>(value == 0ULL);
+        const i32 zeroMask = (isZero << 31) >> 31;
+        return (idx & ~zeroMask) | zeroMask;
+    }
+    [[nodiscard]] inline u32 pop_lsb() noexcept { return BitOps<u64>::pop_lsb(value); }
+    [[nodiscard]] constexpr Grid isolate_lsb() const noexcept { return Grid(value & (~value + 1ULL)); }
+    [[nodiscard]] constexpr Grid reset_lsb() const noexcept { return Grid(value & (value + ~0ULL)); }
+    [[nodiscard]] constexpr bool test_bit(i32 i) const noexcept { return ((value >> (i & 63)) & 1ULL) != 0ULL; }
+    constexpr void set_bit(i32 i) noexcept { value |= (1ULL << (i & 63)); }
+    constexpr void clear_bit(i32 i) noexcept { value &= ~(1ULL << (i & 63)); }
 
-    constexpr Spatial operator~() const noexcept { return Spatial(~value); }
-    constexpr Spatial operator&(Spatial o) const noexcept { return Spatial(value & o.value); }
-    constexpr Spatial operator|(Spatial o) const noexcept { return Spatial(value | o.value); }
-    constexpr Spatial operator^(Spatial o) const noexcept { return Spatial(value ^ o.value); }
-    constexpr Spatial& operator&=(Spatial o) noexcept { value &= o.value; return *this; }
-    constexpr Spatial& operator|=(Spatial o) noexcept { value |= o.value; return *this; }
-    constexpr Spatial& operator^=(Spatial o) noexcept { value ^= o.value; return *this; }
-    constexpr bool operator==(Spatial o) const noexcept { return value == o.value; }
-    constexpr bool operator!=(Spatial o) const noexcept { return value != o.value; }
-    [[nodiscard]] constexpr bool intersects(Spatial o) const noexcept { return (value & o.value) != 0ULL; }
+    constexpr Grid operator~() const noexcept { return Grid(~value); }
+    constexpr Grid operator&(Grid o) const noexcept { return Grid(value & o.value); }
+    constexpr Grid operator|(Grid o) const noexcept { return Grid(value | o.value); }
+    constexpr Grid operator^(Grid o) const noexcept { return Grid(value ^ o.value); }
+    constexpr Grid operator&(u64 rhs) const noexcept { return Grid(value & rhs); }
+    constexpr Grid operator|(u64 rhs) const noexcept { return Grid(value | rhs); }
+    constexpr Grid operator^(u64 rhs) const noexcept { return Grid(value ^ rhs); }
+    constexpr Grid& operator&=(Grid o) noexcept { value &= o.value; return *this; }
+    constexpr Grid& operator|=(Grid o) noexcept { value |= o.value; return *this; }
+    constexpr Grid& operator^=(Grid o) noexcept { value ^= o.value; return *this; }
+    constexpr Grid& operator&=(u64 rhs) noexcept { value &= rhs; return *this; }
+    constexpr Grid& operator|=(u64 rhs) noexcept { value |= rhs; return *this; }
+    constexpr Grid& operator^=(u64 rhs) noexcept { value ^= rhs; return *this; }
+    constexpr bool operator==(Grid o) const noexcept { return value == o.value; }
+    constexpr bool operator!=(Grid o) const noexcept { return value != o.value; }
+    constexpr bool operator==(u64 rhs) const noexcept { return value == rhs; }
+    constexpr bool operator!=(u64 rhs) const noexcept { return value != rhs; }
+    [[nodiscard]] constexpr bool intersects(Grid o) const noexcept { return (value & o.value) != 0ULL; }
     [[nodiscard]] [[gnu::always_inline]] constexpr bool test_tile_idx(u32 idx) const noexcept {
         return ((value >> (idx & 63u)) & 1ULL) != 0ULL;
     }
@@ -187,20 +223,24 @@ struct alignas(8) Spatial<8u, 8u, bool> {
         u64 b = value;
         while (b != 0ULL) fn(BitOps<u64>::pop_lsb(b));
     }
+    template <typename Fn>
+    [[gnu::always_inline]] inline void for_each_active(Fn&& fn) const noexcept {
+        for_each_cell(std::forward<Fn>(fn));
+    }
 
     [[nodiscard]] static constexpr i32 clamp_0_7(i32 v) noexcept {
         return (v < 0) ? 0 : ((v > 7) ? 7 : v);
     }
 
     // 1-IMUL File Magic broadcast for inclusive tile range [c0..c1] x [r0..r1]
-    [[nodiscard]] static constexpr Spatial from_tile_box(u32 c0, u32 r0, u32 c1, u32 r1) noexcept {
+    [[nodiscard]] static constexpr Grid from_tile_box(u32 c0, u32 r0, u32 c1, u32 r1) noexcept {
         const u64 colMask  = (0xFFULL >> (7u ^ c1)) & (0xFFULL << c0);
         const u64 rankMask = (~0ULL >> ((7u ^ r1) << 3u)) & (~0ULL << (r0 << 3u));
-        return Spatial((colMask * 0x0101010101010101ULL) & rankMask);
+        return Grid((colMask * 0x0101010101010101ULL) & rankMask);
     }
 
     // Conservative Outer AABB projection (0 branches, 1 IMUL)
-    [[nodiscard]] static constexpr Spatial from_aabb_outer(
+    [[nodiscard]] static constexpr Grid from_aabb_outer(
         double x0, double y0, double x1, double y1, double W, double H
     ) noexcept {
         const bool validIn = (x1 > x0) & (y1 > y0) & (W > 0.0) & (H > 0.0) &
@@ -214,13 +254,13 @@ struct alignas(8) Spatial<8u, 8u, bool> {
         const i32 r1 = clamp_0_7(static_cast<i32>((y1 - 0.001) * invH));
         const bool validCoords = (c1 >= c0) & (r1 >= r0);
         const u64 coordMask = static_cast<u64>((static_cast<i64>(validCoords) << 63) >> 63);
-        const Spatial box = from_tile_box(static_cast<u32>(c0), static_cast<u32>(r0),
+        const Grid box = from_tile_box(static_cast<u32>(c0), static_cast<u32>(r0),
                                           static_cast<u32>(c1), static_cast<u32>(r1));
-        return Spatial(box.value & validMask & coordMask);
+        return Grid(box.value & validMask & coordMask);
     }
 
     // Strict Inner AABB coverage (cells 100% contained inside AABB)
-    [[nodiscard]] static constexpr Spatial from_aabb_inner(
+    [[nodiscard]] static constexpr Grid from_aabb_inner(
         double x0, double y0, double x1, double y1, double W, double H
     ) noexcept {
         const bool validIn = (x1 > x0) & (y1 > y0) & (W > 0.0) & (H > 0.0);
@@ -232,19 +272,19 @@ struct alignas(8) Spatial<8u, 8u, bool> {
         i32 r0 = (y0 <= 0.0) ? 0 : static_cast<i32>(y0 * invH + 0.99999);
         i32 r1 = (y1 >= H)   ? 7 : static_cast<i32>(y1 * invH + 0.00001) - 1;
         if (c1 < c0 || r1 < r0 || c1 < 0 || r1 < 0 || c0 > 7 || r0 > 7) {
-            return Spatial(0ULL);
+            return Grid(0ULL);
         }
         c0 = clamp_0_7(c0); c1 = clamp_0_7(c1);
         r0 = clamp_0_7(r0); r1 = clamp_0_7(r1);
         const bool validCoords = (c1 >= c0) & (r1 >= r0);
         const u64 coordMask = static_cast<u64>((static_cast<i64>(validCoords) << 63) >> 63);
-        const Spatial box = from_tile_box(static_cast<u32>(c0), static_cast<u32>(r0),
+        const Grid box = from_tile_box(static_cast<u32>(c0), static_cast<u32>(r0),
                                           static_cast<u32>(c1), static_cast<u32>(r1));
-        return Spatial(box.value & validMask & coordMask);
+        return Grid(box.value & validMask & coordMask);
     }
 
     // Normalized UV rect [u0,v0,u1,v1] in [0,1] -> 8x8 tile bitmask (0 loops, 1 IMUL)
-    [[nodiscard]] [[gnu::always_inline]] static inline Spatial from_uv_outer(
+    [[nodiscard]] [[gnu::always_inline]] static inline Grid from_uv_outer(
         float u0, float v0, float u1, float v1
     ) noexcept {
         const float cu0 = clamp(u0, 0.0f, 1.0f);
@@ -256,14 +296,14 @@ struct alignas(8) Spatial<8u, 8u, bool> {
         const u32 ty0 = min(7u, static_cast<u32>(cv0 * 8.0f));
         const u32 tx1 = max(tx0, min(7u, static_cast<u32>(max(0.0f, cu1 * 8.0f - 1e-5f))));
         const u32 ty1 = max(ty0, min(7u, static_cast<u32>(max(0.0f, cv1 * 8.0f - 1e-5f))));
-        return Spatial(from_tile_box(tx0, ty0, tx1, ty1).value & validMask);
+        return Grid(from_tile_box(tx0, ty0, tx1, ty1).value & validMask);
     }
 
     // Integer pixel rect [x0..x1, y0..y1] -> 8x8 tile bitmask (ChunkGrid ABI)
-    [[nodiscard]] static constexpr Spatial from_pixel_rect_u32(
+    [[nodiscard]] static constexpr Grid from_pixel_rect_u32(
         u32 x0, u32 y0, u32 x1, u32 y1, u32 W, u32 H
     ) noexcept {
-        if (W == 0u || H == 0u || x1 <= x0 || y1 <= y0) return Spatial(0ULL);
+        if (W == 0u || H == 0u || x1 <= x0 || y1 <= y0) return Grid(0ULL);
         const u32 tx0 = (x0 * 8u) / W;
         const u32 ty0 = (y0 * 8u) / H;
         const u32 tx1 = ((x1 - 1u) * 8u) / W;
@@ -276,20 +316,20 @@ struct alignas(8) Spatial<8u, 8u, bool> {
     }
 
     // Chebyshev 1-ring morphological dilation (8 bitwise ops, 0 loops)
-    [[nodiscard]] [[gnu::always_inline]] constexpr Spatial dilate() const noexcept {
+    [[nodiscard]] [[gnu::always_inline]] constexpr Grid dilate() const noexcept {
         const u64 horiz = value | ((value & kNotCol0) >> 1u) | ((value & kNotCol7) << 1u);
-        return Spatial(horiz | (horiz >> 8u) | (horiz << 8u));
+        return Grid(horiz | (horiz >> 8u) | (horiz << 8u));
     }
 
-    [[nodiscard]] inline Spatial dilate_n(u32 radius) const noexcept {
-        Spatial res = *this;
+    [[nodiscard]] inline Grid dilate_n(u32 radius) const noexcept {
+        Grid res = *this;
         for (u32 i = 0u; i < radius && !res.is_full(); ++i) {
             res = res.dilate();
         }
         return res;
     }
 
-    [[nodiscard]] static constexpr Spatial from_aabb_conservative(
+    [[nodiscard]] static constexpr Grid from_aabb_conservative(
         double x0, double y0, double x1, double y1, double W, double H
     ) noexcept {
         return from_aabb_outer(x0, y0, x1, y1, W, H).dilate();
@@ -315,9 +355,9 @@ struct alignas(8) Spatial<8u, 8u, bool> {
     }
 
     // Returns rectangular hull bitmask covering [c0..c1] x [r0..r1] (or 0 if empty)
-    [[nodiscard]] [[gnu::always_inline]] inline Spatial to_bounding_rect_mask() const noexcept {
+    [[nodiscard]] [[gnu::always_inline]] inline Grid to_bounding_rect_mask() const noexcept {
         u32 c0 = 0u, r0 = 0u, c1 = 0u, r1 = 0u;
-        if (!bounding_tile_box(c0, r0, c1, r1)) return Spatial(0ULL);
+        if (!bounding_tile_box(c0, r0, c1, r1)) return Grid(0ULL);
         return from_tile_box(c0, r0, c1, r1);
     }
 
@@ -345,12 +385,48 @@ struct alignas(8) Spatial<8u, 8u, bool> {
         outH = ((rMax - rMin + 1) * tileH) * validMask;
         return hasVal != 0ULL;
     }
+
+    inline bool to_scissor_box(
+        double W, double H,
+        double& outX, double& outY, double& outW, double& outH
+    ) const noexcept {
+        return to_scissor_gl(W, H, outX, outY, outW, outH);
+    }
+
+    enum class SpatialCoverage : u8 {
+        ExactAABB = 0,
+        ConservativeInner = 1,
+        ConservativeOuter = 2
+    };
+
+    template <SpatialCoverage Coverage = SpatialCoverage::ExactAABB>
+    [[nodiscard]] static constexpr Grid FromAABBT(
+        double x0, double y0, double x1, double y1, double W, double H
+    ) noexcept {
+        if constexpr (Coverage == SpatialCoverage::ConservativeInner) {
+            return from_aabb_inner(x0, y0, x1, y1, W, H);
+        } else if constexpr (Coverage == SpatialCoverage::ConservativeOuter) {
+            return from_aabb_conservative(x0, y0, x1, y1, W, H);
+        } else {
+            return from_aabb_outer(x0, y0, x1, y1, W, H);
+        }
+    }
+
+    [[nodiscard]] static constexpr Grid FromAABB(double x0, double y0, double x1, double y1, double W, double H) noexcept {
+        return from_aabb_outer(x0, y0, x1, y1, W, H);
+    }
+    [[nodiscard]] static constexpr Grid FromAABBInner(double x0, double y0, double x1, double y1, double W, double H) noexcept {
+        return from_aabb_inner(x0, y0, x1, y1, W, H);
+    }
+    [[nodiscard]] static constexpr Grid FromAABBConservative(double x0, double y0, double x1, double y1, double W, double H) noexcept {
+        return from_aabb_conservative(x0, y0, x1, y1, W, H);
+    }
 };
-static_assert(sizeof(Spatial<8u, 8u, bool>) == 8u && alignof(Spatial<8u, 8u, bool>) == 8u,
-              "Spatial<8,8,bool> must be exactly 8 bytes");
+static_assert(sizeof(Grid<8u, 8u, bool>) == 8u && alignof(Grid<8u, 8u, bool>) == 8u,
+              "Grid<8,8,bool> must be exactly 8 bytes");
 
 // ============================================================================
-// SPECIALIZATION 2: Spatial<16, 16, bool> (32 BYTES = 2x v128_t, 256 TILES)
+// SPECIALIZATION 2: Grid<16, 16, bool> (32 BYTES = 2x v128_t, 256 TILES)
 // Layout: words_[w] packs 4 rows of 16 bits each (row r -> word r>>2, shift (r&3)*16).
 //   - 4x finer than 8x8: 1 tile @ 4K UHD = 240 x 135 px!
 //   - 2 WASM SIMD128 instructions for 256-bit intersects() / OR / AND!
@@ -358,7 +434,7 @@ static_assert(sizeof(Spatial<8u, 8u, bool>) == 8u && alignof(Spatial<8u, 8u, boo
 //   - SWAR Carry-Ripple Horizontal + Vertical Coalesced Disjoint Rect Extractor!
 // ============================================================================
 template <>
-struct alignas(16) Spatial<16u, 16u, bool> {
+struct alignas(16) Grid<16u, 16u, bool> {
     static constexpr u32 kCols = 16u;
     static constexpr u32 kRows = 16u;
     static constexpr u64 kNotCol0 = 0xFFFEFFFEFFFEFFFEULL;
@@ -366,8 +442,8 @@ struct alignas(16) Spatial<16u, 16u, bool> {
 
     MultiArray<u64, 4> words_{};
 
-    constexpr Spatial() noexcept : words_{{0ULL, 0ULL, 0ULL, 0ULL}} {}
-    constexpr Spatial(u64 w0, u64 w1, u64 w2, u64 w3) noexcept : words_{{w0, w1, w2, w3}} {}
+    constexpr Grid() noexcept : words_{{0ULL, 0ULL, 0ULL, 0ULL}} {}
+    constexpr Grid(u64 w0, u64 w1, u64 w2, u64 w3) noexcept : words_{{w0, w1, w2, w3}} {}
 
     inline void clear() noexcept {
         words_[0] = words_[1] = words_[2] = words_[3] = 0ULL;
@@ -421,7 +497,7 @@ struct alignas(16) Spatial<16u, 16u, bool> {
         words_[r >> 2u] |= (1ULL << (((r & 3u) << 4u) + (c & 15u)));
     }
 
-    [[nodiscard]] [[gnu::always_inline]] inline bool intersects(const Spatial& o) const noexcept {
+    [[nodiscard]] [[gnu::always_inline]] inline bool intersects(const Grid& o) const noexcept {
 #if defined(__wasm_simd128__)
         const v128_t a0 = wasm_v128_load(&words_[0]);
         const v128_t b0 = wasm_v128_load(&o.words_[0]);
@@ -434,7 +510,7 @@ struct alignas(16) Spatial<16u, 16u, bool> {
 #endif
     }
 
-    [[gnu::always_inline]] inline Spatial& operator|=(const Spatial& o) noexcept {
+    [[gnu::always_inline]] inline Grid& operator|=(const Grid& o) noexcept {
 #if defined(__wasm_simd128__)
         wasm_v128_store(&words_[0], wasm_v128_or(wasm_v128_load(&words_[0]), wasm_v128_load(&o.words_[0])));
         wasm_v128_store(&words_[2], wasm_v128_or(wasm_v128_load(&words_[2]), wasm_v128_load(&o.words_[2])));
@@ -445,7 +521,7 @@ struct alignas(16) Spatial<16u, 16u, bool> {
         return *this;
     }
 
-    [[gnu::always_inline]] inline Spatial& operator&=(const Spatial& o) noexcept {
+    [[gnu::always_inline]] inline Grid& operator&=(const Grid& o) noexcept {
 #if defined(__wasm_simd128__)
         wasm_v128_store(&words_[0], wasm_v128_and(wasm_v128_load(&words_[0]), wasm_v128_load(&o.words_[0])));
         wasm_v128_store(&words_[2], wasm_v128_and(wasm_v128_load(&words_[2]), wasm_v128_load(&o.words_[2])));
@@ -456,7 +532,7 @@ struct alignas(16) Spatial<16u, 16u, bool> {
         return *this;
     }
 
-    [[gnu::always_inline]] inline Spatial& operator^=(const Spatial& o) noexcept {
+    [[gnu::always_inline]] inline Grid& operator^=(const Grid& o) noexcept {
 #if defined(__wasm_simd128__)
         wasm_v128_store(&words_[0], wasm_v128_xor(wasm_v128_load(&words_[0]), wasm_v128_load(&o.words_[0])));
         wasm_v128_store(&words_[2], wasm_v128_xor(wasm_v128_load(&words_[2]), wasm_v128_load(&o.words_[2])));
@@ -467,24 +543,24 @@ struct alignas(16) Spatial<16u, 16u, bool> {
         return *this;
     }
 
-    [[nodiscard]] inline Spatial operator|(const Spatial& o) const noexcept { Spatial r = *this; r |= o; return r; }
-    [[nodiscard]] inline Spatial operator&(const Spatial& o) const noexcept { Spatial r = *this; r &= o; return r; }
-    [[nodiscard]] inline Spatial operator^(const Spatial& o) const noexcept { Spatial r = *this; r ^= o; return r; }
-    [[nodiscard]] inline Spatial operator~() const noexcept {
-        return Spatial(~words_[0], ~words_[1], ~words_[2], ~words_[3]);
+    [[nodiscard]] inline Grid operator|(const Grid& o) const noexcept { Grid r = *this; r |= o; return r; }
+    [[nodiscard]] inline Grid operator&(const Grid& o) const noexcept { Grid r = *this; r &= o; return r; }
+    [[nodiscard]] inline Grid operator^(const Grid& o) const noexcept { Grid r = *this; r ^= o; return r; }
+    [[nodiscard]] inline Grid operator~() const noexcept {
+        return Grid(~words_[0], ~words_[1], ~words_[2], ~words_[3]);
     }
-    [[nodiscard]] inline bool operator==(const Spatial& o) const noexcept {
+    [[nodiscard]] inline bool operator==(const Grid& o) const noexcept {
         return words_[0] == o.words_[0] && words_[1] == o.words_[1] &&
                words_[2] == o.words_[2] && words_[3] == o.words_[3];
     }
-    [[nodiscard]] inline bool operator!=(const Spatial& o) const noexcept { return !(*this == o); }
+    [[nodiscard]] inline bool operator!=(const Grid& o) const noexcept { return !(*this == o); }
 
     [[nodiscard]] static constexpr i32 clamp_0_15(i32 v) noexcept {
         return (v < 0) ? 0 : ((v > 15) ? 15 : v);
     }
 
     // Zero-loop 1-IMUL broadcast for inclusive tile box [c0..c1] x [r0..r1] in [0..15]^2
-    [[nodiscard]] [[gnu::always_inline]] static inline Spatial from_tile_box(
+    [[nodiscard]] [[gnu::always_inline]] static inline Grid from_tile_box(
         u32 c0, u32 r0, u32 c1, u32 r1
     ) noexcept {
         const u64 row16 = ((1ULL << (c1 - c0 + 1u)) - 1ULL) << c0;
@@ -496,7 +572,7 @@ struct alignas(16) Spatial<16u, 16u, bool> {
             0xFFFF000000000000ULL, 0xFFFF00000000FFFFULL, 0xFFFF0000FFFF0000ULL, 0xFFFF0000FFFFFFFFULL,
             0xFFFFFFFF00000000ULL, 0xFFFFFFFF0000FFFFULL, 0xFFFFFFFFFFFF0000ULL, 0xFFFFFFFFFFFFFFFFULL
         };
-        return Spatial(
+        return Grid(
             bcast & kSubRowLut[(allRows >> 0u)  & 0xFu],
             bcast & kSubRowLut[(allRows >> 4u)  & 0xFu],
             bcast & kSubRowLut[(allRows >> 8u)  & 0xFu],
@@ -505,12 +581,12 @@ struct alignas(16) Spatial<16u, 16u, bool> {
     }
 
     // Conservative Outer AABB projection into 16x16 grid (0 loops, 1 IMUL + 4 LUT loads)
-    [[nodiscard]] [[gnu::always_inline]] static inline Spatial from_aabb_outer(
+    [[nodiscard]] [[gnu::always_inline]] static inline Grid from_aabb_outer(
         float x0, float y0, float x1, float y1, float W, float H
     ) noexcept {
         if (x1 <= x0 || y1 <= y0 || W <= 0.0f || H <= 0.0f ||
             x1 <= 0.0f || y1 <= 0.0f || x0 >= W || y0 >= H) {
-            return Spatial{};
+            return Grid{};
         }
         const float invW = 16.0f / W;
         const float invH = 16.0f / H;
@@ -518,19 +594,19 @@ struct alignas(16) Spatial<16u, 16u, bool> {
         const u32 c1 = static_cast<u32>(clamp_0_15(static_cast<i32>((x1 - 1e-3f) * invW)));
         const u32 r0 = static_cast<u32>(clamp_0_15(static_cast<i32>(y0 * invH)));
         const u32 r1 = static_cast<u32>(clamp_0_15(static_cast<i32>((y1 - 1e-3f) * invH)));
-        if (c1 < c0 || r1 < r0) return Spatial{};
+        if (c1 < c0 || r1 < r0) return Grid{};
         return from_tile_box(c0, r0, c1, r1);
     }
 
     // Strict Inner AABB coverage (0.5px pixel-center safety margin)
-    [[nodiscard]] [[gnu::always_inline]] static inline Spatial from_aabb_inner(
+    [[nodiscard]] [[gnu::always_inline]] static inline Grid from_aabb_inner(
         float x0, float y0, float x1, float y1, float W, float H
     ) noexcept {
         const float ax0 = x0 + 0.5f, ay0 = y0 + 0.5f;
         const float ax1 = x1 - 0.5f, ay1 = y1 - 0.5f;
         if (ax1 <= ax0 || ay1 <= ay0 || W <= 0.0f || H <= 0.0f ||
             ax1 <= 0.0f || ay1 <= 0.0f || ax0 >= W || ay0 >= H) {
-            return Spatial{};
+            return Grid{};
         }
         const float invW = 16.0f / W;
         const float invH = 16.0f / H;
@@ -543,7 +619,7 @@ struct alignas(16) Spatial<16u, 16u, bool> {
         const i32 ir0 = (y0 <= 0.0f) ? 0  : fast_ceil_pos(ay0 * invH);
         const i32 ir1 = (y1 >= H)    ? 15 : (static_cast<i32>(ay1 * invH) - 1);
         if (ic0 > ic1 || ir0 > ir1 || ic1 < 0 || ir1 < 0 || ic0 > 15 || ir0 > 15) {
-            return Spatial{};
+            return Grid{};
         }
         return from_tile_box(static_cast<u32>(ic0 < 0 ? 0 : ic0),
                              static_cast<u32>(ir0 < 0 ? 0 : ir0),
@@ -552,12 +628,12 @@ struct alignas(16) Spatial<16u, 16u, bool> {
     }
 
     // Zero-loop SWAR Chebyshev 1-ring halo dilation across all 256 tiles!
-    [[nodiscard]] [[gnu::always_inline]] inline Spatial dilate() const noexcept {
+    [[nodiscard]] [[gnu::always_inline]] inline Grid dilate() const noexcept {
         const u64 h0 = words_[0] | ((words_[0] & kNotCol0) >> 1u) | ((words_[0] & kNotCol15) << 1u);
         const u64 h1 = words_[1] | ((words_[1] & kNotCol0) >> 1u) | ((words_[1] & kNotCol15) << 1u);
         const u64 h2 = words_[2] | ((words_[2] & kNotCol0) >> 1u) | ((words_[2] & kNotCol15) << 1u);
         const u64 h3 = words_[3] | ((words_[3] & kNotCol0) >> 1u) | ((words_[3] & kNotCol15) << 1u);
-        return Spatial(
+        return Grid(
             h0 | (h0 << 16u) | (h0 >> 16u) | (h1 << 48u),
             h1 | (h1 << 16u) | (h1 >> 16u) | (h0 >> 48u) | (h2 << 48u),
             h2 | (h2 << 16u) | (h2 >> 16u) | (h1 >> 48u) | (h3 << 48u),
@@ -565,16 +641,16 @@ struct alignas(16) Spatial<16u, 16u, bool> {
         );
     }
 
-    [[nodiscard]] inline Spatial dilate_n(u32 radius) const noexcept {
-        Spatial res = *this;
+    [[nodiscard]] inline Grid dilate_n(u32 radius) const noexcept {
+        Grid res = *this;
         for (u32 i = 0u; i < radius && !res.is_full(); ++i) {
             res = res.dilate();
         }
         return res;
     }
 
-    // Exact 2x2 downsample to coarse 8x8 Spatial<8,8,bool> (zero shadow state!)
-    [[nodiscard]] inline Spatial<8u, 8u, bool> downsample_8x8() const noexcept {
+    // Exact 2x2 downsample to coarse 8x8 Grid<8,8,bool> (zero shadow state!)
+    [[nodiscard]] inline Grid<8u, 8u, bool> downsample_8x8() const noexcept {
         u64 out = 0ULL;
         for (u32 w = 0u; w < 4u; ++w) {
             const u64 word = words_[w];
@@ -591,7 +667,7 @@ struct alignas(16) Spatial<16u, 16u, bool> {
             out |= fold16to8(p0) << ((w * 2u) * 8u);
             out |= fold16to8(p1) << ((w * 2u + 1u) * 8u);
         }
-        return Spatial<8u, 8u, bool>(out);
+        return Grid<8u, 8u, bool>(out);
     }
 
     [[gnu::always_inline]] inline bool bounding_tile_box(
@@ -688,15 +764,15 @@ struct alignas(16) Spatial<16u, 16u, bool> {
         return emitted;
     }
 };
-static_assert(sizeof(Spatial<16u, 16u, bool>) == 32u && alignof(Spatial<16u, 16u, bool>) == 16u,
-              "Spatial<16,16,bool> must be exactly 32 bytes (1/2 L1 cacheline, 2x v128_t)");
+static_assert(sizeof(Grid<16u, 16u, bool>) == 32u && alignof(Grid<16u, 16u, bool>) == 16u,
+              "Grid<16,16,bool> must be exactly 32 bytes (1/2 L1 cacheline, 2x v128_t)");
 
 // ============================================================================
-// SPECIALIZATION 3: Spatial<128, 64, bool> (1,088 BYTES = 8,192-BIT SIMD128 HI-Z)
+// SPECIALIZATION 3: Grid<128, 64, bool> (1,088 BYTES = 8,192-BIT SIMD128 HI-Z)
 // Replaces standalone SpatialOcclusionGrid (1:1 GPU 16x16 Hi-Z tile parity @ 1080p!)
 // ============================================================================
 template <>
-struct alignas(64) Spatial<128u, 64u, bool> {
+struct alignas(64) Grid<128u, 64u, bool> {
     static constexpr u32 kCols = 128u;
     static constexpr u32 kRows = 64u;
 
@@ -839,13 +915,59 @@ struct alignas(64) Spatial<128u, 64u, bool> {
 #endif
     }
 };
-static_assert(sizeof(Spatial<128u, 64u, bool>) == 1088u && alignof(Spatial<128u, 64u, bool>) == 64u,
-              "Spatial<128,64,bool> must be 64B cacheline-aligned (17 cachelines)");
+static_assert(sizeof(Grid<128u, 64u, bool>) == 1088u && alignof(Grid<128u, 64u, bool>) == 64u,
+              "Grid<128,64,bool> must be 64B cacheline-aligned (17 cachelines)");
 
-// Canonical Stockfish-style Spatial Aliases
-using SpatialBit64  = Spatial<8u, 8u, bool>;
-using SpatialBit256 = Spatial<16u, 16u, bool>;
-using SpatialHiZ    = Spatial<128u, 64u, bool>;
+} // namespace geom
+
+namespace detail {
+consteval u32 spatial_cols(u32 a, u32 b) noexcept {
+    if (b != 0u) return a;
+    if (a == 8192u) return 128u;
+    u32 r = 1u;
+    while ((r + 1u) * (r + 1u) <= a) ++r;
+    return (r * r == a) ? r : a;
+}
+consteval u32 spatial_rows(u32 a, u32 b) noexcept {
+    if (b != 0u) return b;
+    if (a == 8192u) return 64u;
+    const u32 c = spatial_cols(a, 0u);
+    return (c > 0u) ? (a / c) : 1u;
+}
+} // namespace detail
+
+// Unified Spatial<Cells> & Spatial<Cols, Rows, CellT> Alias (Zero separate Bitboard/Spatial<64> structs!)
+template <u32 Dim0, u32 Dim1 = 0u, typename CellT = bool>
+using Spatial = geom::Grid<
+    detail::spatial_cols(Dim0, Dim1),
+    detail::spatial_rows(Dim0, Dim1),
+    CellT
+>;
+
+using Bitboard             = Spatial<64>;
+using SpatialHiZ           = Spatial<8192>;
+using SpatialCoverage      = Bitboard::SpatialCoverage;
+using SpatialOcclusionGrid = Spatial<8192>;
+
+static_assert(std::is_same_v<Bitboard, Spatial<8, 8>>, "Spatial<64> and Spatial<8,8> must resolve to the exact same type");
+static_assert(std::is_same_v<Spatial<256>, Spatial<16, 16>>, "Spatial<256> and Spatial<16,16> must resolve to the exact same type");
+static_assert(std::is_same_v<Spatial<8192>, Spatial<128, 64>>, "Spatial<8192> and Spatial<128,64> must resolve to the exact same type");
+static_assert(sizeof(Bitboard) == 8 && std::is_trivially_copyable_v<Bitboard>, "Bitboard = Spatial<64> must be 8 bytes POD");
+
+inline u32 pop_lsb(Bitboard& b) noexcept { return b.pop_lsb(); }
+
+template <typename MaskT = Bitboard> using ByModeMask          = MultiArray<MaskT, TRACK_MODE_NB>;
+using ByModeBB                                                 = ByModeMask<Bitboard>;
+template <typename MaskT = Bitboard> using ByTypeMask          = MultiArray<MaskT, MEDIA_TYPE_NB>;
+using ByTypeBB                                                 = ByTypeMask<Bitboard>;
+template <typename MaskT = Bitboard> using ByTierMask          = MultiArray<MaskT, MEDIA_TIER_NB>;
+using ByTierBB                                                 = ByTierMask<Bitboard>;
+template <typename MaskT = Bitboard> using ByDynamicNatureMask = MultiArray<MaskT, DYNAMIC_NATURE_NB>;
+using ByDynamicNatureBB                                        = ByDynamicNatureMask<Bitboard>;
+template <typename MaskT = Bitboard> using ByDynamicAxisMask   = MultiArray<MaskT, DYNAMIC_AXIS_NB>;
+using ByDynamicAxisBB                                          = ByDynamicAxisMask<Bitboard>;
+using LayerTilesBB                                             = MultiArray<Bitboard, MAX_TIMELINE_SLOTS>;
+template <usize Slots, typename SpatialT> struct FrameDirty;
 
 // ============================================================================
 // TILE Z-BARRIER OCCLUSION ENGINE: TileZBarrier<Cols, Rows, MaxLayers>

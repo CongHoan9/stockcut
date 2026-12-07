@@ -976,28 +976,16 @@ void bakeSlotPostFxMetadata(
     const u64 qTimeConst  = static_cast<u64>(static_cast<u16>(hzobrist_quantize_midtread(0.0f, FX_QUANT_TIME)));
     const u8 hMask = bass ? fc.bassMask : fc.nonBassMask;
     it.bakedEffectHashMask = static_cast<u64>(hMask);
-    switch (hMask) {
-        case FX_HASH_MASK_NONE:
-            it.bakedEffectHashSeed = 0ULL;
-            break;
-        case FX_HASH_MASK_STATIC_BLOOM: {
-            const u64 fxPackConst = qIntConst | (qScaleConst << 16) | (qRotConst << 32) | (qTimeConst << 48);
-            it.bakedEffectHashSeed = hzobrist_mix64(fxPackConst ^ rawSeed);
-            break;
-        }
-        case FX_HASH_MASK_FLICKER:
-            it.bakedEffectHashSeed = rawSeed ^ ((qScaleConst << 16) | (qRotConst << 32) | (qTimeConst << 48));
-            break;
-        case FX_HASH_MASK_ZOOM:
-            it.bakedEffectHashSeed = rawSeed ^ (qIntConst | (qTimeConst << 48));
-            break;
-        case FX_HASH_MASK_TIME_ONLY:
-            it.bakedEffectHashSeed = rawSeed ^ (qIntConst | (qScaleConst << 16) | (qRotConst << 32));
-            break;
-        default:
-            it.bakedEffectHashSeed = rawSeed;
-            break;
-    }
+    const u64 fxPackFull = qIntConst | (qScaleConst << 16) | (qRotConst << 32) | (qTimeConst << 48);
+    const MultiArray<u64, 6> seedTable = {{
+        0ULL,
+        hzobrist_mix64(fxPackFull ^ rawSeed),
+        rawSeed ^ ((qScaleConst << 16) | (qRotConst << 32) | (qTimeConst << 48)),
+        rawSeed ^ (qIntConst | (qTimeConst << 48)),
+        rawSeed ^ (qIntConst | (qScaleConst << 16) | (qRotConst << 32)),
+        rawSeed
+    }};
+    it.bakedEffectHashSeed = seedTable[(hMask < 6u) ? hMask : 5u];
 }
 
 // appendPass is now in runtime.h as inline template
@@ -2194,11 +2182,6 @@ bool Timeline<Mask>::evaluate_source(
     }
 
     output.activeFusibleEffectsBB = output.activeMask & fusibleSlotsBB_;
-    for (usize t = 0; t < MEDIA_TYPE_NB; ++t) {
-        const Mask& tBB = byTypeBB_[t];
-        const u64 summary = tBB.any() ? (output.activeMask & tBB).summary() : 0ULL;
-        output.byTypeMap.set_direct(static_cast<MediaType>(t), summary);
-    }
     return true;
 }
 
@@ -2750,14 +2733,10 @@ bool Timeline<Mask>::finalize_plan_miss(
     uniformPassCount_ = 0;
     uniBucketCounts_.fill(0u);
     if (output.stageFxCount > 0u || output.bloomOpCount > 0u) {
+        static constexpr MultiArray<u8, 8> kRouteBucketLut = {{ 5u, 5u, 5u, 0u, 1u, 2u, 5u, 3u }};
         const auto fxRouteBucket = [&](EffectKind k) noexcept -> u32 {
-            switch (fx_contract(k).route) {
-                case FxRoute::Flicker: return 0u;
-                case FxRoute::Zoom:    return 1u;
-                case FxRoute::Shake:   return 2u;
-                case FxRoute::Shader:  return 3u;
-                default:               return 5u;
-            }
+            const u8 r = static_cast<u8>(fx_contract(k).route);
+            return (r < 8u) ? kRouteBucketLut[r] : 5u;
         };
         const u32 maxUniformJobs = slot_capacity();
         u32 totalUni = 0u;
@@ -3021,9 +3000,6 @@ bool Timeline<Mask>::finalize_plan_miss(
                 base.slot            = slot;
                 base.zIndex          = it.zIndex;
             }
-            for (usize t = 0; t < MEDIA_TYPE_NB; ++t) {
-                way.byTypeSummary[t] = output.byTypeMap.get(static_cast<MediaType>(t));
-            }
             if (dynFxJobCount_ > 0u) {
                 std::memcpy(pBase + offDynFx, dynFxJobs_.data(), dynFxJobCount_ * sizeof(DynFxJob));
             }
@@ -3174,9 +3150,6 @@ bool Timeline<Mask>::renderFromSource(
             output.passCount = way.passCount;
             output.kernelCount = way.kernelCount;
             output.passKindMask = way.passKindMask;
-            for (usize t = 0; t < MEDIA_TYPE_NB; ++t) {
-                output.byTypeMap.set_direct(static_cast<MediaType>(t), way.byTypeSummary[t]);
-            }
             // Zero-FxComp restore from compact contiguous arena slice (SKIP FrameItem[]/slotMap[] when !NeedFrameItems!)
             const u32 itemCnt = way.itemCount;
             if constexpr (NeedFrameItems) {

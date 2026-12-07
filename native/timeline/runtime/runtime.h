@@ -10,11 +10,11 @@
 #include "types.h"
 #include "memory.h"
 #include "ds.h"
-#include "timeline/bitboard.h"
+#include "geom/spatial.h"
 #include "timeline/group.h"
 #include "cache/zobrist.h"
 #include "core/history.h"
-#include "core/mark.h"
+#include "core/mask.h"
 #include "audio/script.h"
 #include "effect/fuse.h"
 #include <limits>
@@ -69,8 +69,8 @@ enum class RuntimePassKind : u8 {
 constexpr u32 RUNTIME_PASS_KIND_COUNT =
     static_cast<u32>(RuntimePassKind::Count);
 constexpr u32 RUNTIME_MAX_BLOOM_OPS = 16u;
-using PassKindBitmask = EnumBitmask<RuntimePassKind, u32>;
-using EffectKindBitmask = EnumBitmask<EffectKind, u32>;
+using PassKindBitmask   = Mask<RuntimePassKind, 32>;
+using EffectKindBitmask = Mask<EffectKind, 32>;
 
 [[nodiscard]] constexpr u8 pack_bloom_pass_meta(u32 opIdx, u32 levelCount, bool useColor) noexcept {
     return static_cast<u8>((opIdx & 0x0Fu) | ((levelCount & 0x07u) << 4u) | (useColor ? 0x80u : 0x00u));
@@ -349,7 +349,6 @@ struct Frame : public TimelineTraits<Mask>
     u64 effectDynamicZobrist;                                            // 8B
     u64 stageAuxMask;                                                    // 8B: pre-aggregated aux_bits across all stageFxCalls
     Mask activeFusibleEffectsBB;                                         // Mask::BLOCK_COUNT * 8B
-    MediaTypeBitboardMap byTypeMap;                                      // 64B (1 cacheline)
     // --- Các mảng dữ liệu (tĩnh cho Mask<u64[N]>, tự co giãn cho Mask<u64[], B>) ---
     typename Traits::template SlotArr<FrameItem> items;
     PassArr passes;
@@ -439,7 +438,6 @@ struct Frame : public TimelineTraits<Mask>
         effectDynamicZobrist = 0;
         stageAuxMask = 0ULL;
         activeFusibleEffectsBB.clear();
-        byTypeMap.clear();
         itemCount = 0;
         passCount = 0;
         passes[0].kind = RuntimePassKind::Sentinel;
@@ -582,7 +580,6 @@ struct alignas(64) PlanTTEntry {
     double momentEndMs = -1.0;
     Mask activeMask;
     Mask activeFusibleEffectsBB;
-    MultiArray<u64, MEDIA_TYPE_NB> byTypeSummary;
 
     [[nodiscard]] [[gnu::always_inline]] inline const effect::FxCall* stage_fx_ptr(const u8* p) const noexcept { return reinterpret_cast<const effect::FxCall*>(p); }
     [[nodiscard]] [[gnu::always_inline]] inline const BloomOp*        bloom_ops_ptr(const u8* p) const noexcept { return reinterpret_cast<const BloomOp*>(p + offBloomOps); }

@@ -115,7 +115,8 @@ void main() {
     float c = cos(u_quadXform.z);
     float s = sin(u_quadXform.z);
     vec2 worldPos = vec2(localPos.x * c - localPos.y * s, localPos.x * s + localPos.y * c) + u_quadXform.xy;
-    gl_Position = vec4(worldPos * u_invResZ.xy + vec2(-1.0, 1.0), u_invResZ.z, 1.0);
+    float yBias = (u_invResZ.y > 0.0) ? -1.0 : 1.0;
+    gl_Position = vec4(worldPos.x * u_invResZ.x - 1.0, worldPos.y * u_invResZ.y + yBias, u_invResZ.z, 1.0);
 }
 )";
 // Hardware-Instanced Dirty-Tile Quad Vertex Shader (Spatial<16,16> SWAR Disjoint Tile Quads -> 0 glScissor bloat!)

@@ -552,7 +552,8 @@ void main() {
     float c = cos(u_pivotRotZ.z);
     float s = sin(u_pivotRotZ.z);
     vec2 wp = vec2(rel.x * c - rel.y * s, rel.x * s + rel.y * c) + u_pivotRotZ.xy;
-    gl_Position = vec4(wp * u_invRes + vec2(-1.0, 1.0), u_pivotRotZ.w, 1.0);
+    float yBias = (u_invRes.y > 0.0) ? -1.0 : 1.0;
+    gl_Position = vec4(wp.x * u_invRes.x - 1.0, wp.y * u_invRes.y + yBias, u_pivotRotZ.w, 1.0);
 }
 )";
 
@@ -1082,7 +1083,7 @@ void main() {
                 if (renderMode == QUAD_MODE_COLOR || texId == 0u) return true;
                 const Render::TexArrayRef* ta = (!needsDynSampler2D)
                     ? host.lookup_texture_array(texId) : nullptr;
-                if (ta != nullptr && ta->slice < 2048u)
+                if (ta != nullptr && ta->is_array_slice())
                 {
                     outTier      = ta->tier;
                     outSlice     = ta->slice;
@@ -1699,7 +1700,7 @@ void main() {
 #endif
         effect::FuseGpu fuseGpu_{};
         FrameDirty<MAX_TIMELINE_SLOTS> frameDirty_{};
-        FrameDirty<MAX_TIMELINE_SLOTS, SpatialBit256> dirty256_{};
+        FrameDirty<MAX_TIMELINE_SLOTS, Spatial<256>> dirty256_{};
         AlignedPtr<path::PathRasterizer::Scratch> pathScratch_{};
         inline path::PathRasterizer::Scratch& path_scratch() noexcept {
             if (!pathScratch_) [[unlikely]] pathScratch_ = make_unique_aligned<path::PathRasterizer::Scratch>();
@@ -1879,7 +1880,7 @@ void main() {
         u32 prewarmedRegimeGen_ = 0u;
         ChunkGrid<256> l2Grid_{};
         alignas(64) Telemetry sinkTelemetry_{};
-        alignas(64) MultiArray<SpatialBit256[], 256> cmdTiles256_{};
+        alignas(64) MultiArray<Spatial<256>[], 256> cmdTiles256_{};
 
 #if defined(STOCKCUT_HAS_GLES3)
         AlignedPtr<ItemSpecPlanTT> itemSpecPlanTT_{};
@@ -2099,7 +2100,7 @@ void main() {
                 ensure_fbo_target(l2TileFbo_[i], l2TileTex_[i], l2TileW_[i], l2TileH_[i], w, h, GL_LINEAR);
             }
         }
-        // Unified FrameDirty<Slots, SpatialBit256> for 4K Disjoint Multi-Rect Partial Update (0 duplicate struct!)
+        // Unified FrameDirty<Slots, Spatial<256>> for 4K Disjoint Multi-Rect Partial Update (0 duplicate struct!)
         void release_pass_rt(PassRenderTarget& rt) noexcept
         {
             if (rt.fbo != 0u) { glDeleteFramebuffers(1, &rt.fbo); rt.fbo = 0u; }
@@ -2276,8 +2277,8 @@ void main() {
                 gpuState_.set_depth_test<false>();
                 gpuState_.set_blend<false>();
                 GLuint curInTex = inTex;
-                const float invW2 =  2.0f / static_cast<float>(ppW);
-                const float negH2 = -2.0f / static_cast<float>(ppH);
+                const float invW2 = 2.0f / static_cast<float>(ppW);
+                const float posH2 = 2.0f / static_cast<float>(ppH); // Keep intermediate FBOs in self-dual Y-down (v=0 at top)!
                 for (u32 e = 0u; e + 1u < itemPlan.epochCount; ++e)
                 {
                     const u32 dstIdx = ((e & 1u) == 0u || rtB == INVALID_U32) ? rtA : rtB;
@@ -2294,7 +2295,7 @@ void main() {
                             itemPlan, itemPlan.epochs[e], curInTex,
                             eQX, eQY, eQW, eQH,
                             ppW * 0.5f, ppH * 0.5f, 0.0f, ePad,
-                            invW2, negH2, 0.0f, 1u))
+                            invW2, posH2, 0.0f, 1u))
                     {
                         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
                         curInTex = dstRt.tex;
@@ -2830,7 +2831,7 @@ void main() {
             if (mode != QUAD_MODE_COLOR && texId != 0)
             {
                 const Render::TexArrayRef *ta = lookup_texture_array(texId);
-                if (ta != nullptr && ta->slice < 2048u)
+                if (ta != nullptr && ta->is_array_slice())
                 {
                     texTier  = ta->tier;
                     texSlice = ta->slice;
@@ -2915,7 +2916,7 @@ void main() {
             if (mode != QUAD_MODE_COLOR && texId != 0u)
             {
                 const Render::TexArrayRef *ta = lookup_texture_array(texId);
-                if (ta != nullptr && ta->slice < 2048u) [[likely]]
+                if (ta != nullptr && ta->is_array_slice()) [[likely]]
                 {
                     if (ta->uvScaleX < 0.9999f || ta->uvScaleY < 0.9999f) [[unlikely]]
                     {
@@ -2923,7 +2924,7 @@ void main() {
                             r4.x, r4.y, r4.z, r4.w, xf.x, xf.y, xf.z,
                             c4.x, c4.y, c4.z, c4.w,
                             texId, static_cast<float>(mode), 0u,
-                            0.0f, 1.0f, 1.0f, 0.0f, whiteTex);
+                            0.0f, 0.0f, 1.0f, 1.0f, whiteTex);
                         return;
                     }
                     texTier  = ta->tier;
@@ -2935,7 +2936,7 @@ void main() {
                         r4.x, r4.y, r4.z, r4.w, xf.x, xf.y, xf.z,
                         c4.x, c4.y, c4.z, c4.w,
                         texId, static_cast<float>(mode), 0u,
-                        0.0f, 1.0f, 1.0f, 0.0f, whiteTex);
+                        0.0f, 0.0f, 1.0f, 1.0f, whiteTex);
                     return;
                 }
             }
@@ -3525,7 +3526,7 @@ void main() {
             Vec4f& outFitBox, Vec4f& outUv) noexcept
         {
             outFitBox = Vec4f{0.0f, 0.0f, 1.0f, 1.0f};
-            outUv     = Vec4f{0.0f, 1.0f, 1.0f, 0.0f};
+            outUv     = Vec4f{0.0f, 0.0f, 1.0f, 1.0f};
             if (bw <= 0.0f || bh <= 0.0f) return;
 
             const u8 rawOrd = sf.get_value<u8, surf::bit::FIT_LO, 3>();
@@ -3533,9 +3534,8 @@ void main() {
 
             const Render::TexArrayRef* ta = (texId != 0u) ? lookup_texture_array(texId) : nullptr;
             if (!ta) return;
-            const float tierDim = static_cast<float>(Render::kTexArrayTierDim[ta->tier]);
-            const float natW = max(1.0f, ta->uvScaleX * tierDim);
-            const float natH = max(1.0f, ta->uvScaleY * tierDim);
+            const float natW = max(1.0f, ta->nat_width());
+            const float natH = max(1.0f, ta->nat_height());
             const float posX = clamp(sf.reg[surf::reg::OBJ_POS_X], 0.0f, 1.0f);
             const float posY = clamp(sf.reg[surf::reg::OBJ_POS_Y], 0.0f, 1.0f);
 
@@ -3559,7 +3559,7 @@ void main() {
                     const float sc = max(w / nw, h / nh);
                     const float dw = max(1.0f, nw * sc), dh = max(1.0f, nh * sc);
                     const float dx = (w - dw) * px, dy = (h - dh) * py;
-                    uv = Vec4f{ -dx / dw, 1.0f - (-dy / dh), (w - dx) / dw, 1.0f - ((h - dy) / dh) };
+                    uv = Vec4f{ -dx / dw, -dy / dh, (w - dx) / dw, (h - dy) / dh };
                 },
                 // 3: None
                 [](float w, float h, float nw, float nh, float px, float py, Vec4f& box, Vec4f& uv) noexcept {
@@ -3571,7 +3571,7 @@ void main() {
                         return;
                     }
                     box = Vec4f{ vx0 / w, vy0 / h, vx1 / w, vy1 / h };
-                    uv  = Vec4f{ (vx0 - dx) / nw, 1.0f - (vy0 - dy) / nh, (vx1 - dx) / nw, 1.0f - (vy1 - dy) / nh };
+                    uv  = Vec4f{ (vx0 - dx) / nw, (vy0 - dy) / nh, (vx1 - dx) / nw, (vy1 - dy) / nh };
                 }
             }};
             if (effOrd < 4u) kFitLut[effOrd](bw, bh, natW, natH, posX, posY, outFitBox, outUv);
@@ -3624,7 +3624,8 @@ void main() {
             float itemOpacity,
             u32 texId, u32 renderMode, u32 zRank, float invMaxZ,
             GLuint whiteTex,
-            const surf::Slab* maskSlab = nullptr) noexcept
+            const surf::Slab* maskSlab = nullptr,
+            bool yDownFbo = false) noexcept
         {
 #if defined(STOCKCUT_HAS_GLES3)
             if (!ensure_css_surface_program() || bw <= 0.0f || bh <= 0.0f) return;
@@ -3650,13 +3651,13 @@ void main() {
 
             const bool hasTex = (renderMode == QUAD_MODE_TEXTURE) && (texId != 0u);
             Vec4f fitBox{0.0f, 0.0f, 1.0f, 1.0f};
-            Vec4f fitUv{0.0f, 1.0f, 1.0f, 0.0f};
+            Vec4f fitUv{0.0f, 0.0f, 1.0f, 1.0f};
             u32 texTier = 4u, texSlice = 0u;
             float minU = 0.0f, minV = 0.0f, maxU = 1.0f, maxV = 1.0f;
             if (hasTex) {
                 resolve_object_fit(bw, bh, texId, sf, fitBox, fitUv);
                 const Render::TexArrayRef* ta = lookup_texture_array(texId);
-                if (ta != nullptr && ta->slice < 2048u) {
+                if (ta != nullptr && ta->is_array_slice()) {
                     texTier = ta->tier;
                     texSlice = ta->slice;
                     const float halfTex = 0.5f / static_cast<float>(Render::kTexArrayTierDim[ta->tier]);
@@ -3686,7 +3687,7 @@ void main() {
             gpuState_.bind_texture_dynamic(4u, (hasTex && texTier == 4u) ? static_cast<GLuint>(texId) : whiteTex);
             gpuState_.bind_vao(get_quad_vao());
 
-            glUniform2f(locCssInvRes_, 2.0f / static_cast<float>(vpW), -2.0f / static_cast<float>(vpH));
+            glUniform2f(locCssInvRes_, 2.0f / static_cast<float>(vpW), (yDownFbo ? 2.0f : -2.0f) / static_cast<float>(vpH));
             glUniform4f(locCssBox_, bx - originX, by - originY, bw, bh);
             glUniform4f(locCssPivotRotZ_, pivotX - originX, pivotY - originY, rotRad, ndcZ);
             glUniform4f(locCssPad_, padL, padT, padR, padB);
@@ -3727,9 +3728,8 @@ void main() {
                         if (layerTexId != 0u) {
                             taM = lookup_texture_array(layerTexId);
                             if (taM) {
-                                const float td = static_cast<float>(Render::kTexArrayTierDim[taM->tier]);
-                                texNatW = taM->uvScaleX * td;
-                                texNatH = taM->uvScaleY * td;
+                                texNatW = taM->nat_width();
+                                texNatH = taM->nat_height();
                             }
                         }
                     }
@@ -3739,15 +3739,15 @@ void main() {
                     if (layerTexId != 0u && mTexId == 0u) {
                         mTexId = layerTexId;
                         mTexLayerIdx = static_cast<i32>(li);
-                        float mu0 = 0.0f, mv0 = 1.0f, mu1 = 1.0f, mv1 = 0.0f;
-                        if (taM && taM->slice < 2048u) {
+                        float mu0 = 0.0f, mv0 = 0.0f, mu1 = 1.0f, mv1 = 1.0f;
+                        if (taM && taM->is_array_slice()) {
                             mTexTier = taM->tier;
                             mTexSlice = taM->slice;
                             const float ht = 0.5f / static_cast<float>(Render::kTexArrayTierDim[taM->tier]);
                             mu0 = ht;
                             mu1 = max(ht, taM->uvScaleX - ht);
-                            mv0 = max(ht, taM->uvScaleY - ht);
-                            mv1 = ht;
+                            mv0 = ht;
+                            mv1 = max(ht, taM->uvScaleY - ht);
                         }
                         mGeom[li * 4u + 0u] = mu0;
                         mGeom[li * 4u + 1u] = mv0;
@@ -3977,7 +3977,7 @@ void main() {
                                 const float itemOp = (m.slot != ROOT_SLOT_SENTINEL) ? pos.eval_xform4(m.slot).y : a;
                                 draw_css_surface_quad(*surfPtr, 0.0f, 0.0f, boundsW, boundsH, boundsW * 0.5f, boundsH * 0.5f, 0.0f,
                                                       -static_cast<float>(haloU), -static_cast<float>(haloU),
-                                                      r, g, b, a, itemOp, texId, m.renderMode, 0u, 0.0f, whiteTex, maskSlab);
+                                                      r, g, b, a, itemOp, texId, m.renderMode, 0u, 0.0f, whiteTex, maskSlab, true);
                                 gpuState_.bind_framebuffer(prevFbo, prevW, prevH);
                                 if (prevSc) gpuState_.set_scissor<true>();
                                 if (prevDt) gpuState_.set_depth_test<true>();
@@ -4041,7 +4041,7 @@ void main() {
                                     tcx, tcy, rotRad + ud.rot,
                                     r, g, b, uaAlpha,
                                     texId, static_cast<float>(m.renderMode), 0u,
-                                    u0, 1.0f - v0, u1, 1.0f - v1,
+                                    u0, v0, u1, v1,
                                     whiteTex);
                             }
                             if (activeBlend_ != Blend::Normal) apply_blend(Blend::Normal, whiteTex);
@@ -4615,9 +4615,8 @@ void main() {
                 if (m.renderMode != QUAD_MODE_COLOR && cTexId != 0u)
                 {
                     const Render::TexArrayRef *ta = (!needsDynSampler2D) ? lookup_texture_array(cTexId) : nullptr;
-                    if (ta)
+                    if (ta != nullptr && ta->is_array_slice())
                     {
-                        assert(ta->tier < Render::kTexArrayTierCount);
                         texTier   = ta->tier;
                         texSlice  = ta->slice;
                         uvScaleX  = ta->uvScaleX;
@@ -4714,7 +4713,14 @@ void main() {
                     const i32 iy1 = clamp<i32>(static_cast<i32>(std::ceil(sy1)) + 1,  0, static_cast<i32>(dstH));
                     if (ix1 <= ix0 || iy1 <= iy0) return true;
                     gpuState_.set_scissor<true>();
-                    glScissor(ix0, static_cast<i32>(dstH) - iy1, ix1 - ix0, iy1 - iy0);
+                    if (!hasClip) {
+                        i32 qx = 0, qy = 0, qw = 0, qh = 0;
+                        render::Pacer::quantize_scissor(ix0, static_cast<i32>(dstH) - iy1, ix1 - ix0, iy1 - iy0,
+                                                        static_cast<i32>(dstW), static_cast<i32>(dstH), qx, qy, qw, qh);
+                        glScissor(qx, qy, qw, qh);
+                    } else {
+                        glScissor(ix0, static_cast<i32>(dstH) - iy1, ix1 - ix0, iy1 - iy0);
+                    }
                 }
                 else
                 {
@@ -5153,7 +5159,7 @@ void main() {
     }
     float get_vsync_period_ms() const noexcept
     {
-        return vsyncPacer_.vsyncPeriodMs;
+        return (vsyncPacer_.governedCadenceMs > 2.5f) ? vsyncPacer_.governedCadenceMs : vsyncPacer_.vsyncPeriodMs;
     }
     u32 step_jit_lookahead(double nowMs, double horizonMs) noexcept
     {
@@ -5340,15 +5346,11 @@ void main() {
         (void)texId;
 #endif
     }
-    bool register_texture_dims(u32 texId, u32 width, u32 height) noexcept
+    bool register_texture_dims(u32 texId, u32 width, u32 height, bool isDynamic = false) noexcept
     {
-        if (texId == 0u || width == 0u || height == 0u || width > 4096u || height > 4096u)
+        if (texId == 0u || width == 0u || height == 0u)
             return false;
-        const u32 maxDim = max(width, height);
-        const u16 tier = (maxDim <= 512u) ? 0u : (maxDim <= 1024u) ? 1u : (maxDim <= 2048u) ? 2u : 3u;
-        const u32 tierDim = kTexArrayTierDim[tier];
-        const float uvScaleX = static_cast<float>(width)  / static_cast<float>(tierDim);
-        const float uvScaleY = static_cast<float>(height) / static_cast<float>(tierDim);
+        const bool useDyn2D = isDynamic || (width > 4096u || height > 4096u);
 
         if (texArrayTable_.capacity() == 0u || (texArrayCount_ + 1u) * 2u >= texArrayTable_.capacity()) [[unlikely]]
         {
@@ -5357,6 +5359,36 @@ void main() {
         }
         const u32 mask = texArrayTable_.capacity() - 1u;
         u32 idx = hash_resource_id(texId) & mask;
+
+        if (useDyn2D)
+        {
+            for (;;)
+            {
+                TexArrayRef& e = texArrayTable_[idx];
+                if (e.texId == texId)
+                {
+                    e = TexArrayRef{ texId, 4u, 0xFFFFu, static_cast<float>(width), static_cast<float>(height) };
+                    break;
+                }
+                if (e.texId == 0u)
+                {
+                    e = TexArrayRef{ texId, 4u, 0xFFFFu, static_cast<float>(width), static_cast<float>(height) };
+                    ++texArrayCount_;
+                    break;
+                }
+                idx = (idx + 1u) & mask;
+            }
+            ++mediaEpoch_;
+            if (mediaEpoch_ == 0u) mediaEpoch_ = 1u;
+            return true;
+        }
+
+        const u32 maxDim = max(width, height);
+        const u16 tier = (maxDim <= 512u) ? 0u : (maxDim <= 1024u) ? 1u : (maxDim <= 2048u) ? 2u : 3u;
+        const u32 tierDim = kTexArrayTierDim[tier];
+        const float uvScaleX = static_cast<float>(width)  / static_cast<float>(tierDim);
+        const float uvScaleY = static_cast<float>(height) / static_cast<float>(tierDim);
+
         u16 slice = 0u;
         TexArrayRef* slotPtr = nullptr;
         for (;;)
@@ -5625,7 +5657,7 @@ void main() {
             fillRgba, strokeRgba, strokeWidth,
             fillRule ? path::PathFillRule::EvenOdd : path::PathFillRule::NonZero,
             (lineCap == 1u) ? path::PathLineCap::Round : ((lineCap == 2u) ? path::PathLineCap::Square : path::PathLineCap::Butt),
-            true, pathRgba_.get(), &path_scratch());
+            false, pathRgba_.get(), &path_scratch());
         u32 texId = get_slot_texture(slot);
         if (!texId) texId = alloc_texture();
         if (!texId) return 0u;
@@ -6175,7 +6207,7 @@ void main() {
                         const QuadMeta m = ctx.qp.meta[ci];
                         const Vec4f r4 = ctx.qp.rect4[ci];
                         if (__builtin_expect(m.visible == 0u || r4.z <= 0.0f || r4.w <= 0.0f, 0)) {
-                            bc.barrier.update_layer(zRank, SpatialBit256{}, SpatialBit256{});
+                            bc.barrier.update_layer(zRank, Spatial<256>{}, Spatial<256>{});
                             return;
                         }
                         const u8 fl = ctx.qp.flags[ci];
@@ -6183,7 +6215,7 @@ void main() {
                         const bool canCpuCull = (m.renderMode != QUAD_MODE_TEXT) && ((fl & QCMD_HAS_UNITS) == 0u);
                         if (!canCpuCull) {
                             bc.barrier.update_layer(
-                                zRank, SpatialBit256(~0ULL, ~0ULL, ~0ULL, ~0ULL), SpatialBit256{});
+                                zRank, Spatial<256>(~0ULL, ~0ULL, ~0ULL, ~0ULL), Spatial<256>{});
                             return;
                         }
                         float padPx = 0.0f;
@@ -8673,6 +8705,7 @@ void main() {
                                       (width == lastW_) && (height == lastH_) &&
                                       (lastParamKey_ != 0ULL) && (sceneTex_ != 0) &&
                                       sceneFboValid_ && (nowMs >= lastNowMs_);
+        vsyncPacer_.begin_frame(width, height, gpuTimer_.emaGpuMs);
         const auto activeIntrinsicVis = nextSt.activeBB & pos.template by_dynamic_axis_bb<DynamicAxis::IntrinsicVisual>();
         const auto activeDynamicFxBB = nextSt.activeBB & scene_rt().dynamic_fx_slots_bb();
         const bool hasActiveVisualMotion = nextSt.dirtyBB.any() || activeIntrinsicVis.any() || activeDynamicFxBB.any() || hasActiveGroupMotion;
@@ -8965,17 +8998,17 @@ void main() {
             }
             const float fW = static_cast<float>(width);
             const float fH = static_cast<float>(height);
-            auto computeCmdSpatial256 = [&](u32 ci) noexcept -> SpatialBit256 {
+            auto computeCmdSpatial256 = [&](u32 ci) noexcept -> Spatial<256> {
                 const QuadMeta m = qp.meta[ci];
                 if (m.slot == ROOT_SLOT_SENTINEL)
                 {
-                    SpatialBit256 full;
+                    Spatial<256> full;
                     full.fill_all();
                     return full;
                 }
-                if (m.visible == 0u) return SpatialBit256{};
+                if (m.visible == 0u) return Spatial<256>{};
                 const Vec4f r4 = qp.rect4[ci];
-                if (r4.z <= 0.0f || r4.w <= 0.0f) return SpatialBit256{};
+                if (r4.z <= 0.0f || r4.w <= 0.0f) return Spatial<256>{};
                 float padPx = 2.0f;
                 if ((qp.flags[ci] & QCMD_HAS_SPEC) != 0u)
                 {
@@ -8986,7 +9019,7 @@ void main() {
                 float ix0 = 0.0f, iy0 = 0.0f, ix1 = 0.0f, iy1 = 0.0f;
                 compute_quad_outer_and_inner(r4, qp.xform4[ci], padPx, false,
                                              ox0, oy0, ox1, oy1, ix0, iy0, ix1, iy1);
-                return SpatialBit256::from_aabb_outer(ox0, oy0, ox1, oy1, fW, fH);
+                return Spatial<256>::from_aabb_outer(ox0, oy0, ox1, oy1, fW, fH);
             };
 
             const bool canIncremental256 =
@@ -8998,7 +9031,7 @@ void main() {
                 dirty256_.begin_frame(slotCap);
                 for (u32 ci = 0u; ci < cmdCount; ++ci)
                 {
-                    const SpatialBit256 sp = computeCmdSpatial256(ci);
+                    const Spatial<256> sp = computeCmdSpatial256(ci);
                     cmdTiles256_[ci] = sp;
                     const u16 s = qp.meta[ci].slot;
                     if (s != ROOT_SLOT_SENTINEL && s < slotCap)
@@ -9006,7 +9039,7 @@ void main() {
                         dirty256_.mark_slot_tiles(s, sp);
                     }
                 }
-                const SpatialBit256 dirty256 = dirty256_.accumulate_dirty(movingVisBB);
+                const Spatial<256> dirty256 = dirty256_.accumulate_dirty(movingVisBB);
                 const u32 dirtyTileCount = dirty256.popcount();
                 if (dirtyTileCount > 0u && dirtyTileCount <= 112u)
                 {
@@ -9050,7 +9083,7 @@ void main() {
                         gpuState_.set_blend<true>();
                         gpuState_.set_blend_func_separate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
                         begin_batch_pass<false>(width, height, 0.0f);
-                        const SpatialBit256 rectMask = SpatialBit256::from_tile_box(c0, r0, c1, r1);
+                        const Spatial<256> rectMask = Spatial<256>::from_tile_box(c0, r0, c1, r1);
                         for (u32 ci = startIdx; ci < cmdCount; ++ci)
                         {
                             if (cmdTiles256_[ci].intersects(rectMask))
@@ -9258,7 +9291,7 @@ void main() {
             isSeeked || postFxJustEnded || !sceneFboValid_ || isDirectNoPost || usesHistoryRing || hasPostProcessingEffect || hasActiveGroupMotion || hasProjective;
         if (!forceFullNoDirty)
         {
-            const Mask &dirtySlotsBB = nextSt.dirtyBB;
+            const Mask &dirtySlotsBB = movingVisBB;
             frameDirty.begin_frame(pos.capacity_slots());
             const double dWidth  = static_cast<double>(width);
             const double dHeight = static_cast<double>(height);
@@ -9568,7 +9601,7 @@ void main() {
     u32 Render::render_effect_preview(const char* effectId, u32 srcTexId, u32 width, u32 height, double nowMs, double durMs, float bassLevelOverride, i32 bassHitOverride, u8* dstRgba) noexcept {
         return ensure_impl().render_effect_preview(effectId, srcTexId, width, height, nowMs, durMs, bassLevelOverride, bassHitOverride, dstRgba);
     }
-    bool Render::register_texture_dims(u32 texId, u32 width, u32 height) noexcept { return ensure_impl().register_texture_dims(texId, width, height); }
+    bool Render::register_texture_dims(u32 texId, u32 width, u32 height, bool isDynamic) noexcept { return ensure_impl().register_texture_dims(texId, width, height, isDynamic); }
     const Render::TexArrayRef* Render::lookup_texture_array(u32 texId) const noexcept { return impl_ ? impl_->lookup_texture_array(texId) : nullptr; }
     u32 Render::get_tex_array_handle(u32 tier) const noexcept { return impl_ ? impl_->get_tex_array_handle(tier) : 0u; }
     u32 Render::get_tex_array_slice_count(u32 tier) const noexcept { return impl_ ? impl_->get_tex_array_slice_count(tier) : 0u; }

@@ -20,7 +20,7 @@
 #include "types.h"
 #include "memory.h"
 #include "history.h"
-#include "mark.h"
+#include "mask.h"
 
 namespace stockcut {
 

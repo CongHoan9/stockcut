@@ -18,7 +18,7 @@
 // Hàng đợi truyền dữ liệu vi sai (Partial State Transfer) từ CPU RAM -> GPU VBO
 // Không qua trung gian JavaScript.
 // ============================================================================
-#include "timeline/bitboard.h"
+#include "geom/spatial.h"
 #include "fields.h"
 #if defined(__has_include)
     #if __has_include(<GLES3/gl3.h>)

@@ -16,7 +16,7 @@
 #include <type_traits>
 #include "types.h"
 #include "ds.h"
-#include "mark.h"
+#include "mask.h"
 #include "../geom/rect.h"
 
 namespace stockcut {

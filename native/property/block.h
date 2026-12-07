@@ -22,7 +22,7 @@
 #include "../core/types.h"
 #include "../core/memory.h"
 #include "../core/ds.h"
-#include "../core/mark.h"
+#include "../core/mask.h"
 
 #if defined(__wasm_simd128__)
 #include <wasm_simd128.h>
@@ -49,9 +49,9 @@ struct alignas(16) Block {
     static constexpr usize kBitBlocks  = BitBlocks;
     static constexpr usize kRegBlocks  = RegBlocks;
 
-    Mask<u64[BitBlocks]> bits;              // Tier 1: Bool, Enum (1..6 bit), Flags, Mode
-    Mask<u64[RegBlocks]> active;            // Tier 2: Presence / Active Float Mask
-    MultiArray<float, FloatCount> reg; // Tier 3: Continuous float registers (NO {})
+    Mask<u64[BitBlocks]> bits;                  // Tier 1: Bool, Enum (1..6 bit), Flags, Mode
+    Mask<u64[RegBlocks]> active;                // Tier 2: Presence / Active Float Mask
+    alignas(16) MultiArray<float, FloatCount> reg; // Tier 3: 16B SIMD128-aligned float registers (NO {})
 
     // ------------------------------------------------------------------------
     // STOCKFISH-STYLE UNIFIED DIRECT REGISTER & BIT ACCESS (RAW, DECISIVE, ZERO-FLAG)
@@ -116,8 +116,52 @@ struct alignas(16) Block {
     }
 
     // Pure Data-Plane SIMD128 Overwrite ("Ghi De"): 0 if, 0 loop!
-    // Allows masked register + bitplane overwrite (for CSS inheritance & !important precedence)
-    // while preserving reg[6] when multiplying opacity separately.
+    // Hoists per-64-reg allowWord once per word, uniting active mask merge + 4-lane v128 bitselect.
+    template <bool PreserveReg6 = true, bool HasAllowMask = true>
+    [[gnu::always_inline]] inline void overwrite_from_impl(
+        const Block& base,
+        const Block& parent,
+        const Mask<u64[RegBlocks]>& parentAllowMask,
+        u64 parentBitAllowMask
+    ) noexcept {
+        static_assert((FloatCount % 4u) == 0u, "FloatCount must be vec4-aligned");
+        bits = base.bits;
+        bits.words[0] = (base.bits.words[0] & ~parentBitAllowMask) | (parent.bits.words[0] & parentBitAllowMask);
+#if defined(__wasm_simd128__)
+        const v128_t vBit  = wasm_i32x4_make(1, 2, 4, 8);
+        const v128_t vZero = wasm_i32x4_splat(0);
+#endif
+        #pragma clang loop unroll(full)
+        for (usize k = 0; k < RegBlocks; ++k) {
+            u64 allow = HasAllowMask ? (parent.active.words[k] & parentAllowMask.words[k]) : parent.active.words[k];
+            if constexpr (PreserveReg6 && FloatCount > 6u) {
+                if (k == 0u) allow &= ~(1ULL << 6u);
+            }
+            active.words[k] = base.active.words[k] | allow;
+            constexpr usize kWordFloats = 64u;
+            const usize iBegin = k * kWordFloats;
+            const usize iEnd   = ((iBegin + kWordFloats) < FloatCount) ? (iBegin + kWordFloats) : FloatCount;
+#if defined(__wasm_simd128__)
+            #pragma clang loop unroll(full)
+            for (usize i = iBegin; i < iEnd; i += 4u) {
+                const i32 nib = static_cast<i32>((allow >> (i & 63u)) & 0xFu);
+                const v128_t laneMask = wasm_i32x4_ne(wasm_v128_and(wasm_i32x4_splat(nib), vBit), vZero);
+                const v128_t vBase = wasm_v128_load(&base.reg[i]);
+                const v128_t vPar  = wasm_v128_load(&parent.reg[i]);
+                wasm_v128_store(&reg[i], wasm_v128_bitselect(vPar, vBase, laneMask));
+            }
+#else
+            #pragma clang loop unroll(full)
+            for (usize i = iBegin; i < iEnd; ++i) {
+                const u32 sel = 0u - static_cast<u32>((allow >> (i & 63u)) & 1ULL);
+                const u32 b = std::bit_cast<u32>(base.reg[i]);
+                const u32 p = std::bit_cast<u32>(parent.reg[i]);
+                reg[i] = std::bit_cast<float>((p & sel) | (b & ~sel));
+            }
+#endif
+        }
+    }
+
     template <bool PreserveReg6 = true>
     [[gnu::always_inline]] inline void overwrite_from(
         const Block& base,
@@ -125,53 +169,11 @@ struct alignas(16) Block {
         const Mask<u64[RegBlocks]>& parentAllowMask,
         u64 parentBitAllowMask = 0ULL
     ) noexcept {
-        static_assert((FloatCount % 4u) == 0u, "FloatCount must be vec4-aligned");
-        bits = base.bits;
-        if (parentBitAllowMask != 0ULL) {
-            bits.words[0] = (base.bits.words[0] & ~parentBitAllowMask) | (parent.bits.words[0] & parentBitAllowMask);
-        }
-        active = base.active;
-        for (usize k = 0; k < RegBlocks; ++k) {
-            u64 allow = parent.active.words[k] & parentAllowMask.words[k];
-            if constexpr (PreserveReg6) {
-                if (k == 0u) allow &= ~(1ULL << 6u);
-            }
-            active.words[k] |= allow;
-        }
-#if defined(__wasm_simd128__)
-        const v128_t vBit  = wasm_i32x4_make(1, 2, 4, 8);
-        const v128_t vZero = wasm_i32x4_splat(0);
-        #pragma clang loop unroll(full)
-        for (usize i = 0; i < FloatCount; i += 4) {
-            u64 w = parent.active.words[i >> 6] & parentAllowMask.words[i >> 6];
-            if constexpr (PreserveReg6 && FloatCount > 6u) {
-                if ((i >> 6) == 0u) w &= ~(1ULL << 6u);
-            }
-            const i32 nib = static_cast<i32>((w >> (i & 63u)) & 0xFu);
-            const v128_t laneMask = wasm_i32x4_ne(wasm_v128_and(wasm_i32x4_splat(nib), vBit), vZero);
-            const v128_t vBase = wasm_v128_load(&base.reg[i]);
-            const v128_t vPar  = wasm_v128_load(&parent.reg[i]);
-            wasm_v128_store(&reg[i], wasm_v128_bitselect(vPar, vBase, laneMask));
-        }
-#else
-        #pragma clang loop unroll(full)
-        for (usize i = 0; i < FloatCount; ++i) {
-            u64 w = parent.active.words[i >> 6] & parentAllowMask.words[i >> 6];
-            if constexpr (PreserveReg6) {
-                if ((i >> 6) == 0u) w &= ~(1ULL << 6u);
-            }
-            const u32 sel = 0u - static_cast<u32>((w >> (i & 63u)) & 1ULL);
-            const u32 b = std::bit_cast<u32>(base.reg[i]);
-            const u32 p = std::bit_cast<u32>(parent.reg[i]);
-            reg[i] = std::bit_cast<float>((p & sel) | (b & ~sel));
-        }
-#endif
+        overwrite_from_impl<PreserveReg6, true>(base, parent, parentAllowMask, parentBitAllowMask);
     }
 
     [[gnu::always_inline]] inline void overwrite_from(const Block& base, const Block& parent) noexcept {
-        Mask<u64[RegBlocks]> allAllow;
-        allAllow.words.fill(~0ULL);
-        overwrite_from<true>(base, parent, allAllow, 0ULL);
+        overwrite_from_impl<true, false>(base, parent, active, 0ULL);
     }
 
     template <typename T, usize Addr, usize BitWidth = 0>
@@ -212,44 +214,44 @@ struct alignas(16) Block {
         }
     }
 
-    inline void clear() noexcept {
-        bits.clear();
-        active.clear();
-        std::memset(reg.data(), 0, sizeof(float) * FloatCount);
+    [[gnu::always_inline]] inline void clear() noexcept {
+        std::memset(static_cast<void*>(this), 0, sizeof(Block));
     }
 
     // ------------------------------------------------------------------------
-    // SIMD128 ZERO-BRANCH XOR FIELD DIFF (UPGRADE UTILITY ON EXISTING Block<>)
-    // Returns exact bitmask of float registers / discrete bits that differ.
+    // SIMD128 ZERO-BRANCH REGISTER-ACCUMULATED XOR FIELD DIFF
+    // Accumulates 64-bit diff word in CPU register before single store (0 stack RMW).
     // ------------------------------------------------------------------------
     [[nodiscard]] [[gnu::always_inline]] inline Mask<u64[RegBlocks]> diff_reg_mask(const Block& other) const noexcept {
         Mask<u64[RegBlocks]> diff;
+        #pragma clang loop unroll(full)
+        for (usize k = 0; k < RegBlocks; ++k) {
+            u64 acc = 0ULL;
+            const usize iBegin = k * 64u;
+            const usize iEnd   = ((iBegin + 64u) < FloatCount) ? (iBegin + 64u) : FloatCount;
 #if defined(__wasm_simd128__)
-        #pragma clang loop unroll(full)
-        for (usize i = 0; i < FloatCount; i += 4) {
-            const v128_t va = wasm_v128_load(&reg[i]);
-            const v128_t vb = wasm_v128_load(&other.reg[i]);
-            const u64 laneBits = static_cast<u64>(wasm_i32x4_bitmask(wasm_i32x4_ne(va, vb)));
-            diff.words[i >> 6] |= (laneBits << (i & 63u));
-        }
+            #pragma clang loop unroll(full)
+            for (usize i = iBegin; i < iEnd; i += 4u) {
+                const v128_t va = wasm_v128_load(&reg[i]);
+                const v128_t vb = wasm_v128_load(&other.reg[i]);
+                const u64 laneBits = static_cast<u64>(wasm_i32x4_bitmask(wasm_i32x4_ne(va, vb)));
+                acc |= (laneBits << (i & 63u));
+            }
 #else
-        #pragma clang loop unroll(full)
-        for (usize i = 0; i < FloatCount; ++i) {
-            const u32 a = std::bit_cast<u32>(reg[i]);
-            const u32 b = std::bit_cast<u32>(other.reg[i]);
-            diff.words[i >> 6] |= (static_cast<u64>(a != b) << (i & 63u));
-        }
+            #pragma clang loop unroll(full)
+            for (usize i = iBegin; i < iEnd; ++i) {
+                const u32 a = std::bit_cast<u32>(reg[i]);
+                const u32 b = std::bit_cast<u32>(other.reg[i]);
+                acc |= (static_cast<u64>(a != b) << (i & 63u));
+            }
 #endif
+            diff.words[k] = acc;
+        }
         return diff;
     }
 
     [[nodiscard]] [[gnu::always_inline]] inline Mask<u64[BitBlocks]> diff_bit_mask(const Block& other) const noexcept {
-        Mask<u64[BitBlocks]> diff;
-        #pragma clang loop unroll(full)
-        for (usize w = 0; w < BitBlocks; ++w) {
-            diff.words[w] = bits.words[w] ^ other.bits.words[w];
-        }
-        return diff;
+        return bits ^ other.bits;
     }
 };
 
@@ -267,9 +269,10 @@ namespace effect {
 
 using EffectBlock = effect::Huge;
 
-static_assert(sizeof(Block<16, 1>) == 80,  "Block<16, 1> must be 80 bytes");
-static_assert(sizeof(TextBlock)    == 112, "TextBlock must be 112 bytes");
-static_assert(sizeof(EffectBlock)  == 416, "EffectBlock must be 416 bytes");
+static_assert(sizeof(effect::Small)== 80  && (offsetof(effect::Small, reg) % 16u) == 0u, "Block<16, 1> must be 80 bytes & 16B-aligned reg");
+static_assert(sizeof(TextBlock)    == 112 && offsetof(TextBlock, reg) == 16u,           "TextBlock must be 112 bytes with reg at ABI offset 16");
+static_assert(sizeof(effect::Large)== 288 && (offsetof(effect::Large, reg) % 16u) == 0u,"effect::Large must be 288 bytes with 16B-aligned reg");
+static_assert(sizeof(EffectBlock)  == 416 && (offsetof(EffectBlock, reg) % 16u) == 0u,  "EffectBlock must be 416 bytes with 16B-aligned reg");
 static_assert(sizeof(Vec4f)        == 16 && std::is_trivially_copyable_v<Vec4f>, "Vec4f replaces duplicate RectF");
 
 // ============================================================================
@@ -314,16 +317,18 @@ template <typename T>
 #endif
 }
 
+// Single 16B-aligned quadratic easing basis table (shared by scalar & SIMD128 QuadPoly4; 0 duplicate LUT!)
+alignas(16) inline constexpr MultiArray<float, 5, 4> kQuadBasis = {{
+    {{ 0.0f,  1.0f,  0.0f, 0.0f }}, // 0: Linear
+    {{ 0.0f,  0.0f,  1.0f, 0.0f }}, // 1: EaseIn
+    {{ 0.0f,  2.0f, -1.0f, 0.0f }}, // 2: EaseOut
+    {{ 0.0f,  0.0f,  2.0f, 0.0f }}, // 3: EaseInOut[0..0.5)
+    {{-1.0f,  4.0f, -2.0f, 0.0f }}  // 4: EaseInOut[0.5..1]
+}};
+
 // Evaluate quadratic easing curve (mode 0..4) in 3 flops — exact parity with Horner::bake_quad_mode
 [[nodiscard]] [[gnu::always_inline]] inline float eval_quad_mode_scalar(u32 mode, float t) noexcept {
-    static constexpr MultiArray<float, 5, 3> kBasis = {{
-        {{ 0.0f,  1.0f,  0.0f }}, // 0: Linear
-        {{ 0.0f,  0.0f,  1.0f }}, // 1: EaseIn
-        {{ 0.0f,  2.0f, -1.0f }}, // 2: EaseOut
-        {{ 0.0f,  0.0f,  2.0f }}, // 3: EaseInOut[0..0.5)
-        {{-1.0f,  4.0f, -2.0f }}  // 4: EaseInOut[0.5..1]
-    }};
-    const auto& m = kBasis[mode];
+    const auto& m = kQuadBasis[mode];
     return (m[2] * t + m[1]) * t + m[0];
 }
 
@@ -610,15 +615,12 @@ struct alignas(32) Track {
         const usize n2 = static_cast<usize>(n) + 2u;
 
         // 1. Discover exact changed registers across all keyframes via SIMD128 diff
+        //    By bit-equality transitivity, diff(base, kf[i]) covers all inter-keyframe diffs in N passes (0 2N duplicate work!).
         Mask<u64[M::kRegBlocks]> changedRegs = forceAnimMask;
         Mask<u64[M::kBitBlocks]> changedBits;
         for (u32 i = 0u; i < n; ++i) {
             changedRegs |= baseState.diff_reg_mask(inKfs[i].state);
             changedBits |= baseState.diff_bit_mask(inKfs[i].state);
-            if (i > 0u) {
-                changedRegs |= inKfs[0].state.diff_reg_mask(inKfs[i].state);
-                changedBits |= inKfs[0].state.diff_bit_mask(inKfs[i].state);
-            }
         }
 
         const Mask<u64[M::kRegBlocks]> lerpMask  = changedRegs & M::kLerpMask;
@@ -795,12 +797,19 @@ struct alignas(32) Track {
         const float invSpan = invSpans[rawIdx];
 
         if (invSpan == 0.0f) {
-            // Plateau: direct O(1) scatter, 0 Horner, 0 lerp
+            // Plateau: direct O(1) scatter (with 1-op SIMD128 fast-path when AABB reg[0..3] are contiguous!)
             if (lerpCh > 0u) {
                 const u32 stride = lerp_stride();
                 const float* row = lerp_vals_ptr(arena) + static_cast<usize>(rawIdx) * stride;
                 const u8* addrs = lerp_addrs_ptr(arena);
-                for (u32 c = 0u; c < lerpCh; ++c) {
+                u32 c = 0u;
+#if defined(__wasm_simd128__)
+                if ((animRegMaskLo & 0x0Fu) == 0x0Fu) {
+                    wasm_v128_store(&outBlock.reg[0], wasm_v128_load(row));
+                    c = 4u;
+                }
+#endif
+                for (; c < lerpCh; ++c) {
                     outBlock.reg[addrs[c]] = row[c];
                 }
             }
@@ -843,22 +852,29 @@ struct alignas(32) Track {
                     }
                     hmKey = expectedKey;
                 }
-                alignas(16) MultiArray<float, HornerN> evVals;
-                if (stride == 4u) {
-                    hm.template eval_tau_fixed<1u>(linear, evVals.data());
+                if (lerpCh == 4u && (animRegMaskLo & 0x0Fu) == 0x0Fu) {
+                    // Direct 16B SIMD128 store straight into outBlock.reg[0..3] (0 stack buffer, 0 scatter!)
+                    hm.template eval_tau_fixed<1u>(linear, &outBlock.reg[0]);
                 } else {
-                    if constexpr (HornerN >= 8u) {
-                        if (stride == 8u) {
-                            hm.template eval_tau_fixed<2u>(linear, evVals.data());
-                        } else {
-                            hm.eval_tau(linear, evVals.data());
-                        }
+                    alignas(16) MultiArray<float, HornerN> evVals;
+                    if (stride == 4u) {
+                        hm.template eval_tau_fixed<1u>(linear, evVals.data());
+                    } else if constexpr (HornerN >= 8u) {
+                        if (stride == 8u) hm.template eval_tau_fixed<2u>(linear, evVals.data());
+                        else              hm.eval_tau(linear, evVals.data());
                     } else {
                         hm.eval_tau(linear, evVals.data());
                     }
-                }
-                for (u32 c = 0u; c < lerpCh; ++c) {
-                    outBlock.reg[addrs[c]] = evVals[c];
+                    u32 c = 0u;
+#if defined(__wasm_simd128__)
+                    if ((animRegMaskLo & 0x0Fu) == 0x0Fu) {
+                        wasm_v128_store(&outBlock.reg[0], wasm_v128_load(evVals.data()));
+                        c = 4u;
+                    }
+#endif
+                    for (; c < lerpCh; ++c) {
+                        outBlock.reg[addrs[c]] = evVals[c];
+                    }
                 }
             } else {
                 const float t = eval_quad_mode_scalar(quadMode, linear);
@@ -956,18 +972,11 @@ struct alignas(32) Track {
         const u64 expectedKey = (static_cast<u64>(epoch) << 32) |
                                 (static_cast<u64>(rawIdx) << 4) | static_cast<u64>(quadMode);
         if (__builtin_expect(poly.key != expectedKey, 0)) {
-            static constexpr MultiArray<float, 5, 3> kBasis = {{
-                {{ 0.0f,  1.0f,  0.0f }},
-                {{ 0.0f,  0.0f,  1.0f }},
-                {{ 0.0f,  2.0f, -1.0f }},
-                {{ 0.0f,  0.0f,  2.0f }},
-                {{-1.0f,  4.0f, -2.0f }}
-            }};
             const u32 stride = lerp_stride();
             const float* r0 = lerp_vals_ptr(arena) + static_cast<usize>(rawIdx) * stride;
             const float* r1 = r0 + stride;
             const u8* addrs = lerp_addrs_ptr(arena);
-            const auto& m = kBasis[quadMode];
+            const auto& m = kQuadBasis[quadMode];
             if constexpr (SingleReg < 0xFFFFu) {
                 poly.c0[0] = baseRegs[SingleReg];
                 poly.c1[0] = 0.0f;
@@ -982,17 +991,28 @@ struct alignas(32) Track {
                     }
                 }
             } else {
-                poly.c0[0] = baseRegs[0]; poly.c0[1] = baseRegs[1];
-                poly.c0[2] = baseRegs[2]; poly.c0[3] = baseRegs[3];
-                poly.c1[0] = 0.0f; poly.c1[1] = 0.0f; poly.c1[2] = 0.0f; poly.c1[3] = 0.0f;
-                poly.c2[0] = 0.0f; poly.c2[1] = 0.0f; poly.c2[2] = 0.0f; poly.c2[3] = 0.0f;
-                for (u32 c = 0u; c < lerpCh; ++c) {
-                    const u32 a = addrs[c];
-                    const float v0 = r0[c];
-                    const float d  = r1[c] - v0;
-                    poly.c0[a] = v0 + d * m[0];
-                    poly.c1[a] = d * m[1];
-                    poly.c2[a] = d * m[2];
+#if defined(__wasm_simd128__)
+                if (__builtin_expect(animRegMaskLo == 0x0Fu, 1)) {
+                    const v128_t v0 = wasm_v128_load(r0);
+                    const v128_t vd = wasm_f32x4_sub(wasm_v128_load(r1), v0);
+                    wasm_v128_store(poly.c0.data(), wasm_f32x4_add(v0, wasm_f32x4_mul(vd, wasm_f32x4_splat(m[0]))));
+                    wasm_v128_store(poly.c1.data(), wasm_f32x4_mul(vd, wasm_f32x4_splat(m[1])));
+                    wasm_v128_store(poly.c2.data(), wasm_f32x4_mul(vd, wasm_f32x4_splat(m[2])));
+                } else
+#endif
+                {
+                    poly.c0[0] = baseRegs[0]; poly.c0[1] = baseRegs[1];
+                    poly.c0[2] = baseRegs[2]; poly.c0[3] = baseRegs[3];
+                    poly.c1[0] = 0.0f; poly.c1[1] = 0.0f; poly.c1[2] = 0.0f; poly.c1[3] = 0.0f;
+                    poly.c2[0] = 0.0f; poly.c2[1] = 0.0f; poly.c2[2] = 0.0f; poly.c2[3] = 0.0f;
+                    for (u32 c = 0u; c < lerpCh; ++c) {
+                        const u32 a = addrs[c];
+                        const float v0 = r0[c];
+                        const float d  = r1[c] - v0;
+                        poly.c0[a] = v0 + d * m[0];
+                        poly.c1[a] = d * m[1];
+                        poly.c2[a] = d * m[2];
+                    }
                 }
             }
             poly.mode = static_cast<u8>(quadMode);
@@ -1032,10 +1052,37 @@ struct alignas(32) Track {
             const float* r0 = lerp_vals_ptr(arena) + static_cast<usize>(rawIdx) * stride;
             const u8* addrs = lerp_addrs_ptr(arena);
             if (invSpan == 0.0f) {
-                for (u32 c = 0u; c < lerpCh; ++c) outBlock.reg[addrs[c]] = r0[c];
+                u32 c = 0u;
+#if defined(__wasm_simd128__)
+                if ((animRegMaskLo & 0x0Fu) == 0x0Fu) {
+                    wasm_v128_store(&outBlock.reg[0], wasm_v128_load(r0));
+                    c = 4u;
+                }
+#endif
+                for (; c < lerpCh; ++c) outBlock.reg[addrs[c]] = r0[c];
             } else {
                 const float* r1 = r0 + stride;
-                for (u32 c = 0u; c < lerpCh; ++c) outBlock.reg[addrs[c]] = r0[c] + (r1[c] - r0[c]) * t;
+                u32 c = 0u;
+#if defined(__wasm_simd128__)
+                const v128_t vt = wasm_f32x4_splat(t);
+                if ((animRegMaskLo & 0x0Fu) == 0x0Fu) {
+                    const v128_t va = wasm_v128_load(r0);
+                    const v128_t vb = wasm_v128_load(r1);
+                    wasm_v128_store(&outBlock.reg[0], wasm_f32x4_add(va, wasm_f32x4_mul(wasm_f32x4_sub(vb, va), vt)));
+                    c = 4u;
+                }
+                for (; c + 3u < lerpCh; c += 4u) {
+                    alignas(16) MultiArray<float, 4> tmp;
+                    const v128_t va = wasm_v128_load(r0 + c);
+                    const v128_t vb = wasm_v128_load(r1 + c);
+                    wasm_v128_store(tmp.data(), wasm_f32x4_add(va, wasm_f32x4_mul(wasm_f32x4_sub(vb, va), vt)));
+                    outBlock.reg[addrs[c + 0u]] = tmp[0];
+                    outBlock.reg[addrs[c + 1u]] = tmp[1];
+                    outBlock.reg[addrs[c + 2u]] = tmp[2];
+                    outBlock.reg[addrs[c + 3u]] = tmp[3];
+                }
+#endif
+                for (; c < lerpCh; ++c) outBlock.reg[addrs[c]] = r0[c] + (r1[c] - r0[c]) * t;
             }
         }
         if (colorCh > 0u) {

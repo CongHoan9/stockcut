@@ -2696,9 +2696,9 @@
                 const fn = getExport('wasm_render_set_resource_texture');
                 if (fn) fn(resourceId >>> 0, texId >>> 0);
             },
-            registerTextureDims(texId, width, height) {
+            registerTextureDims(texId, width, height, isDynamic = false) {
                 const fn = getOptionalExport('wasm_render_register_texture_dims');
-                if (fn) fn(texId >>> 0, width >>> 0, height >>> 0);
+                if (fn) fn(texId >>> 0, width >>> 0, height >>> 0, isDynamic ? 1 : 0);
             },
             computeResourceId(str) {
                 if (typeof str !== 'string' || !str.length) return 0;

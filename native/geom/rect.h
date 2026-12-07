@@ -202,7 +202,7 @@ struct alignas(64) ChunkGrid {
 
     // Zero-loop O(1) 1-IMUL 8x8 macro-tile bitboard broadcast delegated to unified Spatial<8,8,bool>
     static constexpr u64 rect_to_tiles64(u32 x0, u32 y0, u32 x1, u32 y1, u32 W, u32 H) noexcept {
-        return SpatialBit64::from_pixel_rect_u32(x0, y0, x1, y1, W, H).value;
+        return Spatial<64>::from_pixel_rect_u32(x0, y0, x1, y1, W, H).value;
     }
 
     // Auto-compute balanced cache-fitting chunk grid for ANY resolution & cache budget

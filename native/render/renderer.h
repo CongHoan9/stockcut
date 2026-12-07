@@ -190,18 +190,29 @@ namespace stockcut
             i32 bassHitOverride,
             u8* dstRgba) noexcept;
 
-        struct TexArrayRef {
-            u32   texId;    //  0.. 3 : Source GL_TEXTURE_2D handle (0 = empty bucket)
-            u16   tier;     //  4.. 5 : 0=512, 1=1024, 2=2048, 3=4096
-            u16   slice;    //  6.. 7 : Slice index inside texArrayBank[tier]
-            float uvScaleX; //  8..11 : origW / tierDim (100% original pixel fidelity!)
-            float uvScaleY; // 12..15 : origH / tierDim
-        };
-        static_assert(sizeof(TexArrayRef) == 16 && std::is_standard_layout_v<TexArrayRef>);
         static constexpr u32 kTexArrayTierCount = 4u;
         static constexpr MultiArray<u32, 4> kTexArrayTierDim = {{ 512u, 1024u, 2048u, 4096u }};
 
-        bool register_texture_dims(u32 texId, u32 width, u32 height) noexcept;
+        struct TexArrayRef {
+            u32   texId;    //  0.. 3 : Source GL_TEXTURE_2D handle (0 = empty bucket)
+            u16   tier;     //  4.. 5 : 0..3 = GL_TEXTURE_2D_ARRAY tier, 4 = live dynamic GL_TEXTURE_2D
+            u16   slice;    //  6.. 7 : Slice index (< 2048) or 0xFFFFu for dynamic 2D texture
+            float uvScaleX; //  8..11 : origW / tierDim (tier < 4) OR raw origW (tier == 4)
+            float uvScaleY; // 12..15 : origH / tierDim (tier < 4) OR raw origH (tier == 4)
+
+            [[nodiscard]] [[gnu::always_inline]] constexpr bool is_array_slice() const noexcept {
+                return tier < kTexArrayTierCount && slice < 2048u;
+            }
+            [[nodiscard]] [[gnu::always_inline]] constexpr float nat_width() const noexcept {
+                return (tier < kTexArrayTierCount) ? (uvScaleX * static_cast<float>(kTexArrayTierDim[tier])) : uvScaleX;
+            }
+            [[nodiscard]] [[gnu::always_inline]] constexpr float nat_height() const noexcept {
+                return (tier < kTexArrayTierCount) ? (uvScaleY * static_cast<float>(kTexArrayTierDim[tier])) : uvScaleY;
+            }
+        };
+        static_assert(sizeof(TexArrayRef) == 16 && std::is_standard_layout_v<TexArrayRef>);
+
+        bool register_texture_dims(u32 texId, u32 width, u32 height, bool isDynamic = false) noexcept;
         [[nodiscard]] const TexArrayRef* lookup_texture_array(u32 texId) const noexcept;
         [[nodiscard]] u32 get_tex_array_handle(u32 tier) const noexcept;
         [[nodiscard]] u32 get_tex_array_slice_count(u32 tier) const noexcept;

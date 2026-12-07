@@ -9,7 +9,7 @@
 #include "../core/types.h"
 #include "../core/memory.h"
 #include "../core/ds.h"
-#include "../core/mark.h"
+#include "../core/mask.h"
 #include "../core/hash.h"
 
 namespace stockcut {

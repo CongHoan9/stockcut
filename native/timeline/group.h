@@ -20,7 +20,7 @@
 #include "../core/calc.h"
 #include "../geom/rect.h"
 #include "../cache/zobrist.h"
-#include "bitboard.h"
+#include "../geom/spatial.h"
 #include <cassert>
 #include <cmath>
 #include <cstring>

@@ -12,7 +12,7 @@
 #include "timeline/transfer.h"
 #include "app/tracker.h"
 #include "render/command.h"
-#include "core/mark.h"
+#include "core/mask.h"
 
 namespace stockcut {
 using DurationResult = timeline::project::DurationResult;

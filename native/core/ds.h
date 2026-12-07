@@ -13,7 +13,7 @@
 #pragma once
 #include <type_traits>
 #include "memory.h"
-#include "mark.h"
+#include "mask.h"
 
 namespace stockcut {
 
@@ -80,12 +80,13 @@ template <typename T, usize Capacity = MonoidTraits<T>::GroupCapacity, bool Inde
 struct alignas(64) Group {
     static constexpr usize kBlocks = kMaskBlocksOf<Capacity>;
     using GroupMask = Mask<u64[kBlocks]>;
+    struct EmptyGroupItems {};
 
     T summary = MonoidComposer<T>::identity();
-    // Sentinel TailPad=1 cho phep ghi khong nhanh (write_or_sink, 0 if!)
-    Sentinel<T, is_expanding_group_v<T> ? Capacity : 1, 0, 1> items;
-    u32 count = 0;
+    // Zero storage when contractive (!is_expanding_group_v<T>); Sentinel TailPad=1 when expanding!
+    [[no_unique_address]] std::conditional_t<is_expanding_group_v<T>, Sentinel<T, Capacity, 0, 1>, EmptyGroupItems> items{};
     GroupMask activeMask{};
+    u32 count = 0;
 
     using value_type = T;
     static constexpr usize capacity_value = Capacity;
@@ -236,12 +237,30 @@ struct alignas(64) Group {
         }
     }
 
-    constexpr T* begin() noexcept { return items.begin(); }
-    constexpr const T* begin() const noexcept { return items.begin(); }
-    constexpr T* end() noexcept { return items.begin() + count; }
-    constexpr const T* end() const noexcept { return items.begin() + count; }
-    constexpr T* data() noexcept { return items.data(); }
-    constexpr const T* data() const noexcept { return items.data(); }
+    constexpr T* begin() noexcept {
+        if constexpr (is_expanding_group_v<T>) return items.begin();
+        else return &summary;
+    }
+    constexpr const T* begin() const noexcept {
+        if constexpr (is_expanding_group_v<T>) return items.begin();
+        else return &summary;
+    }
+    constexpr T* end() noexcept {
+        if constexpr (is_expanding_group_v<T>) return items.begin() + count;
+        else return &summary + (count > 0 ? 1 : 0);
+    }
+    constexpr const T* end() const noexcept {
+        if constexpr (is_expanding_group_v<T>) return items.begin() + count;
+        else return &summary + (count > 0 ? 1 : 0);
+    }
+    constexpr T* data() noexcept {
+        if constexpr (is_expanding_group_v<T>) return items.data();
+        else return &summary;
+    }
+    constexpr const T* data() const noexcept {
+        if constexpr (is_expanding_group_v<T>) return items.data();
+        else return &summary;
+    }
     [[nodiscard]] inline constexpr Span<const T> as_span() const noexcept {
         if constexpr (is_expanding_group_v<T>) {
             return Span<const T>(items.data(), count < Capacity ? count : Capacity);

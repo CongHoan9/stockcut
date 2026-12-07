@@ -1600,7 +1600,7 @@ u32 synth_glsl(
     if constexpr (IsItemQuad) {
         w.append_lit("    vec2 srcUv = uv;\n"
                      "    vec2 inB = step(vec2(0.0), srcUv) * step(srcUv, vec2(1.0));\n"
-                     "    vec2 texUv = vec2(srcUv.x, 1.0 - srcUv.y);\n");
+                     "    vec2 texUv = srcUv;\n");
     } else if (chunkedUv) {
         w.append_lit("    vec2 srcUv = clamp((clamp(uv, 0.001, 0.999) - u_srcChunkXform.xy) / max(u_srcChunkXform.zw, vec2(1e-5)), u_srcChunkClamp.xy, u_srcChunkClamp.zw);\n");
     } else {
@@ -1815,7 +1815,7 @@ static void emit_item_fx_eval_fns(
             w.append_lit("    vec2 inB = step(vec2(0.0), uv) * step(uv, vec2(1.0));\n"
                          "    float inside = inB.x * inB.y;\n");
         }
-        w.append_lit("    vec2 texUv = vec2(uv.x, 1.0 - uv.y);\n"
+        w.append_lit("    vec2 texUv = uv;\n"
                      "    mediump vec4 col;\n");
         if (hasMode0) {
             if (needInside) {
@@ -2028,14 +2028,14 @@ u32 synth_item_batch_instanced_glsl(
         if (hasMode0) {
             w.append_lit("    if (v_info.z == 0) { outColor = vec4(v_color.rgb, 1.0); return; }\n");
         }
-        w.append_lit("    mediump vec4 tex = pull_sample_bank(v_info.x, v_info.y, vec2(v_uv.x, 1.0 - v_uv.y), v_texScale.xy, v_texScale.z);\n"
+        w.append_lit("    mediump vec4 tex = pull_sample_bank(v_info.x, v_info.y, v_uv, v_texScale.xy, v_texScale.z);\n"
                      "    outColor = vec4(tex.rgb * v_color.rgb, 1.0);\n}\n");
         return w.len;
     }
     if (hasMode0) {
         w.append_lit("    if (v_info.z == 0) { outColor = vec4(v_color.rgb * v_color.a, v_color.a); return; }\n");
     }
-    w.append_lit("    mediump vec4 tex = pull_sample_bank(v_info.x, v_info.y, vec2(v_uv.x, 1.0 - v_uv.y), v_texScale.xy, v_texScale.z);\n"
+    w.append_lit("    mediump vec4 tex = pull_sample_bank(v_info.x, v_info.y, v_uv, v_texScale.xy, v_texScale.z);\n"
                  "    outColor = vec4(tex.rgb * v_color.rgb, tex.a) * v_color.a;\n}\n");
     return w.len;
 }
@@ -2249,7 +2249,7 @@ mediump vec4 eval_pull_layer(int i, vec2 sp, out int outBlend) {
     if (hasMode0) {
         w.append_lit("    if (mode == 0) {\n        return vec4(lc.rgb * lc.a, lc.a);\n    }\n");
     }
-    w.append_lit("    mediump vec4 tex = pull_sample_bank(texTier, texSlice, vec2(luv.x, 1.0 - luv.y), vec2(r0.w, r1.w), r2.w);\n"
+    w.append_lit("    mediump vec4 tex = pull_sample_bank(texTier, texSlice, luv, vec2(r0.w, r1.w), r2.w);\n"
                  "    return vec4(tex.rgb * lc.rgb, tex.a) * lc.a;\n}\n");
 
     // 4. void main(): Stage ABI_UV (reverse Z) -> Compositor Loop -> Stage ABI_COLOR (@ screenUv)
@@ -2383,67 +2383,62 @@ template u32 synth_pull_compositor_glsl<true,  true>(const Plan*, const Epoch*, 
 // 4b-ref. PURE-MATH CPU REFERENCE FOR THEOREM 2.2 (PARTITIONED BLEND + EARLY-STOP)
 // ============================================================================
 static inline void cpu_blend_apply(u32 mode, const float src[4], const float dst[4], float out[4]) noexcept {
-    const float invSa = 1.0f - src[3];
-    switch (mode) {
-        case 0u: // Normal (Premultiplied Over)
-            out[0] = src[0] + dst[0] * invSa;
-            out[1] = src[1] + dst[1] * invSa;
-            out[2] = src[2] + dst[2] * invSa;
-            out[3] = src[3] + dst[3] * invSa;
-            break;
-        case 1u: // Invert
-            out[0] = src[0] * (1.0f - dst[0]) + dst[0] * invSa;
-            out[1] = src[1] * (1.0f - dst[1]) + dst[1] * invSa;
-            out[2] = src[2] * (1.0f - dst[2]) + dst[2] * invSa;
-            out[3] = dst[3];
-            break;
-        case 2u: // Multiply
-            out[0] = src[0] * dst[0] + dst[0] * invSa;
-            out[1] = src[1] * dst[1] + dst[1] * invSa;
-            out[2] = src[2] * dst[2] + dst[2] * invSa;
-            out[3] = dst[3];
-            break;
-        case 3u: // Screen
-            out[0] = src[0] * (1.0f - dst[0]) + dst[0];
-            out[1] = src[1] * (1.0f - dst[1]) + dst[1];
-            out[2] = src[2] * (1.0f - dst[2]) + dst[2];
-            out[3] = dst[3];
-            break;
-        case 4u: // Add
-            out[0] = src[0] + dst[0];
-            out[1] = src[1] + dst[1];
-            out[2] = src[2] + dst[2];
-            out[3] = dst[3];
-            break;
-        case 5u: // Erase
-            out[0] = dst[0] * invSa;
-            out[1] = dst[1] * invSa;
-            out[2] = dst[2] * invSa;
-            out[3] = dst[3] * invSa;
-            break;
-        case 7u: { // Overlay
+    using CpuBlendFn = void (*)(const float[4], const float[4], float, float[4]) noexcept;
+    static constexpr MultiArray<CpuBlendFn, 9> kCpuBlendLut = {{
+        // 0: Normal (Premultiplied Over)
+        [](const float s[4], const float d[4], float invSa, float o[4]) noexcept {
+            o[0] = s[0] + d[0] * invSa; o[1] = s[1] + d[1] * invSa;
+            o[2] = s[2] + d[2] * invSa; o[3] = s[3] + d[3] * invSa;
+        },
+        // 1: Invert
+        [](const float s[4], const float d[4], float invSa, float o[4]) noexcept {
+            o[0] = s[0] * (1.0f - d[0]) + d[0] * invSa;
+            o[1] = s[1] * (1.0f - d[1]) + d[1] * invSa;
+            o[2] = s[2] * (1.0f - d[2]) + d[2] * invSa;
+            o[3] = d[3];
+        },
+        // 2: Multiply
+        [](const float s[4], const float d[4], float invSa, float o[4]) noexcept {
+            o[0] = s[0] * d[0] + d[0] * invSa;
+            o[1] = s[1] * d[1] + d[1] * invSa;
+            o[2] = s[2] * d[2] + d[2] * invSa;
+            o[3] = d[3];
+        },
+        // 3: Screen
+        [](const float s[4], const float d[4], float, float o[4]) noexcept {
+            o[0] = s[0] * (1.0f - d[0]) + d[0];
+            o[1] = s[1] * (1.0f - d[1]) + d[1];
+            o[2] = s[2] * (1.0f - d[2]) + d[2];
+            o[3] = d[3];
+        },
+        // 4: Add
+        [](const float s[4], const float d[4], float, float o[4]) noexcept {
+            o[0] = s[0] + d[0]; o[1] = s[1] + d[1]; o[2] = s[2] + d[2]; o[3] = d[3];
+        },
+        // 5: Erase
+        [](const float[4], const float d[4], float invSa, float o[4]) noexcept {
+            o[0] = d[0] * invSa; o[1] = d[1] * invSa; o[2] = d[2] * invSa; o[3] = d[3] * invSa;
+        },
+        // 6: Fallback Normal
+        [](const float s[4], const float d[4], float invSa, float o[4]) noexcept {
+            o[0] = s[0] + d[0] * invSa; o[1] = s[1] + d[1] * invSa;
+            o[2] = s[2] + d[2] * invSa; o[3] = s[3] + d[3] * invSa;
+        },
+        // 7: Overlay
+        [](const float s[4], const float d[4], float invSa, float o[4]) noexcept {
             for (u32 c = 0u; c < 3u; ++c) {
-                const float ov = (dst[c] < 0.5f)
-                    ? (2.0f * src[c] * dst[c])
-                    : (1.0f - 2.0f * (1.0f - src[c]) * (1.0f - dst[c]));
-                out[c] = ov * src[3] + dst[c] * invSa;
+                const float ov = (d[c] < 0.5f) ? (2.0f * s[c] * d[c]) : (1.0f - 2.0f * (1.0f - s[c]) * (1.0f - d[c]));
+                o[c] = ov * s[3] + d[c] * invSa;
             }
-            out[3] = dst[3];
-            break;
+            o[3] = d[3];
+        },
+        // 8: Difference
+        [](const float s[4], const float d[4], float invSa, float o[4]) noexcept {
+            for (u32 c = 0u; c < 3u; ++c) o[c] = std::fabs(d[c] - s[c]) * s[3] + d[c] * invSa;
+            o[3] = d[3];
         }
-        case 8u: // Difference
-            for (u32 c = 0u; c < 3u; ++c) {
-                out[c] = std::fabs(dst[c] - src[c]) * src[3] + dst[c] * invSa;
-            }
-            out[3] = dst[3];
-            break;
-        default:
-            out[0] = src[0] + dst[0] * invSa;
-            out[1] = src[1] + dst[1] * invSa;
-            out[2] = src[2] + dst[2] * invSa;
-            out[3] = src[3] + dst[3] * invSa;
-            break;
-    }
+    }};
+    kCpuBlendLut[(mode < 9u) ? mode : 0u](src, dst, 1.0f - src[3], out);
 }
 
 static inline bool cpu_sample_pull_layer(const PullLayerDesc& L, float px, float py, float outSrc[4], u32& outBlend) noexcept {

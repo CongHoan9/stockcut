@@ -31,7 +31,7 @@
 #include "fuse.h"
 #include "rect.h"
 #include "dsp.h"
-#include "timeline/bitboard.h"
+#include "geom/spatial.h"
 #include "telemetry.h"
 #include "layout.h"
 #include "engine.h"
@@ -593,8 +593,8 @@ WASM_EXPORT(wasm_render_effect_preview) u32 wasm_render_effect_preview(
 WASM_EXPORT(wasm_render_set_texture_opaque) void wasm_render_set_texture_opaque(u32 texId, u32 isOpaque) {
     default_render().set_texture_opaque(texId, isOpaque != 0u);
 }
-WASM_EXPORT(wasm_render_register_texture_dims) u32 wasm_render_register_texture_dims(u32 texId, u32 width, u32 height) {
-    return default_render().register_texture_dims(texId, width, height) ? 1u : 0u;
+WASM_EXPORT(wasm_render_register_texture_dims) u32 wasm_render_register_texture_dims(u32 texId, u32 width, u32 height, u32 isDynamic) {
+    return default_render().register_texture_dims(texId, width, height, isDynamic != 0u) ? 1u : 0u;
 }
 WASM_EXPORT(wasm_fx_register_static_texture) void wasm_fx_register_static_texture(u32 slot, u32 texId, u32 width, u32 height) {
     default_render().bind_static_texture(slot, texId, width, height);

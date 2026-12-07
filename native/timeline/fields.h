@@ -13,7 +13,7 @@
 #include "../core/types.h"
 #include "../core/ds.h"
 #include "../core/diff.h"
-#include "bitboard.h"
+#include "../geom/spatial.h"
 
 namespace stockcut {
 

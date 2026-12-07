@@ -1,16 +1,17 @@
 // ============================================================================
 // CoreEngine - Radix-64 Contiguous Arena & Unified Mask<Spec, Blocks>
 // ----------------------------------------------------------------------------
-// [STOCKFISH DATA-STRUCTURE-CENTRIC — 1 BITKERNEL, 1 CRTP BASE, 0 HARDCODE 4]:
+// [STOCKFISH DATA-STRUCTURE-CENTRIC — 1 BITKERNEL, 1 CRTP BASE, 1 MASK]:
 // - Arena<T, Capacity, InlineLimitBytes>: Cây Bitmask Radix-64 O(1) + mảng T phẳng.
 // - detail::BitKernel : 1 lõi SIMD128 tổng quát (unroll cứng cho mọi kFixedWords = N
 //                       + 1 tail cold dùng chung khi vượt kFixedWords, 0 hardcode 4!).
-// - detail::BitBase<D>: 1 lớp nền CRTP (chuẩn Sentinel) dùng chung cho cả 4 Mask.
-// - Mask<Spec, Blocks>: 1 template duy nhất theo std::is_array / is_pointer:
-//   * Mask<u64> / Mask<u64[N]>: N tầng tĩnh POD (0 alias, 0 heap)
+// - detail::BitBase<D>: 1 lớp nền CRTP dùng chung cho cả Mask & BitExpr.
+// - Mask<Spec, Blocks>: 1 template duy nhất bao phủ toàn bộ miền mặt nạ bit:
+//   * Mask<u64> / Mask<u64[N]>: N tầng tĩnh POD (SIMD128 unrolled, 0 heap)
 //   * Mask<u64*, K> / const*  : Non-owning Bank View (kFixedWords = K, 0 null-check)
 //   * Mask<u64[], Blocks=4>   : Lõi mảng tĩnh words_[Blocks] (0 pointer-aliasing!)
 //                               + đuôi mở rộng lạnh ext_ + Bank lồng trực tiếp
+//   * Mask<Enum, Bits>        : Mặt nạ enum gọn nhẹ 32/64-bit (EnumBitmask = using)
 // ============================================================================
 #pragma once
 
@@ -320,6 +321,7 @@ alignas(16) inline constexpr u64 kZeroSentinel[8] = {};
 // 2A. BitKernel: 1 Lõi SIMD128 Tổng Quát Duy Nhất (Compile-Time Unroll Mọi K!)
 //     - Zero hardcode Blocks == 4
 //     - Zero pointer aliasing trên mảng cố định u64[K]
+//     - Hardware wasm_u8x16_popcnt cho K >= 4
 //     - 1 tail helper noinline duy nhất dùng chung khi has_tail() != 0
 // ============================================================================
 struct BitKernel {
@@ -503,6 +505,31 @@ struct BitKernel {
     [[nodiscard]] [[gnu::always_inline]] static inline u32 popcount_source(const Src& src) noexcept {
         constexpr u32 K = Src::kFixedWords;
         u32 total = 0u;
+#if defined(__wasm_simd128__)
+        if constexpr (K >= 4u) {
+            v128_t acc32 = wasm_i32x4_splat(0);
+            u32 w = 0u;
+            #pragma clang loop unroll(full)
+            for (; w + 3u < K; w += 4u) {
+                const v128_t p0 = wasm_i8x16_popcnt(src.fixed_v128(w));
+                const v128_t p1 = wasm_i8x16_popcnt(src.fixed_v128(w + 2u));
+                const v128_t s16 = wasm_i16x8_add(
+                    wasm_u16x8_extadd_pairwise_u8x16(p0),
+                    wasm_u16x8_extadd_pairwise_u8x16(p1));
+                acc32 = wasm_i32x4_add(acc32, wasm_u32x4_extadd_pairwise_u16x8(s16));
+            }
+            if constexpr ((K & 2u) != 0u) {
+                const v128_t p0 = wasm_i8x16_popcnt(src.fixed_v128(w));
+                acc32 = wasm_i32x4_add(acc32, wasm_u32x4_extadd_pairwise_u16x8(wasm_u16x8_extadd_pairwise_u8x16(p0)));
+                w += 2u;
+            }
+            const v128_t sum2 = wasm_i32x4_add(acc32, wasm_i32x4_shuffle(acc32, acc32, 2, 3, 0, 1));
+            total = static_cast<u32>(wasm_i32x4_extract_lane(sum2, 0) + wasm_i32x4_extract_lane(sum2, 1));
+            if constexpr ((K & 1u) != 0u) total += BitOps<u64>::popcount64(src.fixed_word(K - 1u));
+            if (src.has_tail()) [[unlikely]] total += popcount_tail_cold(src);
+            return total;
+        }
+#endif
         #pragma clang loop unroll(full)
         for (u32 w = 0u; w < K; ++w) total += BitOps<u64>::popcount64(src.fixed_word(w));
         if (src.has_tail()) [[unlikely]] total += popcount_tail_cold(src);
@@ -521,7 +548,6 @@ struct BitKernel {
             u64 ts = src.tail_summary();
             if (ts == 0ULL) return;
             const u32 n = src.word_count();
-            // Hierarchical 64-slot skip via tail_summary(): O(active words) instead of O(N/64)!
             u64 lo = ts & ~(1ULL << 63u);
             while (lo != 0ULL) {
                 const u32 ew = BitOps<u64>::pop_lsb(lo);
@@ -613,9 +639,12 @@ struct BitKernel {
         return equal_tail_cold(l, r, K);
     }
 
-    template <BitSource Src>
+    template <bool NonEmpty = false, BitSource Src>
     [[nodiscard]] [[gnu::always_inline]] static inline i32 top_source(const Src& src) noexcept {
         constexpr u32 K = Src::kFixedWords;
+        if constexpr (NonEmpty && K == 1u && !Src::kIsDynamic) {
+            return static_cast<i32>(63 - __builtin_clzll(src.fixed_word(0u)));
+        }
         if (src.has_tail()) [[unlikely]] {
             const u64 ts = src.tail_summary();
             if (ts != 0ULL) {
@@ -645,9 +674,12 @@ struct BitKernel {
         return -1;
     }
 
-    template <BitSource Src>
+    template <bool NonEmpty = false, BitSource Src>
     [[nodiscard]] [[gnu::always_inline]] static inline i32 bottom_source(const Src& src) noexcept {
         constexpr u32 K = Src::kFixedWords;
+        if constexpr (NonEmpty && K == 1u && !Src::kIsDynamic) {
+            return static_cast<i32>(__builtin_ctzll(src.fixed_word(0u)));
+        }
         #pragma clang loop unroll(full)
         for (u32 w = 0u; w < K; ++w) {
             const u64 v = src.fixed_word(w);
@@ -845,9 +877,9 @@ struct BitBase {
         BitKernel::for_each_source(self(), std::forward<Op>(op));
     }
     template <bool NonEmpty = false>
-    [[nodiscard]] [[gnu::always_inline]] inline i32 top() const noexcept { return BitKernel::top_source(self()); }
+    [[nodiscard]] [[gnu::always_inline]] inline i32 top() const noexcept { return BitKernel::top_source<NonEmpty>(self()); }
     template <bool NonEmpty = false>
-    [[nodiscard]] [[gnu::always_inline]] inline i32 bottom() const noexcept { return BitKernel::bottom_source(self()); }
+    [[nodiscard]] [[gnu::always_inline]] inline i32 bottom() const noexcept { return BitKernel::bottom_source<NonEmpty>(self()); }
     [[nodiscard]] [[gnu::always_inline]] constexpr bool operator==(u64 rhs) const noexcept {
         if (self().word(0u) != rhs) return false;
         const u32 n = self().word_count();
@@ -862,7 +894,8 @@ struct BitBase {
 // ============================================================================
 template <typename Op, typename L, typename R>
 struct BitExpr : BitBase<BitExpr<Op, L, R>> {
-    static constexpr u32 kFixedWords = (L::kFixedWords < R::kFixedWords) ? L::kFixedWords : R::kFixedWords;
+    static constexpr u32  kFixedWords = (L::kFixedWords < R::kFixedWords) ? L::kFixedWords : R::kFixedWords;
+    static constexpr bool kIsDynamic  = L::kIsDynamic || R::kIsDynamic;
 
     ExprOperand<L> lhs;
     ExprOperand<R> rhs;
@@ -924,22 +957,22 @@ struct BitExpr : BitBase<BitExpr<Op, L, R>> {
 
 // ============================================================================
 // 2D. Mask<const u64*, K> & Mask<u64*, K>: Non-Owning Bank View (K bất kỳ!)
-//     Mang trực tiếp 64-bit exact tailSum (0 null-check, 16B vừa thanh ghi wasm32!)
+//     Sắp xếp trường giảm dần theo căn lề (0 internal padding hole, 16B trên wasm32!)
 // ============================================================================
 template <usize MinBlocks>
 struct Mask<const u64*, MinBlocks> : detail::BitBase<Mask<const u64*, MinBlocks>> {
     static constexpr u32  kFixedWords = static_cast<u32>(MinBlocks);
     static constexpr bool kIsDynamic  = true;
 
+    u64        tailSum_ = 0ULL;
     const u64* ptr_     = detail::kZeroSentinel;
     u32        count_   = static_cast<u32>(MinBlocks);
-    u64        tailSum_ = 0ULL;
 
     constexpr Mask() noexcept = default;
     constexpr Mask(const u64* p, u32 n) noexcept
-        : ptr_(p), count_(n), tailSum_((n > kFixedWords) ? ~0ULL : 0ULL) {}
+        : tailSum_((n > kFixedWords) ? ~0ULL : 0ULL), ptr_(p), count_(n) {}
     constexpr Mask(const u64* p, u32 n, u64 tailSum) noexcept
-        : ptr_(p), count_(n), tailSum_(tailSum) {}
+        : tailSum_(tailSum), ptr_(p), count_(n) {}
 
     [[nodiscard]] [[gnu::always_inline]] constexpr const u64* data() const noexcept { return ptr_; }
     [[nodiscard]] [[gnu::always_inline]] constexpr u32 word_count() const noexcept { return count_; }
@@ -968,11 +1001,11 @@ struct Mask<u64*, MinBlocks> : detail::BitBase<Mask<u64*, MinBlocks>> {
     static constexpr bool kIsDynamic  = true;
 
     u64* ptr_;
+    u64* tailSumPtr_; // Invariant-by-Construction: luôn trỏ tới &Bank::tailSums[rowId] (0 null-check!)
     u32  count_;
-    u64* tailSumPtr_; // Invariant-by-Construction: luôn trỏ tới &Bank::tailSums[rowId] (0 null-check, 0 global sink!)
 
     constexpr Mask(u64* p, u32 n, u64* tailSumPtr) noexcept
-        : ptr_(p), count_(n), tailSumPtr_(tailSumPtr) {}
+        : ptr_(p), tailSumPtr_(tailSumPtr), count_(n) {}
 
     [[nodiscard]] [[gnu::always_inline]] constexpr operator Mask<const u64*, MinBlocks>() const noexcept {
         return { ptr_, count_, *tailSumPtr_ };
@@ -1116,13 +1149,15 @@ struct Mask<u64*, MinBlocks> : detail::BitBase<Mask<u64*, MinBlocks>> {
 };
 
 // ============================================================================
-// 2E. Mask<u64[N]>: N Tầng Tĩnh POD Liền Nhau (8*N bytes, Standard-Layout)
+// 2E. Mask<u64[N]>: N Tầng Tĩnh POD Liền Nhau (8*N bytes, Standard-Layout, SIMD128)
+//     - Even N >= 2: alignas(16) cho v128_load/store trực tiếp, 0 padding dư
+//     - Odd N (1, 3, ...): alignas(8) bảo toàn đúng 8*N bytes (vd Mask<u64[3]> = 24B)
 // ============================================================================
 template <usize Blocks, usize Unused>
-struct alignas(8) Mask<u64[Blocks], Unused> : detail::BitBase<Mask<u64[Blocks], Unused>> {
+struct alignas(((Blocks & 1u) == 0u && Blocks >= 2u) ? 16 : 8) Mask<u64[Blocks], Unused> : detail::BitBase<Mask<u64[Blocks], Unused>> {
     static_assert(Blocks >= 1u, "Mask<u64[N]> requires N >= 1");
 
-    MultiArray<u64, Blocks> words;
+    MultiArray<u64, Blocks> words{};
 
     static constexpr usize BLOCK_COUNT = Blocks;
     static constexpr usize BITS        = Blocks * 64u;
@@ -1134,10 +1169,47 @@ struct alignas(8) Mask<u64[Blocks], Unused> : detail::BitBase<Mask<u64[Blocks], 
     using Base::operator==;
     using Base::operator!=;
 
-    constexpr Mask() noexcept {
-        #pragma clang loop unroll(full)
-        for (usize b = 0; b < Blocks; ++b) words[b] = 0ULL;
+private:
+    struct UninitTag {};
+    explicit Mask(UninitTag) noexcept {}
+
+    template <typename Op>
+    [[nodiscard]] [[gnu::always_inline]] constexpr Mask binop_same(const Mask& rhs) const noexcept {
+        if (!std::is_constant_evaluated()) {
+            Mask r(UninitTag{});
+#if defined(__wasm_simd128__)
+            if constexpr (Blocks >= 2u) {
+                #pragma clang loop unroll(full)
+                for (u32 w = 0u; w + 1u < kDepth; w += 2u) {
+                    wasm_v128_store(&r.words[w], Op::apply_v128(wasm_v128_load(&words[w]), wasm_v128_load(&rhs.words[w])));
+                }
+                if constexpr ((Blocks & 1u) != 0u) {
+                    r.words[Blocks - 1u] = Op::apply(words[Blocks - 1u], rhs.words[Blocks - 1u]);
+                }
+                return r;
+            }
+#endif
+            #pragma clang loop unroll(full)
+            for (usize b = 0; b < Blocks; ++b) r.words[b] = Op::apply(words[b], rhs.words[b]);
+            return r;
+        }
+        Mask r{};
+        for (usize b = 0; b < Blocks; ++b) r.words[b] = Op::apply(words[b], rhs.words[b]);
+        return r;
     }
+
+    template <typename Op>
+    [[gnu::always_inline]] constexpr Mask& assign_op_same(const Mask& rhs) noexcept {
+        if (!std::is_constant_evaluated()) {
+            detail::BitKernel::apply_fixed<Op, kDepth>(words.data(), rhs);
+            return *this;
+        }
+        for (usize b = 0; b < Blocks; ++b) words[b] = Op::apply(words[b], rhs.words[b]);
+        return *this;
+    }
+
+public:
+    constexpr Mask() noexcept = default;
     constexpr Mask(u64 single_word) noexcept {
         words[0] = single_word;
         #pragma clang loop unroll(full)
@@ -1146,8 +1218,11 @@ struct alignas(8) Mask<u64[Blocks], Unused> : detail::BitBase<Mask<u64[Blocks], 
     template <detail::BitSource Src>
     requires (!std::is_same_v<std::remove_cvref_t<Src>, Mask>)
     constexpr Mask(const Src& src) noexcept {
-        #pragma clang loop unroll(full)
-        for (u32 b = 0u; b < kDepth; ++b) words[b] = src.word(b);
+        if (!std::is_constant_evaluated()) {
+            detail::BitKernel::eval_fixed<kDepth>(words.data(), src);
+        } else {
+            for (u32 b = 0u; b < kDepth; ++b) words[b] = src.word(b);
+        }
     }
     template <detail::BitSource Src>
     requires (!std::is_same_v<std::remove_cvref_t<Src>, Mask>)
@@ -1209,6 +1284,7 @@ struct alignas(8) Mask<u64[Blocks], Unused> : detail::BitBase<Mask<u64[Blocks], 
     }
     [[nodiscard]] [[gnu::always_inline]] inline u32 pop_lsb() noexcept {
         if constexpr (Blocks == 1) return BitOps<u64>::pop_lsb(words[0]);
+        #pragma clang loop unroll(full)
         for (u32 w = 0u; w < kDepth; ++w) if (words[w] != 0ULL) return (w << 6) | BitOps<u64>::pop_lsb(words[w]);
         return INVALID_U32;
     }
@@ -1227,19 +1303,39 @@ struct alignas(8) Mask<u64[Blocks], Unused> : detail::BitBase<Mask<u64[Blocks], 
     static constexpr Mask above(usize k) noexcept { return ~below(k + 1); }
     static constexpr Mask range(usize low, usize high) noexcept { return below(high) - below(low); }
 
-    [[nodiscard]] [[gnu::always_inline]] constexpr Mask operator~() const noexcept { Mask r; for (usize b = 0; b < Blocks; ++b) r.words[b] = ~words[b]; return r; }
-    [[nodiscard]] [[gnu::always_inline]] constexpr Mask operator|(const Mask& rhs) const noexcept { Mask r; for (usize b = 0; b < Blocks; ++b) r.words[b] = words[b] | rhs.words[b]; return r; }
-    [[nodiscard]] [[gnu::always_inline]] constexpr Mask operator&(const Mask& rhs) const noexcept { Mask r; for (usize b = 0; b < Blocks; ++b) r.words[b] = words[b] & rhs.words[b]; return r; }
-    [[nodiscard]] [[gnu::always_inline]] constexpr Mask operator^(const Mask& rhs) const noexcept { Mask r; for (usize b = 0; b < Blocks; ++b) r.words[b] = words[b] ^ rhs.words[b]; return r; }
-    [[nodiscard]] [[gnu::always_inline]] constexpr Mask operator-(const Mask& rhs) const noexcept { Mask r; for (usize b = 0; b < Blocks; ++b) r.words[b] = words[b] & ~rhs.words[b]; return r; }
-    [[gnu::always_inline]] constexpr Mask& operator|=(const Mask& rhs) noexcept { for (usize b = 0; b < Blocks; ++b) words[b] |= rhs.words[b]; return *this; }
-    [[gnu::always_inline]] constexpr Mask& operator&=(const Mask& rhs) noexcept { for (usize b = 0; b < Blocks; ++b) words[b] &= rhs.words[b]; return *this; }
-    [[gnu::always_inline]] constexpr Mask& operator^=(const Mask& rhs) noexcept { for (usize b = 0; b < Blocks; ++b) words[b] ^= rhs.words[b]; return *this; }
-    [[gnu::always_inline]] constexpr Mask& operator-=(const Mask& rhs) noexcept { for (usize b = 0; b < Blocks; ++b) words[b] &= ~rhs.words[b]; return *this; }
+    [[nodiscard]] [[gnu::always_inline]] constexpr Mask operator~() const noexcept {
+        if (!std::is_constant_evaluated()) {
+            Mask r(UninitTag{});
+#if defined(__wasm_simd128__)
+            if constexpr (Blocks >= 2u) {
+                #pragma clang loop unroll(full)
+                for (u32 w = 0u; w + 1u < kDepth; w += 2u) wasm_v128_store(&r.words[w], wasm_v128_not(wasm_v128_load(&words[w])));
+                if constexpr ((Blocks & 1u) != 0u) r.words[Blocks - 1u] = ~words[Blocks - 1u];
+                return r;
+            }
+#endif
+            #pragma clang loop unroll(full)
+            for (usize b = 0; b < Blocks; ++b) r.words[b] = ~words[b];
+            return r;
+        }
+        Mask r{};
+        for (usize b = 0; b < Blocks; ++b) r.words[b] = ~words[b];
+        return r;
+    }
+    [[nodiscard]] [[gnu::always_inline]] constexpr Mask operator|(const Mask& rhs) const noexcept { return binop_same<detail::OpOr>(rhs); }
+    [[nodiscard]] [[gnu::always_inline]] constexpr Mask operator&(const Mask& rhs) const noexcept { return binop_same<detail::OpAnd>(rhs); }
+    [[nodiscard]] [[gnu::always_inline]] constexpr Mask operator^(const Mask& rhs) const noexcept { return binop_same<detail::OpXor>(rhs); }
+    [[nodiscard]] [[gnu::always_inline]] constexpr Mask operator-(const Mask& rhs) const noexcept { return binop_same<detail::OpSub>(rhs); }
+    [[gnu::always_inline]] constexpr Mask& operator|=(const Mask& rhs) noexcept { return assign_op_same<detail::OpOr>(rhs); }
+    [[gnu::always_inline]] constexpr Mask& operator&=(const Mask& rhs) noexcept { return assign_op_same<detail::OpAnd>(rhs); }
+    [[gnu::always_inline]] constexpr Mask& operator^=(const Mask& rhs) noexcept { return assign_op_same<detail::OpXor>(rhs); }
+    [[gnu::always_inline]] constexpr Mask& operator-=(const Mask& rhs) noexcept { return assign_op_same<detail::OpSub>(rhs); }
     template <detail::BitSource Src> requires (!std::is_same_v<std::remove_cvref_t<Src>, Mask>)
     [[gnu::always_inline]] inline Mask& operator|=(const Src& src) noexcept { detail::BitKernel::apply_fixed<detail::OpOr, kDepth>(words.data(), src); return *this; }
     template <detail::BitSource Src> requires (!std::is_same_v<std::remove_cvref_t<Src>, Mask>)
     [[gnu::always_inline]] inline Mask& operator&=(const Src& src) noexcept { detail::BitKernel::apply_fixed<detail::OpAnd, kDepth>(words.data(), src); return *this; }
+    template <detail::BitSource Src> requires (!std::is_same_v<std::remove_cvref_t<Src>, Mask>)
+    [[gnu::always_inline]] inline Mask& operator^=(const Src& src) noexcept { detail::BitKernel::apply_fixed<detail::OpXor, kDepth>(words.data(), src); return *this; }
     template <detail::BitSource Src> requires (!std::is_same_v<std::remove_cvref_t<Src>, Mask>)
     [[gnu::always_inline]] inline Mask& operator-=(const Src& src) noexcept { detail::BitKernel::apply_fixed<detail::OpSub, kDepth>(words.data(), src); return *this; }
     [[nodiscard]] [[gnu::always_inline]] constexpr bool operator==(const Mask& rhs) const noexcept { return detail::BitKernel::equal(*this, rhs); }
@@ -1267,7 +1363,7 @@ struct alignas(8) Mask<u64, Unused> : public Mask<u64[1], Unused> {
     using Base = Mask<u64[1], Unused>;
     using Base::Base;
     using Base::operator=;
-    constexpr Mask() noexcept : Base() {}
+    constexpr Mask() noexcept = default;
     constexpr Mask(u64 v) noexcept : Base(v) {}
     constexpr Mask(const Base& b) noexcept : Base(b) {}
     [[nodiscard]] [[gnu::always_inline]] constexpr Mask operator~() const noexcept { return Mask(~this->words[0]); }
@@ -1406,7 +1502,6 @@ struct alignas(Blocks >= 2 ? 16 : 8) Mask<u64[], Blocks> : detail::BitBase<Mask<
         while (newCap < needExt) newCap <<= 1u;
         u64* nextPtr = static_cast<u64*>(std_aligned_alloc(64, static_cast<usize>(newCap) * sizeof(u64)));
         if (extCount_ > 0u) std::memcpy(nextPtr, ext_, static_cast<usize>(extCount_) * sizeof(u64));
-        // Clean-zero invariant: mọi word [extCount_..newCap) luôn = 0ULL từ lúc cấp phát
         std::memset(nextPtr + extCount_, 0, static_cast<usize>(newCap - extCount_) * sizeof(u64));
         if (ext_ != nullptr) std_aligned_free(ext_);
         ext_    = nextPtr;
@@ -1418,7 +1513,6 @@ struct alignas(Blocks >= 2 ? 16 : 8) Mask<u64[], Blocks> : detail::BitBase<Mask<
         const u32 needExt = neededDepth - kFixedWords;
         if (needExt <= static_cast<u32>(extCount_)) return;
         if (needExt > static_cast<u32>(extCap_)) reserve_depth(neededDepth);
-        // [extCount_..extCap_) đã sạch 0 theo bất biến clean-zero
         extCount_ = static_cast<u16>(needExt);
     }
 
@@ -1543,7 +1637,6 @@ struct alignas(Blocks >= 2 ? 16 : 8) Mask<u64[], Blocks> : detail::BitBase<Mask<
         }
     }
 
-    // 4 toán tử gán hợp nhất vào ĐÚNG 1 template apply_ext_cold<Op>!
     template <detail::BitSource Src>
     [[gnu::always_inline]] inline Mask& operator|=(const Src& src) noexcept {
         detail::BitKernel::apply_fixed<detail::OpOr, kFixedWords>(words_, src);
@@ -1694,7 +1787,6 @@ private:
         return (kFixedWords + newEw) << 6;
     }
 
-    // 1 Lõi BitKernel::assign_tail / apply_tail duy nhất (0 nhân bản sparse/dense!)
     template <detail::BitSource Src>
     [[gnu::noinline]] void assign_ext_cold(const Src& src) noexcept {
         const u64 srcSum = src.tail_summary();
@@ -1754,7 +1846,40 @@ private:
 };
 
 // ============================================================================
-// 2H. TOÁN TỬ LAZY 1-PASS DÙNG CHUNG CHO MỌI BITSOURCE
+// 2H. Mask<EnumType, Bits>: Mặt Nạ Enum Gọn Nhẹ 32/64-bit (1 Template Mask Duy Nhất!)
+//     Thay thế hoàn toàn class EnumBitmask rời rạc -> chỉ còn là using alias!
+// ============================================================================
+template <typename EnumType, usize Bits>
+requires (std::is_enum_v<EnumType> && (Bits == 32u || Bits == 64u))
+struct Mask<EnumType, Bits> {
+    using StorageType = std::conditional_t<Bits <= 32u, u32, u64>;
+    StorageType mask_ = 0;
+
+    constexpr Mask() noexcept = default;
+    constexpr explicit Mask(StorageType m) noexcept : mask_(m) {}
+
+    [[gnu::always_inline]] constexpr void clear() noexcept { mask_ = 0; }
+    [[gnu::always_inline]] constexpr void set(EnumType val) noexcept { mask_ |= (static_cast<StorageType>(1) << static_cast<u32>(val)); }
+    [[gnu::always_inline]] constexpr void clear_bit(EnumType val) noexcept { mask_ &= ~(static_cast<StorageType>(1) << static_cast<u32>(val)); }
+    [[nodiscard]] [[gnu::always_inline]] constexpr bool has(EnumType val) const noexcept { return (mask_ & (static_cast<StorageType>(1) << static_cast<u32>(val))) != 0; }
+    [[nodiscard]] [[gnu::always_inline]] constexpr bool has_any(StorageType queryMask) const noexcept { return (mask_ & queryMask) != 0; }
+    [[nodiscard]] [[gnu::always_inline]] constexpr bool has_all(StorageType queryMask) const noexcept { return (mask_ & queryMask) == queryMask; }
+    [[nodiscard]] [[gnu::always_inline]] constexpr StorageType raw() const noexcept { return mask_; }
+    [[nodiscard]] [[gnu::always_inline]] constexpr bool empty() const noexcept { return mask_ == 0; }
+    [[nodiscard]] [[gnu::always_inline]] constexpr bool any() const noexcept { return mask_ != 0; }
+    [[nodiscard]] [[gnu::always_inline]] inline u32 count() const noexcept { return BitOps<StorageType>::popcount(mask_); }
+
+    template <typename... Args>
+    [[nodiscard]] static constexpr StorageType make_mask(Args... args) noexcept {
+        return ((static_cast<StorageType>(1) << static_cast<u32>(args)) | ...);
+    }
+};
+
+template <typename EnumType, typename StorageType = u32>
+using EnumBitmask = Mask<EnumType, sizeof(StorageType) * 8u>;
+
+// ============================================================================
+// 2I. TOÁN TỬ LAZY 1-PASS DÙNG CHUNG CHO MỌI BITSOURCE
 // ============================================================================
 template <detail::BitSource L, detail::BitSource R> requires (!detail::is_same_fixed_mask_v<L, R>)
 [[nodiscard]] [[gnu::always_inline]] constexpr detail::BitExpr<detail::OpOr,  L, R> operator|(const L& l, const R& r) noexcept { return { l, r }; }
@@ -1773,11 +1898,15 @@ static_assert(sizeof(Mask<u64>) == 8 && std::is_trivially_copyable_v<Mask<u64>>,
               "Mask<u64> must be 8 bytes trivially copyable");
 static_assert(sizeof(Mask<u64[1]>) == 8 && std::is_standard_layout_v<Mask<u64[1]>> && std::is_trivially_copyable_v<Mask<u64[1]>>,
               "Mask<u64[1]> must be 8 bytes standard-layout");
+static_assert(sizeof(Mask<u64[2]>) == 16 && alignof(Mask<u64[2]>) == 16 && std::is_standard_layout_v<Mask<u64[2]>>,
+              "Mask<u64[2]> must be 16B SIMD128-aligned");
 static_assert(sizeof(Mask<u64[3]>) == 24 && std::is_standard_layout_v<Mask<u64[3]>> && std::is_trivially_copyable_v<Mask<u64[3]>>,
               "Mask<u64[3]> (64|64|64) must be 24 bytes contiguous standard-layout");
+static_assert(sizeof(Mask<u64[4]>) == 32 && alignof(Mask<u64[4]>) == 16 && std::is_standard_layout_v<Mask<u64[4]>>,
+              "Mask<u64[4]> must be 32B SIMD128-aligned");
 static_assert(sizeof(Mask<const u64*, 4>) == (sizeof(void*) == 4 ? 16 : 24), "Mask<const u64*, 4> must stay 16B on wasm32 (fits in registers by value)");
-static_assert(sizeof(Mask<u64[], 2>) == (sizeof(void*) == 4 ? 32 : 48), "Mask<u64[], 2> must remain 32B on wasm32 (0 bytes added for 64-bit extSummary_)");
-static_assert(sizeof(Mask<u64[], 4>) == (sizeof(void*) == 4 ? 48 : 64), "Mask<u64[], 4> must remain 48B on wasm32 (0 bytes added for 64-bit extSummary_)");
+static_assert(sizeof(Mask<u64[], 2>) == (sizeof(void*) == 4 ? 32 : 48), "Mask<u64[], 2> must remain 32B on wasm32");
+static_assert(sizeof(Mask<u64[], 4>) == (sizeof(void*) == 4 ? 48 : 64), "Mask<u64[], 4> must remain 48B on wasm32");
 
 using DefaultSlotMask = Mask<u64[], kMaskBlocksOf<MAX_TIMELINE_SLOTS>>;
 

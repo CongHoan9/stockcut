@@ -16,7 +16,7 @@
 #include "../core/types.h"
 #include "../core/calc.h"
 #include "../geom/rect.h"
-#include "../timeline/bitboard.h"
+#include "../geom/spatial.h"
 #include "registry.h"
 #include "engine.h"
 #include <cmath>
@@ -134,13 +134,13 @@ static_assert(sizeof(TileSum) == 56, "TileSum must be exactly 56 bytes (zero fak
 // 3. 8x8 BITBOARD OPERATIONS — DELEGATED DIRECTLY TO UNIFIED Spatial<8,8,bool>
 // ============================================================================
 [[nodiscard]] [[gnu::always_inline]] inline constexpr u64 dilate_tiles(u64 bb) noexcept {
-    return SpatialBit64(bb).dilate().value;
+    return Spatial<64>(bb).dilate().value;
 }
 
 [[nodiscard]] [[gnu::always_inline]] inline u64 uv_to_tiles(
     float u0, float v0, float u1, float v1
 ) noexcept {
-    return SpatialBit64::from_uv_outer(u0, v0, u1, v1).value;
+    return Spatial<64>::from_uv_outer(u0, v0, u1, v1).value;
 }
 
 // Theorem 4: Conservative Pullback Tile Scissor (Chebyshev halo dilation + O(1) bitboard AABB)
@@ -152,7 +152,7 @@ static_assert(sizeof(TileSum) == 56, "TileSum must be exactly 56 bytes (zero fak
         outScissor = Rect<i32>{ 0, 0, 0, 0 };
         return 0u;
     }
-    SpatialBit64 dilated(dirtyTiles);
+    Spatial<64> dilated(dirtyTiles);
     if (haloPx > 0u) {
         const u32 minTilePx = max<u32>(1u, min(width, height) >> 3u);
         const u32 r = min<u32>(7u, (haloPx + minTilePx - 1u) / minTilePx);
@@ -175,7 +175,7 @@ static_assert(sizeof(TileSum) == 56, "TileSum must be exactly 56 bytes (zero fak
 // Convert 8x8 tile bitboard into tight pixel scissor Rect<float>
 [[nodiscard]] [[gnu::always_inline]] inline Rect<float> tiles_to_rect(u64 tileMask, float W, float H) noexcept {
     u32 minX = 0u, minY = 0u, maxX = 0u, maxY = 0u;
-    if (!SpatialBit64(tileMask).bounding_tile_box(minX, minY, maxX, maxY)) {
+    if (!Spatial<64>(tileMask).bounding_tile_box(minX, minY, maxX, maxY)) {
         return Rect<float>{0.0f, 0.0f, 0.0f, 0.0f};
     }
     const float tw = W * 0.125f;

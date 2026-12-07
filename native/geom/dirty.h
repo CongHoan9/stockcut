@@ -1,7 +1,7 @@
 #pragma once
 #include "types.h"
 #include "ds.h"
-#include "timeline/bitboard.h"
+#include "geom/spatial.h"
 #include "core/diff.h"
 
 namespace stockcut {
@@ -206,14 +206,14 @@ struct alignas(64) FrameDirty : public Differential<Mask<u64[], ((Slots + 63u) /
 
         // Nếu force full redraw: coi như toàn bộ 64 ô bị bẩn
         const u64 forceMask = static_cast<u64>((static_cast<i64>(isForce) << 63) >> 63);
-        const SpatialBit64 effectiveSpatial(accumulatedTiles | forceMask);
+        const Spatial<64> effectiveSpatial(accumulatedTiles | forceMask);
         u32 cMinU = 0u, rMinU = 0u, cMaxU = 0u, rMaxU = 0u;
         const bool hasTiles = effectiveSpatial.bounding_tile_box(cMinU, rMinU, cMaxU, rMaxU);
         const int cMin = static_cast<int>(cMinU);
         const int cMax = static_cast<int>(cMaxU);
         const int rMin = static_cast<int>(rMinU);
         const int rMax = static_cast<int>(rMaxU);
-        this->bounds = Bitboard(hasTiles ? SpatialBit64::from_tile_box(cMinU, rMinU, cMaxU, rMaxU).value : 0ULL);
+        this->bounds = Bitboard(hasTiles ? Spatial<64>::from_tile_box(cMinU, rMinU, cMaxU, rMaxU).value : 0ULL);
 
         const int count = static_cast<int>(BitOps<u64>::popcount64(this->bounds.value));
         // Full redraw nếu bị force hoặc diện tích bẩn >= DIRTY_TILE_FULL_THRESHOLD (7/8 màn hình)

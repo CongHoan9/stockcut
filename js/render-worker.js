@@ -704,7 +704,7 @@ function ensureWorkerImageForItem(it, slot) {
     const waiters = [{ slot, resId }];
     workerImagePending.set(url, waiters);
     resolveWorkerDiskOrFetchBlob(it.src, url)
-        .then(blob => decodeWorkerBitmap(blob, true))
+        .then(blob => decodeWorkerBitmap(blob, false))
         .then(bmp => {
             if (workerImagePending.get(url) !== waiters ||
                 !bmp || !gl || !wasmModule || !wasmModule._wasm_render_alloc_texture) {
@@ -716,7 +716,7 @@ function ensureWorkerImageForItem(it, slot) {
                 prepareTextureUpload(texId, false, false);
                 gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
                 if (wasmModule._wasm_render_register_texture_dims && bmp.width && bmp.height) {
-                    wasmModule._wasm_render_register_texture_dims(texId, bmp.width >>> 0, bmp.height >>> 0);
+                    wasmModule._wasm_render_register_texture_dims(texId, bmp.width >>> 0, bmp.height >>> 0, 0);
                 }
                 if (wasmModule._wasm_render_set_texture_opaque && /\.(jpe?g|jfif|bmp)(\?.*)?$/i.test(url)) {
                     wasmModule._wasm_render_set_texture_opaque(texId, 1);
@@ -872,6 +872,7 @@ function executeWorkerStep() {
     const isInteractive = cmd ? !!cmd.isInteractive : (!playing && workerSelectionDirty);
     const ackSeq = (cmd && (cmd.seq >>> 0) > 0) ? (cmd.seq >>> 0) : lastPublishedSeq;
     const wasSelectionDirty = workerSelectionDirty;
+    const hadResize = (pendingResizeW > 0 || pendingResizeH > 0);
 
     pendingResizeW = 0;
     pendingResizeH = 0;
@@ -893,22 +894,29 @@ function executeWorkerStep() {
     // 3. Render frame into standalone offscreenCanvas back buffer + optional selection outlines
     const drawn = renderFrameInWorker(targetMs, w, h, sceneValid, bgR, bgG, bgB, bgA, playing, 1);
     const k = getWorkerKernel();
+    let hasSelectionOverlay = false;
     if (k) {
         const selState = k.selection.getState();
         if (selState.indices.length > 0) {
             drawWorkerSelectionOverlay();
+            hasSelectionOverlay = true;
         } else if (wasSelectionDirty) {
             k.selection.clearOverlay(selState.stageW, selState.stageH);
+            hasSelectionOverlay = true;
         }
     }
     const snap = publishTelemetry(drawn, ackSeq, targetMs);
 
-    // 4. Zero-Copy GPU SharedImage + Hardware SyncToken Handoff (~0.036 ms @ 1080p)
-    const bitmap = (offscreenCanvas.width > 0 && offscreenCanvas.height > 0)
+    // 4. Zero-Copy GPU SharedImage Handoff with TBDR Static-Frame Skip:
+    //    When Zobrist Breaker reports TELEMETRY_MODE_NONE (4) on an already-presented
+    //    static frame without resize/selection changes, skip transferToImageBitmap()
+    //    to eliminate 100% of redundant SharedImage detach + Main compositor uploads!
+    const isStaticSkip = (snap && snap.mode === 4) && !wasSelectionDirty && !hasSelectionOverlay && sceneValid === 1 && !hadResize && (lastPublishedSeq > 1);
+    const bitmap = (!isStaticSkip && offscreenCanvas.width > 0 && offscreenCanvas.height > 0)
         ? offscreenCanvas.transferToImageBitmap()
         : null;
     const payload = {
-        type: 'FRAME_BITMAP',
+        type: bitmap ? 'FRAME_BITMAP' : 'FRAME_DONE',
         seq: lastPublishedSeq,
         nowMs: targetMs,
         width: w,
@@ -1252,21 +1260,31 @@ self.onmessage = async function (e) {
                     }
                 }
                 if (texId) {
+                    if (wasmModule && wasmModule._wasm_render_set_slot_texture) {
+                        wasmModule._wasm_render_set_slot_texture(slot, texId);
+                    }
+                    if (resId && wasmModule && wasmModule._wasm_render_set_resource_texture) {
+                        wasmModule._wasm_render_set_resource_texture(resId, texId);
+                    }
                     const prev = workerVideoDims.get(texId);
-                    const bw = (bitmap.displayWidth || bitmap.codedWidth || bitmap.width) >>> 0;
-                    const bh = (bitmap.displayHeight || bitmap.codedHeight || bitmap.height) >>> 0;
+                    const vr = bitmap.visibleRect;
+                    const texW = ((vr && vr.width) || bitmap.codedWidth || bitmap.displayWidth || bitmap.width) >>> 0;
+                    const texH = ((vr && vr.height) || bitmap.codedHeight || bitmap.displayHeight || bitmap.height) >>> 0;
+                    const dispW = (bitmap.displayWidth || texW) >>> 0;
+                    const dispH = (bitmap.displayHeight || texH) >>> 0;
                     const frameTs = (data.timestamp !== undefined) ? data.timestamp : bitmap.timestamp;
                     // Phase 3 VideoFrame Timestamp Deduplication: skip duplicate GPU upload on identical frame ts
-                    if (frameTs !== undefined && prev && prev.ts === frameTs && prev.w === bw && prev.h === bh) {
+                    if (frameTs !== undefined && prev && prev.ts === frameTs && prev.w === texW && prev.h === texH) {
                         if (typeof bitmap.close === 'function') bitmap.close();
                         break;
                     }
+                    // Zero-Flip Upload Law: VideoFrame / ImageBitmap uploads raw Y-down (UNPACK_FLIP_Y_WEBGL = false -> 100% GPU DMA zero-copy!)
                     prepareTextureUpload(texId, false, true);
-                    if (!prev || prev.w !== bw || prev.h !== bh) {
+                    if (!prev || prev.w !== texW || prev.h !== texH || prev.dw !== dispW || prev.dh !== dispH) {
                         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
-                        workerVideoDims.set(texId, { w: bw, h: bh, ts: frameTs });
-                        if (wasmModule && wasmModule._wasm_render_register_texture_dims && bw && bh) {
-                            wasmModule._wasm_render_register_texture_dims(texId, bw, bh);
+                        workerVideoDims.set(texId, { w: texW, h: texH, dw: dispW, dh: dispH, ts: frameTs });
+                        if (wasmModule && wasmModule._wasm_render_register_texture_dims && dispW && dispH) {
+                            wasmModule._wasm_render_register_texture_dims(texId, dispW, dispH, 1);
                         }
                         if (wasmModule && wasmModule._wasm_render_set_texture_opaque) {
                             wasmModule._wasm_render_set_texture_opaque(texId, 1);
@@ -1346,6 +1364,13 @@ self.onmessage = async function (e) {
                     lastWorkerProject = { bytes, stageW: data.stageW || 1920, stageH: data.stageH || 1080 };
                     wasmModule.HEAPU8.set(bytes, bufPtr);
                     loadFn(bytes.length, lastWorkerProject.stageW, lastWorkerProject.stageH);
+                    if (wasmModule._wasm_render_set_slot_texture) {
+                        for (let s = 0; s < slotTexMap.length; ++s) {
+                            if (slotTexMap[s] !== 0) {
+                                wasmModule._wasm_render_set_slot_texture(s >>> 0, slotTexMap[s] >>> 0);
+                            }
+                        }
+                    }
                     applyWorkerMusicScript();
                     syncWorkerCompiledAssets();
                     markWorkerDirty(true);
@@ -1454,6 +1479,13 @@ self.onmessage = async function (e) {
             workerSelectionDirty = false;
             const resetK = getWorkerKernel();
             if (resetK) resetK.selection.clear();
+            if (wasmModule && wasmModule._wasm_render_free_texture) {
+                for (let s = 0; s < slotTexMap.length; ++s) {
+                    if (slotTexMap[s] !== 0) {
+                        wasmModule._wasm_render_free_texture(slotTexMap[s] >>> 0);
+                    }
+                }
+            }
             workerVideoDims.clear();
             slotTexMap.fill(0);
             workerAssetUrlMap.clear();

@@ -30,7 +30,7 @@
 #include "types.h"
 #include "consts.h"
 #include "rect.h"
-#include "timeline/bitboard.h"
+#include "geom/spatial.h"
 #include "timeline/fields.h"
 #include "calc.h"
 #include "audio/script.h"

@@ -16,7 +16,7 @@
 #include "types.h"
 #include "memory.h"
 #include "core/hash.h"
-#include "core/mark.h"
+#include "core/mask.h"
 #include "core/parse.h"
 #include "text.h"
 #include "surface.h"
@@ -239,8 +239,14 @@ enum Key : Id {
     PROP_BACKGROUND_REPEAT   = 179,
     PROP_BACKGROUND_CLIP     = 180,
     PROP_POINTER_EVENTS      = 181,
+    PROP_GRID_COLUMN_START   = 182,
+    PROP_GRID_COLUMN_END     = 183,
+    PROP_GRID_ROW_START      = 184,
+    PROP_GRID_ROW_END        = 185,
+    PROP_GRID_TEMPLATE       = 186,
+    PROP_GRID_TEMPLATE_AREAS = 187,
 
-    STANDARD_PROP_COUNT      = 182
+    STANDARD_PROP_COUNT      = 188
 };
 
 [[nodiscard]] constexpr u32 block_reg_addr(Key id) noexcept { return static_cast<u32>(id); }
@@ -248,7 +254,7 @@ enum Key : Id {
 
 inline constexpr u32 kPropWords = (static_cast<u32>(STANDARD_PROP_COUNT) + 63u) / 64u;
 inline constexpr u32 kPropSlots = (static_cast<u32>(STANDARD_PROP_COUNT) + 7u) & ~7u;
-static_assert(kPropWords == 3u, "182 properties fit cleanly in 3x64-bit Mask words (0 extra memory)");
+static_assert(kPropWords == 3u, "188 properties fit cleanly in 3x64-bit Mask words (0 extra memory)");
 using Bits = Mask<u64[kPropWords]>;
 
 [[nodiscard]] constexpr bool is_custom_property_id(Id id) noexcept {
@@ -402,9 +408,9 @@ inline constexpr MultiArray<Schema, STANDARD_PROP_COUNT> kSchemas = {{
     {PROP_MARGIN,             PROP_FLAG_STYLE_RULE,                         Channel::Geom,      0u, 0u, 0ULL, "margin",                nullptr,               nullptr, nullptr},
     {PROP_DISPLAY,            PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE, Channel::Geom,      0u, 0u, detail::bmask(bit::CSS_HIDDEN, 1u), "display", nullptr, nullptr, nullptr},
     {PROP_FLEX_DIRECTION,     PROP_FLAG_STYLE_RULE,                         Channel::Geom,      0u, 0u, 0ULL, "flex-direction",        "flexDirection",       nullptr, nullptr},
-    {PROP_GAP,                PROP_FLAG_STYLE_RULE,                         Channel::Geom,      0u, 0u, 0ULL, "gap",                   nullptr,               nullptr, nullptr},
-    {PROP_COLUMN_GAP,         PROP_FLAG_STYLE_RULE,                         Channel::Geom,      0u, 0u, 0ULL, "column-gap",            "columnGap",           nullptr, nullptr},
-    {PROP_ROW_GAP,            PROP_FLAG_STYLE_RULE,                         Channel::Geom,      0u, 0u, 0ULL, "row-gap",               "rowGap",              nullptr, nullptr},
+    {PROP_GAP,                PROP_FLAG_STYLE_RULE,                         Channel::Geom,      0u, 0u, 0ULL, "gap",                   "grid-gap",            "gridGap",    nullptr},
+    {PROP_COLUMN_GAP,         PROP_FLAG_STYLE_RULE,                         Channel::Geom,      0u, 0u, 0ULL, "column-gap",            "columnGap",           "grid-column-gap", "gridColumnGap"},
+    {PROP_ROW_GAP,            PROP_FLAG_STYLE_RULE,                         Channel::Geom,      0u, 0u, 0ULL, "row-gap",               "rowGap",              "grid-row-gap",    "gridRowGap"},
     {PROP_GRID_TEMPLATE_COLS, PROP_FLAG_ARRAY | PROP_FLAG_STYLE_RULE,       Channel::Geom,      0u, 0u, 0ULL, "grid-template-columns", "gridTemplateColumns", nullptr, nullptr},
     {PROP_GRID_TEMPLATE_ROWS, PROP_FLAG_ARRAY | PROP_FLAG_STYLE_RULE,       Channel::Geom,      0u, 0u, 0ULL, "grid-template-rows",    "gridTemplateRows",    nullptr, nullptr},
     {PROP_OVERFLOW,           PROP_FLAG_STYLE_RULE,                         Channel::Geom,      0u, 0u, 0ULL, "overflow",              nullptr,               nullptr, nullptr},
@@ -520,7 +526,13 @@ inline constexpr MultiArray<Schema, STANDARD_PROP_COUNT> kSchemas = {{
     {PROP_BACKGROUND_IMAGE,     PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE,                             Channel::Meta,      0u, 0u, 0ULL, "background-image",     "backgroundImage",     nullptr, nullptr},
     {PROP_BACKGROUND_REPEAT,    PROP_FLAG_STYLE_RULE,                                                 Channel::Meta,      0u, 0u, 0ULL, "background-repeat",    "backgroundRepeat",    nullptr, nullptr},
     {PROP_BACKGROUND_CLIP,      PROP_FLAG_STYLE_RULE,                                                 Channel::Meta,      0u, 0u, 0ULL, "background-clip",      "backgroundClip",      "-webkit-background-clip", nullptr},
-    {PROP_POINTER_EVENTS,       PROP_FLAG_INHERITABLE | PROP_FLAG_STYLE_RULE,                         Channel::Meta,      0u, 0u, 0ULL, "pointer-events",       "pointerEvents",       nullptr, nullptr}
+    {PROP_POINTER_EVENTS,       PROP_FLAG_INHERITABLE | PROP_FLAG_STYLE_RULE,                         Channel::Meta,      0u, 0u, 0ULL, "pointer-events",       "pointerEvents",       nullptr, nullptr},
+    {PROP_GRID_COLUMN_START,    PROP_FLAG_STYLE_RULE,                                                 Channel::Geom,      0u, 0u, 0ULL, "grid-column-start",    "gridColumnStart",     nullptr, nullptr},
+    {PROP_GRID_COLUMN_END,      PROP_FLAG_STYLE_RULE,                                                 Channel::Geom,      0u, 0u, 0ULL, "grid-column-end",      "gridColumnEnd",       nullptr, nullptr},
+    {PROP_GRID_ROW_START,       PROP_FLAG_STYLE_RULE,                                                 Channel::Geom,      0u, 0u, 0ULL, "grid-row-start",       "gridRowStart",        nullptr, nullptr},
+    {PROP_GRID_ROW_END,         PROP_FLAG_STYLE_RULE,                                                 Channel::Geom,      0u, 0u, 0ULL, "grid-row-end",         "gridRowEnd",          nullptr, nullptr},
+    {PROP_GRID_TEMPLATE,        PROP_FLAG_ARRAY | PROP_FLAG_STYLE_RULE,                               Channel::Geom,      0u, 0u, 0ULL, "grid-template",        "gridTemplate",        nullptr, nullptr},
+    {PROP_GRID_TEMPLATE_AREAS,  PROP_FLAG_ARRAY | PROP_FLAG_STYLE_RULE,                               Channel::Geom,      0u, 0u, 0ULL, "grid-template-areas",  "gridTemplateAreas",   nullptr, nullptr}
 }};
 
 // Declarative 2-Axis Logical Shorthand Law (auto-expanded inside Bag::set, 0 hardcode in compiler)

@@ -6,7 +6,7 @@
 #include "types.h"
 #include "shared.h"
 #include "ds.h"
-#include "mark.h"
+#include "mask.h"
 
 namespace stockcut {
 

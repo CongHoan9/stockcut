@@ -163,6 +163,12 @@ inline constexpr Law kLaws[] = {
     { 57u, prop::PROP_TEXT_INDENT,              Plane::Clip,    1u, law::Tier::Layout, Eval::Lerp,  Parse::Length, true,  true,  0.0f, -4096.0f,    4096.0f },
     { 58u, prop::PROP_OUTLINE_WIDTH,            Plane::Clip,    2u, law::Tier::Frame,  Eval::Lerp,  Parse::Length, false, false, 0.0f,    0.0f,    1024.0f },
     { 59u, prop::PROP_STROKE_WIDTH,             Plane::Clip,    3u, law::Tier::Frame,  Eval::Lerp,  Parse::Length, false, false, 0.0f,    0.0f,    1024.0f },
+
+    // Group 7: CSS Grid Placement Longhands (Tier 1 Layout -> Plane::Grid)
+    { 60u, prop::PROP_GRID_COLUMN_START,        Plane::Grid,    0u, law::Tier::Layout, Eval::Step,  Parse::Number, false, true,  0.0f, -4096.0f,   4096.0f },
+    { 61u, prop::PROP_GRID_COLUMN_END,          Plane::Grid,    1u, law::Tier::Layout, Eval::Step,  Parse::Number, false, true,  0.0f, -4096.0f,   4096.0f },
+    { 62u, prop::PROP_GRID_ROW_START,           Plane::Grid,    2u, law::Tier::Layout, Eval::Step,  Parse::Number, false, true,  0.0f, -4096.0f,   4096.0f },
+    { 63u, prop::PROP_GRID_ROW_END,             Plane::Grid,    3u, law::Tier::Layout, Eval::Step,  Parse::Number, false, true,  0.0f, -4096.0f,   4096.0f },
 };
 
 inline constexpr usize kLawCount = sizeof(kLaws) / sizeof(kLaws[0]);

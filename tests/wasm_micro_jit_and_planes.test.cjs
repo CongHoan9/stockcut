@@ -340,7 +340,166 @@ async function main() {
         near(typo1[0], 96.0, 'text font-size clamp(32px, 5vw, 120px)');
         near(typo1[3], 8.0, 'word-spacing -> Plane::Typo[3]');
         near(clip1[1], 20.0, 'text-indent -> Plane::Clip[1]');
-        console.log('  [CSS LAW PASS] 182-Prop Unified Law: calc/clamp/min + 22 units + --var/var() + Logical + Grading + Skew + TextShadow');
+        console.log('  [CSS LAW PASS] 188-Prop Unified Law: calc/clamp/min + 22 units + --var/var() + Logical + Grading + Skew + TextShadow');
+    }
+
+    // ========================================================================
+    // 5B. FULL CSS SPATIAL SYNTAX: 8x8 repeat(8, minmax(0, 1fr)), W3C fr freeze,
+    //     grid-template-areas, grid-column-start/end, flex-flow, display:contents
+    // ========================================================================
+    {
+        const cells64 = [];
+        for (let i = 0; i < 64; ++i) {
+            cells64.push({ type: 'div', start: 0, end: 2000, backgroundColor: '#223344' });
+        }
+        const spatialProj = {
+            config: { aspectRatio: '16:9', previewResolution: '1080' },
+            controls: [],
+            style: [],
+            timeline: [
+                // Grid 1: 8x8 chessboard `repeat(8, minmax(0, 1fr))` on 800x640 box -> each cell exact 100x80
+                {
+                    type: 'div',
+                    start: 0,
+                    end: 2000,
+                    position: 'absolute',
+                    left: '0px',
+                    top: '0px',
+                    width: '800px',
+                    height: '640px',
+                    display: 'grid',
+                    'grid-template-columns': '[b0] repeat(8, minmax(0, 1fr)) [b1]',
+                    'grid-template-rows': 'repeat(8, minmax(0, 1fr))',
+                    inlines: [
+                        // Test `display: contents` flattening first 4 cells seamlessly!
+                        { type: 'div', display: 'contents', inlines: cells64.slice(0, 4) },
+                        ...cells64.slice(4)
+                    ]
+                },
+                // Grid 2: W3C §11.7.1 `minmax(300px, 1fr) 1fr 1fr` inside 500px -> 300px + 100px + 100px (0 overflow!)
+                // + Named areas & longhand grid-column-start / grid-column-end
+                {
+                    type: 'div',
+                    start: 0,
+                    end: 2000,
+                    position: 'absolute',
+                    left: '900px',
+                    top: '0px',
+                    width: '500px',
+                    height: '200px',
+                    display: 'grid',
+                    'grid-template-columns': 'minmax(300px, 1fr) 1fr 1fr',
+                    'grid-template-rows': '100px 100px',
+                    'grid-template-areas': '"hdr hdr side" "main main side"',
+                    inlines: [
+                        { type: 'div', start: 0, end: 2000, 'grid-area': 'hdr', backgroundColor: '#ff0000' },
+                        { type: 'div', start: 0, end: 2000, 'grid-area': 'side', backgroundColor: '#00ff00' },
+                        { type: 'div', start: 0, end: 2000, 'grid-row-start': '2', 'grid-column-start': '1', 'grid-column-end': 'span 2', backgroundColor: '#0000ff' }
+                    ]
+                },
+                // Flex 3: `flex-flow: column wrap` + `safe center`
+                {
+                    type: 'div',
+                    start: 0,
+                    end: 2000,
+                    position: 'absolute',
+                    left: '900px',
+                    top: '300px',
+                    width: '400px',
+                    height: '200px',
+                    display: 'flex',
+                    'flex-flow': 'column wrap',
+                    'justify-content': 'safe center',
+                    inlines: [
+                        { type: 'div', start: 0, end: 2000, width: '120px', height: '120px', backgroundColor: '#aaaaaa' },
+                        { type: 'div', start: 0, end: 2000, width: '120px', height: '120px', backgroundColor: '#bbbbbb' }
+                    ]
+                }
+            ]
+        };
+        const spBytes = enc.encode(JSON.stringify(spatialProj));
+        const projPtr = mod._wasm_manager_get_project_json_ptr() >>> 0;
+        mod.HEAPU8.set(spBytes, projPtr);
+        mod.HEAPU8[projPtr + spBytes.length] = 0;
+        mod._wasm_manager_load_project_json(spBytes.length, 1920.0, 1080.0);
+        assert.equal(mod._wasm_manager_get_project_compile_status() >>> 0, 0, 'Spatial CSS project must compile cleanly');
+
+        const readRect = (slot) => {
+            const p = mod._wasm_pos_get_css_plane_ptr(12) >>> 0;
+            return Array.from(new Float32Array(mod.wasmMemory.buffer, p + slot * 16, 4));
+        };
+        const near = (a, b, msg) => assert.ok(Math.abs(a - b) < 1e-2, `${msg}: got=${a}, expected=${b}`);
+
+        // Verify 8x8 cell [0,0] (slot 0) and cell [7,7] (slot 63)
+        const c00 = readRect(0);
+        const c77 = readRect(63);
+        near(c00[0], 0.0, '8x8 cell(0,0) x0');
+        near(c00[1], 0.0, '8x8 cell(0,0) y0');
+        near(c00[2], 100.0, '8x8 cell(0,0) x1');
+        near(c00[3], 80.0, '8x8 cell(0,0) y1');
+        near(c77[0], 700.0, '8x8 cell(7,7) x0');
+        near(c77[1], 560.0, '8x8 cell(7,7) y0');
+        near(c77[2], 800.0, '8x8 cell(7,7) x1');
+        near(c77[3], 640.0, '8x8 cell(7,7) y1');
+
+        // Verify Grid 2: hdr = cols 0..1 = 300 + 100 = 400px wide; side = col 2 = 100px wide at x=900+400=1300!
+        const hdrRect  = readRect(64);
+        const sideRect = readRect(65);
+        const mainRect = readRect(66);
+        near(hdrRect[0], 900.0, 'hdr x0');
+        near(hdrRect[2] - hdrRect[0], 400.0, 'W3C minmax(300px,1fr)+1fr = 400px');
+        near(sideRect[0], 1300.0, 'side x0 = 900 + 400');
+        near(sideRect[2] - sideRect[0], 100.0, 'W3C 3rd 1fr frozen remainder = 100px');
+        near(sideRect[3] - sideRect[1], 200.0, 'side spans 2 rows = 200px');
+        near(mainRect[1], 100.0, 'grid-row-start:2 -> y0=100');
+        near(mainRect[2] - mainRect[0], 400.0, 'grid-column-end:span 2 -> width=400');
+
+        // Verify Flex 3: `flex-flow: column wrap` wraps 2nd 120px tall item into 2nd column (height=200px)
+        const f0 = readRect(67);
+        const f1 = readRect(68);
+        assert.ok(f1[0] > f0[0] + 100.0, `flex-flow: column wrap must wrap item 2 into next column (f0.x=${f0[0]}, f1.x=${f1[0]})`);
+        near(f0[1], 340.0, 'justify-content: safe center centers 120px item in 200px column at top=300 -> y=340');
+        console.log('  [SPATIAL CSS PASS] repeat(8, minmax(0,1fr)) 8x8 + W3C fr freeze + grid-template-areas + start/end + flex-flow + display:contents');
+    }
+
+    // ========================================================================
+    // 5C. DYNAMIC VIDEO PIPELINE CONTRACT (`type: "video"` + Dynamic 2D Texture
+    //     Registration + Native Audio/Video Sync Track)
+    // ========================================================================
+    {
+        const videoProj = {
+            config: { aspectRatio: '16:9', previewResolution: '1080' },
+            controls: [],
+            style: [],
+            timeline: [
+                {
+                    type: 'video',
+                    src: '/Asset/video/video7.mp4',
+                    start: 0,
+                    end: 7000,
+                    width: '100%',
+                    objectFit: 'cover',
+                    volume: 0
+                }
+            ]
+        };
+        const vBytes = enc.encode(JSON.stringify(videoProj));
+        const projPtr = mod._wasm_manager_get_project_json_ptr() >>> 0;
+        mod.HEAPU8.set(vBytes, projPtr);
+        mod.HEAPU8[projPtr + vBytes.length] = 0;
+        mod._wasm_manager_load_project_json(vBytes.length, 1920.0, 1080.0);
+        assert.equal(mod._wasm_manager_get_project_compile_status() >>> 0, 0, 'Video project must compile cleanly');
+
+        // Verify dynamic video texture registration (`isDynamic = 1`) succeeds without GL_TEXTURE_2D_ARRAY hijack
+        const regOk = mod._wasm_render_register_texture_dims(777, 1920, 1080, 1) >>> 0;
+        assert.equal(regOk, 1, 'wasm_render_register_texture_dims(isDynamic=1) must succeed');
+        mod._wasm_render_set_slot_texture(0, 777);
+        mod._wasm_render_notify_slot_media_updated(0);
+
+        // Verify AudioEngine syncTrack issues AUDIO_ACT_PLAY (4) when playing & paused=1
+        const actPlay = mod._wasm_audio_sync_track(0, 500.0, 0.0, 100.0, 1, 1, 0) >>> 0;
+        assert.ok((actPlay & 4) !== 0, `Video slot sync_track must emit AUDIO_ACT_PLAY (got mask=${actPlay})`);
+        console.log('  [VIDEO CONTRACT PASS] type=video compiles 1920x1080 + dynamic sampler2D registration + native play sync');
     }
 
     // ------------------------------------------------------------------------

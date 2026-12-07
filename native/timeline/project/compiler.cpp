@@ -2920,9 +2920,24 @@ namespace stockcut::timeline::project
                 output[3] = sceneLength(tokens[3].data(), width, 0.0);
             }
         }
-        enum class DisplayMode : u8 { Default = 0, Block = 1, Flex = 2, Grid = 3, None = 4 };
+        enum class DisplayMode : u8 { Default = 0, Block = 1, Flex = 2, Grid = 3, None = 4, Contents = 5 };
         enum class PosMode     : u8 { Static = 0, Relative = 1, Absolute = 2, Fixed = 3 };
         enum class AlignMode   : u8 { Auto = 0, Start = 1, End = 2, Center = 3, Stretch = 4, Between = 5, Around = 6, Evenly = 7 };
+
+        [[nodiscard]] inline bool spanContainsWordIcase(StringSpan sp, const char *word, u32 wordLen) noexcept
+        {
+            u32 pos = 0u;
+            while (pos < sp.length)
+            {
+                while (pos < sp.length && is_ascii_space(sp.data[pos])) ++pos;
+                if (pos >= sp.length) break;
+                const u32 st = pos;
+                while (pos < sp.length && !is_ascii_space(sp.data[pos])) ++pos;
+                if ((pos - st) == wordLen && cstr_equal_icase_n(sp.data + st, word, wordLen))
+                    return true;
+            }
+            return false;
+        }
 
         [[nodiscard]] inline bool spanIsAutoOrNone(StringSpan sp) noexcept
         {
@@ -2955,6 +2970,7 @@ namespace stockcut::timeline::project
             if (!bag.has(prop::PROP_DISPLAY)) return DisplayMode::Default;
             const StringSpan sp = trim_span(bag.span(prop::PROP_DISPLAY));
             if (span_equals_icase_n(sp, "none", 4u))        return DisplayMode::None;
+            if (span_equals_icase_n(sp, "contents", 8u))    return DisplayMode::Contents;
             if (span_equals_icase_n(sp, "flex", 4u) ||
                 span_equals_icase_n(sp, "inline-flex", 11u)) return DisplayMode::Flex;
             if (span_equals_icase_n(sp, "grid", 4u) ||
@@ -2978,12 +2994,24 @@ namespace stockcut::timeline::project
         {
             sp = trim_span(sp);
             if (sp.empty()) return fallback;
+            // Strip CSS Box Alignment overflow keywords (`safe ` / `unsafe `) & `first ` / `last `
+            if (sp.length > 5u && cstr_equal_icase_n(sp.data, "safe ", 5u))
+                sp = trim_span(StringSpan{sp.data + 5u, sp.length - 5u});
+            else if (sp.length > 7u && cstr_equal_icase_n(sp.data, "unsafe ", 7u))
+                sp = trim_span(StringSpan{sp.data + 7u, sp.length - 7u});
+            else if (sp.length > 6u && cstr_equal_icase_n(sp.data, "first ", 6u))
+                sp = trim_span(StringSpan{sp.data + 6u, sp.length - 6u});
+            else if (sp.length > 5u && cstr_equal_icase_n(sp.data, "last ", 5u))
+                sp = trim_span(StringSpan{sp.data + 5u, sp.length - 5u});
             if (span_equals_icase_n(sp, "auto", 4u))          return AlignMode::Auto;
+            if (span_equals_icase_n(sp, "normal", 6u))        return fallback;
             if (span_equals_icase_n(sp, "flex-start", 10u) ||
+                span_equals_icase_n(sp, "self-start", 10u) ||
                 span_equals_icase_n(sp, "start", 5u) ||
                 span_equals_icase_n(sp, "left", 4u) ||
                 span_equals_icase_n(sp, "baseline", 8u))      return AlignMode::Start;
             if (span_equals_icase_n(sp, "flex-end", 8u) ||
+                span_equals_icase_n(sp, "self-end", 8u) ||
                 span_equals_icase_n(sp, "end", 3u) ||
                 span_equals_icase_n(sp, "right", 5u))         return AlignMode::End;
             if (span_equals_icase_n(sp, "center", 6u))        return AlignMode::Center;
@@ -2992,6 +3020,44 @@ namespace stockcut::timeline::project
             if (span_equals_icase_n(sp, "space-around", 12u))  return AlignMode::Around;
             if (span_equals_icase_n(sp, "space-evenly", 12u))  return AlignMode::Evenly;
             return fallback;
+        }
+
+        inline void parseFlexFlowAxes(
+            const prop::Bag &divBag,
+            bool &outIsCol,
+            bool &outIsRev,
+            u8 &outWrapMode) noexcept
+        {
+            outIsCol = false;
+            outIsRev = false;
+            outWrapMode = 0u;
+            u16 flowPrec = 0u;
+            if (divBag.has(prop::PROP_FLEX_FLOW))
+            {
+                flowPrec = divBag.precedence(prop::PROP_FLEX_FLOW);
+                const StringSpan ff = trim_span(divBag.span(prop::PROP_FLEX_FLOW));
+                if (spanContainsWordIcase(ff, "column-reverse", 14u))      { outIsCol = true;  outIsRev = true; }
+                else if (spanContainsWordIcase(ff, "column", 6u))          { outIsCol = true;  outIsRev = false; }
+                else if (spanContainsWordIcase(ff, "row-reverse", 11u))    { outIsCol = false; outIsRev = true; }
+                else if (spanContainsWordIcase(ff, "row", 3u))             { outIsCol = false; outIsRev = false; }
+                if (spanContainsWordIcase(ff, "wrap-reverse", 12u))        outWrapMode = 2u;
+                else if (spanContainsWordIcase(ff, "wrap", 4u))            outWrapMode = 1u;
+                else if (spanContainsWordIcase(ff, "nowrap", 6u))          outWrapMode = 0u;
+            }
+            if (divBag.has(prop::PROP_FLEX_DIRECTION) && divBag.precedence(prop::PROP_FLEX_DIRECTION) >= flowPrec)
+            {
+                const StringSpan fd = trim_span(divBag.span(prop::PROP_FLEX_DIRECTION));
+                outIsCol = fd.length >= 6u && cstr_equal_icase_n(fd.data, "column", 6u);
+                outIsRev = (outIsCol && fd.length >= 14u && cstr_equal_icase_n(fd.data + 6u, "-reverse", 8u)) ||
+                           (!outIsCol && fd.length >= 11u && cstr_equal_icase_n(fd.data, "row-reverse", 11u));
+            }
+            if (divBag.has(prop::PROP_FLEX_WRAP) && divBag.precedence(prop::PROP_FLEX_WRAP) >= flowPrec)
+            {
+                const StringSpan fw = trim_span(divBag.span(prop::PROP_FLEX_WRAP));
+                if (span_equals_icase_n(fw, "wrap-reverse", 12u)) outWrapMode = 2u;
+                else if (span_equals_icase_n(fw, "wrap", 4u))     outWrapMode = 1u;
+                else                                              outWrapMode = 0u;
+            }
         }
 
         inline void parsePlacePair(
@@ -3321,7 +3387,7 @@ namespace stockcut::timeline::project
             else                                itemPos = slotStart + mStart;
         }
 
-        // Paren-aware single grid track token resolver (handles minmax(a, b), fr, px, %, auto, min/max-content)
+        // Paren-aware single grid track token resolver (handles minmax(a, b), fit-content(len), fr, px, %, calc(), auto, min/max-content)
         inline void parseSingleGridTrackToken(
             StringSpan tok,
             double avail,
@@ -3341,6 +3407,14 @@ namespace stockcut::timeline::project
             {
                 return;
             }
+            if (tok.length > 13u && cstr_equal_icase_n(tok.data, "fit-content(", 12u) && tok.data[tok.length - 1u] == ')')
+            {
+                const StringSpan inner = trim_span(StringSpan{tok.data + 12u, tok.length - 13u});
+                double lim = avail;
+                if (resolveStageLen(inner, avail, stageW, stageH, avail, lim, avail, avail))
+                    outMax = std::max(0.0, lim);
+                return;
+            }
             if (tok.length > 8u && cstr_equal_icase_n(tok.data, "minmax(", 7u) && tok.data[tok.length - 1u] == ')')
             {
                 const StringSpan inner{tok.data + 7u, tok.length - 8u};
@@ -3356,33 +3430,37 @@ namespace stockcut::timeline::project
                 {
                     double aMin = 0.0, aMax = 1e18, aFr = 0.0;
                     double bMin = 0.0, bMax = 1e18, bFr = 0.0;
-                    parseSingleGridTrackToken(StringSpan{inner.data, comma}, avail, stageW, stageH, aMin, aMax, aFr);
-                    parseSingleGridTrackToken(StringSpan{inner.data + comma + 1u, inner.length - comma - 1u}, avail, stageW, stageH, bMin, bMax, bFr);
-                    outMin = aMin;
+                    const StringSpan sA = trim_span(StringSpan{inner.data, comma});
+                    const StringSpan sB = trim_span(StringSpan{inner.data + comma + 1u, inner.length - comma - 1u});
+                    parseSingleGridTrackToken(sA, avail, stageW, stageH, aMin, aMax, aFr);
+                    parseSingleGridTrackToken(sB, avail, stageW, stageH, bMin, bMax, bFr);
+                    // W3C Grid §7.2.1: invalid fr in min position degrades to 0px automatic minimum
+                    outMin = (aFr > 0.0) ? 0.0 : aMin;
                     outFr = bFr;
-                    outMax = (bFr > 0.0 || span_equals_icase_n(trim_span(StringSpan{inner.data + comma + 1u, inner.length - comma - 1u}), "auto", 4u) ||
-                              span_equals_icase_n(trim_span(StringSpan{inner.data + comma + 1u, inner.length - comma - 1u}), "max-content", 11u))
-                             ? 1e18 : std::max(aMin, bMax);
+                    outMax = (bFr > 0.0 || span_equals_icase_n(sB, "auto", 4u) ||
+                              span_equals_icase_n(sB, "max-content", 11u) ||
+                              span_equals_icase_n(sB, "min-content", 11u))
+                             ? 1e18 : std::max(outMin, bMax);
                     return;
                 }
             }
             if (tok.length >= 2u && span_equals_icase_n(StringSpan{tok.data + tok.length - 2u, 2u}, "fr", 2u))
             {
                 double w = parse_leading_number(StringSpan{tok.data, tok.length - 2u}, 1.0);
-                outFr = (w > 0.0) ? w : 1.0;
+                outFr = (w > 0.0) ? w : 0.0;
                 outMin = 0.0;
-                outMax = 1e18;
+                outMax = (outFr > 0.0) ? 1e18 : 0.0;
                 return;
             }
             double px = 0.0;
-            if (resolveStageLen(tok, avail, stageW, stageH, 0.0, px))
+            if (resolveStageLen(tok, avail, stageW, stageH, 0.0, px, avail, avail))
             {
                 outMin = std::max(0.0, px);
                 outMax = outMin;
             }
         }
 
-        // Tokenizes CSS grid-template-columns/rows supporting repeat(N|auto-fill|auto-fit, ...), minmax(), mixed tokens
+        // Tokenizes CSS grid-template-columns/rows supporting [line-names], repeat(N|auto-fill|auto-fit, ...), minmax(), fit-content(), mixed tokens
         inline void parseGridTrackTemplate(
             StringSpan raw,
             double avail,
@@ -3416,13 +3494,20 @@ namespace stockcut::timeline::project
                 while (pos < src.length && is_ascii_space(src.data[pos])) ++pos;
                 if (pos >= src.length) return false;
                 const u32 st = pos;
+                if (src.data[pos] == '[')
+                {
+                    while (pos < src.length && src.data[pos] != ']') ++pos;
+                    if (pos < src.length) ++pos;
+                    tokOut = StringSpan{src.data + st, pos - st};
+                    return true;
+                }
                 u32 depth = 0u;
                 while (pos < src.length)
                 {
                     const char ch = src.data[pos];
                     if (ch == '(') ++depth;
                     else if (ch == ')') { if (depth) --depth; }
-                    else if (is_ascii_space(ch) && depth == 0u) break;
+                    else if ((is_ascii_space(ch) || ch == '[') && depth == 0u) break;
                     ++pos;
                 }
                 tokOut = StringSpan{src.data + st, pos - st};
@@ -3433,6 +3518,8 @@ namespace stockcut::timeline::project
             StringSpan tok{};
             while (parseNextBalancedTok(raw, cur, tok))
             {
+                if (tok.length >= 2u && tok.data[0] == '[' && tok.data[tok.length - 1u] == ']')
+                    continue; // Skip CSS Grid [line-name] bracketed identifiers
                 if (tok.length > 8u && cstr_equal_icase_n(tok.data, "repeat(", 7u) && tok.data[tok.length - 1u] == ')')
                 {
                     const StringSpan inner{tok.data + 7u, tok.length - 8u};
@@ -3442,13 +3529,15 @@ namespace stockcut::timeline::project
                     {
                         const StringSpan cntSpan = trim_span(StringSpan{inner.data, comma});
                         const StringSpan patSpan = trim_span(StringSpan{inner.data + comma + 1u, inner.length - comma - 1u});
-                        TDef pat[16]{};
+                        TDef pat[64]{};
                         u32 patCnt = 0u;
                         u32 pCur = 0u;
                         StringSpan pTok{};
                         double patMinSum = 0.0;
-                        while (patCnt < 16u && parseNextBalancedTok(patSpan, pCur, pTok))
+                        while (patCnt < 64u && parseNextBalancedTok(patSpan, pCur, pTok))
                         {
+                            if (pTok.length >= 2u && pTok.data[0] == '[' && pTok.data[pTok.length - 1u] == ']')
+                                continue;
                             parseSingleGridTrackToken(pTok, avail, stageW, stageH, pat[patCnt].minV, pat[patCnt].maxV, pat[patCnt].frV);
                             const double estMin = (pat[patCnt].minV > 0.0) ? pat[patCnt].minV
                                                  : (pat[patCnt].maxV < 1e17 ? pat[patCnt].maxV : 0.0);
@@ -3747,23 +3836,9 @@ namespace stockcut::timeline::project
             CompileScratch &scratch) noexcept
         {
             if (inFlowCount == 0u) return;
-            const StringSpan fd = divBag.has(prop::PROP_FLEX_DIRECTION) ? trim_span(divBag.span(prop::PROP_FLEX_DIRECTION)) : StringSpan{};
-            const bool isCol = fd.length >= 6u && cstr_equal_icase_n(fd.data, "column", 6u);
-            const bool isRev = (isCol && fd.length >= 14u && cstr_equal_icase_n(fd.data + 6u, "-reverse", 8u)) ||
-                               (!isCol && fd.length >= 11u && cstr_equal_icase_n(fd.data, "row-reverse", 11u));
+            bool isCol = false, isRev = false;
             u8 wrapMode = 0u; // 0=nowrap, 1=wrap, 2=wrap-reverse
-            if (divBag.has(prop::PROP_FLEX_WRAP))
-            {
-                const StringSpan fw = trim_span(divBag.span(prop::PROP_FLEX_WRAP));
-                if (span_equals_icase_n(fw, "wrap-reverse", 12u)) wrapMode = 2u;
-                else if (span_equals_icase_n(fw, "wrap", 4u))      wrapMode = 1u;
-            }
-            else if (divBag.has(prop::PROP_FLEX_FLOW))
-            {
-                const StringSpan ff = trim_span(divBag.span(prop::PROP_FLEX_FLOW));
-                if (std::strstr(ff.data, "wrap-reverse") != nullptr) wrapMode = 2u;
-                else if (std::strstr(ff.data, "wrap") != nullptr)    wrapMode = 1u;
-            }
+            parseFlexFlowAxes(divBag, isCol, isRev, wrapMode);
             const AlignMode justifyMode = divBag.has(prop::PROP_JUSTIFY_CONTENT)
                 ? parseAlignToken(divBag.span(prop::PROP_JUSTIFY_CONTENT), AlignMode::Start) : AlignMode::Start;
             const AlignMode alignItems = divBag.has(prop::PROP_ALIGN_ITEMS)
@@ -4032,7 +4107,93 @@ namespace stockcut::timeline::project
             }
         }
 
-        // Dynamic Bitmask Grid Solver (O(1) multi-word >64 col bitmask occupancy, dense auto-flow, minmax, auto-fit, align/justify)
+        inline u32 parseGridTemplateAreas(
+            StringSpan raw,
+            StringSpan *outNames,
+            Rect<u32> *outBounds,
+            u32 maxAreas,
+            u32 &outAreaRows,
+            u32 &outAreaCols) noexcept
+        {
+            outAreaRows = 0u;
+            outAreaCols = 0u;
+            raw = trim_span(raw);
+            if (raw.empty() || span_equals_icase_n(raw, "none", 4u)) return 0u;
+            u32 areaCount = 0u;
+            u32 pos = 0u;
+            while (pos < raw.length)
+            {
+                while (pos < raw.length && (is_ascii_space(raw.data[pos]) || raw.data[pos] == ',')) ++pos;
+                if (pos >= raw.length) break;
+                char quote = '\0';
+                if (raw.data[pos] == '"' || raw.data[pos] == '\'')
+                {
+                    quote = raw.data[pos++];
+                }
+                const u32 rowSt = pos;
+                if (quote != '\0')
+                {
+                    while (pos < raw.length && raw.data[pos] != quote) ++pos;
+                }
+                else
+                {
+                    while (pos < raw.length && raw.data[pos] != '\n' && raw.data[pos] != ',') ++pos;
+                }
+                const StringSpan rowSpan = trim_span(StringSpan{raw.data + rowSt, pos - rowSt});
+                if (pos < raw.length && quote != '\0' && raw.data[pos] == quote) ++pos;
+                if (rowSpan.empty()) continue;
+
+                u32 colIdx = 0u, rPos = 0u;
+                while (rPos < rowSpan.length)
+                {
+                    while (rPos < rowSpan.length && is_ascii_space(rowSpan.data[rPos])) ++rPos;
+                    if (rPos >= rowSpan.length) break;
+                    const u32 cSt = rPos;
+                    while (rPos < rowSpan.length && !is_ascii_space(rowSpan.data[rPos])) ++rPos;
+                    const StringSpan cell{rowSpan.data + cSt, rPos - cSt};
+                    bool allDots = true;
+                    for (u32 di = 0u; di < cell.length; ++di)
+                    {
+                        if (cell.data[di] != '.') { allDots = false; break; }
+                    }
+                    if (!allDots)
+                    {
+                        i32 found = -1;
+                        for (u32 ai = 0u; ai < areaCount; ++ai)
+                        {
+                            if (outNames[ai].length == cell.length &&
+                                std::memcmp(outNames[ai].data, cell.data, cell.length) == 0)
+                            {
+                                found = static_cast<i32>(ai);
+                                break;
+                            }
+                        }
+                        if (found >= 0)
+                        {
+                            Rect<u32> &b = outBounds[found];
+                            b.x0 = std::min(b.x0, colIdx);
+                            b.y0 = std::min(b.y0, outAreaRows);
+                            b.x1 = std::max(b.x1, colIdx + 1u);
+                            b.y1 = std::max(b.y1, outAreaRows + 1u);
+                        }
+                        else if (areaCount < maxAreas)
+                        {
+                            outNames[areaCount]    = cell;
+                            outBounds[areaCount++] = Rect<u32>{colIdx, outAreaRows, colIdx + 1u, outAreaRows + 1u};
+                        }
+                    }
+                    ++colIdx;
+                }
+                if (colIdx > 0u)
+                {
+                    outAreaCols = std::max(outAreaCols, colIdx);
+                    ++outAreaRows;
+                }
+            }
+            return areaCount;
+        }
+
+        // Dynamic Bitmask Grid Solver (O(1) multi-word >64 col bitmask occupancy, dense auto-flow, minmax, fit-content, named areas, W3C fr freeze loop)
         inline void solveGridLayout(
             const JsonReader &json,
             const prop::Bag &divBag,
@@ -4045,31 +4206,63 @@ namespace stockcut::timeline::project
         {
             if (inFlowCount == 0u) return;
             bool colAutoFit = false, rowAutoFit = false;
-            const u32 fallbackCols = std::max(1u, static_cast<u32>(std::ceil(std::sqrt(static_cast<double>(inFlowCount)))));
-            const StringSpan colSpan = divBag.has(prop::PROP_GRID_TEMPLATE_COLS) ? divBag.span(prop::PROP_GRID_TEMPLATE_COLS) : StringSpan{};
-            const StringSpan rowSpan = divBag.has(prop::PROP_GRID_TEMPLATE_ROWS) ? divBag.span(prop::PROP_GRID_TEMPLATE_ROWS) : StringSpan{};
+            StringSpan colSpan{}, rowSpan{};
+            u16 tmplPrec = 0u;
+            if (divBag.has(prop::PROP_GRID_TEMPLATE))
+            {
+                tmplPrec = divBag.precedence(prop::PROP_GRID_TEMPLATE);
+                const StringSpan gt = trim_span(divBag.span(prop::PROP_GRID_TEMPLATE));
+                u32 slash = 0u, depth = 0u;
+                while (slash < gt.length)
+                {
+                    if (gt.data[slash] == '(') ++depth;
+                    else if (gt.data[slash] == ')') { if (depth) --depth; }
+                    else if (gt.data[slash] == '/' && depth == 0u) break;
+                    ++slash;
+                }
+                if (slash < gt.length)
+                {
+                    rowSpan = trim_span(StringSpan{gt.data, slash});
+                    colSpan = trim_span(StringSpan{gt.data + slash + 1u, gt.length - slash - 1u});
+                }
+            }
+            if (divBag.has(prop::PROP_GRID_TEMPLATE_COLS) && divBag.precedence(prop::PROP_GRID_TEMPLATE_COLS) >= tmplPrec)
+                colSpan = divBag.span(prop::PROP_GRID_TEMPLATE_COLS);
+            if (divBag.has(prop::PROP_GRID_TEMPLATE_ROWS) && divBag.precedence(prop::PROP_GRID_TEMPLATE_ROWS) >= tmplPrec)
+                rowSpan = divBag.span(prop::PROP_GRID_TEMPLATE_ROWS);
+
+            MultiArray<StringSpan, 64> namedAreaNames{};
+            MultiArray<Rect<u32>, 64>  namedAreaBounds{};
+            u32 areaRows = 0u, areaCols = 0u;
+            const u32 namedAreaCount = divBag.has(prop::PROP_GRID_TEMPLATE_AREAS)
+                ? parseGridTemplateAreas(divBag.span(prop::PROP_GRID_TEMPLATE_AREAS), namedAreaNames.data(), namedAreaBounds.data(), 64u, areaRows, areaCols)
+                : 0u;
+
+            const u32 fallbackCols = (areaCols > 0u) ? areaCols
+                : std::max(1u, static_cast<u32>(std::ceil(std::sqrt(static_cast<double>(inFlowCount)))));
             parseGridTrackTemplate(colSpan, contentW, gapX, stageW, stageH, fallbackCols, true, scratch.columns, colAutoFit);
-            const u32 defRows = std::max(1u, (inFlowCount + scratch.columns.count - 1u) / scratch.columns.count);
+            const u32 defRows = (areaRows > 0u) ? areaRows
+                : std::max(1u, (inFlowCount + scratch.columns.count - 1u) / scratch.columns.count);
             parseGridTrackTemplate(rowSpan, contentH, gapY, stageW, stageH, defRows, false, scratch.rows, rowAutoFit);
 
             bool flowColumn = false, flowDense = false;
             if (divBag.has(prop::PROP_GRID_AUTO_FLOW))
             {
                 const StringSpan af = trim_span(divBag.span(prop::PROP_GRID_AUTO_FLOW));
-                if (std::strstr(af.data, "column") != nullptr) flowColumn = true;
-                if (std::strstr(af.data, "dense")  != nullptr) flowDense  = true;
+                if (spanContainsWordIcase(af, "column", 6u)) flowColumn = true;
+                if (spanContainsWordIcase(af, "dense",  5u)) flowDense  = true;
             }
-            double autoColMin = 0.0, autoColMax = 1e18, autoColFr = 0.0;
-            double autoRowMin = 0.0, autoRowMax = 1e18, autoRowFr = 0.0;
+            TrackList autoColsList{}, autoRowsList{};
+            bool dummyFitC = false, dummyFitR = false;
             if (divBag.has(prop::PROP_GRID_AUTO_COLS))
-                parseSingleGridTrackToken(divBag.span(prop::PROP_GRID_AUTO_COLS), contentW, stageW, stageH, autoColMin, autoColMax, autoColFr);
+                parseGridTrackTemplate(divBag.span(prop::PROP_GRID_AUTO_COLS), contentW, gapX, stageW, stageH, 1u, false, autoColsList, dummyFitC);
             if (divBag.has(prop::PROP_GRID_AUTO_ROWS))
-                parseSingleGridTrackToken(divBag.span(prop::PROP_GRID_AUTO_ROWS), contentH, stageW, stageH, autoRowMin, autoRowMax, autoRowFr);
+                parseGridTrackTemplate(divBag.span(prop::PROP_GRID_AUTO_ROWS), contentH, gapY, stageW, stageH, 1u, false, autoRowsList, dummyFitR);
 
-            // Parse per-child grid-area / grid-column / grid-row and resolve negative lines against explicit tracks
+            // Parse per-child grid-area / grid-column(-start/-end) / grid-row(-start/-end)
             const i32 expCols = static_cast<i32>(scratch.columns.count);
             const i32 expRows = static_cast<i32>(scratch.rows.count);
-            u32 maxCols = scratch.columns.count;
+            u32 maxCols = std::max(scratch.columns.count, areaCols);
             scratch.orderBuf.ensure_capacity(inFlowCount, 0u);
             for (u32 i = 0u; i < inFlowCount; ++i)
             {
@@ -4081,41 +4274,106 @@ namespace stockcut::timeline::project
                 if (scratch.workBag.has(prop::PROP_GRID_AREA))
                 {
                     areaPrec = scratch.workBag.precedence(prop::PROP_GRID_AREA);
-                    // Parse up to 4 slash-separated specs: r1 / c1 / r2 / c2
-                    StringSpan parts[4]{};
-                    u32 pCnt = 0u, cur = 0u;
-                    const StringSpan ga = scratch.workBag.span(prop::PROP_GRID_AREA);
-                    while (cur < ga.length && pCnt < 4u)
+                    const StringSpan ga = trim_span(scratch.workBag.span(prop::PROP_GRID_AREA));
+                    bool matchedNamed = false;
+                    for (u32 ai = 0u; ai < namedAreaCount; ++ai)
                     {
-                        const u32 st = cur;
-                        while (cur < ga.length && ga.data[cur] != '/') ++cur;
-                        parts[pCnt++] = trim_span(StringSpan{ga.data + st, cur - st});
-                        if (cur < ga.length && ga.data[cur] == '/') ++cur;
+                        if (namedAreaNames[ai].length == ga.length &&
+                            std::memcmp(namedAreaNames[ai].data, ga.data, ga.length) == 0)
+                        {
+                            const Rect<u32> &ab = namedAreaBounds[ai];
+                            sp.rowStart = static_cast<i32>(ab.y0);
+                            sp.colStart = static_cast<i32>(ab.x0);
+                            sp.rowSpan  = std::max(1u, ab.y1 - ab.y0);
+                            sp.colSpan  = std::max(1u, ab.x1 - ab.x0);
+                            sp.rowDefinite = true;
+                            sp.colDefinite = true;
+                            matchedNamed = true;
+                            break;
+                        }
                     }
-                    MultiArray<char, MAX_STYLE_VALUE_TEXT> tmpRow{}, tmpCol{};
-                    if (pCnt >= 1u)
+                    if (!matchedNamed)
                     {
-                        if (pCnt >= 3u) std::snprintf(tmpRow.data(), tmpRow.size(), "%.*s / %.*s", static_cast<int>(parts[0].length), parts[0].data, static_cast<int>(parts[2].length), parts[2].data);
-                        else            std::snprintf(tmpRow.data(), tmpRow.size(), "%.*s", static_cast<int>(parts[0].length), parts[0].data);
-                        parseGridLineSpec(StringSpan::from_cstr(tmpRow.data()), expRows, sp.rowStart, sp.rowSpan, sp.rowDefinite);
-                    }
-                    if (pCnt >= 2u)
-                    {
-                        if (pCnt >= 4u) std::snprintf(tmpCol.data(), tmpCol.size(), "%.*s / %.*s", static_cast<int>(parts[1].length), parts[1].data, static_cast<int>(parts[3].length), parts[3].data);
-                        else            std::snprintf(tmpCol.data(), tmpCol.size(), "%.*s", static_cast<int>(parts[1].length), parts[1].data);
-                        parseGridLineSpec(StringSpan::from_cstr(tmpCol.data()), expCols, sp.colStart, sp.colSpan, sp.colDefinite);
+                        StringSpan parts[4]{};
+                        u32 pCnt = 0u, cur = 0u;
+                        while (cur < ga.length && pCnt < 4u)
+                        {
+                            const u32 st = cur;
+                            while (cur < ga.length && ga.data[cur] != '/') ++cur;
+                            parts[pCnt++] = trim_span(StringSpan{ga.data + st, cur - st});
+                            if (cur < ga.length && ga.data[cur] == '/') ++cur;
+                        }
+                        MultiArray<char, MAX_STYLE_VALUE_TEXT> tmpRow{}, tmpCol{};
+                        if (pCnt >= 1u)
+                        {
+                            if (pCnt >= 3u) std::snprintf(tmpRow.data(), tmpRow.size(), "%.*s / %.*s", static_cast<int>(parts[0].length), parts[0].data, static_cast<int>(parts[2].length), parts[2].data);
+                            else            std::snprintf(tmpRow.data(), tmpRow.size(), "%.*s", static_cast<int>(parts[0].length), parts[0].data);
+                            parseGridLineSpec(StringSpan::from_cstr(tmpRow.data()), expRows, sp.rowStart, sp.rowSpan, sp.rowDefinite);
+                        }
+                        if (pCnt >= 2u)
+                        {
+                            if (pCnt >= 4u) std::snprintf(tmpCol.data(), tmpCol.size(), "%.*s / %.*s", static_cast<int>(parts[1].length), parts[1].data, static_cast<int>(parts[3].length), parts[3].data);
+                            else            std::snprintf(tmpCol.data(), tmpCol.size(), "%.*s", static_cast<int>(parts[1].length), parts[1].data);
+                            parseGridLineSpec(StringSpan::from_cstr(tmpCol.data()), expCols, sp.colStart, sp.colSpan, sp.colDefinite);
+                        }
                     }
                 }
+                u16 colPrec = areaPrec, rowPrec = areaPrec;
                 if (scratch.workBag.has(prop::PROP_GRID_COLUMN) && scratch.workBag.precedence(prop::PROP_GRID_COLUMN) >= areaPrec)
                 {
+                    colPrec = scratch.workBag.precedence(prop::PROP_GRID_COLUMN);
                     sp.colStart = -1; sp.colSpan = 1u; sp.colDefinite = false;
                     parseGridLineSpec(scratch.workBag.span(prop::PROP_GRID_COLUMN), expCols, sp.colStart, sp.colSpan, sp.colDefinite);
                 }
                 if (scratch.workBag.has(prop::PROP_GRID_ROW) && scratch.workBag.precedence(prop::PROP_GRID_ROW) >= areaPrec)
                 {
+                    rowPrec = scratch.workBag.precedence(prop::PROP_GRID_ROW);
                     sp.rowStart = -1; sp.rowSpan = 1u; sp.rowDefinite = false;
                     parseGridLineSpec(scratch.workBag.span(prop::PROP_GRID_ROW), expRows, sp.rowStart, sp.rowSpan, sp.rowDefinite);
                 }
+                // Apply CSS Grid longhands: grid-column-start / grid-column-end / grid-row-start / grid-row-end
+                const auto applyStartEndLonghands = [&](prop::Key kStart, prop::Key kEnd, u16 shortP, i32 expN,
+                                                        i32 &ioStart, u32 &ioSpan, bool &ioDef) noexcept {
+                    const bool hasS = scratch.workBag.has(kStart) && scratch.workBag.precedence(kStart) >= shortP;
+                    const bool hasE = scratch.workBag.has(kEnd)   && scratch.workBag.precedence(kEnd)   >= shortP;
+                    if (!hasS && !hasE) return;
+                    MultiArray<char, MAX_STYLE_VALUE_TEXT> comb{};
+                    const StringSpan sSpan = hasS ? trim_span(scratch.workBag.span(kStart)) : StringSpan{};
+                    const StringSpan eSpan = hasE ? trim_span(scratch.workBag.span(kEnd))   : StringSpan{};
+                    if (hasS && hasE)
+                    {
+                        ioStart = -1; ioSpan = 1u; ioDef = false;
+                        std::snprintf(comb.data(), comb.size(), "%.*s / %.*s",
+                                      static_cast<int>(sSpan.length), sSpan.data,
+                                      static_cast<int>(eSpan.length), eSpan.data);
+                        parseGridLineSpec(StringSpan::from_cstr(comb.data()), expN, ioStart, ioSpan, ioDef);
+                    }
+                    else if (hasS)
+                    {
+                        i32 newSt = -1; u32 newSp = ioSpan; bool newDef = false;
+                        parseGridLineSpec(sSpan, expN, newSt, newSp, newDef);
+                        if (newDef) { ioStart = newSt; ioDef = true; }
+                        else if (newSp > 1u) { ioSpan = newSp; }
+                    }
+                    else
+                    {
+                        if (ioDef)
+                        {
+                            std::snprintf(comb.data(), comb.size(), "%d / %.*s",
+                                          ioStart + 1, static_cast<int>(eSpan.length), eSpan.data);
+                            parseGridLineSpec(StringSpan::from_cstr(comb.data()), expN, ioStart, ioSpan, ioDef);
+                        }
+                        else
+                        {
+                            std::snprintf(comb.data(), comb.size(), "auto / %.*s",
+                                          static_cast<int>(eSpan.length), eSpan.data);
+                            parseGridLineSpec(StringSpan::from_cstr(comb.data()), expN, ioStart, ioSpan, ioDef);
+                        }
+                    }
+                };
+                applyStartEndLonghands(prop::PROP_GRID_COLUMN_START, prop::PROP_GRID_COLUMN_END, colPrec, expCols, sp.colStart, sp.colSpan, sp.colDefinite);
+                applyStartEndLonghands(prop::PROP_GRID_ROW_START,    prop::PROP_GRID_ROW_END,    rowPrec, expRows, sp.rowStart, sp.rowSpan, sp.rowDefinite);
+
                 sp.colSpan = std::max(1u, sp.colSpan);
                 sp.rowSpan = std::max(1u, sp.rowSpan);
                 if (sp.colDefinite)
@@ -4125,7 +4383,6 @@ namespace stockcut::timeline::project
             }
             if (flowColumn)
             {
-                // Ensure enough column tracks when auto-flowing by column
                 u32 estCells = 0u;
                 for (u32 i = 0u; i < inFlowCount; ++i)
                     estCells += scratch.childSpecs[i].colSpan * scratch.childSpecs[i].rowSpan;
@@ -4144,9 +4401,17 @@ namespace stockcut::timeline::project
                 }
                 for (u32 c = oldC; c < maxCols; ++c)
                 {
-                    ext.minSize[c] = autoColMin;
-                    ext.maxSize[c] = autoColMax;
-                    ext.frWeight[c] = autoColFr;
+                    if (autoColsList.count > 0u)
+                    {
+                        const u32 ai = (c - oldC) % autoColsList.count;
+                        ext.minSize[c]  = autoColsList.minSize[ai];
+                        ext.maxSize[c]  = autoColsList.maxSize[ai];
+                        ext.frWeight[c] = autoColsList.frWeight[ai];
+                    }
+                    else
+                    {
+                        ext.minSize[c] = 0.0; ext.maxSize[c] = 1e18; ext.frWeight[c] = 0.0;
+                    }
                 }
                 scratch.columns = std::move(ext);
             }
@@ -4271,9 +4536,17 @@ namespace stockcut::timeline::project
                 }
                 for (u32 r = oldR; r < usedMaxRow; ++r)
                 {
-                    ext.minSize[r] = autoRowMin;
-                    ext.maxSize[r] = autoRowMax;
-                    ext.frWeight[r] = autoRowFr;
+                    if (autoRowsList.count > 0u)
+                    {
+                        const u32 ai = (r - oldR) % autoRowsList.count;
+                        ext.minSize[r]  = autoRowsList.minSize[ai];
+                        ext.maxSize[r]  = autoRowsList.maxSize[ai];
+                        ext.frWeight[r] = autoRowsList.frWeight[ai];
+                    }
+                    else
+                    {
+                        ext.minSize[r] = 0.0; ext.maxSize[r] = 1e18; ext.frWeight[r] = 0.0;
+                    }
                 }
                 scratch.rows = std::move(ext);
             }
@@ -4281,9 +4554,10 @@ namespace stockcut::timeline::project
             const u32 activeCols = colAutoFit ? std::max(1u, usedMaxCol) : scratch.columns.count;
             const u32 activeRows = rowAutoFit ? std::max(1u, usedMaxRow) : scratch.rows.count;
 
-            // Track sizing helper (runs identically on Columns then Rows!)
+            // W3C CSS Grid §11.5-11.7 Track Sizing (Span=1 intrinsic + Span>1 distribution + Iterative `fr` Freeze Loop!)
             const auto sizeGridAxis = [&](TrackList &tl, u32 axisCnt, double avail, double gap, bool isColAxis) noexcept {
                 for (u32 t = 0u; t < axisCnt; ++t) tl.resolved[t] = tl.minSize[t];
+                // Step 1: Span == 1 intrinsic/explicit items
                 for (u32 i = 0u; i < inFlowCount; ++i)
                 {
                     const u32 r0 = places[i * 4u + 0u], c0 = places[i * 4u + 1u];
@@ -4297,25 +4571,99 @@ namespace stockcut::timeline::project
                     const double req = (hasExp ? (isColAxis ? sp.explicitW : sp.explicitH)
                                                : (isColAxis ? sp.intrW : sp.intrH)) +
                                        (isColAxis ? (sp.margin[3] + sp.margin[1]) : (sp.margin[0] + sp.margin[2]));
-                    // Only grow intrinsic/auto tracks (maxSize > minSize) when no explicit `fr` forces sizing down
                     if (tl.frWeight[idx] == 0.0 && tl.maxSize[idx] > tl.minSize[idx])
                         tl.resolved[idx] = std::max(tl.resolved[idx], std::min(req, tl.maxSize[idx]));
                 }
+                // Step 2: Span > 1 distribution across flexible intrinsic tracks (`auto` / `minmax(a, b)`)
+                for (u32 i = 0u; i < inFlowCount; ++i)
+                {
+                    const u32 r0 = places[i * 4u + 0u], c0 = places[i * 4u + 1u];
+                    const u32 rS = places[i * 4u + 2u], cS = places[i * 4u + 3u];
+                    const u32 span = isColAxis ? cS : rS;
+                    if (span <= 1u) continue;
+                    const u32 st = isColAxis ? c0 : r0;
+                    if (st >= axisCnt) continue;
+                    const u32 en = std::min(st + span, axisCnt);
+                    if (en <= st) continue;
+                    const ChildBoxSpec &sp = scratch.childSpecs[ord[i]];
+                    const bool hasExp = isColAxis ? sp.hasW : sp.hasH;
+                    const double req = (hasExp ? (isColAxis ? sp.explicitW : sp.explicitH)
+                                               : (isColAxis ? sp.intrW : sp.intrH)) +
+                                       (isColAxis ? (sp.margin[3] + sp.margin[1]) : (sp.margin[0] + sp.margin[2]));
+                    double curSum = static_cast<double>(en - st - 1u) * gap;
+                    u32 growableCnt = 0u;
+                    bool touchesFr = false;
+                    for (u32 t = st; t < en; ++t)
+                    {
+                        curSum += tl.resolved[t];
+                        if (tl.frWeight[t] > 0.0) touchesFr = true;
+                        else if (tl.maxSize[t] > tl.resolved[t] + 1e-6) ++growableCnt;
+                    }
+                    if (!touchesFr && req > curSum + 1e-6 && growableCnt > 0u)
+                    {
+                        const double share = (req - curSum) / static_cast<double>(growableCnt);
+                        for (u32 t = st; t < en; ++t)
+                        {
+                            if (tl.frWeight[t] == 0.0 && tl.maxSize[t] > tl.resolved[t] + 1e-6)
+                                tl.resolved[t] = std::min(tl.maxSize[t], tl.resolved[t] + share);
+                        }
+                    }
+                }
+                // Step 3: W3C §11.7.1 Iterative `fr` Freeze Loop (prevents overflow when `minmax(minPx, 1fr)` hits `minPx`)
+                scratch.frozenBuf.ensure_capacity(axisCnt, u8{0});
+                u8 *frz = scratch.frozenBuf.data();
                 double fixedSum = static_cast<double>(axisCnt > 1u ? axisCnt - 1u : 0u) * gap;
-                double frSum = 0.0;
+                u32 frCnt = 0u;
                 for (u32 t = 0u; t < axisCnt; ++t)
                 {
-                    fixedSum += (tl.frWeight[t] > 0.0) ? 0.0 : tl.resolved[t];
-                    frSum += tl.frWeight[t];
-                }
-                if (frSum > 0.0)
-                {
-                    const double rem = std::max(0.0, avail - fixedSum);
-                    const double unitFr = rem / frSum;
-                    for (u32 t = 0u; t < axisCnt; ++t)
+                    if (tl.frWeight[t] > 0.0)
                     {
-                        if (tl.frWeight[t] > 0.0)
-                            tl.resolved[t] = std::clamp(unitFr * tl.frWeight[t], tl.minSize[t], tl.maxSize[t]);
+                        frz[t] = 0u;
+                        ++frCnt;
+                    }
+                    else
+                    {
+                        frz[t] = 1u;
+                        fixedSum += tl.resolved[t];
+                    }
+                }
+                if (frCnt > 0u)
+                {
+                    for (u32 iter = 0u; iter <= frCnt; ++iter)
+                    {
+                        double rem = avail - fixedSum;
+                        double frSum = 0.0;
+                        for (u32 t = 0u; t < axisCnt; ++t)
+                        {
+                            if (!frz[t]) frSum += tl.frWeight[t];
+                        }
+                        if (frSum <= 0.0) break;
+                        const double unitFr = std::max(0.0, rem) / frSum;
+                        bool anyFrozenNow = false;
+                        for (u32 t = 0u; t < axisCnt; ++t)
+                        {
+                            if (frz[t]) continue;
+                            const double rawSz = unitFr * tl.frWeight[t];
+                            if (rawSz < tl.minSize[t] - 1e-6)
+                            {
+                                tl.resolved[t] = tl.minSize[t];
+                                fixedSum += tl.minSize[t];
+                                frz[t] = 1u;
+                                anyFrozenNow = true;
+                            }
+                            else if (rawSz > tl.maxSize[t] + 1e-6)
+                            {
+                                tl.resolved[t] = tl.maxSize[t];
+                                fixedSum += tl.maxSize[t];
+                                frz[t] = 1u;
+                                anyFrozenNow = true;
+                            }
+                            else
+                            {
+                                tl.resolved[t] = rawSz;
+                            }
+                        }
+                        if (!anyFrozenNow) break;
                     }
                 }
             };
@@ -5975,7 +6323,7 @@ namespace stockcut::timeline::project
                     SceneLayout layout{};
                     layout.groupContext = entry.groupContext;
                     layout.memberGroupContext = entry.groupContext;
-                    const bool needsOutOfFlowCss = (nodePos == PosMode::Fixed) ||
+                    const bool needsOutOfFlowCss = (nodePos == PosMode::Fixed || nodePos == PosMode::Absolute) ||
                         scratch.divBag.has(prop::PROP_RIGHT) || scratch.divBag.has(prop::PROP_BOTTOM) ||
                         scratch.divBag.has(prop::PROP_INSET) || scratch.divBag.has(prop::PROP_ASPECT_RATIO) ||
                         scratch.divBag.has(prop::PROP_MIN_WIDTH) || scratch.divBag.has(prop::PROP_MAX_WIDTH) ||
@@ -5999,7 +6347,7 @@ namespace stockcut::timeline::project
                         resolveRelativeOffset(sp, gx, gy);
                         layout.x = gx; layout.y = gy; layout.width = gw; layout.height = gh;
                         layout.hasGeometry = true;
-                        layout.topLeft = (nodePos == PosMode::Fixed) || sp.insetSet[0] || sp.insetSet[1] || sp.insetSet[2] || sp.insetSet[3];
+                        layout.topLeft = (nodePos == PosMode::Fixed || nodePos == PosMode::Absolute) || sp.insetSet[0] || sp.insetSet[1] || sp.insetSet[2] || sp.insetSet[3];
                     }
                     if (!appendSceneNode<true>(entry, layout, leafCount))
                         return false;
@@ -6012,7 +6360,7 @@ namespace stockcut::timeline::project
                     json.field(entry.start, "inlines", childrenStart, childrenEnd) &&
                     json.isArray(childrenStart, childrenEnd);
                 SceneLayout box{};
-                if (entry.depth == 0u && (nodePos == PosMode::Fixed || scratch.divBag.has(prop::PROP_RIGHT) ||
+                if (entry.depth == 0u && (nodePos == PosMode::Fixed || nodePos == PosMode::Absolute || scratch.divBag.has(prop::PROP_RIGHT) ||
                                           scratch.divBag.has(prop::PROP_BOTTOM) || scratch.divBag.has(prop::PROP_INSET)))
                 {
                     ChildBoxSpec sp{};
@@ -6231,28 +6579,50 @@ namespace stockcut::timeline::project
                 gapX = std::max(0.0, gapX);
                 gapY = std::max(0.0, gapY);
 
-                const StringSpan fdSpan = scratch.divBag.has(prop::PROP_FLEX_DIRECTION)
-                    ? trim_span(scratch.divBag.span(prop::PROP_FLEX_DIRECTION)) : StringSpan{};
-                const bool flexIsCol = isFlex && fdSpan.length >= 6u && cstr_equal_icase_n(fdSpan.data, "column", 6u);
+                bool flexDirCol = false, flexDirRev = false;
+                u8 flexWrapDummy = 0u;
+                if (isFlex) parseFlexFlowAxes(scratch.divBag, flexDirCol, flexDirRev, flexWrapDummy);
+                const bool flexIsCol = isFlex && flexDirCol;
 
                 u32 childCount = 0u;
                 u32 inFlowCount = 0u;
                 u32 oofCount = 0u;
                 auto &children = scratch.children;
-                u32 childCursor = childrenStart + 1u;
-                while (childCursor < childrenEnd)
+                MultiArray<u32, 16, 2> iterStack{};
+                u32 iterTop = 0u;
+                iterStack[iterTop][0] = childrenStart + 1u;
+                iterStack[iterTop][1] = childrenEnd;
+                ++iterTop;
+                while (iterTop > 0u)
                 {
+                    auto &topF = iterStack[iterTop - 1u];
                     u32 childStart = 0u, childEnd = 0u;
-                    if (!json.nextArrayValue(childCursor, childrenEnd, childStart, childEnd))
-                        break;
+                    if (!json.nextArrayValue(topF[0], topF[1], childStart, childEnd))
+                    {
+                        --iterTop;
+                        continue;
+                    }
                     if (!json.isObject(childStart, childEnd) || json.stringFieldEquals(childStart, "type", "style"))
                         continue;
                     scanScenePropsSinglePass<false>(json, childStart, childEnd, scratch.workBag);
-                    if (parseDisplayMode(scratch.workBag) == DisplayMode::None)
+                    const DisplayMode childDisp = parseDisplayMode(scratch.workBag);
+                    if (childDisp == DisplayMode::None)
                     {
                         prop::Bag tmpKfBag;
                         if (!hasAnimatedDisplayOrLayout(json, childStart, tmpKfBag, true))
                             continue; // Prune static display:none child + subtree
+                    }
+                    // CSS Display Level 3 `display: contents`: box disappears, inlines participate directly in parent layout!
+                    if (childDisp == DisplayMode::Contents && iterTop < 16u)
+                    {
+                        u32 subS = 0u, subE = 0u;
+                        if (json.field(childStart, "inlines", subS, subE) && json.isArray(subS, subE))
+                        {
+                            iterStack[iterTop][0] = subS + 1u;
+                            iterStack[iterTop][1] = subE;
+                            ++iterTop;
+                            continue;
+                        }
                     }
                     if (childCount >= children.capacity()) [[unlikely]]
                         children.ensure_capacity(childCount + 1u);

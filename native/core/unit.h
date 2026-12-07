@@ -12,7 +12,7 @@
 #include "types.h"
 #include "memory.h"
 #include "ds.h"
-#include "mark.h"
+#include "mask.h"
 #include "ctrl.h"
 #include "../property/block.h"
 

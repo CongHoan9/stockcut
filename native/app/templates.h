@@ -7,7 +7,7 @@
 #include "memory.h"
 #include "ds.h"
 #include "parse.h"
-#include "timeline/bitboard.h"
+#include "geom/spatial.h"
 #include "property/props.h"
 #include "effect/monoid.h"
 #if defined(__wasm_simd128__)

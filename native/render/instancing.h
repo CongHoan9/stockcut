@@ -116,8 +116,9 @@ struct alignas(32) Quad {
         const v128_t v16    = wasm_i16x8_narrow_i32x4(viRect, viPiv);
         wasm_v128_store64_lane(rect, v16, 0);
         wasm_v128_store32_lane(pivot, v16, 2);
-        constexpr u64 kUnitFlipUv64 = 0x0000FFFFFFFF0000ULL;
-        std::memcpy(uv, &kUnitFlipUv64, sizeof(kUnitFlipUv64));
+        // Zero-Flip Upload Law: Host media textures stay in native Y-down (0,0)->(1,1); orientation resolves once at VS clip!
+        constexpr u64 kUnitUv64 = 0xFFFFFFFF00000000ULL;
+        std::memcpy(uv, &kUnitUv64, sizeof(kUnitUv64));
         rotRad = xf.z;
         {
             const v128_t vCol = wasm_v128_load(&c4);
@@ -135,7 +136,7 @@ struct alignas(32) Quad {
         const bool widePos = needs_coord_2x(r4.x, r4.y, r4.z, r4.w, xf.x, xf.y);
         const float mul = widePos ? 0.5f : 4.0f;
         pack_rect_scaled(r4.x, r4.y, r4.z, r4.w, mul, rect);
-        uv[0] = 0u; uv[1] = 65535u; uv[2] = 65535u; uv[3] = 0u;
+        uv[0] = 0u; uv[1] = 0u; uv[2] = 65535u; uv[3] = 65535u;
         pivot[0] = pack_i16_sat(xf.x * mul);
         pivot[1] = pack_i16_sat(xf.y * mul);
         rotRad = xf.z;

@@ -791,10 +791,12 @@
                 if (bitmap && typeof bitmap.close === 'function') bitmap.close();
                 return false;
             }
+            const ts = (bitmap && typeof bitmap.timestamp === 'number') ? bitmap.timestamp : undefined;
             this.worker.postMessage({
                 type: 'UPDATE_VIDEO_BITMAP',
                 slot: slot >>> 0,
                 resId: resId >>> 0,
+                timestamp: ts,
                 bitmap
             }, [bitmap]);
             return true;
