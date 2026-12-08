@@ -248,7 +248,7 @@ struct alignas(64) FxComp {
     // --- CACHELINE 0 (0..63): 60 FPS HOT RUNTIME STATE (1 single L1 cacheline fetch!) ---
     double startMs = 0.0;                     //  0.. 7
     double endMs = 0.0;                       //  8..15
-    u64 bakedEffectHashSeed = 0ULL;           // 16..23
+    FadeEnv bakedFadeEnvelope;                // 16..23 (8B: hot UniformJob Buckets 3 & 4!)
     u64 bakedEffectHashMask = 0ULL;           // 24..31
     float effectSpeed = 0.0f;                 // 32..35
     float effectBrightness = 0.0f;            // 36..39
@@ -256,24 +256,24 @@ struct alignas(64) FxComp {
     float effectAmplitude = 0.0f;             // 44..47
     float effectPhase = 0.0f;                 // 48..51
     float effectTilt = 0.0f;                  // 52..55
-    float bakedTimeHashScale = 0.0f;          // 56..59
+    float effectFade = 0.0f;                  // 56..59 (4B: hot UniformJob Buckets 2, 3 & 4!)
     EffectKind effect = EffectKind::None;     // 60
     u8 fxFlags = 0u;                          // 61
     u8 bakedEffectFlags = 0u;                 // 62
     u8 active = 0u;                           // 63
     // --- CACHELINE 1 (64..127): COLD AUTHORING & PASS-SETUP PARAMS ---
-    u32 resourceId = 0u;                      // 64..67
-    u32 type = 0u;                            // 68..71 (MediaType)
-    i32 zIndex = 0;                           // 72..75
-    float effectRadius = 0.0f;                // 76..79
-    float effectIntensity = 0.0f;             // 80..83
-    float effectFade = 0.0f;                  // 84..87
-    float effectThreshold = 0.0f;             // 88..91
-    float effectBloomFactor = 0.0f;           // 92..95
-    float effectTolerance = 0.0f;             // 96..99
-    float effectAa = 0.0f;                    // 100..103
-    MultiArray<float, 3> effectColor;         // 104..115
-    FadeEnv bakedFadeEnvelope;                // 116..123
+    u64 bakedEffectHashSeed = 0ULL;           // 64..71 (8B aligned: pre-baked into DynFxJob::hashSeed)
+    u32 resourceId = 0u;                      // 72..75
+    u32 type = 0u;                            // 76..79 (MediaType)
+    i32 zIndex = 0;                           // 80..83
+    float effectRadius = 0.0f;                // 84..87
+    float effectIntensity = 0.0f;             // 88..91
+    float bakedTimeHashScale = 0.0f;          // 92..95
+    float effectThreshold = 0.0f;             // 96..99
+    float effectBloomFactor = 0.0f;           // 100..103
+    float effectTolerance = 0.0f;             // 104..107
+    float effectAa = 0.0f;                    // 108..111
+    MultiArray<float, 3> effectColor;         // 112..123
     float bakedPassParam1 = 0.0f;             // 124..127
 
     [[nodiscard]] constexpr bool effectSquare() const noexcept { return (fxFlags & FX_FLAG_SQUARE) != 0u; }
@@ -288,7 +288,7 @@ struct alignas(64) FxComp {
 };
 static_assert(sizeof(FxComp) == 128 &&
               offsetof(FxComp, active) == 63 &&
-              offsetof(FxComp, resourceId) == 64,
+              offsetof(FxComp, bakedEffectHashSeed) == 64,
               "FxComp must be 128 bytes: CL0 Hot Runtime (0..63), CL1 Cold Meta (64..127)");
 
 
@@ -831,7 +831,7 @@ private:
 
     template <RuntimeGen Gen, bool NeedFrameItems = true>
     void step_same_frame_T(
-        double timeMs, u32 width, u32 height, const AudioMap& script, Frame<Mask>& output
+        double timeMs, u32 width, u32 height, const AudioMap* script, Frame<Mask>& output
     ) const noexcept;
 
     template <bool WriteFrameItems = true>

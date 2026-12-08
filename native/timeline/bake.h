@@ -1162,11 +1162,13 @@ inline void bake_rail(const Scene<Mask>& scene, Regime<Mask>& regime) noexcept {
     const u32 bucketCount = (finalEndMs > 0) ? (static_cast<u32>(static_cast<u64>(finalEndMs) >> shift) + 1u) : 1u;
     regime.prepare_rail(totalRegimes, bucketCount, shift, maskDepth);
 
+    const u64 emptyActiveHash = hash_regime_mask(Mask{});
     {
         Entry& e0       = regime.entry(0u);
         e0              = Entry{};
         e0.tStart       = TIME_MIN_SENTINEL_I64;
         e0.tEnd         = 0;
+        e0.activeHash   = emptyActiveHash;
         e0.activeBgSlot = static_cast<u16>(S::BG_SENTINEL);
     }
 
@@ -1348,6 +1350,7 @@ inline void bake_rail(const Scene<Mask>& scene, Regime<Mask>& regime) noexcept {
         et              = Entry{};
         et.tStart       = finalEndMs;
         et.tEnd         = TIME_MAX_SENTINEL_I64;
+        et.activeHash   = emptyActiveHash;
         et.topoId       = curTopoId + 1u;
         et.activeBgSlot = static_cast<u16>(S::BG_SENTINEL);
     }

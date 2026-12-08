@@ -321,12 +321,12 @@ public:
     }
 
 private:
+    u32                          epoch_     = 1u;
+    u32                          projCount_ = 0u;
+    u32                          fxUsed_    = 0u;
+    DefaultSlotMask              mask_{};
     MultiArray<Spec[], 64>       data_;
     MultiArray<GpuFxEntry[], 64> fxSlab_;
-    DefaultSlotMask              mask_{};
-    u32                          fxUsed_    = 0u;
-    u32                          projCount_ = 0u;
-    u32                          epoch_     = 1u;
 };
 
 } // namespace stockcut

@@ -2356,7 +2356,7 @@ u64 Timeline<Mask>::execute_dyn_fx_jobs(
 template <typename Mask>
 template <RuntimeGen Gen, bool NeedFrameItems>
 void Timeline<Mask>::step_same_frame_T(
-    double timeMs, u32 width, u32 height, const AudioMap& script, Frame<Mask>& output
+    double timeMs, u32 width, u32 height, const AudioMap* script, Frame<Mask>& output
 ) const noexcept {
     (void)width;
     (void)height;
@@ -2382,7 +2382,7 @@ void Timeline<Mask>::step_same_frame_T(
                     outItems[k].elapsedMsF = commonElapsedF;
                 }
             } else {
-                const double* const startMsArr = activeItemStartMs_ ? activeItemStartMs_ : cachedItemStartMs_.data();
+                const double* __restrict const startMsArr = activeItemStartMs_ ? activeItemStartMs_ : cachedItemStartMs_.data();
                 u32 k = 0;
 #if defined(__wasm_simd128__)
                 const v128_t vTime = wasm_f64x2_splat(timeMs);
@@ -2405,8 +2405,9 @@ void Timeline<Mask>::step_same_frame_T(
     if constexpr (Gen == RuntimeGen::DYN_FX_ONLY || Gen == RuntimeGen::FULL_DYNAMIC_FX) {
         constexpr bool kWriteItems = NeedFrameItems || (Gen == RuntimeGen::FULL_DYNAMIC_FX);
         output.effectDynamicZobrist = execute_dyn_fx_jobs<kWriteItems>(
-            activeDynFxJobs_, dynBucketCounts_, allZeroStartMs_, cachedStaticFxZobrist_, timeMs, script, output);
+            activeDynFxJobs_, dynBucketCounts_, allZeroStartMs_, cachedStaticFxZobrist_, timeMs, *script, output);
     } else {
+        (void)script;
         output.effectDynamicZobrist = cachedStaticFxZobrist_;
     }
 
@@ -2674,6 +2675,10 @@ bool Timeline<Mask>::finalize_plan_miss(
             const u8* const pBase = planArena.ptr(way.payloadOff);
             lastActiveMask_ = output.activeMask;
             lastDimKey_ = dimKey;
+            if (fromPosition) {
+                lastPosRegimeToken_ = srcRegimeToken;
+                bind_regime_to_plan_tt(srcRegimeId, srcPosEpoch, width, height, ttIdx);
+            }
             cachedPassCount_ = way.passCount;
             cachedKernelCount_ = way.kernelCount;
             cachedStageFxCount_ = way.stageFxCount;
@@ -3072,14 +3077,6 @@ bool Timeline<Mask>::renderFromSource(
 
     const u64 dimKey = (static_cast<u64>(width) << 32) | static_cast<u64>(height);
     const bool sameOutputObj = ((output.ownerSeal & ~1ULL) == activeSeal_);
-    const AudioMap& scriptRef = [&]() -> const AudioMap& {
-        if constexpr (FromPosition) return src.music_script();
-        else return active_music_script();
-    }();
-    const timeline::ScopeArena<Mask>& scopesRef = [&]() -> const timeline::ScopeArena<Mask>& {
-        if constexpr (FromPosition) return src.scopes();
-        else return active_scopes();
-    }();
 
     if constexpr (FromPosition) {
         assert(src.time() == static_cast<TimePoint>(timeMs) &&
@@ -3102,7 +3099,7 @@ bool Timeline<Mask>::renderFromSource(
             if (__builtin_expect(cachedRuntimeGen_ == RuntimeGen::PURE_STATIC, 1)) {
                 if constexpr (NeedFrameItems) {
                     if (cachedItemCount_ > 0u) {
-                        step_same_frame_T<RuntimeGen::PURE_STATIC, true>(timeMs, width, height, scriptRef, output);
+                        step_same_frame_T<RuntimeGen::PURE_STATIC, true>(timeMs, width, height, nullptr, output);
                         return true;
                     }
                 }
@@ -3111,16 +3108,18 @@ bool Timeline<Mask>::renderFromSource(
                 lastRenderedTimeMs_ = timeMs;
                 return true;
             }
+            const AudioMap* const scriptPtr = &src.music_script();
             if (__builtin_expect(cachedRuntimeGen_ == RuntimeGen::FULL_DYNAMIC_FX, 1)) {
-                step_same_frame_T<RuntimeGen::FULL_DYNAMIC_FX, NeedFrameItems>(timeMs, width, height, scriptRef, output);
+                step_same_frame_T<RuntimeGen::FULL_DYNAMIC_FX, NeedFrameItems>(timeMs, width, height, scriptPtr, output);
             } else if (cachedRuntimeGen_ == RuntimeGen::DYN_FX_ONLY) {
-                step_same_frame_T<RuntimeGen::DYN_FX_ONLY, NeedFrameItems>(timeMs, width, height, scriptRef, output);
+                step_same_frame_T<RuntimeGen::DYN_FX_ONLY, NeedFrameItems>(timeMs, width, height, scriptPtr, output);
             } else {
-                step_same_frame_T<RuntimeGen::UNIFORM_JOBS_ONLY, NeedFrameItems>(timeMs, width, height, scriptRef, output);
+                step_same_frame_T<RuntimeGen::UNIFORM_JOBS_ONLY, NeedFrameItems>(timeMs, width, height, nullptr, output);
             }
             return true;
         }
 
+        const AudioMap& scriptRef = src.music_script();
         auto& ttStore = plan_tt_store();
         auto& planTT = ttStore.entries;
         auto& planArena = ttStore.arena;
@@ -3307,13 +3306,13 @@ bool Timeline<Mask>::renderFromSource(
 
         if (!evaluate_source(src, timeMs, output)) return false;
         return finalize_plan_miss(
-            timeMs, width, height, dimKey, sameOutputObj, scopesRef,
+            timeMs, width, height, dimKey, sameOutputObj, src.scopes(),
             true, src.regime_token(), rId, posEpoch, srcRegLo, srcRegHi, output);
     }
 
     if (!evaluate_source(src, timeMs, output)) return false;
     return finalize_plan_miss(
-        timeMs, width, height, dimKey, sameOutputObj, scopesRef,
+        timeMs, width, height, dimKey, sameOutputObj, active_scopes(),
         false, 0ULL, INVALID_U32, 0u, 1.0, -1.0, output);
 }
 

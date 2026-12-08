@@ -31,6 +31,7 @@ enum StateFlags : u32 {
     STATE_FLAG_EVAL_PENDING = 1u << 0,
     STATE_FLAG_FULL_OPAQUE  = 1u << 1,
     STATE_FLAG_HAS_DIRTY    = 1u << 2,
+    STATE_FLAG_DIRTY_ZERO   = 1u << 3,
 };
 
 template <law::Bitset Mask = DefaultSlotMask>
@@ -45,6 +46,7 @@ struct alignas(64) State {
     u32       generation;
     u32       stateFlags;
     u32       activeCount;
+    u32       horizonSeal;
 
     Mask activeBB;
     Mask dirtyBB;
@@ -83,18 +85,21 @@ public:
     using SlotStorage = typename SceneT::template SlotVec<T>;
 
     struct alignas(64) Cache {
-        Style::Env                          style;
-        SlotStorage<TextBlock>              blocks;
-        alignas(64) TextBlock               rootBlock;
-        SlotStorage<Key>                    slotDynKey;
-        SlotStorage<u32>                    resId;
-        SlotStorage<float>                  opacity;
-        Sparse<Surface>                     surfaces{};
-        mutable MultiArray<Horner<8>[], 64> horner;
-        mutable MultiArray<u64[], 64>       hornerKey;
+        // --- CACHELINE 0 (64B on wasm32): HOT VARYING-FRAME ARRAY HEADERS ---
         mutable SlotStorage<Poly4>          poly;
         mutable SlotStorage<u64>            polyKey;
+        SlotStorage<Key>                    slotDynKey;
+        SlotStorage<TextBlock>              blocks;
+        mutable MultiArray<Horner<8>[], 64> horner;
+        mutable MultiArray<u64[], 64>       hornerKey;
+        SlotStorage<u32>                    resId;
+        SlotStorage<float>                  opacity;
+        // --- WARM DIFF & ROOT SSOT ---
         SlotDiff<CAPACITY>                  diff;
+        alignas(64) TextBlock               rootBlock;
+        Sparse<Surface>                     surfaces{};
+        // --- COLD STYLE ENVIRONMENT (~1.1 KB) ---
+        Style::Env                          style;
     };
 
     // Standalone constructor (allocates owned Scene + Regime)
@@ -230,6 +235,7 @@ public:
         horizonStart_ = 1;
         horizonEnd_   = 0;
         topoId_       = INVALID_U32;
+        horizonSeal_  = 0u;
         ++regimeToken_;
     }
 
@@ -613,7 +619,7 @@ public:
         cache_.diff.mark_field(slot, fieldBits);
         if (st_ != &root_) {
             st_->dirtyBB.set_bit(slot);
-            st_->stateFlags |= STATE_FLAG_HAS_DIRTY;
+            st_->stateFlags = (st_->stateFlags & ~STATE_FLAG_DIRTY_ZERO) | STATE_FLAG_HAS_DIRTY;
             if (fieldBits & DirtyField::Transform) st_->dirtyTransformBB.set_bit(slot);
             if (fieldBits & DirtyField::Opacity)   st_->dirtyOpacityBB.set_bit(slot);
             if (fieldBits & (DirtyField::Resource | DirtyField::TextLayout | DirtyField::Uniforms | DirtyField::Visibility))
@@ -1582,7 +1588,7 @@ public:
         cache_.diff.mark_field(s, DirtyField::TransformAABB | DirtyField::TextLayout);
         if (st_ != &root_) {
             st_->dirtyBB.set_bit(s);
-            st_->stateFlags |= STATE_FLAG_HAS_DIRTY;
+            st_->stateFlags = (st_->stateFlags & ~STATE_FLAG_DIRTY_ZERO) | STATE_FLAG_HAS_DIRTY;
             st_->dirtyTransformBB.set_bit(s);
             st_->dirtyContentBB.set_bit(s);
         }
@@ -2045,6 +2051,7 @@ public:
             const State<Mask>* prevSt          = st_;
             const u32 rId                      = regimeId_;
             const typename RegimeT::Entry& reg = regime_->entry(rId);
+            const bool dirtyAlreadyZero        = (newSt.stateFlags & STATE_FLAG_DIRTY_ZERO) != 0u;
 
             newSt.timeMs            = nextTimeMs;
             newSt.previous          = st_;
@@ -2054,18 +2061,24 @@ public:
             newSt.activeCount       = reg.activeCount;
             newSt.generation        = prevSt->generation + 1u;
             newSt.stateFlags        = (reg.flags & REGIME_FLAG_FULL_OPAQUE) ? STATE_FLAG_FULL_OPAQUE : STATE_FLAG_NONE;
-            newSt.activeBB          = prevSt->activeBB;
-            newSt.occludedSlotsBB   = prevSt->occludedSlotsBB;
-            newSt.culledSlotsBB     = prevSt->culledSlotsBB;
+            if (__builtin_expect(newSt.horizonSeal != horizonSeal_ || horizonSeal_ == 0u, 0)) {
+                newSt.activeBB        = prevSt->activeBB;
+                newSt.occludedSlotsBB = prevSt->occludedSlotsBB;
+                newSt.culledSlotsBB   = prevSt->culledSlotsBB;
+                newSt.horizonSeal     = horizonSeal_;
+            }
             timeMs_                 = nextTimeMs;
             st_                     = &newSt;
 
             const Gen gen = static_cast<Gen>(reg.stepGen);
             if (__builtin_expect(gen == Gen::Static, 1)) {
-                newSt.dirtyBB.clear();
-                newSt.dirtyTransformBB.clear();
-                newSt.dirtyOpacityBB.clear();
-                newSt.dirtyContentBB.clear();
+                if (__builtin_expect(!dirtyAlreadyZero, 0)) {
+                    newSt.dirtyBB.clear();
+                    newSt.dirtyTransformBB.clear();
+                    newSt.dirtyOpacityBB.clear();
+                    newSt.dirtyContentBB.clear();
+                }
+                newSt.stateFlags    |= STATE_FLAG_DIRTY_ZERO;
                 newSt.key            = staticKey_;
                 newSt.visualExactKey = staticKey_;
                 return;
@@ -2112,14 +2125,26 @@ private:
     u16          depth_        = 0u;          // 62..63 (wasm32)
 
     // --- CACHELINE 1: WARM EPOCH & OWNERSHIP ---
-    u64          regimeToken_  = 1ULL;
-    u32          stepEpoch_    = INVALID_U32;
-    u32          sceneEpoch_   = 0u;
-    u32          batchDepth_   = 0u;
-    bool         batchDirty_   = false;
-    bool         hasWarm_      = false;
+    u64          regimeToken_    = 1ULL;
+    u32          stepEpoch_      = INVALID_U32;
+    u32          sceneEpoch_     = 0u;
+    u32          horizonSeal_    = 0u;
+    u32          horizonSealGen_ = 0u;
+    u32          batchDepth_     = 0u;
+    bool         batchDirty_     = false;
+    bool         hasWarm_        = false;
     AlignedPtr<SceneT>  ownedScene_{};
     AlignedPtr<RegimeT> ownedRegime_{};
+
+    [[gnu::always_inline]] inline u32 next_horizon_seal() noexcept {
+        u32 s = ++horizonSealGen_;
+        if (__builtin_expect(s == 0u, 0)) {
+            for (u32 i = 0u; i < HISTORY_RING_SIZE; ++i) history_[i].horizonSeal = 0u;
+            root_.horizonSeal = 0u;
+            s = ++horizonSealGen_;
+        }
+        return s;
+    }
 
     static constexpr void verify_cl0_layout() noexcept {
         if constexpr (sizeof(void*) == 4u) {
@@ -2642,26 +2667,38 @@ private:
     [[gnu::always_inline]] inline void eval_pure_box_varying(
         const MaskSrc& pureMask, TimePoint nowMs, State<Mask>& newSt
     ) noexcept {
-        Key dynXor = 0ULL;
-        pureMask.for_each_active([this, nowMs, &newSt, &dynXor](u32 slot) noexcept {
-            const Track& hdr = scene_->tracks[scene_->spans[slot].off];
+        const KfArena& kf                        = scene_->kf;
+        const Track* __restrict const tracks     = scene_->tracks.data();
+        const auto* __restrict const spans       = scene_->spans.data();
+        const Item* __restrict const items       = scene_->items.data();
+        const TextBlock* __restrict const blocks = scene_->blocks.data();
+        const u32* __restrict const stamps       = scene_->stamp.data();
+        Poly4* __restrict const polys            = cache_.poly.data();
+        u64* __restrict const polyKeys           = cache_.polyKey.data();
+        Key* __restrict const dynKeys            = cache_.slotDynKey.data();
+        Vec4f* __restrict const boxes            = pose_.box.data();
+        auto visRow                              = prow(PoseT::Visible);
+        auto rampRow                             = prow(PoseT::Ramp);
+        Key dynXor                               = 0ULL;
+        pureMask.for_each_active([&](u32 slot) noexcept {
+            const Track& hdr = tracks[spans[slot].off];
             bool isRamping   = false;
-            Vec4f& bx        = pose_.box[slot];
-            const i32 relMs  = static_cast<i32>(nowMs - scene_->items[slot].startMs);
+            Vec4f& bx        = boxes[slot];
+            const i32 relMs  = static_cast<i32>(nowMs - items[slot].startMs);
             if (__builtin_expect(
                     hdr.eval_aabb4_direct(
-                        scene_->kf, relMs, scene_->blocks[slot].reg.data(),
-                        cache_.poly[slot], cache_.polyKey[slot], scene_->stamp[slot],
+                        kf, relMs, blocks[slot].reg.data(),
+                        polys[slot], polyKeys[slot], stamps[slot],
                         bx.data(), isRamping), 1)) {
-                prow(PoseT::Visible).set_bit(slot);
-                prow(PoseT::Ramp).set_bit(slot, isRamping);
+                visRow.set_bit(slot);
+                rampRow.set_bit(slot, isRamping);
 #if defined(__wasm_simd128__)
                 const u64 packed = hzobrist_pack_geom64_v128(wasm_v128_load(bx.data()));
 #else
                 const u64 packed = hzobrist_pack_geom64(bx.x, bx.y, bx.z, bx.w);
 #endif
                 const Key newDelta = hzobrist_bijective_zero_hi(slot, packed);
-                Key& prevKey       = cache_.slotDynKey[slot];
+                Key& prevKey       = dynKeys[slot];
                 if (newDelta != prevKey) {
                     dynXor  ^= (prevKey ^ newDelta);
                     prevKey  = newDelta;
@@ -2672,7 +2709,7 @@ private:
             }
             eval_mode_slot<TrackMode::Kinematic>(slot, nowMs);
             const Key newDelta = compute_slot_dynamic_key(slot, nowMs);
-            Key& prevKey       = cache_.slotDynKey[slot];
+            Key& prevKey       = dynKeys[slot];
             if (newDelta != prevKey) {
                 dynXor  ^= (prevKey ^ newDelta);
                 prevKey  = newDelta;
@@ -2802,6 +2839,8 @@ private:
                             const auto shadow   = z_shadow_view(slot);
                             targetSt.occludedSlotsBB |= (targetSt.activeBB & shadow);
                             targetSt.culledSlotsBB   |= (targetSt.activeBB & shadow);
+                            horizonSeal_              = next_horizon_seal();
+                            targetSt.horizonSeal      = horizonSeal_;
                             cutoffHit = true;
                         }
                     });
@@ -2811,6 +2850,26 @@ private:
         }
 
         const auto rawBaseEval = (targetSt.dirtyBB & targetSt.activeBB & rrow(RegimeT::Visual)) - targetSt.culledSlotsBB;
+        using FastMask = stockcut::Mask<u64[BLOCK_COUNT]>;
+        if (__builtin_expect(!targetSt.activeBB.has_tail(), 1)) {
+            FastMask work(rawBaseEval);
+            if (!work.any()) return;
+            if (__builtin_expect(evaluatedDynOpaqueBg, 0)) {
+                work -= FastMask(by_type_bb<MediaType::Background>() & rrow(RegimeT::CachedCont));
+                if (!work.any()) return;
+            }
+            if (!forceStaticEval && __builtin_expect(!regime_->hasBass, 1)) {
+                const FastMask staticInit    = work & FastMask(by_mode_bb<TrackMode::Static>()) & FastMask(prow(PoseT::Init));
+                const FastMask staticNeedVis = staticInit - FastMask(prow(PoseT::Visible));
+                if (staticNeedVis.any()) {
+                    prow(PoseT::Visible) |= staticNeedVis;
+                }
+                work -= staticInit;
+                if (!work.any()) return;
+            }
+            eval_slots_by_mode(work, nowMs);
+            return;
+        }
         auto dispatchBaseEval = [&](const auto& baseEval) {
             if (forceStaticEval) {
                 eval_slots_by_mode(baseEval, nowMs);
@@ -2987,10 +3046,26 @@ private:
         bool hasWarm     = false;
         bool forceStatic = false;
 
+        using FastMask = stockcut::Mask<u64[BLOCK_COUNT]>;
+        bool fastNoTail = false;
+        FastMask fastEnteredOrReentered{};
+        FastMask fastExited{};
+
         if constexpr (SameTopo) {
-            newSt.activeBB        = prevSt->activeBB;
-            newSt.occludedSlotsBB = prevSt->occludedSlotsBB;
-            newSt.culledSlotsBB   = prevSt->culledSlotsBB;
+            if (horizonSeal_ != 0u && prevSt->horizonSeal == horizonSeal_) {
+                if (newSt.horizonSeal != horizonSeal_) {
+                    newSt.activeBB        = prevSt->activeBB;
+                    newSt.occludedSlotsBB = prevSt->occludedSlotsBB;
+                    newSt.culledSlotsBB   = prevSt->culledSlotsBB;
+                    newSt.horizonSeal     = horizonSeal_;
+                }
+            } else {
+                newSt.activeBB        = prevSt->activeBB;
+                newSt.occludedSlotsBB = prevSt->occludedSlotsBB;
+                newSt.culledSlotsBB   = prevSt->culledSlotsBB;
+                horizonSeal_          = next_horizon_seal();
+                newSt.horizonSeal     = horizonSeal_;
+            }
             const bool adjacent   = (rId == prevRegimeId + 1u);
             newSt.dirtyBB = regime_->varying_live_bb(rId) |
                             ((newSt.activeBB & (adjacent ? ConstMaskView(prow(PoseT::PrevKf)) : rrow(RegimeT::CachedKf))) - newSt.culledSlotsBB);
@@ -3000,6 +3075,7 @@ private:
                 newSt.dirtyTransformBB.clear();
                 newSt.dirtyOpacityBB.clear();
                 newSt.dirtyContentBB.clear();
+                newSt.stateFlags    |= STATE_FLAG_DIRTY_ZERO;
                 const Key composed   = reg.baseZobrist ^ dynKey_;
                 const Key k          = (scene_->styleCount > 0u) ? (composed ^ cache_.style.styleZobristToken) : composed;
                 newSt.key            = (k != 0ULL) ? k : 1ULL;
@@ -3021,43 +3097,87 @@ private:
             const Mask& currActive = newSt.activeBB;
             const Mask& prevActive = prevSt->activeBB;
             hasWarm                = hasWarm_;
+            fastNoTail             = __builtin_expect(!currActive.has_tail() && !prevActive.has_tail(), 1);
 
-            const auto enteredExpr   = currActive - prevActive;
-            const auto exitedExpr    = prevActive - currActive;
-            const auto reenteredExpr = (prevSt->culledSlotsBB - newSt.culledSlotsBB) & currActive;
-            const auto newlyCulled   = (newSt.culledSlotsBB - prevSt->culledSlotsBB) & prevActive;
-            const bool bgEdge        = ((regime_->presentTypes & (1u << static_cast<u32>(MediaType::Background))) != 0u) &&
-                                       ((enteredExpr | exitedExpr) & by_type_bb<MediaType::Background>()).any();
+            if (fastNoTail) {
+                const FastMask fCurr(currActive);
+                const FastMask fPrev(prevActive);
+                const FastMask fEntered = fCurr - fPrev;
+                fastExited              = fPrev - fCurr;
+                const FastMask fReenter = (FastMask(prevSt->culledSlotsBB) - FastMask(newSt.culledSlotsBB)) & fCurr;
+                const FastMask fNewlyCulled = (FastMask(newSt.culledSlotsBB) - FastMask(prevSt->culledSlotsBB)) & fPrev;
+                fastEnteredOrReentered  = fEntered | fReenter;
+                const bool bgEdge       = ((regime_->presentTypes & (1u << static_cast<u32>(MediaType::Background))) != 0u) &&
+                                          ((fEntered | fastExited) & FastMask(by_type_bb<MediaType::Background>())).any();
 
-            newSt.dirtyBB = enteredExpr | exitedExpr | reenteredExpr |
-                            regime_->varying_live_bb(rId) |
-                            ((currActive & prow(PoseT::PrevKf)) - newSt.culledSlotsBB);
-            prow(PoseT::PrevKf) = currKfView;
-            if (__builtin_expect(hasWarm, 0)) {
-                newSt.dirtyBB |= prow(PoseT::WarmDirty);
-                prow(PoseT::WarmDirty).clear();
-                hasWarm_ = false;
-            }
-            if (bgEdge | styleChanged) {
-                newSt.dirtyBB |= currActive & rrow(RegimeT::Drawable);
-            }
+                FastMask fDirty = fastEnteredOrReentered | fastExited |
+                                  FastMask(regime_->varying_live_bb(rId)) |
+                                  ((fCurr & FastMask(prow(PoseT::PrevKf))) - FastMask(newSt.culledSlotsBB));
+                prow(PoseT::PrevKf) = currKfView;
+                if (__builtin_expect(hasWarm, 0)) {
+                    fDirty |= FastMask(prow(PoseT::WarmDirty));
+                    prow(PoseT::WarmDirty).clear();
+                    hasWarm_ = false;
+                }
+                if (bgEdge | styleChanged) {
+                    fDirty |= fCurr & FastMask(rrow(RegimeT::Drawable));
+                }
+                newSt.dirtyBB = fDirty;
 
-            if (__builtin_expect(srow(SceneT::Hooked).any(), 0)) {
-                (exitedExpr & srow(SceneT::Hooked)).for_each_active([this, nextTimeMs](u32 s) {
-                    fire_hook(s, HK_EXIT, static_cast<double>(nextTimeMs));
-                });
-                (enteredExpr & srow(SceneT::Hooked)).for_each_active([this, nextTimeMs](u32 s) {
-                    fire_hook(s, HK_ENTER, static_cast<double>(nextTimeMs));
-                });
-            }
+                if (__builtin_expect(srow(SceneT::Hooked).any(), 0)) {
+                    (fastExited & FastMask(srow(SceneT::Hooked))).for_each_active([this, nextTimeMs](u32 s) {
+                        fire_hook(s, HK_EXIT, static_cast<double>(nextTimeMs));
+                    });
+                    (fEntered & FastMask(srow(SceneT::Hooked))).for_each_active([this, nextTimeMs](u32 s) {
+                        fire_hook(s, HK_ENTER, static_cast<double>(nextTimeMs));
+                    });
+                }
 
-            if (regime_->hasVaryingVisual) {
-                ((exitedExpr | newlyCulled) & rrow(RegimeT::CachedVarying)).for_each_active([this](u32 s) {
-                    dynKey_             ^= cache_.slotDynKey[s];
-                    cache_.slotDynKey[s] = 0ULL;
-                });
+                if (regime_->hasVaryingVisual) {
+                    ((fastExited | fNewlyCulled) & FastMask(rrow(RegimeT::CachedVarying))).for_each_active([this](u32 s) {
+                        dynKey_             ^= cache_.slotDynKey[s];
+                        cache_.slotDynKey[s] = 0ULL;
+                    });
+                }
+                forceStatic = (prevSt == &root_) | styleChanged | bgEdge | hasWarm;
+            } else {
+                const auto enteredExpr   = currActive - prevActive;
+                const auto exitedExpr    = prevActive - currActive;
+                const auto reenteredExpr = (prevSt->culledSlotsBB - newSt.culledSlotsBB) & currActive;
+                const auto newlyCulled   = (newSt.culledSlotsBB - prevSt->culledSlotsBB) & prevActive;
+                const bool bgEdge        = ((regime_->presentTypes & (1u << static_cast<u32>(MediaType::Background))) != 0u) &&
+                                           ((enteredExpr | exitedExpr) & by_type_bb<MediaType::Background>()).any();
+
+                newSt.dirtyBB = enteredExpr | exitedExpr | reenteredExpr |
+                                regime_->varying_live_bb(rId) |
+                                ((currActive & prow(PoseT::PrevKf)) - newSt.culledSlotsBB);
+                prow(PoseT::PrevKf) = currKfView;
+                if (__builtin_expect(hasWarm, 0)) {
+                    newSt.dirtyBB |= prow(PoseT::WarmDirty);
+                    prow(PoseT::WarmDirty).clear();
+                    hasWarm_ = false;
+                }
+                if (bgEdge | styleChanged) {
+                    newSt.dirtyBB |= currActive & rrow(RegimeT::Drawable);
+                }
+
+                if (__builtin_expect(srow(SceneT::Hooked).any(), 0)) {
+                    (exitedExpr & srow(SceneT::Hooked)).for_each_active([this, nextTimeMs](u32 s) {
+                        fire_hook(s, HK_EXIT, static_cast<double>(nextTimeMs));
+                    });
+                    (enteredExpr & srow(SceneT::Hooked)).for_each_active([this, nextTimeMs](u32 s) {
+                        fire_hook(s, HK_ENTER, static_cast<double>(nextTimeMs));
+                    });
+                }
+
+                if (regime_->hasVaryingVisual) {
+                    ((exitedExpr | newlyCulled) & rrow(RegimeT::CachedVarying)).for_each_active([this](u32 s) {
+                        dynKey_             ^= cache_.slotDynKey[s];
+                        cache_.slotDynKey[s] = 0ULL;
+                    });
+                }
+                forceStatic = (prevSt == &root_) | styleChanged | bgEdge | hasWarm;
             }
-            forceStatic = (prevSt == &root_) | styleChanged | bgEdge | hasWarm;
         }
 
         const Mask& currActive = newSt.activeBB;
@@ -3113,6 +3233,22 @@ private:
                 newSt.dirtyContentBB   = newSt.dirtyBB & (cache_.diff.contentSlots   | rrow(RegimeT::CachedContent));
             }
             newSt.stateFlags |= STATE_FLAG_HAS_DIRTY;
+        } else if (fastNoTail) {
+            const FastMask fDirty(newSt.dirtyBB);
+            if (noDiff) {
+                newSt.dirtyTransformBB = (fDirty & FastMask(rrow(RegimeT::CachedXform)))   | fastEnteredOrReentered;
+                newSt.dirtyOpacityBB   = (fDirty & FastMask(rrow(RegimeT::CachedOpacity))) | fastEnteredOrReentered;
+                if (regime_->hasContentDyn) {
+                    newSt.dirtyContentBB = (fDirty & FastMask(rrow(RegimeT::CachedContent))) | fastEnteredOrReentered | fastExited;
+                } else {
+                    newSt.dirtyContentBB = fastEnteredOrReentered | fastExited;
+                }
+            } else {
+                newSt.dirtyTransformBB = (fDirty & (FastMask(cache_.diff.transformSlots) | FastMask(rrow(RegimeT::CachedXform))))   | fastEnteredOrReentered;
+                newSt.dirtyOpacityBB   = (fDirty & (FastMask(cache_.diff.opacitySlots)   | FastMask(rrow(RegimeT::CachedOpacity)))) | fastEnteredOrReentered;
+                newSt.dirtyContentBB   = (fDirty & (FastMask(cache_.diff.contentSlots)   | FastMask(rrow(RegimeT::CachedContent)))) | fastEnteredOrReentered | fastExited;
+            }
+            if (fDirty.any()) newSt.stateFlags |= STATE_FLAG_HAS_DIRTY;
         } else {
             const Mask& prevActive = prevSt->activeBB;
             const auto enteredOrReentered = (currActive - prevActive) |
@@ -3140,6 +3276,10 @@ private:
             finalize_state_zobrist_keys<false>(newSt, reg.baseZobrist ^ dynKey_, currActive, nextTimeMs, reg.flags);
         }
 
+        if constexpr (!SameTopo) {
+            horizonSeal_      = next_horizon_seal();
+            newSt.horizonSeal = horizonSeal_;
+        }
         horizonStart_ = reg.tStart;
         horizonEnd_   = reg.tEnd;
         staticKey_    = newSt.key;

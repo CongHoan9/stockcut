@@ -480,6 +480,11 @@ public:
     [[nodiscard]] inline const float*  soa_seed(u32 b)   const noexcept { return seed_.data() + b; }
 
 private:
+    // --- CACHELINE 0: HOT EPOCH & QUANTUM-ENTANGLED SLOT BITBOARDS ---
+    u32 unitUsed_ = 0u, ruleUsed_ = 0u, bucketUsed_ = 0u, orderUsed_ = 0u, packUsed_ = 0u, epoch_ = 1u;
+    DefaultSlotMask                      unitsBB_;
+    DefaultSlotMask                      rulesBB_;
+
     // --- HOT RUNTIME SLABS (64B-aligned dynamic MultiArray: ~28 KB init vs 2.49 MB legacy!) ---
     MultiArray<Slot[], 64>               slots_;
     MultiArray<Dyn[], INIT_UNITS>        dyn_;
@@ -490,10 +495,6 @@ private:
     MultiArray<Rule[], INIT_RULES>       rules_;
     MultiArray<Unit[], INIT_UNITS>       units_;
     MultiArray<Meta[], INIT_UNITS>       metas_;
-
-    DefaultSlotMask                      unitsBB_;
-    DefaultSlotMask                      rulesBB_;
-    u32 unitUsed_ = 0u, ruleUsed_ = 0u, bucketUsed_ = 0u, orderUsed_ = 0u, packUsed_ = 0u, epoch_ = 1u;
 };
 
 } // namespace unit

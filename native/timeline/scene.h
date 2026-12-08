@@ -258,46 +258,46 @@ struct alignas(64) Scene {
     float     stageW      = DEFAULT_STAGE_WIDTH_F32;
     float     stageH      = DEFAULT_STAGE_HEIGHT_F32;
 
-    // 1. Authoring SSOT Arrays
-    SlotVec<Item>             items;
-    SlotVec<TextBlock>        blocks;
-    alignas(64) TextBlock     rootBlock;
-    SlotVec<u32>              stamp;
-    SlotVec<Span>             spans;
-    MultiArray<Track[], 64>   tracks;
-    KfArena                   kf;
+    // 1. Hot Authoring SSOT Headers (co-located in CL0/CL1 with epoch/stageW/stageH!)
+    SlotVec<Item>              items;
+    SlotVec<TextBlock>         blocks;
+    SlotVec<u32>               stamp;
+    SlotVec<Span>              spans;
+    MultiArray<Track[], 64>    tracks;
+    KfArena                    kf;
 
-    // 2. Property Metadata & Ordering
-    SlotVec<prop::Bits>       defProps;
-    SlotVec<prop::Bits>       kfProps;
-    SlotVec<prop::Bits>       impProps;
-    SlotVec<u32>              impReg;
-    SlotVec<u64>              impBits;
-    SlotVec<i32>              orderKey;
-    SlotVec<CtrlNode>         ctrls;
-    CtrlNode                  rootCtrl{};
-    SlotVec<BassCfg>          bass;
-
-    // 3. Styles, Surfaces, Spatials, CSS Planes & Authoring Masks
-    Sentinel<Style, MAX_STYLE_SEGMENTS, 0, 1>     styles;
-    Sparse<Surface>                               surfaces{};
-    Sparse<SpatialFrame>                          spatials{};
-    Sparse<Pivot>                                 pivots{};
-    surf::Slab                                    slab{};
-    css::Planes<limits::Timeline::MAX_HIER_SLOTS> planes{};
-    Bank                                          mask{};
-    Mask                                          populated{};
-
-    // 4. Per-Scene Domain Arenas (0 mutable globals -> multi-video concurrent isolation)
+    // 2. Hot Frame-Gate Arenas & Masks (co-located within ~600B of Scene base -> 0 400KB stride!)
+    Mask                       populated{};
+    Bank                       mask{};
     Specs                      specs{};
     unit::Arena                units{};
+    AudioMap                   audio{};
+    alignas(64) TextBlock      rootBlock;
+
+    // 3. Property Metadata & Ordering
+    SlotVec<prop::Bits>        defProps;
+    SlotVec<prop::Bits>        kfProps;
+    SlotVec<prop::Bits>        impProps;
+    SlotVec<u32>               impReg;
+    SlotVec<u64>               impBits;
+    SlotVec<i32>               orderKey;
+    SlotVec<CtrlNode>          ctrls;
+    CtrlNode                   rootCtrl{};
+    SlotVec<BassCfg>           bass;
+    Sparse<Surface>            surfaces{};
+    Sparse<SpatialFrame>       spatials{};
+    Sparse<Pivot>              pivots{};
+
+    // 4. Domain Arenas & Cold Bulk Slabs (isolated at tail so ~385KB planes/styles never pollute hot lines)
     txt::FlowArena             flows{};
     txt::StepArena             steps{};
     effect_catalog::FxArena    fx{};
     BassHitArena               hits{};
-    AudioMap                   audio{};
     timeline::ScopeArena<Mask> scopes{};
     path::PathArena            paths{};
+    surf::Slab                 slab{};
+    Sentinel<Style, MAX_STYLE_SEGMENTS, 0, 1>     styles;
+    css::Planes<limits::Timeline::MAX_HIER_SLOTS> planes{};
 
     Scene() noexcept {
         clear();
