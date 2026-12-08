@@ -1000,11 +1000,11 @@ struct alignas(64) RegimeTable {
         const Keyframe<TrackBlkT>* inKfs,
         u32 count,
         const TrackBlkT& baseFx,
-        u8 defaultEasing = 0u
+        u32 defaultCurve = curve::CURVE_LINEAR
     ) noexcept {
         if (zRank >= CAPACITY || !inKfs || count == 0u) return false;
         Track tr;
-        if (!tr.template bake_from_keyframes<TrackBlkT>(fxKfArena, inKfs, count, baseFx, defaultEasing)) {
+        if (!tr.template bake_from_keyframes<TrackBlkT>(fxKfArena, inKfs, count, baseFx, defaultCurve)) {
             return false;
         }
         fxTracks.set(zRank, tr);

@@ -159,21 +159,21 @@ struct alignas(64) SceneBuf {
         const DiffAccumulatorT& accum,
         const EvalPlanesViewT& planes
     ) noexcept {
-        assert(planes.box4 != nullptr && planes.xform4 != nullptr && planes.meta != nullptr);
+        assert(planes.box != nullptr && planes.xform != nullptr && planes.meta != nullptr);
         const u32 capBytes16 = planes.capacity * 16u;
         u32 queuedRanges = 0u;
         accum.entities.for_each_active([&](u32 slot) {
             const u16 mask = accum.get_fields(slot) & 0x7Fu;
             if (mask == 0u) return;
             if (mask & DirtyField::TransformAABB) {
-                queue.push_branchless(ssboId, slot * 16u, 16u, &planes.box4[slot]);
+                queue.push_branchless(ssboId, slot * 16u, 16u, &planes.box[slot]);
                 totalBytesUploaded += 16u;
                 ++queuedRanges;
             }
             const u16 xMask = mask & (DirtyField::TransformRot | DirtyField::Opacity | DirtyField::Uniforms);
             if (xMask != 0u) {
                 const u32 baseOff = capBytes16 + slot * 16u;
-                const u8* xPtr = reinterpret_cast<const u8*>(&planes.xform4[slot]);
+                const u8* xPtr = reinterpret_cast<const u8*>(&planes.xform[slot]);
                 if (xMask == DirtyField::Opacity) {
                     queue.push_branchless(ssboId, baseOff + 4u, 4u, xPtr + 4u);
                     totalBytesUploaded += 4u;

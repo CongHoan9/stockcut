@@ -430,8 +430,8 @@ void CtrlReg::bake() noexcept {
                 if (!(oa.flags & 32u) && (pa.flags & 32u)) { oa.loopPresetId = pa.loopPresetId; oa.flags |= 32u; }
                 if (!(oa.flags & 64u) && (pa.flags & 64u)) { oa.outPresetId = pa.outPresetId; oa.outDurMs = pa.outDurMs; oa.flags |= 64u; }
                 if (!(oa.flags & 128u) && (pa.flags & 128u)) {
-                    oa.spanKfJsonStart = pa.spanKfJsonStart;
-                    oa.spanKfJsonEnd   = pa.spanKfJsonEnd;
+                    oa.spanTracksJsonStart = pa.spanTracksJsonStart;
+                    oa.spanTracksJsonEnd   = pa.spanTracksJsonEnd;
                     oa.flags |= 128u;
                 }
             }

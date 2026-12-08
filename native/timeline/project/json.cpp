@@ -299,11 +299,49 @@ namespace stockcut::timeline::project
         return pos == percentEnd && pos > first &&
                value[pos - 1] >= '0' && value[pos - 1] <= '9';
     }
-    // Converts a numeric or percentage string to milliseconds using the unknown-total fallback.
+    // Converts a numeric, "ms"-suffixed, "s"-suffixed, or percentage string to milliseconds.
     bool JsonReader::timeValue(u32 start, u32 end, double &result) const
     {
         if (!valueIsPercent(start, end))
-            return number(start, end, result);
+        {
+            if (number(start, end, result))
+                return true;
+            MultiArray<char, JSON_SCALAR_STR_CAP> unitText;
+            if (!readString(start, end, unitText.data(), JSON_SCALAR_STR_CAP))
+                return false;
+            u32 first = 0u;
+            while (is_ascii_space(unitText[first])) ++first;
+            u32 last = first;
+            while (unitText[last] != '\0') ++last;
+            while (last > first && is_ascii_space(unitText[last - 1u])) --last;
+            double mul = 0.0;
+            if (last >= first + 3u &&
+                (unitText[last - 2u] == 'm' || unitText[last - 2u] == 'M') &&
+                (unitText[last - 1u] == 's' || unitText[last - 1u] == 'S'))
+            {
+                mul = 1.0;
+                last -= 2u;
+            }
+            else if (last >= first + 2u &&
+                     (unitText[last - 1u] == 's' || unitText[last - 1u] == 'S'))
+            {
+                const char prev = unitText[last - 2u];
+                if ((prev >= '0' && prev <= '9') || prev == '.' || is_ascii_space(prev))
+                {
+                    mul = 1000.0;
+                    last -= 1u;
+                }
+            }
+            if (mul <= 0.0)
+                return false;
+            while (last > first && is_ascii_space(unitText[last - 1u])) --last;
+            unitText[last] = '\0';
+            double val = 0.0;
+            if (!decimalPercent(unitText.data() + first, val))
+                return false;
+            result = val * mul;
+            return result == result;
+        }
         MultiArray<char, JSON_SCALAR_STR_CAP> text;
         u32 first = 0, numericEnd = 0;
         if (!readString(start, end, text.data(), JSON_SCALAR_STR_CAP) ||

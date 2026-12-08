@@ -587,10 +587,10 @@ static_assert(offsetof(CtrlDef, bcChain) == 24u && offsetof(CtrlDef, fnChain) ==
 
 // Cold Authoring Defaults for Text Span OnAdd & 2-Axis TextPreset (0B in Hot CtrlDef!)
 struct CtrlAddDefaults {
-    float flowBefore      = 1.0f;
-    float flowDefault     = 1.0f;
-    u32   spanKfJsonStart = 0u; // Source JSON byte offset of control's declarative "spanKeyframes":[...]
-    u32   spanKfJsonEnd   = 0u; // Source JSON byte end offset (0 = none)
+    float flowBefore          = 1.0f;
+    float flowDefault         = 1.0f;
+    u32   spanTracksJsonStart = 0u; // Source JSON byte offset of control's declarative "spanTracks":{...}
+    u32   spanTracksJsonEnd   = 0u; // Source JSON byte end offset (0 = none)
     u16   spanTape        = 0u; // Compiled vm::Tape for per-span autonomous entrance/loop/exit
     u16   unitTape        = 0u; // Compiled vm::Tape for sub-units (word/char) inside each span
     u16   staggerMs       = 0u;

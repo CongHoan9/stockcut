@@ -233,17 +233,9 @@
                 currentData.timeline = [];
             }
             // Chuyển đổi output của AI Lyrics sang chuẩn Autonomous Text-Span (spans: [Span] + onAdd)
-            // start của mỗi span tính theo mốc cha từ 0; hiệu ứng fade-in dùng keyframe opacity thuần túy
+            // start của mỗi span tính theo mốc cha từ 0; hiệu ứng fade-in dùng tracks.opacity thuần túy
             const newLyricItems = (data.timeline_items || []).map(it => {
-                const fadeDur = 100;
-                const spans = Array.isArray(it.spans) ? it.spans : (it.keyframes || []).map(kf => ({
-                    content: kf.content !== undefined ? String(kf.content) : '',
-                    start: Number(kf.offset) || 0,
-                    keyframes: [
-                        { offset: 0, opacity: 0 },
-                        { offset: fadeDur, opacity: 1 }
-                    ]
-                }));
+                const spans = Array.isArray(it.spans) ? it.spans : [];
                 return {
                     type: 'text',
                     class: 'lyric',

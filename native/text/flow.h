@@ -215,7 +215,7 @@ struct SpanDesc {
     const char*                fontFamily     = nullptr;
     const Keyframe<SpanMedia>* keyframes      = nullptr;
     u32                        kfCount        = 0u;
-    u8                         defaultEasing  = 0u;
+    u32                        defaultCurve   = curve::CURVE_LINEAR;
     u8                         splitMode      = 0u;
     bool                       hasSplit       = false;
     u16                        staggerMs      = 0u;
@@ -296,16 +296,31 @@ public:
     [[nodiscard]] const SpanStyle* get_span_style(u32 styleIdx) const noexcept;
     [[nodiscard]] SpanStyle*       get_span_style_mut(u32 styleIdx) noexcept;
 
-    // Lazy SpanTrack allocation/bake (0B if Span has no keyframes!)
+    // Lazy SpanTrack allocation/bake (supports multi-track chains per Span!)
+    bool add_span_track(
+        u32 globalSpanIdx,
+        const TextBlock& parentBlock,
+        const Keyframe<SpanMedia>* kfs,
+        u32 kfCount,
+        u32 defaultCurve = curve::CURVE_LINEAR,
+        Mask<u64[1]> forceAnimMask = Mask<u64[1]>{},
+        bool resetChain = false
+    ) noexcept;
+
     bool set_span_keyframes(
         u32 globalSpanIdx,
         const TextBlock& parentBlock,
         const Keyframe<SpanMedia>* kfs,
         u32 kfCount,
-        u8 defaultEasing
-    ) noexcept;
+        u32 defaultCurve = curve::CURVE_LINEAR
+    ) noexcept {
+        return add_span_track(globalSpanIdx, parentBlock, kfs, kfCount, defaultCurve, Mask<u64[1]>{}, true);
+    }
 
     [[nodiscard]] const SpanTrack* get_span_track(u32 trackIdx) const noexcept;
+    [[nodiscard]] u32              next_span_track(u32 trackIdx) const noexcept;
+    [[nodiscard]] KfArena&         span_kf_arena_mut() noexcept { return spanKfArena_; }
+    [[nodiscard]] const KfArena&   span_kf_arena() const noexcept { return spanKfArena_; }
 
     // Clear all spans on an active FlowSlot (e.g. from OnInit before rebuilding)
     void clear_slot_spans(u32 slot) noexcept;
@@ -337,8 +352,8 @@ public:
         SpanEval& outEval
     ) const noexcept;
 
-    // Evaluate Span's lazy Track directly into outBlock (helper for HK_CHILD / audit)
-    bool eval_span_block(u32 globalSpanIdx, double parentStartMs, double nowMs, const TextBlock& parentBlock, TextBlock& outBlock) const noexcept;
+    // Evaluate Span's lazy Track chain directly into outBlock (helper for HK_CHILD / audit)
+    bool eval_span_block(u32 globalSpanIdx, double parentStartMs, double nowMs, const TextBlock& parentBlock, TextBlock& outBlock, float bass = 0.0f) const noexcept;
 
     // Deterministic 64-bit Zobrist hash of Text Flow visual state at nowMs (includes quantized flowWeight!)
     [[nodiscard]] u64 compute_state_hash(u32 slot, double nowMs, const TextBlock& parentBlock, float bass = 0.0f) const noexcept;
@@ -384,8 +399,9 @@ private:
     // Hot/Cold split dynamic slabs (styles_/tracks_/dyn_/horner_ = 0B until actually used!)
     MultiArray<FlowSlot[], 64>       slots_{};
     MultiArray<SpanMeta[], 64>       spans_{};   // 64B each (4x smaller than legacy 256B Run!)
-    MultiArray<SpanStyle[], 32>      styles_{};  // Truly LAZY: 0B if Spans inherit parent!
-    MultiArray<SpanTrack[], 32>      tracks_{};  // Truly LAZY: 0B if Spans have no keyframes!
+    MultiArray<SpanStyle[], 32>      styles_{};    // Truly LAZY: 0B if Spans inherit parent!
+    MultiArray<SpanTrack[], 32>      tracks_{};    // Truly LAZY: 0B if Spans have no tracks!
+    MultiArray<u32[], 32>            trackNext_{}; // Intrusive multi-track chain per Span!
     MultiArray<FlowGlyph[], 512>     glyphs_{};
     MultiArray<GlyphDyn[], 128>      dyn_{};     // Truly LAZY: 0B unless units / HK_GLYPH active!
     MultiArray<char[], 4096>         strings_{};
@@ -432,7 +448,8 @@ struct SpanBuilder {
     // Mutate / inspect / clear spans during OnInit
     [[nodiscard]] SpanMeta*  get_mut(u32 localIdx) noexcept;
     [[nodiscard]] SpanStyle* ensure_style(u32 localIdx) noexcept;
-    bool set_keyframes(u32 localIdx, const Keyframe<SpanMedia>* kfs, u32 kfCount, u8 defaultEasing = 0u) noexcept;
+    bool set_keyframes(u32 localIdx, const Keyframe<SpanMedia>* kfs, u32 kfCount, u32 defaultCurve = curve::CURVE_LINEAR) noexcept;
+    bool add_track(u32 localIdx, const Keyframe<SpanMedia>* kfs, u32 kfCount, u32 defaultCurve = curve::CURVE_LINEAR, Mask<u64[1]> forceAnimMask = Mask<u64[1]>{}, bool resetChain = false) noexcept;
     void clear_spans() noexcept;
     [[nodiscard]] u32 span_count() const noexcept;
 };

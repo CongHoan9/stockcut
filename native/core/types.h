@@ -255,9 +255,11 @@ namespace stockcut
     enum TimelineItemFlag : u32
     {
         ITEM_FLAG_NONE            = 0u,
+        ITEM_FLAG_HIDDEN          = 1u << 0,
         ITEM_FLAG_SPIN            = 1u << 2,
         ITEM_FLAG_EXPLICIT_WIDTH  = 1u << 3,
-        ITEM_FLAG_EXPLICIT_HEIGHT = 1u << 4
+        ITEM_FLAG_EXPLICIT_HEIGHT = 1u << 4,
+        ITEM_FLAG_EXPLICIT_BG     = 1u << 7
     };
 
     enum RenderQuadMode : u32

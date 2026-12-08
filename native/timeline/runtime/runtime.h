@@ -15,12 +15,13 @@
 #include "cache/zobrist.h"
 #include "core/history.h"
 #include "core/mask.h"
+#include "core/concepts.h"
 #include "audio/script.h"
 #include "effect/fuse.h"
 #include <limits>
 
 namespace stockcut {
-template <typename Mask> class Position;
+template <law::Bitset Mask> class Position;
 }
 
 namespace stockcut::timeline::project {

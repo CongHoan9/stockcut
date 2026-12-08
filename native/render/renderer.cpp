@@ -8796,7 +8796,10 @@ void main() {
                 },
                 [&](u32 s) noexcept -> Key {
                     return pos.slot_leaf_hash(s);
-                });
+                },
+                &pos.keyframe_arena(),
+                pos.music_script().sample_level(nowMs),
+                &pos.music_script());
             if (scopes.hasAnyDynamicGroup != 0u)
             {
                 quadStream.apply_passthrough_group_transforms(scopes);
@@ -9468,7 +9471,7 @@ void main() {
         const float effLineThick = (lineThick > 0.1f) ? lineThick : 2.0f;
         const float halfThick = effLineThick * 0.5f;
 
-        const auto* segs = static_cast<const timeline::SelSeg*>(segsPtr);
+        const auto* segs = static_cast<const timeline::Seg*>(segsPtr);
         for (u32 i = 0; i < segCount; ++i) {
             const auto& s = segs[i];
             if (std::abs(s.y0 - s.y1) < 0.5f) {

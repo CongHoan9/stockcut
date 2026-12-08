@@ -317,21 +317,6 @@ template <typename T>
 #endif
 }
 
-// Single 16B-aligned quadratic easing basis table (shared by scalar & SIMD128 QuadPoly4; 0 duplicate LUT!)
-alignas(16) inline constexpr MultiArray<float, 5, 4> kQuadBasis = {{
-    {{ 0.0f,  1.0f,  0.0f, 0.0f }}, // 0: Linear
-    {{ 0.0f,  0.0f,  1.0f, 0.0f }}, // 1: EaseIn
-    {{ 0.0f,  2.0f, -1.0f, 0.0f }}, // 2: EaseOut
-    {{ 0.0f,  0.0f,  2.0f, 0.0f }}, // 3: EaseInOut[0..0.5)
-    {{-1.0f,  4.0f, -2.0f, 0.0f }}  // 4: EaseInOut[0.5..1]
-}};
-
-// Evaluate quadratic easing curve (mode 0..4) in 3 flops — exact parity with Horner::bake_quad_mode
-[[nodiscard]] [[gnu::always_inline]] inline float eval_quad_mode_scalar(u32 mode, float t) noexcept {
-    const auto& m = kQuadBasis[mode];
-    return (m[2] * t + m[1]) * t + m[0];
-}
-
 // Raw Block<N, B> interpolation (all floats continuous)
 template <usize FloatCount, usize BitBlocks, usize RegBlocks>
 [[gnu::always_inline]] inline void interpolate_block(
@@ -407,19 +392,46 @@ requires requires { M::kLerpMask; M::kColorMask; M::kStepMask; }
     }
 }
 
+class AudioMap;
+
 // ============================================================================
-// 5. UNIFIED ANONYMOUS KEYFRAME<M>, KFARENA & 32-BYTE SPARSE TRACK
-// Replaces hardcoded Kf (32B), ColorKf (48B), and KfTrack (32B) with ONE
-// universal sparse keyframe engine shared by ALL Media<M> AND ALL Effect<B>.
+// 5. UNIFIED ANONYMOUS KEYFRAME<M>, CURVETOKEN, KFARENA & 32-BYTE SPARSE TRACK
 // ============================================================================
 struct KfArena {
     static constexpr usize INITIAL_SLAB_BYTES = 32768u;
+    static constexpr usize DEDUP_SLOTS        = 64u;
     AlignedPtr<u8[]> buffer;
     usize capacity = 0;
     usize cursor = 0;
+    MultiArray<u64, DEDUP_SLOTS> dedupKeys{};
+    MultiArray<u32, DEDUP_SLOTS> dedupTokens{};
 
     inline void reset_cursor() noexcept {
         cursor = 0;
+        dedupKeys.fill(0ULL);
+    }
+
+    [[nodiscard]] inline u32 find_curve(u64 key) const noexcept {
+        if (key == 0ULL) return INVALID_U32;
+        for (usize p = 0u, idx = static_cast<usize>(key) & (DEDUP_SLOTS - 1u);
+             p < DEDUP_SLOTS; ++p, idx = (idx + 1u) & (DEDUP_SLOTS - 1u)) {
+            const u64 k = dedupKeys[idx];
+            if (k == 0ULL) return INVALID_U32;
+            if (k == key)  return dedupTokens[idx];
+        }
+        return INVALID_U32;
+    }
+
+    inline void put_curve(u64 key, u32 token) noexcept {
+        if (key == 0ULL) return;
+        for (usize p = 0u, idx = static_cast<usize>(key) & (DEDUP_SLOTS - 1u);
+             p < DEDUP_SLOTS; ++p, idx = (idx + 1u) & (DEDUP_SLOTS - 1u)) {
+            if (dedupKeys[idx] == 0ULL || dedupKeys[idx] == key) {
+                dedupKeys[idx]   = key;
+                dedupTokens[idx] = token;
+                return;
+            }
+        }
     }
 
     [[nodiscard]] inline u8* alloc_aligned(usize bytes, usize alignment, u32& outOffset) noexcept {
@@ -443,58 +455,810 @@ struct KfArena {
     }
 };
 
-template <typename M>
-struct alignas(16) Keyframe {
-    i32 offsetMs;       // Mili-giây tính từ startMs của item / effect (KHONG CO {}: trivial aggregate)
-    u8  easing;         // Per-segment easing (0=Linear, 1=EaseIn, 2=EaseOut, 3=EaseInOut)
-    M   state;          // Toàn bộ trạng thái vô danh của Media<M> hoặc Effect<B>
+using CurveToken = u32;
+
+namespace curve {
+
+constexpr u32 CURVE_LINEAR           = 0u; // 0u = Linear (zero-init invariant!)
+constexpr u32 CURVE_HOLD             = 1u; // Step-end plateau (w = 0, invSpan = 0)
+constexpr u32 CURVE_POLY_BUILTIN     = 2u; // [8..15] = builtin exact polynomial / bounce ID
+constexpr u32 CURVE_CUBIC_ARENA      = 3u; // [8..31] = 16B-aligned offset >> 4 -> float c[4]
+constexpr u32 CURVE_LUT16_ARENA      = 4u; // [8..31] = 16B-aligned offset >> 4 -> float seg[16][4]
+constexpr u32 CURVE_STEPS            = 5u; // [8..19] = stepCount (1..4095), [20..23] = jumpMode
+constexpr u32 CURVE_VM_TAPE          = 6u; // [8..23] = u16 vm::Tape ID
+constexpr u32 CURVE_KIND_MASK        = 0x0Fu;
+
+constexpr u32 CURVE_FLAG_OVERSHOOT   = 1u << 4;
+constexpr u32 CURVE_FLAG_DYNAMIC     = 1u << 5;
+constexpr u32 CURVE_FLAG_VALUE_SPACE = 1u << 6;
+constexpr u32 CURVE_INVALID          = 0xFFFFFFFFu;
+
+enum PolyId : u8 {
+    POLY_IN_QUAD       = 0u,
+    POLY_OUT_QUAD      = 1u,
+    POLY_IN_OUT_QUAD   = 2u,
+    POLY_IN_CUBIC      = 3u,
+    POLY_OUT_CUBIC     = 4u,
+    POLY_IN_OUT_CUBIC  = 5u,
+    POLY_SMOOTHSTEP    = 6u,
+    POLY_OUT_BOUNCE    = 7u,
+    POLY_IN_BOUNCE     = 8u,
+    POLY_IN_OUT_BOUNCE = 9u
 };
 
-constexpr u8 TRACK_FLAG_HAS_BIT_ANIM = 1u << 7;
-constexpr u8 TRACK_FLAG_HAS_SPATIAL  = 1u << 6;
-constexpr u8 TRACK_EASING_MASK       = 0x03u;
+enum JumpMode : u8 {
+    JUMP_END   = 0u,
+    JUMP_START = 1u,
+    JUMP_BOTH  = 2u,
+    JUMP_NONE  = 3u
+};
+
+[[nodiscard]] constexpr u32 make_poly(u8 polyId) noexcept {
+    return CURVE_POLY_BUILTIN | (static_cast<u32>(polyId) << 8);
+}
+
+[[nodiscard]] constexpr u32 make_steps(u32 steps, u8 jumpMode) noexcept {
+    const u32 n = (steps < 1u) ? 1u : ((steps > 4095u) ? 4095u : steps);
+    return CURVE_STEPS | (n << 8) | (static_cast<u32>(jumpMode & 3u) << 20);
+}
+
+// Implemented in native/core/vm.cpp (zero circular header dependency on vm.h)
+float eval_vm_tape(
+    u16 tapeId,
+    float u,
+    float relSec,
+    float spanSec,
+    float nowSec,
+    float bass,
+    float v0,
+    float v1,
+    const AudioMap* audio = nullptr
+) noexcept;
+
+u32 compile_fn_spec(
+    KfArena& arena,
+    const char* exprPtr,
+    u32 exprLen
+) noexcept;
+
+// Exact 16B-aligned polynomial basis table for single- & two-piece built-ins
+alignas(16) inline constexpr MultiArray<float, 10, 4> kPolyTable = {{
+    {{  0.0f,  1.0f,   0.0f,  0.0f }}, // 0: linear
+    {{  0.0f,  0.0f,   1.0f,  0.0f }}, // 1: in-quad
+    {{  0.0f,  2.0f,  -1.0f,  0.0f }}, // 2: out-quad
+    {{  0.0f,  0.0f,   2.0f,  0.0f }}, // 3: in-out-quad [0..0.5)
+    {{ -1.0f,  4.0f,  -2.0f,  0.0f }}, // 4: in-out-quad [0.5..1]
+    {{  0.0f,  0.0f,   0.0f,  1.0f }}, // 5: in-cubic
+    {{  0.0f,  3.0f,  -3.0f,  1.0f }}, // 6: out-cubic
+    {{  0.0f,  0.0f,   0.0f,  4.0f }}, // 7: in-out-cubic [0..0.5)
+    {{ -3.0f, 12.0f, -12.0f,  4.0f }}, // 8: in-out-cubic [0.5..1]
+    {{  0.0f,  0.0f,   3.0f, -2.0f }}  // 9: smoothstep
+}};
+
+// Exact 4-piece Robert Penner bounce basis in z in [0, 1]: outBounce(z) = q0 + q1*z + q2*z^2
+consteval MultiArray<MultiArray<float, 4>, 4> build_bounce_pieces() noexcept {
+    constexpr double n1 = 7.5625;
+    constexpr double d1 = 2.75;
+    constexpr double a1 = 1.5   / d1, b1 = 0.75;
+    constexpr double a2 = 2.25  / d1, b2 = 0.9375;
+    constexpr double a3 = 2.625 / d1, b3 = 0.984375;
+    return {{
+        {{ 0.0f,                            0.0f,                           static_cast<float>(n1), 0.0f }},
+        {{ static_cast<float>(n1*a1*a1+b1), static_cast<float>(-2.0*n1*a1), static_cast<float>(n1), 0.0f }},
+        {{ static_cast<float>(n1*a2*a2+b2), static_cast<float>(-2.0*n1*a2), static_cast<float>(n1), 0.0f }},
+        {{ static_cast<float>(n1*a3*a3+b3), static_cast<float>(-2.0*n1*a3), static_cast<float>(n1), 0.0f }}
+    }};
+}
+alignas(16) inline constexpr auto kBouncePieces = build_bounce_pieces();
+
+[[nodiscard]] [[gnu::always_inline]] inline u32 bounce_piece_of(float z) noexcept {
+    constexpr float kT0 = 1.0f / 2.75f;
+    constexpr float kT1 = 2.0f / 2.75f;
+    constexpr float kT2 = 2.5f / 2.75f;
+    return static_cast<u32>(z >= kT0) + static_cast<u32>(z >= kT1) + static_cast<u32>(z >= kT2);
+}
+
+// Fast Hot-Path Sub-Segment & Local-Tau Resolver (0 KfArena memory reads!)
+[[gnu::always_inline]] inline void resolve_sub_tau(
+    u32 token, float linearU, u32& outSubIdx, float& outLocalTau
+) noexcept {
+    const float u = (linearU < 0.0f) ? 0.0f : ((linearU > 1.0f) ? 1.0f : linearU);
+    const u32 kind = token & CURVE_KIND_MASK;
+    switch (kind) {
+        case CURVE_LINEAR:
+        case CURVE_CUBIC_ARENA:
+            outSubIdx   = 0u;
+            outLocalTau = u;
+            return;
+        case CURVE_HOLD:
+            outSubIdx   = 0u;
+            outLocalTau = 0.0f;
+            return;
+        case CURVE_POLY_BUILTIN: {
+            const u32 pid = (token >> 8) & 0xFFu;
+            if (pid == POLY_IN_OUT_QUAD || pid == POLY_IN_OUT_CUBIC) {
+                outSubIdx   = static_cast<u32>(u >= 0.5f);
+                outLocalTau = u;
+            } else if (pid == POLY_OUT_BOUNCE) {
+                outSubIdx   = bounce_piece_of(u);
+                outLocalTau = u;
+            } else if (pid == POLY_IN_BOUNCE) {
+                const float z = 1.0f - u;
+                outSubIdx   = bounce_piece_of(z);
+                outLocalTau = z;
+            } else if (pid == POLY_IN_OUT_BOUNCE) {
+                if (u < 0.5f) {
+                    const float z = 1.0f - 2.0f * u;
+                    outSubIdx   = bounce_piece_of(z);
+                    outLocalTau = z;
+                } else {
+                    const float z = 2.0f * u - 1.0f;
+                    outSubIdx   = 4u + bounce_piece_of(z);
+                    outLocalTau = z;
+                }
+            } else {
+                outSubIdx   = 0u;
+                outLocalTau = u;
+            }
+            return;
+        }
+        case CURVE_LUT16_ARENA: {
+            const float scaled = u * 16.0f;
+            const u32 s = (scaled >= 15.0f) ? 15u : static_cast<u32>(scaled);
+            outSubIdx   = s;
+            outLocalTau = scaled - static_cast<float>(s);
+            return;
+        }
+        case CURVE_STEPS: {
+            const u32 n = (token >> 8) & 0xFFFu;
+            const u32 cnt = (n > 0u) ? n : 1u;
+            outSubIdx   = (u >= 1.0f) ? cnt : ((static_cast<u32>(u * static_cast<float>(cnt)) < cnt)
+                                               ? static_cast<u32>(u * static_cast<float>(cnt)) : (cnt - 1u));
+            outLocalTau = 0.0f;
+            return;
+        }
+        default:
+            outSubIdx   = 0u;
+            outLocalTau = u;
+            return;
+    }
+}
+
+// Cache-Miss Piece Coefficient Loader: writes exact degree-3 k[0..3] for localTau!
+inline void load_piece_coeffs(
+    u32 token, const KfArena& arena, u32 subIdx, float outK[4]
+) noexcept {
+    const u32 kind = token & CURVE_KIND_MASK;
+    switch (kind) {
+        case CURVE_LINEAR:
+            std::memcpy(outK, kPolyTable[0].data(), 4u * sizeof(float));
+            return;
+        case CURVE_HOLD:
+            outK[0] = 0.0f; outK[1] = 0.0f; outK[2] = 0.0f; outK[3] = 0.0f;
+            return;
+        case CURVE_POLY_BUILTIN: {
+            const u32 pid = (token >> 8) & 0xFFu;
+            switch (pid) {
+                case POLY_IN_QUAD:      std::memcpy(outK, kPolyTable[1].data(), 16u); return;
+                case POLY_OUT_QUAD:     std::memcpy(outK, kPolyTable[2].data(), 16u); return;
+                case POLY_IN_OUT_QUAD:  std::memcpy(outK, kPolyTable[3u + (subIdx & 1u)].data(), 16u); return;
+                case POLY_IN_CUBIC:     std::memcpy(outK, kPolyTable[5].data(), 16u); return;
+                case POLY_OUT_CUBIC:    std::memcpy(outK, kPolyTable[6].data(), 16u); return;
+                case POLY_IN_OUT_CUBIC: std::memcpy(outK, kPolyTable[7u + (subIdx & 1u)].data(), 16u); return;
+                case POLY_SMOOTHSTEP:   std::memcpy(outK, kPolyTable[9].data(), 16u); return;
+                case POLY_OUT_BOUNCE:   std::memcpy(outK, kBouncePieces[subIdx & 3u].data(), 16u); return;
+                case POLY_IN_BOUNCE: {
+                    const auto& q = kBouncePieces[subIdx & 3u];
+                    outK[0] = 1.0f - q[0]; outK[1] = -q[1]; outK[2] = -q[2]; outK[3] = 0.0f;
+                    return;
+                }
+                case POLY_IN_OUT_BOUNCE: {
+                    const auto& q = kBouncePieces[subIdx & 3u];
+                    if (subIdx < 4u) {
+                        outK[0] = 0.5f - 0.5f * q[0]; outK[1] = -0.5f * q[1]; outK[2] = -0.5f * q[2]; outK[3] = 0.0f;
+                    } else {
+                        outK[0] = 0.5f + 0.5f * q[0]; outK[1] =  0.5f * q[1]; outK[2] =  0.5f * q[2]; outK[3] = 0.0f;
+                    }
+                    return;
+                }
+                default:
+                    std::memcpy(outK, kPolyTable[0].data(), 16u);
+                    return;
+            }
+        }
+        case CURVE_CUBIC_ARENA: {
+            const usize off = static_cast<usize>(token >> 8) << 4u;
+            if (arena.buffer && off + 16u <= arena.cursor) {
+                std::memcpy(outK, arena.buffer.get() + off, 16u);
+            } else {
+                std::memcpy(outK, kPolyTable[0].data(), 16u);
+            }
+            return;
+        }
+        case CURVE_LUT16_ARENA: {
+            const usize off = (static_cast<usize>(token >> 8) << 4u) + static_cast<usize>(subIdx & 15u) * 16u;
+            if (arena.buffer && off + 16u <= arena.cursor) {
+                std::memcpy(outK, arena.buffer.get() + off, 16u);
+            } else {
+                std::memcpy(outK, kPolyTable[0].data(), 16u);
+            }
+            return;
+        }
+        case CURVE_STEPS: {
+            const u32 rawN = (token >> 8) & 0xFFFu;
+            const u32 n    = (rawN > 0u) ? rawN : 1u;
+            const u32 mode = (token >> 20) & 3u;
+            float w = 1.0f;
+            if (subIdx < n) {
+                const float fn = static_cast<float>(n);
+                const float fs = static_cast<float>(subIdx);
+                if (mode == JUMP_END)        w = fs / fn;
+                else if (mode == JUMP_START) w = (fs + 1.0f) / fn;
+                else if (mode == JUMP_BOTH)  w = (fs + 1.0f) / (fn + 1.0f);
+                else                         w = (n > 1u) ? (fs / static_cast<float>(n - 1u)) : 0.0f;
+            }
+            outK[0] = w; outK[1] = 0.0f; outK[2] = 0.0f; outK[3] = 0.0f;
+            return;
+        }
+        default:
+            std::memcpy(outK, kPolyTable[0].data(), 16u);
+            return;
+    }
+}
+
+// Universal Scalar Curve Weight Evaluator (used by color channels, eval_direct, AudioSlot)
+[[nodiscard]] inline float eval_scalar(
+    u32 token,
+    const KfArena& arena,
+    float linearU,
+    float relSec = 0.0f,
+    float spanSec = 1.0f,
+    float nowSec = 0.0f,
+    float bass = 0.0f,
+    float v0 = 0.0f,
+    float v1 = 1.0f,
+    const AudioMap* audio = nullptr
+) noexcept {
+    if ((token & CURVE_KIND_MASK) == CURVE_VM_TAPE) {
+        const u16 tid = static_cast<u16>((token >> 8) & 0xFFFFu);
+        return eval_vm_tape(tid, clamp(linearU, 0.0f, 1.0f), relSec, spanSec, nowSec, bass, v0, v1, audio);
+    }
+    u32 subIdx = 0u;
+    float tau  = 0.0f;
+    resolve_sub_tau(token, linearU, subIdx, tau);
+    alignas(16) float k[4];
+    load_piece_coeffs(token, arena, subIdx, k);
+    return ((k[3] * tau + k[2]) * tau + k[1]) * tau + k[0];
+}
 
 // ============================================================================
-// SINGLE-CACHELINE QUADRATIC POLYNOMIAL EVALUATOR (64B = 1 EXACT L1 CACHELINE)
-// Replaces 192B Horner<8> + 8B key (4 cachelines) for pure AABB/4-ch tracks!
-// Zero c3 zero-multiply, zero c2 load on linear segments, 1 v128_store out!
+// COLD-PATH 64-BIT ANALYTICAL CURVE BAKERS & STRICT DECLARATIVE PARSER
 // ============================================================================
-struct alignas(64) QuadPoly4 {
-    MultiArray<float, 4> c0; // 0..15  (v128_t: intercept)
-    MultiArray<float, 4> c1; // 16..31 (v128_t: linear slope)
-    MultiArray<float, 4> c2; // 32..47 (v128_t: quadratic coeff)
-    u64 key;                 // 48..55 ((epoch<<32) | (rawIdx<<4) | quadMode)
-    u8  mode;                // 56     (0 = linear, 1..4 = quad, 0xFF = plateau)
+[[nodiscard]] inline u64 mix64_curve(u64 h, u64 v) noexcept {
+    h ^= v + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+    h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    h = (h ^ (h >> 27)) * 0x94D049BB133111EBULL;
+    return h ^ (h >> 31);
+}
+
+[[nodiscard]] inline u64 bits_f64(double d) noexcept {
+    const double z = (std::fabs(d) < 1e-15) ? 0.0 : d;
+    return std::bit_cast<u64>(z);
+}
+
+[[nodiscard]] inline u32 bake_cubic_raw(KfArena& arena, double c0, double c1, double c2, double c3) noexcept {
+    if (std::fabs(c0) < 1e-7 && std::fabs(c1 - 1.0) < 1e-7 && std::fabs(c2) < 1e-7 && std::fabs(c3) < 1e-7) {
+        return CURVE_LINEAR;
+    }
+    u64 key = mix64_curve(0x435542494334ULL, bits_f64(c0));
+    key = mix64_curve(key, bits_f64(c1));
+    key = mix64_curve(key, bits_f64(c2));
+    key = mix64_curve(key, bits_f64(c3));
+    if (key == 0ULL) key = 1ULL;
+    if (const u32 ex = arena.find_curve(key); ex != INVALID_U32) return ex;
+
+    u32 off = INVALID_U32;
+    u8* mem = arena.alloc_aligned(16u, 16u, off);
+    if (!mem || (off >> 4u) > 0x00FFFFFFu) return CURVE_INVALID;
+    float* dst = reinterpret_cast<float*>(mem);
+    dst[0] = static_cast<float>(c0);
+    dst[1] = static_cast<float>(c1);
+    dst[2] = static_cast<float>(c2);
+    dst[3] = static_cast<float>(c3);
+
+    bool overshoot = false;
+    for (u32 i = 0u; i <= 32u; ++i) {
+        const double u = static_cast<double>(i) / 32.0;
+        const double w = ((c3 * u + c2) * u + c1) * u + c0;
+        if (w < -1e-5 || w > 1.0 + 1e-5) { overshoot = true; break; }
+    }
+    const u32 tok = CURVE_CUBIC_ARENA | (overshoot ? CURVE_FLAG_OVERSHOOT : 0u) | ((off >> 4u) << 8u);
+    arena.put_curve(key, tok);
+    return tok;
+}
+
+[[nodiscard]] inline u32 bake_hermite(KfArena& arena, double m0, double m1) noexcept {
+    return bake_cubic_raw(arena, 0.0, m0, 3.0 - 2.0 * m0 - m1, m0 + m1 - 2.0);
+}
+
+[[nodiscard]] inline u32 bake_in_back(KfArena& arena, double s = 1.70158) noexcept {
+    return bake_cubic_raw(arena, 0.0, 0.0, -s, s + 1.0);
+}
+
+[[nodiscard]] inline u32 bake_out_back(KfArena& arena, double s = 1.70158) noexcept {
+    return bake_cubic_raw(arena, 0.0, s + 3.0, -(2.0 * s + 3.0), s + 1.0);
+}
+
+template <typename EvalFn>
+[[nodiscard]] inline u32 bake_lut16(KfArena& arena, u64 key, EvalFn&& fn) noexcept {
+    if (key != 0ULL) {
+        if (const u32 ex = arena.find_curve(key); ex != INVALID_U32) return ex;
+    }
+    u32 off = INVALID_U32;
+    u8* mem = arena.alloc_aligned(16u * 4u * sizeof(float), 16u, off);
+    if (!mem || (off >> 4u) > 0x00FFFFFFu) return CURVE_INVALID;
+
+    double w[17];
+    double m[17];
+    bool overshoot = false;
+    constexpr double kH   = 1.0 / 16.0;
+    constexpr double kEps = 1e-5;
+
+    for (u32 i = 0u; i <= 16u; ++i) {
+        const double u = static_cast<double>(i) * kH;
+        w[i] = fn(u);
+        if (w[i] < -1e-5 || w[i] > 1.0 + 1e-5) overshoot = true;
+        if (i < 16u) {
+            const double mid = fn((static_cast<double>(i) + 0.5) * kH);
+            if (mid < -1e-5 || mid > 1.0 + 1e-5) overshoot = true;
+        }
+        double deriv = 0.0;
+        if (i == 0u) {
+            deriv = (-3.0 * w[0] + 4.0 * fn(kEps) - fn(2.0 * kEps)) / (2.0 * kEps);
+        } else if (i == 16u) {
+            deriv = (3.0 * w[16] - 4.0 * fn(1.0 - kEps) + fn(1.0 - 2.0 * kEps)) / (2.0 * kEps);
+        } else {
+            deriv = (fn(u + kEps) - fn(u - kEps)) / (2.0 * kEps);
+        }
+        m[i] = deriv * kH;
+    }
+
+    // Guard vertical-tangent endpoints (e.g. cubic-bezier(0, y1, x2, y2)) against Runge overshoot
+    const double d0  = w[1] - w[0];
+    const double d15 = w[16] - w[15];
+    if (std::fabs(m[0])  > 4.0 * std::fabs(d0)  + 1e-6) m[0]  = (m[0]  >= 0.0 ? 1.0 : -1.0) * 3.0 * std::fabs(d0);
+    if (std::fabs(m[16]) > 4.0 * std::fabs(d15) + 1e-6) m[16] = (m[16] >= 0.0 ? 1.0 : -1.0) * 3.0 * std::fabs(d15);
+
+    float* dst = reinterpret_cast<float*>(mem);
+    for (u32 j = 0u; j < 16u; ++j) {
+        const double w0 = w[j], w1 = w[j + 1u];
+        const double m0 = m[j], m1 = m[j + 1u];
+        dst[j * 4u + 0u] = static_cast<float>(w0);
+        dst[j * 4u + 1u] = static_cast<float>(m0);
+        dst[j * 4u + 2u] = static_cast<float>(3.0 * (w1 - w0) - 2.0 * m0 - m1);
+        dst[j * 4u + 3u] = static_cast<float>(2.0 * (w0 - w1) + m0 + m1);
+    }
+
+    const u32 tok = CURVE_LUT16_ARENA | (overshoot ? CURVE_FLAG_OVERSHOOT : 0u) | ((off >> 4u) << 8u);
+    if (key != 0ULL) arena.put_curve(key, tok);
+    return tok;
+}
+
+[[nodiscard]] inline u32 bake_cubic_bezier(KfArena& arena, double x1, double y1, double x2, double y2) noexcept {
+    if (!std::isfinite(x1) || !std::isfinite(y1) || !std::isfinite(x2) || !std::isfinite(y2) ||
+        x1 < -1e-6 || x1 > 1.0 + 1e-6 || x2 < -1e-6 || x2 > 1.0 + 1e-6) {
+        return CURVE_INVALID;
+    }
+    x1 = (x1 < 0.0) ? 0.0 : ((x1 > 1.0) ? 1.0 : x1);
+    x2 = (x2 < 0.0) ? 0.0 : ((x2 > 1.0) ? 1.0 : x2);
+    if (std::fabs(x1 - y1) < 1e-7 && std::fabs(x2 - y2) < 1e-7) return CURVE_LINEAR;
+
+    u64 key = mix64_curve(0x42455A4945523244ULL, bits_f64(x1));
+    key = mix64_curve(key, bits_f64(y1));
+    key = mix64_curve(key, bits_f64(x2));
+    key = mix64_curve(key, bits_f64(y2));
+    if (key == 0ULL) key = 1ULL;
+
+    const double ax = 1.0 + 3.0 * (x1 - x2), bx = 3.0 * (x2 - 2.0 * x1), cx = 3.0 * x1;
+    const double ay = 1.0 + 3.0 * (y1 - y2), by = 3.0 * (y2 - 2.0 * y1), cy = 3.0 * y1;
+
+    return bake_lut16(arena, key, [=](double u) noexcept -> double {
+        if (u <= 0.0) return 0.0;
+        if (u >= 1.0) return 1.0;
+        double lo = 0.0, hi = 1.0, s = u;
+        for (u32 it = 0u; it < 12u; ++it) {
+            const double fx = ((ax * s + bx) * s + cx) * s - u;
+            if (std::fabs(fx) < 1e-13) break;
+            if (fx < 0.0) lo = s; else hi = s;
+            const double dx = (3.0 * ax * s + 2.0 * bx) * s + cx;
+            if (std::fabs(dx) > 1e-9) {
+                const double cand = s - fx / dx;
+                s = (cand > lo && cand < hi) ? cand : 0.5 * (lo + hi);
+            } else {
+                s = 0.5 * (lo + hi);
+            }
+        }
+        return ((ay * s + by) * s + cy) * s;
+    });
+}
+
+[[nodiscard]] inline u32 bake_spring(KfArena& arena, double stiffness, double damping, double mass = 1.0, double v0 = 0.0) noexcept {
+    if (!std::isfinite(stiffness) || !std::isfinite(damping) || !std::isfinite(mass) || !std::isfinite(v0) ||
+        stiffness <= 0.0 || damping < 0.0 || mass <= 0.0) {
+        return CURVE_INVALID;
+    }
+    u64 key = mix64_curve(0x535052494E473634ULL, bits_f64(stiffness));
+    key = mix64_curve(key, bits_f64(damping));
+    key = mix64_curve(key, bits_f64(mass));
+    key = mix64_curve(key, bits_f64(v0));
+    if (key == 0ULL) key = 1ULL;
+
+    const double w0   = std::sqrt(stiffness / mass);
+    const double zeta = damping / (2.0 * std::sqrt(stiffness * mass));
+    double settleSec  = 1.0;
+    if (zeta < 1e-4) {
+        settleSec = 1.0;
+    } else if (zeta < 1.0) {
+        settleSec = 6.5 / (zeta * w0);
+    } else if (zeta < 1.0001) {
+        settleSec = 8.5 / w0;
+    } else {
+        const double slowRate = w0 * (zeta - std::sqrt(zeta * zeta - 1.0));
+        settleSec = 6.5 / ((slowRate > 1e-4) ? slowRate : 1e-4);
+    }
+    if (settleSec < 0.1)  settleSec = 0.1;
+    if (settleSec > 10.0) settleSec = 10.0;
+
+    auto evalRaw = [=](double t) noexcept -> double {
+        if (zeta < 0.9999) {
+            const double wd = w0 * std::sqrt(1.0 - zeta * zeta);
+            const double env = std::exp(-zeta * w0 * t);
+            return 1.0 - env * (std::cos(wd * t) + ((zeta * w0 - v0) / wd) * std::sin(wd * t));
+        }
+        if (zeta <= 1.0001) {
+            return 1.0 - std::exp(-w0 * t) * (1.0 + (w0 - v0) * t);
+        }
+        const double s  = w0 * std::sqrt(zeta * zeta - 1.0);
+        const double r1 = -w0 * zeta + s;
+        const double r2 = -w0 * zeta - s;
+        const double a  = (v0 + r2) / (r1 - r2);
+        const double b  = -1.0 - a;
+        return 1.0 + a * std::exp(r1 * t) + b * std::exp(r2 * t);
+    };
+    const double endVal = evalRaw(settleSec);
+    const double endFix = 1.0 - endVal;
+
+    return bake_lut16(arena, key, [=](double u) noexcept -> double {
+        if (u <= 0.0) return 0.0;
+        if (u >= 1.0) return 1.0;
+        return evalRaw(u * settleSec) + u * endFix;
+    });
+}
+
+[[nodiscard]] inline u32 bake_in_out_back(KfArena& arena, double s = 1.70158) noexcept {
+    if (!std::isfinite(s)) return CURVE_INVALID;
+    const u64 key = mix64_curve(0x494F4241434BULL, bits_f64(s));
+    const double c2 = s * 1.525;
+    return bake_lut16(arena, key, [=](double u) noexcept -> double {
+        if (u < 0.5) {
+            const double x = 2.0 * u;
+            return 0.5 * (x * x * ((c2 + 1.0) * x - c2));
+        }
+        const double x = 2.0 * u - 2.0;
+        return 0.5 * (x * x * ((c2 + 1.0) * x + c2) + 2.0);
+    });
+}
+
+[[nodiscard]] inline u32 bake_elastic(KfArena& arena, u32 dir, double amp = 1.0, double period = 0.3) noexcept {
+    if (!std::isfinite(amp) || !std::isfinite(period) || period <= 1e-6) return CURVE_INVALID;
+    const double a = (amp < 1.0) ? 1.0 : amp;
+    const double s = (period / (2.0 * 3.14159265358979323846)) * std::asin(1.0 / a);
+    const double k2PiInvP = (2.0 * 3.14159265358979323846) / period;
+    u64 key = mix64_curve(0x454C4153544943ULL + dir, bits_f64(a));
+    key = mix64_curve(key, bits_f64(period));
+    return bake_lut16(arena, key, [=](double u) noexcept -> double {
+        if (u <= 0.0) return 0.0;
+        if (u >= 1.0) return 1.0;
+        if (dir == 0u) { // in-elastic
+            return -a * std::pow(2.0, 10.0 * u - 10.0) * std::sin((u - 1.0 - s) * k2PiInvP);
+        }
+        if (dir == 1u) { // out-elastic
+            return a * std::pow(2.0, -10.0 * u) * std::sin((u - s) * k2PiInvP) + 1.0;
+        }
+        // in-out-elastic
+        if (u < 0.5) {
+            return -0.5 * (a * std::pow(2.0, 20.0 * u - 10.0) * std::sin((2.0 * u - 1.0 - s) * k2PiInvP));
+        }
+        return 0.5 * (a * std::pow(2.0, -20.0 * u + 10.0) * std::sin((2.0 * u - 1.0 - s) * k2PiInvP)) + 1.0;
+    });
+}
+
+[[nodiscard]] inline bool is_space_ch(char c) noexcept {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+[[nodiscard]] inline char lower_ch(char c) noexcept {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+[[nodiscard]] inline bool eq_icase(const char* s, u32 len, const char* lit) noexcept {
+    u32 i = 0u;
+    while (i < len && lit[i] != '\0') {
+        if (lower_ch(s[i]) != lit[i]) return false;
+        ++i;
+    }
+    return i == len && lit[i] == '\0';
+}
+
+[[nodiscard]] inline bool parse_f64_strict(const char* s, u32 len, double& outVal) noexcept {
+    while (len > 0u && is_space_ch(*s)) { ++s; --len; }
+    while (len > 0u && is_space_ch(s[len - 1u])) --len;
+    if (len == 0u || len >= 64u) return false;
+    char buf[64];
+    std::memcpy(buf, s, len);
+    buf[len] = '\0';
+    char* endPtr = nullptr;
+    const double v = std::strtod(buf, &endPtr);
+    if (!endPtr || static_cast<u32>(endPtr - buf) != len || !std::isfinite(v)) return false;
+    outVal = v;
+    return true;
+}
+
+[[nodiscard]] inline u32 split_args(const char* s, u32 len, const char* (&ptrs)[8], u32 (&lens)[8]) noexcept {
+    u32 cnt = 0u, start = 0u;
+    i32 depth = 0;
+    for (u32 i = 0u; i < len; ++i) {
+        if (s[i] == '(') ++depth;
+        else if (s[i] == ')' && depth > 0) --depth;
+        else if (s[i] == ',' && depth == 0) {
+            if (cnt >= 8u) return 99u;
+            u32 a = start, b = i;
+            while (a < b && is_space_ch(s[a])) ++a;
+            while (b > a && is_space_ch(s[b - 1u])) --b;
+            ptrs[cnt] = s + a;
+            lens[cnt] = b - a;
+            ++cnt;
+            start = i + 1u;
+        }
+    }
+    if (cnt >= 8u) return 99u;
+    u32 a = start, b = len;
+    while (a < b && is_space_ch(s[a])) ++a;
+    while (b > a && is_space_ch(s[b - 1u])) --b;
+    if (b > a || cnt > 0u) {
+        ptrs[cnt] = s + a;
+        lens[cnt] = b - a;
+        ++cnt;
+    }
+    return cnt;
+}
+
+// Single Canonical Declarative Curve Spec Parser (covers all 6 Curve Families)
+[[nodiscard]] inline u32 parse(KfArena& arena, const char* raw, u32 rawLen) noexcept {
+    if (!raw) return CURVE_INVALID;
+    while (rawLen > 0u && is_space_ch(*raw)) { ++raw; --rawLen; }
+    while (rawLen > 0u && is_space_ch(raw[rawLen - 1u])) --rawLen;
+    if (rawLen == 0u) return CURVE_INVALID;
+
+    // 1. Bare declarative keywords
+    if (eq_icase(raw, rawLen, "linear"))        return CURVE_LINEAR;
+    if (eq_icase(raw, rawLen, "hold") ||
+        eq_icase(raw, rawLen, "step-end"))      return CURVE_HOLD;
+    if (eq_icase(raw, rawLen, "step-start"))    return make_steps(1u, JUMP_START);
+    if (eq_icase(raw, rawLen, "in-quad"))       return make_poly(POLY_IN_QUAD);
+    if (eq_icase(raw, rawLen, "out-quad"))      return make_poly(POLY_OUT_QUAD);
+    if (eq_icase(raw, rawLen, "in-out-quad"))   return make_poly(POLY_IN_OUT_QUAD);
+    if (eq_icase(raw, rawLen, "in-cubic"))      return make_poly(POLY_IN_CUBIC);
+    if (eq_icase(raw, rawLen, "out-cubic"))     return make_poly(POLY_OUT_CUBIC);
+    if (eq_icase(raw, rawLen, "in-out-cubic"))  return make_poly(POLY_IN_OUT_CUBIC);
+    if (eq_icase(raw, rawLen, "smoothstep"))    return make_poly(POLY_SMOOTHSTEP);
+    if (eq_icase(raw, rawLen, "out-bounce"))    return make_poly(POLY_OUT_BOUNCE);
+    if (eq_icase(raw, rawLen, "in-bounce"))     return make_poly(POLY_IN_BOUNCE);
+    if (eq_icase(raw, rawLen, "in-out-bounce")) return make_poly(POLY_IN_OUT_BOUNCE);
+
+    if (eq_icase(raw, rawLen, "ease"))          return bake_cubic_bezier(arena, 0.25, 0.1, 0.25, 1.0);
+    if (eq_icase(raw, rawLen, "ease-in"))       return bake_cubic_bezier(arena, 0.42, 0.0, 1.0,  1.0);
+    if (eq_icase(raw, rawLen, "ease-out"))      return bake_cubic_bezier(arena, 0.0,  0.0, 0.58, 1.0);
+    if (eq_icase(raw, rawLen, "ease-in-out"))   return bake_cubic_bezier(arena, 0.42, 0.0, 0.58, 1.0);
+
+    if (eq_icase(raw, rawLen, "in-back"))       return bake_in_back(arena, 1.70158);
+    if (eq_icase(raw, rawLen, "out-back"))      return bake_out_back(arena, 1.70158);
+    if (eq_icase(raw, rawLen, "in-out-back"))   return bake_in_out_back(arena, 1.70158);
+
+    if (eq_icase(raw, rawLen, "in-quart"))
+        return bake_lut16(arena, 0x50454E5F49515254ULL, [](double u) noexcept { return u * u * u * u; });
+    if (eq_icase(raw, rawLen, "out-quart"))
+        return bake_lut16(arena, 0x50454E5F4F515254ULL, [](double u) noexcept { const double m = 1.0 - u; return 1.0 - m * m * m * m; });
+    if (eq_icase(raw, rawLen, "in-out-quart"))
+        return bake_lut16(arena, 0x50454E5F494F5152ULL, [](double u) noexcept {
+            if (u < 0.5) return 8.0 * u * u * u * u;
+            const double m = -2.0 * u + 2.0;
+            return 1.0 - 0.5 * m * m * m * m;
+        });
+    if (eq_icase(raw, rawLen, "in-quint"))
+        return bake_lut16(arena, 0x50454E5F49514E54ULL, [](double u) noexcept { return u * u * u * u * u; });
+    if (eq_icase(raw, rawLen, "out-quint"))
+        return bake_lut16(arena, 0x50454E5F4F514E54ULL, [](double u) noexcept { const double m = 1.0 - u; return 1.0 - m * m * m * m * m; });
+    if (eq_icase(raw, rawLen, "in-out-quint"))
+        return bake_lut16(arena, 0x50454E5F494F514EULL, [](double u) noexcept {
+            if (u < 0.5) return 16.0 * u * u * u * u * u;
+            const double m = -2.0 * u + 2.0;
+            return 1.0 - 0.5 * m * m * m * m * m;
+        });
+    if (eq_icase(raw, rawLen, "in-sine"))
+        return bake_lut16(arena, 0x50454E5F4953494EULL, [](double u) noexcept { return 1.0 - std::cos(u * 1.5707963267948966); });
+    if (eq_icase(raw, rawLen, "out-sine"))
+        return bake_lut16(arena, 0x50454E5F4F53494EULL, [](double u) noexcept { return std::sin(u * 1.5707963267948966); });
+    if (eq_icase(raw, rawLen, "in-out-sine"))
+        return bake_lut16(arena, 0x50454E5F494F534EULL, [](double u) noexcept { return -0.5 * (std::cos(3.1415926535897932 * u) - 1.0); });
+    if (eq_icase(raw, rawLen, "in-expo"))
+        return bake_lut16(arena, 0x50454E5F49455850ULL, [](double u) noexcept { return (u <= 0.0) ? 0.0 : std::pow(2.0, 10.0 * u - 10.0); });
+    if (eq_icase(raw, rawLen, "out-expo"))
+        return bake_lut16(arena, 0x50454E5F4F455850ULL, [](double u) noexcept { return (u >= 1.0) ? 1.0 : (1.0 - std::pow(2.0, -10.0 * u)); });
+    if (eq_icase(raw, rawLen, "in-out-expo"))
+        return bake_lut16(arena, 0x50454E5F494F4558ULL, [](double u) noexcept {
+            if (u <= 0.0) return 0.0;
+            if (u >= 1.0) return 1.0;
+            return (u < 0.5) ? (0.5 * std::pow(2.0, 20.0 * u - 10.0)) : (1.0 - 0.5 * std::pow(2.0, -20.0 * u + 10.0));
+        });
+    if (eq_icase(raw, rawLen, "in-circ"))
+        return bake_lut16(arena, 0x50454E5F49434952ULL, [](double u) noexcept { return 1.0 - std::sqrt(std::max(0.0, 1.0 - u * u)); });
+    if (eq_icase(raw, rawLen, "out-circ"))
+        return bake_lut16(arena, 0x50454E5F4F434952ULL, [](double u) noexcept { const double m = u - 1.0; return std::sqrt(std::max(0.0, 1.0 - m * m)); });
+    if (eq_icase(raw, rawLen, "in-out-circ"))
+        return bake_lut16(arena, 0x50454E5F494F4352ULL, [](double u) noexcept {
+            if (u < 0.5) { const double m = 2.0 * u; return 0.5 * (1.0 - std::sqrt(std::max(0.0, 1.0 - m * m))); }
+            const double m = -2.0 * u + 2.0;
+            return 0.5 * (std::sqrt(std::max(0.0, 1.0 - m * m)) + 1.0);
+        });
+    if (eq_icase(raw, rawLen, "in-elastic"))     return bake_elastic(arena, 0u, 1.0, 0.3);
+    if (eq_icase(raw, rawLen, "out-elastic"))    return bake_elastic(arena, 1u, 1.0, 0.3);
+    if (eq_icase(raw, rawLen, "in-out-elastic")) return bake_elastic(arena, 2u, 1.0, 0.3);
+
+    // 2. Functional curve specs: <name>(<inner>)
+    u32 lp = 0u;
+    while (lp < rawLen && raw[lp] != '(') ++lp;
+    if (lp == 0u || lp >= rawLen || raw[rawLen - 1u] != ')') return CURVE_INVALID;
+    u32 nameLen = lp;
+    while (nameLen > 0u && is_space_ch(raw[nameLen - 1u])) --nameLen;
+    const char* innerPtr = raw + lp + 1u;
+    const u32   innerLen = rawLen - lp - 2u;
+
+    // Validate balanced parentheses inside innerPtr
+    {
+        i32 dep = 0;
+        for (u32 i = 0u; i < innerLen; ++i) {
+            if (innerPtr[i] == '(') ++dep;
+            else if (innerPtr[i] == ')') { --dep; if (dep < 0) return CURVE_INVALID; }
+        }
+        if (dep != 0) return CURVE_INVALID;
+    }
+
+    if (eq_icase(raw, nameLen, "fn")) {
+        return compile_fn_spec(arena, innerPtr, innerLen);
+    }
+
+    const char* argP[8]{};
+    u32         argL[8]{};
+    const u32 argCnt = split_args(innerPtr, innerLen, argP, argL);
+    if (argCnt == 0u || argCnt > 8u) return CURVE_INVALID;
+
+    if (eq_icase(raw, nameLen, "cubic-bezier")) {
+        double x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+        if (argCnt != 4u ||
+            !parse_f64_strict(argP[0], argL[0], x1) ||
+            !parse_f64_strict(argP[1], argL[1], y1) ||
+            !parse_f64_strict(argP[2], argL[2], x2) ||
+            !parse_f64_strict(argP[3], argL[3], y2)) return CURVE_INVALID;
+        return bake_cubic_bezier(arena, x1, y1, x2, y2);
+    }
+
+    if (eq_icase(raw, nameLen, "hermite")) {
+        double m0 = 0, m1 = 0;
+        if (argCnt != 2u ||
+            !parse_f64_strict(argP[0], argL[0], m0) ||
+            !parse_f64_strict(argP[1], argL[1], m1)) return CURVE_INVALID;
+        return bake_hermite(arena, m0, m1);
+    }
+
+    if (eq_icase(raw, nameLen, "in-back") || eq_icase(raw, nameLen, "out-back") || eq_icase(raw, nameLen, "in-out-back")) {
+        double s = 1.70158;
+        if (argCnt != 1u || !parse_f64_strict(argP[0], argL[0], s)) return CURVE_INVALID;
+        if (eq_icase(raw, nameLen, "in-back"))  return bake_in_back(arena, s);
+        if (eq_icase(raw, nameLen, "out-back")) return bake_out_back(arena, s);
+        return bake_in_out_back(arena, s);
+    }
+
+    if (eq_icase(raw, nameLen, "in-elastic") || eq_icase(raw, nameLen, "out-elastic") || eq_icase(raw, nameLen, "in-out-elastic")) {
+        double a = 1.0, p = 0.3;
+        if ((argCnt != 1u && argCnt != 2u) || !parse_f64_strict(argP[0], argL[0], a)) return CURVE_INVALID;
+        if (argCnt == 2u && !parse_f64_strict(argP[1], argL[1], p)) return CURVE_INVALID;
+        const u32 dir = eq_icase(raw, nameLen, "in-elastic") ? 0u : (eq_icase(raw, nameLen, "out-elastic") ? 1u : 2u);
+        return bake_elastic(arena, dir, a, p);
+    }
+
+    if (eq_icase(raw, nameLen, "spring")) {
+        double k = 0, d = 0, m = 1.0, v0 = 0.0;
+        if (argCnt < 2u || argCnt > 4u ||
+            !parse_f64_strict(argP[0], argL[0], k) ||
+            !parse_f64_strict(argP[1], argL[1], d)) return CURVE_INVALID;
+        if (argCnt >= 3u && !parse_f64_strict(argP[2], argL[2], m)) return CURVE_INVALID;
+        if (argCnt == 4u && !parse_f64_strict(argP[3], argL[3], v0)) return CURVE_INVALID;
+        return bake_spring(arena, k, d, m, v0);
+    }
+
+    if (eq_icase(raw, nameLen, "steps")) {
+        double nf = 0;
+        if ((argCnt != 1u && argCnt != 2u) || !parse_f64_strict(argP[0], argL[0], nf)) return CURVE_INVALID;
+        const i32 ni = static_cast<i32>(std::llround(nf));
+        if (ni < 1 || std::fabs(nf - static_cast<double>(ni)) > 1e-6) return CURVE_INVALID;
+        u8 mode = JUMP_END;
+        if (argCnt == 2u) {
+            if (eq_icase(argP[1], argL[1], "end")   || eq_icase(argP[1], argL[1], "jump-end"))   mode = JUMP_END;
+            else if (eq_icase(argP[1], argL[1], "start") || eq_icase(argP[1], argL[1], "jump-start")) mode = JUMP_START;
+            else if (eq_icase(argP[1], argL[1], "both")  || eq_icase(argP[1], argL[1], "jump-both"))  mode = JUMP_BOTH;
+            else if (eq_icase(argP[1], argL[1], "none")  || eq_icase(argP[1], argL[1], "jump-none")) {
+                if (ni < 2) return CURVE_INVALID;
+                mode = JUMP_NONE;
+            } else {
+                return CURVE_INVALID;
+            }
+        }
+        return make_steps(static_cast<u32>(ni), mode);
+    }
+
+    return CURVE_INVALID;
+}
+
+} // namespace curve
+
+template <typename M>
+struct alignas(16) Keyframe {
+    i32 offsetMs; // Mili-giay tinh tu startMs cua item / effect (KHONG CO {}: trivial aggregate)
+    u32 curve;    // Per-segment CurveToken (0u = curve::CURVE_LINEAR)
+    M   state;    // Toan bo trang thai vo danh cua Media<M> hoac Effect<B>
+};
+
+constexpr u8 TRACK_FLAG_HAS_BIT_ANIM   = 1u << 7;
+constexpr u8 TRACK_FLAG_HAS_SPATIAL    = 1u << 6;
+constexpr u8 TRACK_FLAG_DYNAMIC_CURVE  = 1u << 5;
+constexpr u8 TRACK_FLAG_HAS_OVERSHOOT  = 1u << 4;
+constexpr u8 TRACK_FLAG_SPATIAL_DECOMP = 1u << 3;
+
+// ============================================================================
+// SINGLE-CACHELINE CUBIC POLYNOMIAL EVALUATOR (64B = 1 EXACT L1 CACHELINE)
+// Evaluates ANY degree <= 3 polynomial piece (Linear, Quad, Cubic, Hermite,
+// Back, Bezier LUT16, Spring LUT16, Steps, Bounce) in 3 SIMD128 mul-add ops!
+// ============================================================================
+struct alignas(64) Poly4 {
+    MultiArray<float, 4> c0; // 0..15  (v128_t: tau^0)
+    MultiArray<float, 4> c1; // 16..31 (v128_t: tau^1)
+    MultiArray<float, 4> c2; // 32..47 (v128_t: tau^2)
+    MultiArray<float, 4> c3; // 48..63 (v128_t: tau^3)
 
     [[gnu::always_inline]] inline void eval_to(float tau, float* __restrict out4) const noexcept {
 #if defined(__wasm_simd128__)
+        const v128_t vt = wasm_f32x4_splat(tau);
+        const v128_t v3 = wasm_v128_load(c3.data());
+        const v128_t v2 = wasm_v128_load(c2.data());
+        const v128_t v1 = wasm_v128_load(c1.data());
         const v128_t v0 = wasm_v128_load(c0.data());
-        if (__builtin_expect(mode == 0u, 1)) {
-            const v128_t vt = wasm_f32x4_splat(tau);
-            const v128_t v1 = wasm_v128_load(c1.data());
-            wasm_v128_store(out4, wasm_f32x4_add(wasm_f32x4_mul(v1, vt), v0));
-        } else {
-            const v128_t vt = wasm_f32x4_splat(tau);
-            const v128_t v2 = wasm_v128_load(c2.data());
-            const v128_t v1 = wasm_v128_load(c1.data());
-            v128_t acc = wasm_f32x4_add(wasm_f32x4_mul(v2, vt), v1);
-            acc        = wasm_f32x4_add(wasm_f32x4_mul(acc, vt), v0);
-            wasm_v128_store(out4, acc);
-        }
+        v128_t acc = wasm_f32x4_add(wasm_f32x4_mul(v3, vt), v2);
+        acc        = wasm_f32x4_add(wasm_f32x4_mul(acc, vt), v1);
+        acc        = wasm_f32x4_add(wasm_f32x4_mul(acc, vt), v0);
+        wasm_v128_store(out4, acc);
 #else
-        if (mode == 0u) {
-            for (u32 i = 0u; i < 4u; ++i) out4[i] = c1[i] * tau + c0[i];
-        } else {
-            for (u32 i = 0u; i < 4u; ++i) out4[i] = (c2[i] * tau + c1[i]) * tau + c0[i];
+        for (u32 i = 0u; i < 4u; ++i) {
+            out4[i] = ((c3[i] * tau + c2[i]) * tau + c1[i]) * tau + c0[i];
         }
 #endif
     }
 };
-static_assert(sizeof(QuadPoly4) == 64 && alignof(QuadPoly4) == 64,
-              "QuadPoly4 must be exactly 1 L1 cacheline (64 bytes)");
+static_assert(sizeof(Poly4) == 64 && alignof(Poly4) == 64,
+              "Poly4 must be exactly 1 L1 cacheline (64 bytes)");
 
 struct alignas(32) Track {
-    u32 timeOff       = INVALID_U32; // 0..3:   i32 times[N+2] + float invSpans[N+2] + u8 segEasings[N+2]
+    u32 timeOff       = INVALID_U32; // 0..3:   i32 times[N+2] + float invSpans[N+2] + u32 segCurves[N+2]
     u32 lerpOff       = INVALID_U32; // 4..7:   16B-aligned float vals[(N+2)*stride4] + u8 addrs[stride4]
     u32 colorOff      = INVALID_U32; // 8..11:  u32 rgba8[(N+2)*colorCh] + u8 addrs[colorCh]
     u32 stepOff       = INVALID_U32; // 12..15: [optional u64 bits[N+2]] + u32 stepVals[(N+2)*stepCh] + u8 addrs[stepCh]
@@ -504,21 +1268,27 @@ struct alignas(32) Track {
     u8  lerpCh        = 0u;          // 26:     Active continuous float channels
     u8  colorCh       = 0u;          // 27:     Active RGBA8 u32 color channels
     u8  stepCh        = 0u;          // 28:     Active discrete u32 step channels
-    u8  meta          = 0u;          // 29:     [0..1]: defaultEasing, bit 6: hasSpatial, bit 7: hasBitAnim
+    u8  meta          = 0u;          // 29:     TRACK_FLAG_* bitmask
     mutable u8 cursor = 0u;          // 30:     O(1) sequential cursor hint (0..N+1)
     mutable u8 contentCursor = 0u;   // 31:     O(1) sequential cursor hint for content steps
 
     [[nodiscard]] [[gnu::always_inline]] inline bool has_frames() const noexcept {
         return timeOff != INVALID_U32 && count > 0u;
     }
-    [[nodiscard]] [[gnu::always_inline]] inline u8 default_easing() const noexcept {
-        return meta & TRACK_EASING_MASK;
-    }
     [[nodiscard]] [[gnu::always_inline]] inline bool has_bit_anim() const noexcept {
         return (meta & TRACK_FLAG_HAS_BIT_ANIM) != 0u;
     }
     [[nodiscard]] [[gnu::always_inline]] inline bool has_spatial() const noexcept {
         return (meta & TRACK_FLAG_HAS_SPATIAL) != 0u;
+    }
+    [[nodiscard]] [[gnu::always_inline]] inline bool has_dynamic_curve() const noexcept {
+        return (meta & TRACK_FLAG_DYNAMIC_CURVE) != 0u;
+    }
+    [[nodiscard]] [[gnu::always_inline]] inline bool has_overshoot() const noexcept {
+        return (meta & TRACK_FLAG_HAS_OVERSHOOT) != 0u;
+    }
+    [[nodiscard]] [[gnu::always_inline]] inline bool is_spatial_decomp() const noexcept {
+        return (meta & TRACK_FLAG_SPATIAL_DECOMP) != 0u;
     }
     [[nodiscard]] [[gnu::always_inline]] inline bool has_any_anim() const noexcept {
         return (lerpCh | colorCh | stepCh) != 0u || has_bit_anim();
@@ -540,11 +1310,11 @@ struct alignas(32) Track {
     [[nodiscard]] [[gnu::always_inline]] inline float* inv_spans_ptr_mut(KfArena& arena) const noexcept {
         return reinterpret_cast<float*>(arena.buffer.get() + timeOff + (static_cast<usize>(count) + 2u) * sizeof(i32));
     }
-    [[nodiscard]] [[gnu::always_inline]] inline const u8* seg_easings_ptr(const KfArena& arena) const noexcept {
-        return arena.buffer.get() + timeOff + (static_cast<usize>(count) + 2u) * (sizeof(i32) + sizeof(float));
+    [[nodiscard]] [[gnu::always_inline]] inline const u32* seg_curves_ptr(const KfArena& arena) const noexcept {
+        return reinterpret_cast<const u32*>(arena.buffer.get() + timeOff + (static_cast<usize>(count) + 2u) * (sizeof(i32) + sizeof(float)));
     }
-    [[nodiscard]] [[gnu::always_inline]] inline u8* seg_easings_ptr_mut(KfArena& arena) const noexcept {
-        return arena.buffer.get() + timeOff + (static_cast<usize>(count) + 2u) * (sizeof(i32) + sizeof(float));
+    [[nodiscard]] [[gnu::always_inline]] inline u32* seg_curves_ptr_mut(KfArena& arena) const noexcept {
+        return reinterpret_cast<u32*>(arena.buffer.get() + timeOff + (static_cast<usize>(count) + 2u) * (sizeof(i32) + sizeof(float)));
     }
     [[nodiscard]] [[gnu::always_inline]] inline const float* lerp_vals_ptr(const KfArena& arena) const noexcept {
         return reinterpret_cast<const float*>(arena.buffer.get() + lerpOff);
@@ -593,29 +1363,26 @@ struct alignas(32) Track {
     }
 
     // Bake anonymous Keyframe<M>[0..n-1] into sparse SoA slices in KfArena.
-    // Automatically discovers exact animated registers via Block::diff_reg_mask() (SIMD128)
-    // and partitions into Lerp / Color / Step / Bits using M's compile-time physics masks!
     template <typename M>
     inline bool bake_from_keyframes(
         KfArena& arena,
         const Keyframe<M>* inKfs,
         u32 inCount,
         const M& baseState,
-        u8 defaultEasing,
+        u32 defaultCurve = curve::CURVE_LINEAR,
         u32 inContentMask = 0u,
         bool forceSpatialFlag = false,
         Mask<u64[M::kRegBlocks]> forceAnimMask = Mask<u64[M::kRegBlocks]>{}
     ) noexcept {
         *this = Track{};
         contentMask = inContentMask;
-        meta = static_cast<u8>((defaultEasing & TRACK_EASING_MASK) | (forceSpatialFlag ? TRACK_FLAG_HAS_SPATIAL : 0u));
+        meta = static_cast<u8>(forceSpatialFlag ? TRACK_FLAG_HAS_SPATIAL : 0u);
         if (!inKfs || inCount == 0u) return false;
 
         const u32 n = (inCount <= MAX_KEYFRAMES_PER_SLOT) ? inCount : MAX_KEYFRAMES_PER_SLOT;
         const usize n2 = static_cast<usize>(n) + 2u;
 
         // 1. Discover exact changed registers across all keyframes via SIMD128 diff
-        //    By bit-equality transitivity, diff(base, kf[i]) covers all inter-keyframe diffs in N passes (0 2N duplicate work!).
         Mask<u64[M::kRegBlocks]> changedRegs = forceAnimMask;
         Mask<u64[M::kBitBlocks]> changedBits;
         for (u32 i = 0u; i < n; ++i) {
@@ -628,8 +1395,8 @@ struct alignas(32) Track {
         const Mask<u64[M::kRegBlocks]> stepMask  = changedRegs & M::kStepMask;
         const bool bitAnim = changedBits.any();
 
-        // 2. Allocate 4-byte-stride timestamp + invSpan + segEasing stream
-        const usize timeBytes = n2 * (sizeof(i32) + sizeof(float) + sizeof(u8));
+        // 2. Allocate 4-byte-stride timestamp + invSpan + u32 segCurve stream
+        const usize timeBytes = n2 * (sizeof(i32) + sizeof(float) + sizeof(u32));
         u32 tOff = INVALID_U32;
         u8* tMem = arena.alloc_aligned(timeBytes, 4u, tOff);
         if (!tMem) return false;
@@ -638,26 +1405,31 @@ struct alignas(32) Track {
         timeOff = tOff;
         animRegMaskLo = static_cast<u32>(changedRegs.words[0] & 0xFFFFFFFFULL);
 
-        i32* times = times_ptr_mut(arena);
+        i32* times      = times_ptr_mut(arena);
         float* invSpans = inv_spans_ptr_mut(arena);
-        u8* segEasings = seg_easings_ptr_mut(arena);
+        u32* segCurves  = seg_curves_ptr_mut(arena);
 
         for (u32 i = 0u; i < n; ++i) {
-            times[i + 1u] = inKfs[i].offsetMs;
-            segEasings[i + 1u] = static_cast<u8>((inKfs[i].easing & TRACK_EASING_MASK));
+            times[i + 1u]     = inKfs[i].offsetMs;
+            segCurves[i + 1u] = inKfs[i].curve;
+            if (i + 1u < n) {
+                if ((inKfs[i].curve & curve::CURVE_FLAG_DYNAMIC) != 0u)   meta |= TRACK_FLAG_DYNAMIC_CURVE;
+                if ((inKfs[i].curve & curve::CURVE_FLAG_OVERSHOOT) != 0u) meta |= TRACK_FLAG_HAS_OVERSHOOT;
+            }
         }
-        times[0] = KF_GATEKEEPER_MIN_I32;
-        times[n + 1u] = KF_GATEKEEPER_MAX_I32;
-        segEasings[0] = defaultEasing & TRACK_EASING_MASK;
-        segEasings[n + 1u] = defaultEasing & TRACK_EASING_MASK;
+        times[0]          = KF_GATEKEEPER_MIN_I32;
+        times[n + 1u]     = KF_GATEKEEPER_MAX_I32;
+        segCurves[0]      = defaultCurve;
+        segCurves[n + 1u] = defaultCurve;
 
-        invSpans[0] = 0.0f;
+        invSpans[0]      = 0.0f;
         invSpans[n + 1u] = 0.0f;
         for (u32 i = 0u; i < n; ++i) {
-            if (i + 1u < n) {
+            if (i + 1u < n && (segCurves[i + 1u] & curve::CURVE_KIND_MASK) != curve::CURVE_HOLD) {
                 const i32 span = times[i + 2u] - times[i + 1u];
                 invSpans[i + 1u] = (span > 0) ? (1.0f / static_cast<float>(span)) : 0.0f;
             } else {
+                // CURVE_HOLD forces invSpan = 0.0f -> automatic O(1) Plateau & Zobrist Breaker sleep!
                 invSpans[i + 1u] = 0.0f;
             }
         }
@@ -689,7 +1461,6 @@ struct alignas(32) Track {
                     row[k] = inKfs[i].state.reg[addrs[k]];
                 }
             }
-            // Sentinels [0] = [1], [n+1] = [n]
             std::memcpy(vals, vals + stride, static_cast<usize>(stride) * sizeof(float));
             std::memcpy(vals + (static_cast<usize>(n) + 1u) * stride,
                         vals + static_cast<usize>(n) * stride,
@@ -725,7 +1496,7 @@ struct alignas(32) Track {
                         static_cast<usize>(cCh) * sizeof(u32));
         }
 
-        // 5. Allocate sparse discrete step registers + optional bits[N+2][kBitBlocks] (0 bytes if unused!)
+        // 5. Allocate sparse discrete step registers + optional bits[N+2][kBitBlocks]
         const u32 sCh = stepMask.popcount();
         if (sCh > 0u || bitAnim) {
             stepCh = static_cast<u8>(sCh);
@@ -775,7 +1546,6 @@ struct alignas(32) Track {
     }
 
     // Hot-Path Evaluator with Horner SIMD128 cache — writes ONLY active animated channels into outBlock!
-    // Works for ANY BlockT (Media<Text>, Media<Path>, Media<Image>, Media<Audio>, Effect<B>).
     template <typename BlockT, usize HornerN>
     inline bool eval_into(
         const KfArena& arena,
@@ -786,7 +1556,10 @@ struct alignas(32) Track {
         u32 epoch,
         u16 slotTag,
         bool& outRamping,
-        TimePoint* outPlateauRelEndMs = nullptr
+        TimePoint* outPlateauRelEndMs = nullptr,
+        float liveBass = 0.0f,
+        float nowSec = 0.0f,
+        const AudioMap* audio = nullptr
     ) const noexcept {
         if (__builtin_expect(!has_frames() || !arena.buffer, 0)) return false;
 
@@ -797,7 +1570,6 @@ struct alignas(32) Track {
         const float invSpan = invSpans[rawIdx];
 
         if (invSpan == 0.0f) {
-            // Plateau: direct O(1) scatter (with 1-op SIMD128 fast-path when AABB reg[0..3] are contiguous!)
             if (lerpCh > 0u) {
                 const u32 stride = lerp_stride();
                 const float* row = lerp_vals_ptr(arena) + static_cast<usize>(rawIdx) * stride;
@@ -830,8 +1602,49 @@ struct alignas(32) Track {
 
         outRamping = true;
         const float linear = static_cast<float>(relMs - times[rawIdx]) * invSpan;
-        const u32 curve = static_cast<u32>(seg_easings_ptr(arena)[rawIdx] & TRACK_EASING_MASK);
-        const u32 quadMode = curve + static_cast<u32>((curve == 3u) & (linear >= 0.5f));
+        const u32 segTok   = seg_curves_ptr(arena)[rawIdx];
+        const u32 kind     = segTok & curve::CURVE_KIND_MASK;
+
+        if (__builtin_expect(kind == curve::CURVE_VM_TAPE, 0)) {
+            const u16 tid      = static_cast<u16>((segTok >> 8) & 0xFFFFu);
+            const float relSec = static_cast<float>(relMs - times[rawIdx]) * 0.001f;
+            const float spSec  = static_cast<float>(times[rawIdx + 1u] - times[rawIdx]) * 0.001f;
+            const float uClamp = clamp(linear, 0.0f, 1.0f);
+            if (lerpCh > 0u) {
+                const u32 stride = lerp_stride();
+                const u8* addrs = lerp_addrs_ptr(arena);
+                const float* r0 = lerp_vals_ptr(arena) + static_cast<usize>(rawIdx) * stride;
+                const float* r1 = r0 + stride;
+                if ((segTok & curve::CURVE_FLAG_VALUE_SPACE) != 0u) {
+                    for (u32 c = 0u; c < lerpCh; ++c) {
+                        outBlock.reg[addrs[c]] = curve::eval_vm_tape(
+                            tid, uClamp, relSec, spSec, nowSec, liveBass, r0[c], r1[c], audio);
+                    }
+                } else {
+                    const float w = curve::eval_vm_tape(
+                        tid, uClamp, relSec, spSec, nowSec, liveBass, 0.0f, 1.0f, audio);
+                    for (u32 c = 0u; c < lerpCh; ++c) {
+                        outBlock.reg[addrs[c]] = r0[c] + (r1[c] - r0[c]) * w;
+                    }
+                }
+            }
+            if (colorCh > 0u) {
+                const float w = clamp(curve::eval_vm_tape(
+                    tid, uClamp, relSec, spSec, nowSec, liveBass, 0.0f, 1.0f, audio), 0.0f, 1.0f);
+                const u32* c0 = color_vals_ptr(arena) + static_cast<usize>(rawIdx) * colorCh;
+                const u32* c1 = c0 + colorCh;
+                const u8* addrs = color_addrs_ptr(arena);
+                for (u32 c = 0u; c < colorCh; ++c) {
+                    outBlock.reg[addrs[c]] = std::bit_cast<float>(lerp_rgba8(c0[c], c1[c], w));
+                }
+            }
+            if (stepOff != INVALID_U32) apply_step_and_bits(arena, rawIdx, outBlock);
+            return true;
+        }
+
+        u32 subIdx     = 0u;
+        float localTau = linear;
+        curve::resolve_sub_tau(segTok, linear, subIdx, localTau);
 
         if (lerpCh > 0u) {
             const u32 stride = lerp_stride();
@@ -839,31 +1652,32 @@ struct alignas(32) Track {
             const float* baseVals = lerp_vals_ptr(arena);
             if (__builtin_expect(stride <= HornerN, 1)) {
                 const u64 expectedKey = (static_cast<u64>(epoch) << 32) |
-                                        (static_cast<u64>(rawIdx) << 4) |
-                                        static_cast<u64>(quadMode);
+                                        (static_cast<u64>(rawIdx) << 16) |
+                                        static_cast<u64>(subIdx);
                 if (__builtin_expect(hmKey != expectedKey, 0)) {
+                    alignas(16) float k[4];
+                    curve::load_piece_coeffs(segTok, arena, subIdx, k);
                     const float* r0 = baseVals + static_cast<usize>(rawIdx) * stride;
                     const float* r1 = r0 + stride;
                     hm.trackCount = 0u;
                     for (u32 c = 0u; c < stride; ++c) {
                         const float v0 = (c < lerpCh) ? r0[c] : 0.0f;
                         const float v1 = (c < lerpCh) ? r1[c] : 0.0f;
-                        hm.bake_quad_mode(quadMode, slotTag, static_cast<u8>(c), v0, v1);
+                        hm.bake_cubic_coeffs(k, slotTag, static_cast<u8>(c), v0, v1);
                     }
                     hmKey = expectedKey;
                 }
                 if (lerpCh == 4u && (animRegMaskLo & 0x0Fu) == 0x0Fu) {
-                    // Direct 16B SIMD128 store straight into outBlock.reg[0..3] (0 stack buffer, 0 scatter!)
-                    hm.template eval_tau_fixed<1u>(linear, &outBlock.reg[0]);
+                    hm.template eval_tau_fixed<1u>(localTau, &outBlock.reg[0]);
                 } else {
                     alignas(16) MultiArray<float, HornerN> evVals;
                     if (stride == 4u) {
-                        hm.template eval_tau_fixed<1u>(linear, evVals.data());
+                        hm.template eval_tau_fixed<1u>(localTau, evVals.data());
                     } else if constexpr (HornerN >= 8u) {
-                        if (stride == 8u) hm.template eval_tau_fixed<2u>(linear, evVals.data());
-                        else              hm.eval_tau(linear, evVals.data());
+                        if (stride == 8u) hm.template eval_tau_fixed<2u>(localTau, evVals.data());
+                        else              hm.eval_tau(localTau, evVals.data());
                     } else {
-                        hm.eval_tau(linear, evVals.data());
+                        hm.eval_tau(localTau, evVals.data());
                     }
                     u32 c = 0u;
 #if defined(__wasm_simd128__)
@@ -877,23 +1691,27 @@ struct alignas(32) Track {
                     }
                 }
             } else {
-                const float t = eval_quad_mode_scalar(quadMode, linear);
+                alignas(16) float k[4];
+                curve::load_piece_coeffs(segTok, arena, subIdx, k);
+                const float w = ((k[3] * localTau + k[2]) * localTau + k[1]) * localTau + k[0];
                 const float* r0 = baseVals + static_cast<usize>(rawIdx) * stride;
                 const float* r1 = r0 + stride;
                 for (u32 c = 0u; c < lerpCh; ++c) {
-                    outBlock.reg[addrs[c]] = r0[c] + (r1[c] - r0[c]) * t;
+                    outBlock.reg[addrs[c]] = r0[c] + (r1[c] - r0[c]) * w;
                 }
             }
         }
 
         if (__builtin_expect(colorCh > 0u, 0)) {
-            const float t = eval_quad_mode_scalar(quadMode, linear);
+            alignas(16) float k[4];
+            curve::load_piece_coeffs(segTok, arena, subIdx, k);
+            const float w = clamp(((k[3] * localTau + k[2]) * localTau + k[1]) * localTau + k[0], 0.0f, 1.0f);
             const u32* baseC = color_vals_ptr(arena);
             const u32* c0 = baseC + static_cast<usize>(rawIdx) * colorCh;
             const u32* c1 = c0 + colorCh;
             const u8* addrs = color_addrs_ptr(arena);
             for (u32 c = 0u; c < colorCh; ++c) {
-                outBlock.reg[addrs[c]] = std::bit_cast<float>(lerp_rgba8(c0[c], c1[c], t));
+                outBlock.reg[addrs[c]] = std::bit_cast<float>(lerp_rgba8(c0[c], c1[c], w));
             }
         }
 
@@ -904,19 +1722,18 @@ struct alignas(32) Track {
     }
 
     // Ultra-Fast Single-Cacheline Direct Evaluator (AABB4 or 1 scalar register via SingleReg template!)
-    // Precondition (AABB4): (animRegMaskLo & ~0x0Fu) == 0u && colorCh == 0u && stepOff == INVALID_U32
-    // Precondition (SingleReg < 24): only SingleReg is animated in lerpCh
     template <usize SingleReg = 0xFFFFu>
     [[gnu::always_inline]] inline bool eval_aabb4_direct(
         const KfArena& arena,
         i32 relMs,
         const float* __restrict baseRegs,
-        QuadPoly4& poly,
+        Poly4& poly,
+        u64& polyKey,
         u32 epoch,
         float* __restrict outVals,
         bool& outRamping
     ) const noexcept {
-        if (__builtin_expect(!has_frames() || !arena.buffer || lerpCh == 0u, 0)) return false;
+        if (__builtin_expect(!has_frames() || !arena.buffer || lerpCh == 0u || has_dynamic_curve(), 0)) return false;
 
         const i32* times = times_ptr(arena);
         const float* invSpans = inv_spans_ptr(arena);
@@ -926,8 +1743,8 @@ struct alignas(32) Track {
 
         if (invSpan == 0.0f) {
             const u64 expectedKey = (static_cast<u64>(epoch) << 32) |
-                                    (static_cast<u64>(rawIdx) << 4) | 0x0FULL;
-            if (__builtin_expect(poly.key != expectedKey, 0)) {
+                                    (static_cast<u64>(rawIdx) << 16) | 0xFFFFULL;
+            if (__builtin_expect(polyKey != expectedKey, 0)) {
                 if constexpr (SingleReg < 0xFFFFu) {
                     poly.c0[0] = baseRegs[SingleReg];
                     const u32 stride = lerp_stride();
@@ -936,8 +1753,7 @@ struct alignas(32) Track {
                     for (u32 c = 0u; c < lerpCh; ++c) {
                         if (addrs[c] == SingleReg) poly.c0[0] = row[c];
                     }
-                    poly.c1[0] = 0.0f;
-                    poly.c2[0] = 0.0f;
+                    poly.c1[0] = 0.0f; poly.c2[0] = 0.0f; poly.c3[0] = 0.0f;
                 } else {
                     poly.c0[0] = baseRegs[0]; poly.c0[1] = baseRegs[1];
                     poly.c0[2] = baseRegs[2]; poly.c0[3] = baseRegs[3];
@@ -945,11 +1761,9 @@ struct alignas(32) Track {
                     const float* row = lerp_vals_ptr(arena) + static_cast<usize>(rawIdx) * stride;
                     const u8* addrs = lerp_addrs_ptr(arena);
                     for (u32 c = 0u; c < lerpCh; ++c) poly.c0[addrs[c]] = row[c];
-                    poly.c1[0] = 0.0f; poly.c1[1] = 0.0f; poly.c1[2] = 0.0f; poly.c1[3] = 0.0f;
-                    poly.c2[0] = 0.0f; poly.c2[1] = 0.0f; poly.c2[2] = 0.0f; poly.c2[3] = 0.0f;
+                    poly.c1.fill(0.0f); poly.c2.fill(0.0f); poly.c3.fill(0.0f);
                 }
-                poly.mode = 0xFFu;
-                poly.key = expectedKey;
+                polyKey = expectedKey;
             }
             if constexpr (SingleReg < 0xFFFFu) {
                 outVals[0] = poly.c0[0];
@@ -967,27 +1781,32 @@ struct alignas(32) Track {
 
         outRamping = true;
         const float linear = static_cast<float>(relMs - times[rawIdx]) * invSpan;
-        const u32 curve = static_cast<u32>(seg_easings_ptr(arena)[rawIdx] & TRACK_EASING_MASK);
-        const u32 quadMode = curve + static_cast<u32>((curve == 3u) & (linear >= 0.5f));
+        const u32 segTok   = seg_curves_ptr(arena)[rawIdx];
+        if (__builtin_expect((segTok & curve::CURVE_KIND_MASK) == curve::CURVE_VM_TAPE, 0)) return false;
+
+        u32 subIdx     = 0u;
+        float localTau = linear;
+        curve::resolve_sub_tau(segTok, linear, subIdx, localTau);
         const u64 expectedKey = (static_cast<u64>(epoch) << 32) |
-                                (static_cast<u64>(rawIdx) << 4) | static_cast<u64>(quadMode);
-        if (__builtin_expect(poly.key != expectedKey, 0)) {
+                                (static_cast<u64>(rawIdx) << 16) | static_cast<u64>(subIdx);
+        if (__builtin_expect(polyKey != expectedKey, 0)) {
+            alignas(16) float k[4];
+            curve::load_piece_coeffs(segTok, arena, subIdx, k);
             const u32 stride = lerp_stride();
             const float* r0 = lerp_vals_ptr(arena) + static_cast<usize>(rawIdx) * stride;
             const float* r1 = r0 + stride;
             const u8* addrs = lerp_addrs_ptr(arena);
-            const auto& m = kQuadBasis[quadMode];
             if constexpr (SingleReg < 0xFFFFu) {
                 poly.c0[0] = baseRegs[SingleReg];
-                poly.c1[0] = 0.0f;
-                poly.c2[0] = 0.0f;
+                poly.c1[0] = 0.0f; poly.c2[0] = 0.0f; poly.c3[0] = 0.0f;
                 for (u32 c = 0u; c < lerpCh; ++c) {
                     if (addrs[c] == SingleReg) {
                         const float v0 = r0[c];
                         const float d  = r1[c] - v0;
-                        poly.c0[0] = v0 + d * m[0];
-                        poly.c1[0] = d * m[1];
-                        poly.c2[0] = d * m[2];
+                        poly.c0[0] = v0 + d * k[0];
+                        poly.c1[0] = d * k[1];
+                        poly.c2[0] = d * k[2];
+                        poly.c3[0] = d * k[3];
                     }
                 }
             } else {
@@ -995,40 +1814,48 @@ struct alignas(32) Track {
                 if (__builtin_expect(animRegMaskLo == 0x0Fu, 1)) {
                     const v128_t v0 = wasm_v128_load(r0);
                     const v128_t vd = wasm_f32x4_sub(wasm_v128_load(r1), v0);
-                    wasm_v128_store(poly.c0.data(), wasm_f32x4_add(v0, wasm_f32x4_mul(vd, wasm_f32x4_splat(m[0]))));
-                    wasm_v128_store(poly.c1.data(), wasm_f32x4_mul(vd, wasm_f32x4_splat(m[1])));
-                    wasm_v128_store(poly.c2.data(), wasm_f32x4_mul(vd, wasm_f32x4_splat(m[2])));
+                    wasm_v128_store(poly.c0.data(), wasm_f32x4_add(v0, wasm_f32x4_mul(vd, wasm_f32x4_splat(k[0]))));
+                    wasm_v128_store(poly.c1.data(), wasm_f32x4_mul(vd, wasm_f32x4_splat(k[1])));
+                    wasm_v128_store(poly.c2.data(), wasm_f32x4_mul(vd, wasm_f32x4_splat(k[2])));
+                    wasm_v128_store(poly.c3.data(), wasm_f32x4_mul(vd, wasm_f32x4_splat(k[3])));
                 } else
 #endif
                 {
                     poly.c0[0] = baseRegs[0]; poly.c0[1] = baseRegs[1];
                     poly.c0[2] = baseRegs[2]; poly.c0[3] = baseRegs[3];
-                    poly.c1[0] = 0.0f; poly.c1[1] = 0.0f; poly.c1[2] = 0.0f; poly.c1[3] = 0.0f;
-                    poly.c2[0] = 0.0f; poly.c2[1] = 0.0f; poly.c2[2] = 0.0f; poly.c2[3] = 0.0f;
+                    poly.c1.fill(0.0f); poly.c2.fill(0.0f); poly.c3.fill(0.0f);
                     for (u32 c = 0u; c < lerpCh; ++c) {
                         const u32 a = addrs[c];
                         const float v0 = r0[c];
                         const float d  = r1[c] - v0;
-                        poly.c0[a] = v0 + d * m[0];
-                        poly.c1[a] = d * m[1];
-                        poly.c2[a] = d * m[2];
+                        poly.c0[a] = v0 + d * k[0];
+                        poly.c1[a] = d * k[1];
+                        poly.c2[a] = d * k[2];
+                        poly.c3[a] = d * k[3];
                     }
                 }
             }
-            poly.mode = static_cast<u8>(quadMode);
-            poly.key  = expectedKey;
+            polyKey = expectedKey;
         }
         if constexpr (SingleReg < 0xFFFFu) {
-            outVals[0] = poly.c0[0] + linear * (poly.c1[0] + linear * poly.c2[0]);
+            outVals[0] = ((poly.c3[0] * localTau + poly.c2[0]) * localTau + poly.c1[0]) * localTau + poly.c0[0];
         } else {
-            poly.eval_to(linear, outVals);
+            poly.eval_to(localTau, outVals);
         }
         return true;
     }
 
-    // Stateless direct evaluator (ideal for Surface/Effect<B> tracks inside RegimeTable or hot reads)
+    // Stateless direct evaluator (for Surface/Effect<B> tracks & RegimeTable culling)
     template <typename BlockT>
-    inline bool eval_direct(const KfArena& arena, i32 relMs, BlockT& outBlock, bool* outIsRamping = nullptr) const noexcept {
+    inline bool eval_direct(
+        const KfArena& arena,
+        i32 relMs,
+        BlockT& outBlock,
+        bool* outIsRamping = nullptr,
+        float liveBass = 0.0f,
+        float nowSec = 0.0f,
+        const AudioMap* audio = nullptr
+    ) const noexcept {
         if (__builtin_expect(!has_frames() || !arena.buffer, 0)) {
             if (outIsRamping) *outIsRamping = false;
             return false;
@@ -1039,13 +1866,17 @@ struct alignas(32) Track {
         const u32 rawIdx = cursor;
         const float invSpan = invSpans[rawIdx];
         if (outIsRamping) *outIsRamping = (invSpan != 0.0f);
-        const float t = (invSpan == 0.0f)
+
+        const float linear = (invSpan == 0.0f) ? 0.0f : (static_cast<float>(relMs - times[rawIdx]) * invSpan);
+        const u32 segTok   = seg_curves_ptr(arena)[rawIdx];
+        const float relSec = (invSpan == 0.0f) ? 0.0f : (static_cast<float>(relMs - times[rawIdx]) * 0.001f);
+        const float spSec  = (invSpan == 0.0f) ? 1.0f : (static_cast<float>(times[rawIdx + 1u] - times[rawIdx]) * 0.001f);
+        const bool isVmVal = (invSpan != 0.0f) &&
+                             ((segTok & curve::CURVE_KIND_MASK) == curve::CURVE_VM_TAPE) &&
+                             ((segTok & curve::CURVE_FLAG_VALUE_SPACE) != 0u);
+        const float t = (invSpan == 0.0f || isVmVal)
             ? 0.0f
-            : eval_quad_mode_scalar(
-                  static_cast<u32>(seg_easings_ptr(arena)[rawIdx] & TRACK_EASING_MASK) +
-                      static_cast<u32>(((seg_easings_ptr(arena)[rawIdx] & TRACK_EASING_MASK) == 3u) &
-                                       ((static_cast<float>(relMs - times[rawIdx]) * invSpan) >= 0.5f)),
-                  static_cast<float>(relMs - times[rawIdx]) * invSpan);
+            : curve::eval_scalar(segTok, arena, linear, relSec, spSec, nowSec, liveBass, 0.0f, 1.0f, audio);
 
         if (lerpCh > 0u) {
             const u32 stride = lerp_stride();
@@ -1060,6 +1891,14 @@ struct alignas(32) Track {
                 }
 #endif
                 for (; c < lerpCh; ++c) outBlock.reg[addrs[c]] = r0[c];
+            } else if (isVmVal) {
+                const float* r1 = r0 + stride;
+                const u16 tid   = static_cast<u16>((segTok >> 8) & 0xFFFFu);
+                const float uc  = clamp(linear, 0.0f, 1.0f);
+                for (u32 c = 0u; c < lerpCh; ++c) {
+                    outBlock.reg[addrs[c]] = curve::eval_vm_tape(
+                        tid, uc, relSec, spSec, nowSec, liveBass, r0[c], r1[c], audio);
+                }
             } else {
                 const float* r1 = r0 + stride;
                 u32 c = 0u;
@@ -1091,8 +1930,11 @@ struct alignas(32) Track {
             if (invSpan == 0.0f) {
                 for (u32 c = 0u; c < colorCh; ++c) outBlock.reg[addrs[c]] = std::bit_cast<float>(c0[c]);
             } else {
+                const float tc = isVmVal
+                    ? clamp(curve::eval_scalar(segTok, arena, linear, relSec, spSec, nowSec, liveBass, 0.0f, 1.0f, audio), 0.0f, 1.0f)
+                    : clamp(t, 0.0f, 1.0f);
                 const u32* c1 = c0 + colorCh;
-                for (u32 c = 0u; c < colorCh; ++c) outBlock.reg[addrs[c]] = std::bit_cast<float>(lerp_rgba8(c0[c], c1[c], t));
+                for (u32 c = 0u; c < colorCh; ++c) outBlock.reg[addrs[c]] = std::bit_cast<float>(lerp_rgba8(c0[c], c1[c], tc));
             }
         }
         if (stepOff != INVALID_U32) {

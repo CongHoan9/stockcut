@@ -146,7 +146,7 @@ async function refreshTimelineWaveform() {
             it.start,
             it.end,
             it.volume !== undefined ? it.volume : (it.volunm !== undefined ? it.volunm : it.vol),
-            Array.isArray(it.keyframes || it.keyframe) ? (it.keyframes || it.keyframe).map(k => [k.offset !== undefined ? k.offset : k.time, (k.css && k.css['--volume']) !== undefined ? k.css['--volume'] : (k.volume !== undefined ? k.volume : (k.volunm !== undefined ? k.volunm : k.vol))]) : []
+            (it.tracks && Array.isArray(it.tracks.volume)) ? it.tracks.volume.map(k => [k.at, k.value, k.curve, k.outSlope, k.inSlope]) : []
         ])
     ]);
     if (sig === tlWaveSig && (cachedAudioBuffer || _waveOverviewPeaks)) return;

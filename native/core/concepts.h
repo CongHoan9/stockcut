@@ -100,6 +100,18 @@ concept Kernel = Plane<PlaneT> && requires(K& k, PlaneT& p, u32 begin, u32 end) 
     { k.run_range(p, begin, end) } noexcept -> std::same_as<void>;
 };
 
+template <typename M>
+concept Bitset = detail::BitSource<M> && requires(M& m, const M& cm, usize idx) {
+    { M::BITS }        -> std::convertible_to<usize>;
+    { M::BLOCK_COUNT } -> std::convertible_to<usize>;
+    { M::kFixedWords } -> std::convertible_to<u32>;
+    { M::kIsDynamic }  -> std::convertible_to<bool>;
+    { cm.test_bit(idx) } noexcept -> std::convertible_to<bool>;
+    { m.set_bit(idx) } noexcept;
+    { m.clear_bit(idx) } noexcept;
+    { m.clear() } noexcept;
+};
+
 // ============================================================================
 // 2. BOUNDED INDEX & NON-ZERO TOKEN (VALID-BY-CONSTRUCTION — 0 HOT-PATH IFs!)
 // ============================================================================

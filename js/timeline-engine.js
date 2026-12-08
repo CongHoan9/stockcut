@@ -586,7 +586,7 @@
                     el.preload = (it.type === 'video') ? 'auto' : 'metadata';
                     el.crossOrigin = 'anonymous';
                     if (it.type === 'video') {
-                        el.muted = !!it.muted || (it.volume === 0 && !it.keyframes);
+                        el.muted = !!it.muted || (it.volume === 0 && !(it.tracks && it.tracks.volume));
                         el.playsInline = true;
                     } else if (it.type === 'audio' && it.muted !== undefined) {
                         el.muted = !!it.muted;

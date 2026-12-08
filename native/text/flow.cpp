@@ -415,30 +415,38 @@ SpanStyle* FlowArena::get_span_style_mut(u32 styleIdx) noexcept {
     return &styles_[styleIdx];
 }
 
-bool FlowArena::set_span_keyframes(
+bool FlowArena::add_span_track(
     u32 globalSpanIdx,
     const TextBlock& parentBlock,
     const Keyframe<SpanMedia>* kfs,
     u32 kfCount,
-    u8 defaultEasing
+    u32 defaultCurve,
+    Mask<u64[1]> forceAnimMask,
+    bool resetChain
 ) noexcept {
     if (!spans_.data() || globalSpanIdx >= spanUsed_ || !kfs || kfCount == 0u) return false;
     SpanMeta& sp = spans_[globalSpanIdx];
     SpanStyle* st = ensure_span_style(globalSpanIdx, parentBlock);
     if (!st) return false;
-    if (sp.trackIdx == INVALID_U32) {
-        if (trackUsed_ >= tracks_.capacity()) [[unlikely]] tracks_.ensure_zeroed(trackUsed_ + 1u);
-        sp.trackIdx = trackUsed_++;
-        tracks_[sp.trackIdx] = SpanTrack{};
+    if (resetChain) sp.trackIdx = INVALID_U32;
+
+    const u32 newIdx = trackUsed_++;
+    if (trackUsed_ > tracks_.capacity()) [[unlikely]] {
+        tracks_.ensure_zeroed(trackUsed_);
+        trackNext_.ensure_capacity(trackUsed_, INVALID_U32);
     }
+    tracks_[newIdx]    = SpanTrack{};
+    trackNext_[newIdx] = sp.trackIdx;
+
     const u32 clamped = min<u32>(kfCount, MAX_KEYFRAMES_PER_SLOT);
     SpanMedia baseM{};
     static_cast<TextBlock&>(baseM) = *st;
-    const bool ok = tracks_[sp.trackIdx].bake_from_keyframes<SpanMedia>(
-        spanKfArena_, kfs, clamped, baseM, defaultEasing);
+    const bool ok = tracks_[newIdx].bake_from_keyframes<SpanMedia>(
+        spanKfArena_, kfs, clamped, baseM, defaultCurve, 0u, false, forceAnimMask);
     if (ok) {
+        sp.trackIdx = newIdx;
         sp.flags |= SF_HAS_TRACK;
-        if ((tracks_[sp.trackIdx].animRegMaskLo & (1u << text_reg::FLOW_WEIGHT)) != 0u) {
+        if ((tracks_[newIdx].animRegMaskLo & (1u << text_reg::FLOW_WEIGHT)) != 0u) {
             sp.flags |= SF_FLOW_ANIM;
         }
         ++epoch_;
@@ -449,6 +457,11 @@ bool FlowArena::set_span_keyframes(
 const SpanTrack* FlowArena::get_span_track(u32 trackIdx) const noexcept {
     if (!tracks_.data() || trackIdx == INVALID_U32 || trackIdx >= trackUsed_) return nullptr;
     return &tracks_[trackIdx];
+}
+
+u32 FlowArena::next_span_track(u32 trackIdx) const noexcept {
+    if (!trackNext_.data() || trackIdx == INVALID_U32 || trackIdx >= trackUsed_) return INVALID_U32;
+    return trackNext_[trackIdx];
 }
 
 void FlowArena::refresh_slot_flags(u32 slot, const effect_catalog::FxArena& fxArena) noexcept {
@@ -464,8 +477,11 @@ void FlowArena::refresh_slot_flags(u32 slot, const effect_catalog::FxArena& fxAr
             }
         }
         if (sp.trackIdx != INVALID_U32 && tracks_.data()) {
-            if ((tracks_[sp.trackIdx].animRegMaskLo & (1u << text_reg::FLOW_WEIGHT)) != 0u) {
-                sp.flags |= SF_FLOW_ANIM;
+            for (u32 ti = sp.trackIdx; ti != INVALID_U32 && ti < trackUsed_; ti = next_span_track(ti)) {
+                if ((tracks_[ti].animRegMaskLo & (1u << text_reg::FLOW_WEIGHT)) != 0u) {
+                    sp.flags |= SF_FLOW_ANIM;
+                    break;
+                }
             }
         }
         if (sp.splitMode > 0u || sp.unitTape != 0u) sp.flags |= SF_HAS_UNITS;
@@ -533,7 +549,8 @@ bool FlowArena::eval_span_block(
     double parentStartMs,
     double nowMs,
     const TextBlock& parentBlock,
-    TextBlock& outBlock
+    TextBlock& outBlock,
+    float bass
 ) const noexcept {
     if (!spans_.data() || globalSpanIdx >= spanUsed_) return false;
     const SpanMeta& sp = spans_[globalSpanIdx];
@@ -545,20 +562,26 @@ bool FlowArena::eval_span_block(
     if (sp.trackIdx == INVALID_U32 || !tracks_.data() || !spanKfArena_.buffer) {
         return false;
     }
-    const SpanTrack& tr = tracks_[sp.trackIdx];
-    if (tr.count == 0u || !tr.has_frames()) return false;
     if (!horner_) [[unlikely]] {
         horner_ = make_unique_aligned<HornerCache>();
         horner_->keys.fill(0ULL);
     }
     const i32 spanLocalMs = static_cast<i32>(std::llround((nowMs - parentStartMs) - static_cast<double>(sp.startRelMs)));
-    const u32 hSlot = globalSpanIdx & (FLOW_HORNER_CACHE - 1u);
-    bool isRamping = false;
-    return tr.eval_into(
-        spanKfArena_, spanLocalMs, outBlock,
-        horner_->items[hSlot], horner_->keys[hSlot],
-        epoch_, static_cast<u16>(globalSpanIdx & 0xFFFFu), isRamping, nullptr
-    );
+    const float nowSec    = static_cast<float>(nowMs * 0.001);
+    bool anyEvaluated     = false;
+    for (u32 ti = sp.trackIdx; ti != INVALID_U32 && ti < trackUsed_; ti = next_span_track(ti)) {
+        const SpanTrack& tr = tracks_[ti];
+        if (tr.count == 0u || !tr.has_frames()) continue;
+        const u32 hSlot = ti & (FLOW_HORNER_CACHE - 1u);
+        bool isRamping = false;
+        if (tr.eval_into(
+                spanKfArena_, spanLocalMs, outBlock,
+                horner_->items[hSlot], horner_->keys[hSlot],
+                epoch_, static_cast<u16>(ti & 0xFFFFu), isRamping, nullptr, bass, nowSec)) {
+            anyEvaluated = true;
+        }
+    }
+    return anyEvaluated;
 }
 
 float FlowArena::eval_span_flow_weight(
@@ -587,9 +610,8 @@ float FlowArena::eval_span_flow_weight(
     if ((sp.flags & SF_FLOW_ANIM) == 0u) return w;
 
     if ((sp.flags & SF_HAS_TRACK) != 0u && sp.trackIdx != INVALID_U32 && tracks_.data()) {
-        if ((tracks_[sp.trackIdx].animRegMaskLo & (1u << text_reg::FLOW_WEIGHT)) != 0u) {
-            TextBlock ev;
-            eval_span_block(gIdx, fs.parentStartMs, nowMs, parentBlock, ev);
+        TextBlock ev;
+        if (eval_span_block(gIdx, fs.parentStartMs, nowMs, parentBlock, ev, bass)) {
             w = ev.reg[text_reg::FLOW_WEIGHT];
         }
     }
@@ -645,7 +667,7 @@ void FlowArena::eval_span_state(
 
     if (sp.styleIdx != INVALID_U32 || sp.trackIdx != INVALID_U32) {
         TextBlock ev;
-        eval_span_block(gIdx, fs.parentStartMs, nowMs, parentBlock, ev);
+        eval_span_block(gIdx, fs.parentStartMs, nowMs, parentBlock, ev, bass);
         outEval.tx         = ev.reg[text_reg::X0];
         outEval.ty         = ev.reg[text_reg::Y0];
         outEval.sx         = (ev.reg[text_reg::SCALE_X] > 0.001f) ? ev.reg[text_reg::SCALE_X] : 1.0f;
@@ -655,12 +677,15 @@ void FlowArena::eval_span_state(
         outEval.deco       = ev.get_value<u8, text_bit::DECORATION_UNDERLINE, 3>();
         outEval.color      = ev.get_value<u32, text_reg::COLOR>();
         outEval.bgColor    = ev.get_value<u32, text_reg::BG_COLOR>();
-        outEval.hasColor   = static_cast<u8>(((sp.flags & SF_COLOR) != 0u) ||
-                                             ((sp.trackIdx != INVALID_U32) &&
-                                              (tracks_[sp.trackIdx].colorCh != 0u)));
+        bool trackHasColor = false;
+        bool trackHasFlow  = false;
+        for (u32 ti = sp.trackIdx; ti != INVALID_U32 && ti < trackUsed_; ti = next_span_track(ti)) {
+            if (tracks_[ti].colorCh != 0u) trackHasColor = true;
+            if ((tracks_[ti].animRegMaskLo & (1u << text_reg::FLOW_WEIGHT)) != 0u) trackHasFlow = true;
+        }
+        outEval.hasColor   = static_cast<u8>(((sp.flags & SF_COLOR) != 0u) || trackHasColor);
         outEval.hasBg      = static_cast<u8>((sp.flags & SF_BG) != 0u);
-        if ((sp.flags & SF_HAS_TRACK) != 0u && sp.trackIdx != INVALID_U32 && tracks_.data() &&
-            (tracks_[sp.trackIdx].animRegMaskLo & (1u << text_reg::FLOW_WEIGHT)) != 0u) {
+        if ((sp.flags & SF_HAS_TRACK) != 0u && trackHasFlow) {
             outEval.flowWeight = clamp(ev.reg[text_reg::FLOW_WEIGHT], 0.0f, 1.0f);
         }
     } else {
@@ -1809,7 +1834,7 @@ u32 SpanBuilder::add(const SpanDesc& desc) noexcept {
     if (gIdx == INVALID_U32) return INVALID_U32;
 
     if (eff.keyframes != nullptr && eff.kfCount > 0u) {
-        arena->set_span_keyframes(gIdx, *parentStyle, eff.keyframes, eff.kfCount, eff.defaultEasing);
+        arena->set_span_keyframes(gIdx, *parentStyle, eff.keyframes, eff.kfCount, eff.defaultCurve);
     }
 
     // Fire Control HK_ADD (OnAdd interceptor) so C++ hooks can customize timing, flow, style, tape, or effects!
@@ -1857,16 +1882,28 @@ SpanStyle* SpanBuilder::ensure_style(u32 localIdx) noexcept {
     return arena->ensure_span_style(fs->spanBegin + localIdx, *parentStyle);
 }
 
-bool SpanBuilder::set_keyframes(u32 localIdx, const Keyframe<SpanMedia>* kfs, u32 kfCount, u8 defaultEasing) noexcept {
+bool SpanBuilder::add_track(
+    u32 localIdx,
+    const Keyframe<SpanMedia>* kfs,
+    u32 kfCount,
+    u32 defaultCurve,
+    Mask<u64[1]> forceAnimMask,
+    bool resetChain
+) noexcept {
     if (!arena || !parentStyle) return false;
     const FlowSlot* fs = arena->get_slot(slot);
     if (!fs || localIdx >= fs->spanCount) return false;
-    const bool ok = arena->set_span_keyframes(fs->spanBegin + localIdx, *parentStyle, kfs, kfCount, defaultEasing);
+    const bool ok = arena->add_span_track(
+        fs->spanBegin + localIdx, *parentStyle, kfs, kfCount, defaultCurve, forceAnimMask, resetChain);
     if (ok) {
         assert(fxArena != nullptr);
         arena->refresh_slot_flags(slot, *fxArena);
     }
     return ok;
+}
+
+bool SpanBuilder::set_keyframes(u32 localIdx, const Keyframe<SpanMedia>* kfs, u32 kfCount, u32 defaultCurve) noexcept {
+    return add_track(localIdx, kfs, kfCount, defaultCurve, Mask<u64[1]>{}, true);
 }
 
 void SpanBuilder::clear_spans() noexcept {

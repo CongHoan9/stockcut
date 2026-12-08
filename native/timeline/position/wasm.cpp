@@ -29,20 +29,17 @@ namespace stockcut {
 namespace {
 constexpr usize FONT_FAMILY_BUF_CAP    = 64;
 constexpr usize CONFIG_SCRATCH_CAP     = 4096;
-constexpr i32   INVALID_KF_OFFSET_MS   = -999999;
-constexpr u32   INVALID_SLOT_MODE_SENT = 999u;
-constexpr u32   INVALID_DEBUG_EVAL     = 9999u;
 constexpr u32   MAX_DYNAMIC_SLOT_CAP   = static_cast<u32>(ROOT_SLOT_SENTINEL);
-struct alignas(64) WasmPosShell {
+struct alignas(64) Bridge {
     MultiArray<Present[], MAX_TIMELINE_SLOTS> itemPresentation{};
     MultiArray<char, CONFIG_SCRATCH_CAP> configScratch{};
     HistDirty lastEditDirty{};
-    timeline::OutlineEngine selectionEngine{};
+    timeline::Outline outline{};
 };
 
-inline WasmPosShell& wasm_pos_shell() noexcept {
-    static WasmPosShell shell{};
-    return shell;
+inline Bridge& pos_bridge() noexcept {
+    static Bridge bridge{};
+    return bridge;
 }
 }
 // Clears the position engine and its rewind-history cursor at project replacement.
@@ -163,7 +160,7 @@ WASM_EXPORT(wasm_pos_get_item_presentation_ptr) u32
 wasm_pos_get_item_presentation_ptr(u32 slot) {
     const Position<>& position = timeline_position();
     assert(slot < position.capacity_slots());
-    auto& itemPres = wasm_pos_shell().itemPresentation;
+    auto& itemPres = pos_bridge().itemPresentation;
     if (slot >= itemPres.capacity()) [[unlikely]] itemPres.ensure_zeroed(slot + 1u);
     const TimelineItem& item = position.item(slot);
     const bool isNeutral = item.type == MediaType::Audio;
@@ -469,11 +466,11 @@ WASM_EXPORT(wasm_pos_get_slot_mode) u32 wasm_pos_get_slot_mode(u32 slot) {
 }
 WASM_EXPORT(wasm_pos_get_by_mode_bb_word) u64 wasm_pos_get_by_mode_bb_word(u32 mode, u32 wordIdx) {
     assert(mode < TRACK_MODE_NB);
-    return timeline_position().by_mode_bb_array()[mode].word(wordIdx);
+    return timeline_position().by_mode_bb(mode).word(wordIdx);
 }
 WASM_EXPORT(wasm_pos_get_by_mode_bb) u64 wasm_pos_get_by_mode_bb(u32 mode) {
     assert(mode < TRACK_MODE_NB);
-    return timeline_position().by_mode_bb_array()[mode].word(0);
+    return timeline_position().by_mode_bb(mode).word(0);
 }
 WASM_EXPORT(wasm_pos_get_state_dirty_bb_word) u64 wasm_pos_get_state_dirty_bb_word(u32 wordIdx) {
     return timeline_position().state()->dirtyBB.word(wordIdx);
@@ -584,11 +581,11 @@ WASM_EXPORT(wasm_pos_debug_pointers) u32 wasm_pos_debug_pointers(u32 idx) {
 }
 WASM_EXPORT(wasm_pos_get_by_nature_bb) u64 wasm_pos_get_by_nature_bb(u32 nature) {
     assert(nature < DYNAMIC_NATURE_NB);
-    return timeline_position().by_nature_bb_array()[nature].word(0);
+    return timeline_position().by_nature_bb(nature).word(0);
 }
 WASM_EXPORT(wasm_pos_get_by_dynamic_axis_bb) u64 wasm_pos_get_by_dynamic_axis_bb(u32 axis) {
     assert(axis < DYNAMIC_AXIS_NB);
-    return timeline_position().by_dynamic_axis_bb_array()[axis].word(0);
+    return timeline_position().by_dynamic_axis_bb(axis).word(0);
 }
 WASM_EXPORT(wasm_pos_get_varying_props_mask) u32 wasm_pos_get_varying_props_mask(u32 slot) {
     const Position<>& pos = timeline_position();
@@ -621,7 +618,7 @@ WASM_EXPORT(wasm_pos_get_state_zobrist_hi) u32 wasm_pos_get_state_zobrist_hi() {
 // Stockfish-Style ConfigOptions & OptionsMap WASM Exports
 // ============================================================================
 WASM_EXPORT(wasm_config_get_scratch_ptr) char* wasm_config_get_scratch_ptr() {
-    return wasm_pos_shell().configScratch.data();
+    return pos_bridge().configScratch.data();
 }
 
 WASM_EXPORT(wasm_config_get_scratch_capacity) u32 wasm_config_get_scratch_capacity() {
@@ -634,7 +631,7 @@ WASM_EXPORT(wasm_config_init) void wasm_config_init() {
 
 WASM_EXPORT(wasm_config_get_json) u32 wasm_config_get_json(char* outBuf, u32 maxLen) {
     if (!outBuf || maxLen == 0) {
-        outBuf = wasm_pos_shell().configScratch.data();
+        outBuf = pos_bridge().configScratch.data();
         maxLen = static_cast<u32>(CONFIG_SCRATCH_CAP);
     }
     return engineManager().config_options().to_json(outBuf, maxLen);
@@ -649,7 +646,7 @@ WASM_EXPORT(wasm_config_set_json) u32 wasm_config_set_json(const char* jsonStr, 
 WASM_EXPORT(wasm_config_get_str) u32 wasm_config_get_str(const char* key, char* outBuf, u32 maxLen) {
     if (!key) return 0;
     if (!outBuf || maxLen == 0) {
-        outBuf = wasm_pos_shell().configScratch.data();
+        outBuf = pos_bridge().configScratch.data();
         maxLen = static_cast<u32>(CONFIG_SCRATCH_CAP);
     }
     const ConfigOption* opt = engineManager().config_options().find(key);
@@ -677,17 +674,17 @@ WASM_EXPORT(wasm_config_set_double) void wasm_config_set_double(const char* key,
 // ============================================================================
 WASM_EXPORT(wasm_project_do_edit) u32 wasm_project_do_edit(u32 actionType, const char* jsonStr, u32 len) {
     if (!jsonStr || len == 0) return 0;
-    const bool ok = dispatch_do_edit(actionType, jsonStr, len, &wasm_pos_shell().lastEditDirty);
+    const bool ok = dispatch_do_edit(actionType, jsonStr, len, &pos_bridge().lastEditDirty);
     return ok ? 1U : 0U;
 }
 
 WASM_EXPORT(wasm_project_undo) u32 wasm_project_undo() {
-    const bool ok = cutProject().step_edit<false>(&wasm_pos_shell().lastEditDirty);
+    const bool ok = cutProject().step_edit<false>(&pos_bridge().lastEditDirty);
     return ok ? 1U : 0U;
 }
 
 WASM_EXPORT(wasm_project_redo) u32 wasm_project_redo() {
-    const bool ok = cutProject().step_edit<true>(&wasm_pos_shell().lastEditDirty);
+    const bool ok = cutProject().step_edit<true>(&pos_bridge().lastEditDirty);
     return ok ? 1U : 0U;
 }
 
@@ -700,11 +697,11 @@ WASM_EXPORT(wasm_project_can_redo) u32 wasm_project_can_redo() {
 }
 
 WASM_EXPORT(wasm_project_get_last_dirty_bb_word) u64 wasm_project_get_last_dirty_bb_word(u32 wordIdx) {
-    return wasm_pos_shell().lastEditDirty.all_dirty_bb().word(wordIdx);
+    return pos_bridge().lastEditDirty.all_dirty_bb().word(wordIdx);
 }
 
 WASM_EXPORT(wasm_project_get_last_dirty_bb) u64 wasm_project_get_last_dirty_bb() {
-    return wasm_pos_shell().lastEditDirty.all_dirty_bb().word(0);
+    return pos_bridge().lastEditDirty.all_dirty_bb().word(0);
 }
 
 WASM_EXPORT(wasm_project_get_step_count) u32 wasm_project_get_step_count() {
@@ -712,43 +709,43 @@ WASM_EXPORT(wasm_project_get_step_count) u32 wasm_project_get_step_count() {
 }
 
 // ============================================================================
-// Selection Outline Engine WASM Exports (GEMINI.md Rule 9: JS Zero-Business)
+// Selection Outline WASM Exports (GEMINI.md Rule 9: JS Zero-Business)
 // ============================================================================
 WASM_EXPORT(wasm_selection_get_input_indices_ptr) u32* wasm_selection_get_input_indices_ptr() {
-    return wasm_pos_shell().selectionEngine.inputIndices.data();
+    return pos_bridge().outline.inputIndices.data();
 }
 
 WASM_EXPORT(wasm_selection_compute_outlines) u32 wasm_selection_compute_outlines(u32 count) {
-    auto& sel = wasm_pos_shell().selectionEngine;
+    auto& sel = pos_bridge().outline;
     if (count == 0u) {
         sel.segmentCount = 0u;
         return 0u;
     }
-    if (count > timeline::OutlineEngine::MAX_SELECTED_INPUT) count = timeline::OutlineEngine::MAX_SELECTED_INPUT;
+    if (count > timeline::Outline::MAX_SELECTED_INPUT) count = timeline::Outline::MAX_SELECTED_INPUT;
     const Position<>& pos = timeline_position();
     return sel.compute_outlines(pos, count);
 }
 
-WASM_EXPORT(wasm_selection_get_segments_ptr) const timeline::SelSeg* wasm_selection_get_segments_ptr() {
-    return wasm_pos_shell().selectionEngine.segments.data();
+WASM_EXPORT(wasm_selection_get_segments_ptr) const timeline::Seg* wasm_selection_get_segments_ptr() {
+    return pos_bridge().outline.segments.data();
 }
 
 WASM_EXPORT(wasm_selection_get_segment_count) u32 wasm_selection_get_segment_count() {
-    return wasm_pos_shell().selectionEngine.segmentCount;
+    return pos_bridge().outline.segmentCount;
 }
 
 WASM_EXPORT(wasm_selection_hit_test) i32 wasm_selection_hit_test(float stageX, float stageY) {
     const Position<>& pos = timeline_position();
-    return wasm_pos_shell().selectionEngine.hit_test(pos, stageX, stageY);
+    return pos_bridge().outline.hit_test(pos, stageX, stageY);
 }
 
 WASM_EXPORT(wasm_selection_marquee_hit_test) u32 wasm_selection_marquee_hit_test(float x0, float y0, float x1, float y1) {
     const Position<>& pos = timeline_position();
-    return wasm_pos_shell().selectionEngine.marquee_hit_test(pos, x0, y0, x1, y1);
+    return pos_bridge().outline.marquee_hit_test(pos, x0, y0, x1, y1);
 }
 
 WASM_EXPORT(wasm_selection_get_hit_indices_ptr) const u32* wasm_selection_get_hit_indices_ptr() {
-    return wasm_pos_shell().selectionEngine.hitIndices.data();
+    return pos_bridge().outline.hitIndices.data();
 }
 
 WASM_EXPORT(wasm_pos_get_top_level_count) u32 wasm_pos_get_top_level_count() {
@@ -758,7 +755,7 @@ WASM_EXPORT(wasm_pos_get_top_level_count) u32 wasm_pos_get_top_level_count() {
 WASM_EXPORT(wasm_render_selection_overlay) void wasm_render_selection_overlay(
     float stageW, float stageH, float dx, float dy, float lineThick
 ) {
-    const auto& sel = wasm_pos_shell().selectionEngine;
+    const auto& sel = pos_bridge().outline;
     default_render().render_selection_overlay(
         stageW, stageH,
         sel.segments.data(), sel.segmentCount,
@@ -768,7 +765,7 @@ WASM_EXPORT(wasm_render_selection_overlay) void wasm_render_selection_overlay(
 }
 
 WASM_EXPORT(wasm_clear_selection_overlay) void wasm_clear_selection_overlay(float stageW, float stageH) {
-    auto& sel = wasm_pos_shell().selectionEngine;
+    auto& sel = pos_bridge().outline;
     sel.segmentCount = 0;
     sel.hitCount = 0;
     default_render().render_selection_overlay(

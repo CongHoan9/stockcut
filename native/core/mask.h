@@ -262,6 +262,9 @@ concept BitSource = requires(const T& x, u32 w) {
     { x.word(w) }        -> std::convertible_to<u64>;
 };
 
+template <typename T>
+concept BitSourceRef = BitSource<std::remove_cvref_t<T>>;
+
 template <typename T> struct is_fixed_mask : std::false_type {};
 template <usize U> struct is_fixed_mask<Mask<u64, U>> : std::true_type {};
 template <usize N, usize U> struct is_fixed_mask<Mask<u64[N], U>> : std::true_type {};
@@ -303,11 +306,18 @@ template <typename T> struct is_bit_expr : std::false_type {};
 template <typename Op, typename L, typename R>
 struct is_bit_expr<BitExpr<Op, L, R>> : std::true_type {};
 
+template <typename T> struct is_mask_view : std::false_type {};
+template <usize K> struct is_mask_view<Mask<u64*, K>> : std::true_type {};
+template <usize K> struct is_mask_view<Mask<const u64*, K>> : std::true_type {};
+
 template <typename T>
 using ExprOperand = std::conditional_t<
-    is_bit_expr<T>::value || (sizeof(T) <= 16 && std::is_trivially_copyable_v<T>),
-    T,
-    const T&
+    !std::is_lvalue_reference_v<T> ||
+    is_bit_expr<std::remove_cvref_t<T>>::value ||
+    is_mask_view<std::remove_cvref_t<T>>::value ||
+    (sizeof(std::remove_cvref_t<T>) <= 16 && std::is_trivially_copyable_v<std::remove_cvref_t<T>>),
+    std::remove_cvref_t<T>,
+    const std::remove_cvref_t<T>&
 >;
 
 // Sentinel bằng 0 cho các view mặc định (tổng quát cho mọi K <= 8)
@@ -894,13 +904,17 @@ struct BitBase {
 // ============================================================================
 template <typename Op, typename L, typename R>
 struct BitExpr : BitBase<BitExpr<Op, L, R>> {
-    static constexpr u32  kFixedWords = (L::kFixedWords < R::kFixedWords) ? L::kFixedWords : R::kFixedWords;
-    static constexpr bool kIsDynamic  = L::kIsDynamic || R::kIsDynamic;
+    using LVal = std::remove_cvref_t<L>;
+    using RVal = std::remove_cvref_t<R>;
+    static constexpr u32  kFixedWords = (LVal::kFixedWords < RVal::kFixedWords) ? LVal::kFixedWords : RVal::kFixedWords;
+    static constexpr bool kIsDynamic  = LVal::kIsDynamic || RVal::kIsDynamic;
 
     ExprOperand<L> lhs;
     ExprOperand<R> rhs;
 
-    constexpr BitExpr(const L& l, const R& r) noexcept : lhs(l), rhs(r) {}
+    template <typename LFwd, typename RFwd>
+    constexpr BitExpr(LFwd&& l, RFwd&& r) noexcept
+        : lhs(std::forward<LFwd>(l)), rhs(std::forward<RFwd>(r)) {}
 
     [[nodiscard]] [[gnu::always_inline]] constexpr u32 word_count() const noexcept {
         const u32 dl = lhs.word_count();
@@ -912,22 +926,22 @@ struct BitExpr : BitBase<BitExpr<Op, L, R>> {
     [[nodiscard]] [[gnu::always_inline]] constexpr u32 depth() const noexcept { return word_count(); }
     [[nodiscard]] [[gnu::always_inline]] constexpr bool has_tail() const noexcept {
         if constexpr (std::is_same_v<Op, OpAnd>) {
-            if constexpr (L::kFixedWords == R::kFixedWords) {
+            if constexpr (LVal::kFixedWords == RVal::kFixedWords) {
                 return (lhs.tail_summary() & rhs.tail_summary()) != 0ULL;
             } else {
-                return (lhs.has_tail() && (R::kFixedWords > kFixedWords || rhs.has_tail())) ||
-                       (rhs.has_tail() && (L::kFixedWords > kFixedWords || lhs.has_tail()));
+                return (lhs.has_tail() && (RVal::kFixedWords > kFixedWords || rhs.has_tail())) ||
+                       (rhs.has_tail() && (LVal::kFixedWords > kFixedWords || lhs.has_tail()));
             }
         } else if constexpr (std::is_same_v<Op, OpSub>) {
-            if constexpr (L::kFixedWords == R::kFixedWords) return lhs.tail_summary() != 0ULL;
-            else return (L::kFixedWords > kFixedWords) || lhs.has_tail();
+            if constexpr (LVal::kFixedWords == RVal::kFixedWords) return lhs.tail_summary() != 0ULL;
+            else return (LVal::kFixedWords > kFixedWords) || lhs.has_tail();
         } else {
-            if constexpr (L::kFixedWords == R::kFixedWords) return (lhs.tail_summary() | rhs.tail_summary()) != 0ULL;
-            else return (L::kFixedWords > kFixedWords) || (R::kFixedWords > kFixedWords) || lhs.has_tail() || rhs.has_tail();
+            if constexpr (LVal::kFixedWords == RVal::kFixedWords) return (lhs.tail_summary() | rhs.tail_summary()) != 0ULL;
+            else return (LVal::kFixedWords > kFixedWords) || (RVal::kFixedWords > kFixedWords) || lhs.has_tail() || rhs.has_tail();
         }
     }
     [[nodiscard]] [[gnu::always_inline]] constexpr u64 tail_summary() const noexcept {
-        if constexpr (L::kFixedWords != R::kFixedWords) {
+        if constexpr (LVal::kFixedWords != RVal::kFixedWords) {
             return has_tail() ? ~0ULL : 0ULL;
         } else if constexpr (std::is_same_v<Op, OpAnd>) {
             return lhs.tail_summary() & rhs.tail_summary();
@@ -1687,16 +1701,17 @@ struct alignas(Blocks >= 2 ? 16 : 8) Mask<u64[], Blocks> : detail::BitBase<Mask<
         }
 
         inline void clear_all() noexcept {
-            if (words && rowCount_ > 0u) {
-                std::memset(words.get(), 0, static_cast<usize>(rowCount_) * strideDepth_ * sizeof(u64));
-                std::memset(tailSums.get(), 0, static_cast<usize>(rowCount_) * sizeof(u64));
-            }
+            clear_rows(0u, rowCount_);
         }
         [[gnu::always_inline]] inline void clear_row(u32 rowId) noexcept {
-            if (words && rowId < rowCount_) {
-                std::memset(words.get() + static_cast<usize>(rowId) * strideDepth_, 0, static_cast<usize>(strideDepth_) * sizeof(u64));
-                tailSums[rowId] = 0ULL;
-            }
+            clear_rows(rowId, 1u);
+        }
+        inline void clear_rows(u32 startRow, u32 count) noexcept {
+            if (!words || startRow >= rowCount_ || count == 0u) return;
+            const u32 n = (startRow + count <= rowCount_) ? count : (rowCount_ - startRow);
+            std::memset(words.get() + static_cast<usize>(startRow) * strideDepth_, 0,
+                        static_cast<usize>(n) * strideDepth_ * sizeof(u64));
+            std::memset(tailSums.get() + startRow, 0, static_cast<usize>(n) * sizeof(u64));
         }
         inline void reshape(u32 newRowCount, u32 newStrideDepth) noexcept {
             const u32 sd = (newStrideDepth < static_cast<u32>(Blocks)) ? static_cast<u32>(Blocks) : newStrideDepth;
@@ -1881,14 +1896,14 @@ using EnumBitmask = Mask<EnumType, sizeof(StorageType) * 8u>;
 // ============================================================================
 // 2I. TOÁN TỬ LAZY 1-PASS DÙNG CHUNG CHO MỌI BITSOURCE
 // ============================================================================
-template <detail::BitSource L, detail::BitSource R> requires (!detail::is_same_fixed_mask_v<L, R>)
-[[nodiscard]] [[gnu::always_inline]] constexpr detail::BitExpr<detail::OpOr,  L, R> operator|(const L& l, const R& r) noexcept { return { l, r }; }
-template <detail::BitSource L, detail::BitSource R> requires (!detail::is_same_fixed_mask_v<L, R>)
-[[nodiscard]] [[gnu::always_inline]] constexpr detail::BitExpr<detail::OpAnd, L, R> operator&(const L& l, const R& r) noexcept { return { l, r }; }
-template <detail::BitSource L, detail::BitSource R> requires (!detail::is_same_fixed_mask_v<L, R>)
-[[nodiscard]] [[gnu::always_inline]] constexpr detail::BitExpr<detail::OpXor, L, R> operator^(const L& l, const R& r) noexcept { return { l, r }; }
-template <detail::BitSource L, detail::BitSource R> requires (!detail::is_same_fixed_mask_v<L, R>)
-[[nodiscard]] [[gnu::always_inline]] constexpr detail::BitExpr<detail::OpSub, L, R> operator-(const L& l, const R& r) noexcept { return { l, r }; }
+template <detail::BitSourceRef L, detail::BitSourceRef R> requires (!detail::is_same_fixed_mask_v<L, R>)
+[[nodiscard]] [[gnu::always_inline]] constexpr detail::BitExpr<detail::OpOr,  L, R> operator|(L&& l, R&& r) noexcept { return { std::forward<L>(l), std::forward<R>(r) }; }
+template <detail::BitSourceRef L, detail::BitSourceRef R> requires (!detail::is_same_fixed_mask_v<L, R>)
+[[nodiscard]] [[gnu::always_inline]] constexpr detail::BitExpr<detail::OpAnd, L, R> operator&(L&& l, R&& r) noexcept { return { std::forward<L>(l), std::forward<R>(r) }; }
+template <detail::BitSourceRef L, detail::BitSourceRef R> requires (!detail::is_same_fixed_mask_v<L, R>)
+[[nodiscard]] [[gnu::always_inline]] constexpr detail::BitExpr<detail::OpXor, L, R> operator^(L&& l, R&& r) noexcept { return { std::forward<L>(l), std::forward<R>(r) }; }
+template <detail::BitSourceRef L, detail::BitSourceRef R> requires (!detail::is_same_fixed_mask_v<L, R>)
+[[nodiscard]] [[gnu::always_inline]] constexpr detail::BitExpr<detail::OpSub, L, R> operator-(L&& l, R&& r) noexcept { return { std::forward<L>(l), std::forward<R>(r) }; }
 template <detail::BitSource L, detail::BitSource R> requires (!detail::is_same_fixed_mask_v<L, R>)
 [[nodiscard]] [[gnu::always_inline]] constexpr bool operator==(const L& l, const R& r) noexcept { return detail::BitKernel::equal(l, r); }
 template <detail::BitSource L, detail::BitSource R> requires (!detail::is_same_fixed_mask_v<L, R>)

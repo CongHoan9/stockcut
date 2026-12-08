@@ -72,6 +72,7 @@ enum In : u8 {
     IN_CX, IN_CY, IN_LINE, IN_SEED,
     IN_W, IN_H, IN_X, IN_Y, IN_MEDIA_T, IN_ENV,
     IN_DUR_MS, IN_REM, IN_REM_MS,
+    IN_V0, IN_V1,
     IN_NB
 };
 

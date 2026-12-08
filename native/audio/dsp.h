@@ -32,6 +32,7 @@ struct SuperFluxParams {
 };
 
 class AudioMap;
+struct KfArena;
 
 u32 audio_analyze_pcm_into(
     AudioMap& script,
@@ -90,15 +91,18 @@ struct alignas(64) AudioSlot {
     u32   lastKfCursor;
     MultiArray<i32, MAX_AUDIO_VOL_KF>        volKfOffsetMs;
     MultiArray<float, MAX_AUDIO_VOL_KF>      volKfVal;
+    MultiArray<u32, MAX_AUDIO_VOL_KF>        volKfCurve;
     Sentinel<i32, MAX_AUDIO_VOL_KF, 1, 1>    bakedOffsetMs{};
     Sentinel<float, MAX_AUDIO_VOL_KF, 1, 1>  bakedVal{};
     Sentinel<float, MAX_AUDIO_VOL_KF, 1, 1>  bakedInvSpan{};
+    Sentinel<u32, MAX_AUDIO_VOL_KF, 1, 1>    bakedCurve{};
 };
 
 void                 audio_tracks_reset();
+KfArena&             audio_kf_arena() noexcept;
 template <MediaType Type>
 void                 audio_track_configure(u32 slot, i64 startMs, i64 endMs, float trimOffsetSec, float baseVolume, u32 volKfCount);
-void                 audio_track_set_vol_kf(u32 slot, u32 kfIdx, i32 offsetMs, float volume);
+void                 audio_track_set_vol_kf(u32 slot, u32 kfIdx, i32 offsetMs, float volume, u32 curve = 0u);
 SyncInfo*     audio_get_sync_result_ptr();
 u32                  audio_track_sync(u32 slot, double timelineNowMs, double mediaCurrentSec, double wallNowMs, u32 isPlaying, u32 isPaused, u32 isSeeking);
 VolEnv* audio_get_volume_envelopes_ptr();

@@ -382,7 +382,7 @@ inline constexpr MultiArray<Schema, STANDARD_PROP_COUNT> kSchemas = {{
 
     // Band 3 (48..63): Dynamics, Audio, Timing & Metadata
     {PROP_SPIN_SPEED,    PROP_FLAG_NONE,       Channel::Meta, 0u, 0u, 0ULL, "spin-speed",    "spinSpeed",    "spin",       nullptr},
-    {PROP_VOLUME,        PROP_FLAG_NONE,       Channel::Meta, 0u, 0u, 0ULL, "volume",        "volume",       "volunm",     nullptr},
+    {PROP_VOLUME,        PROP_FLAG_KEYFRAMABLE, Channel::Meta, 0u, 0u, 0ULL, "volume",        "volume",       nullptr,      nullptr},
     {PROP_Z_INDEX,       PROP_FLAG_STYLE_RULE, Channel::Meta, 0u, 0u, 0ULL, "z-index",       "zIndex",       nullptr,      nullptr},
     {PROP_BASS_ACTIVE,   PROP_FLAG_NONE,       Channel::Meta, 0u, 0u, 0ULL, "bass-active",   "bassActive",   nullptr,      nullptr},
     {PROP_TRIM_START,    PROP_FLAG_NONE,       Channel::Meta, 0u, 0u, 0ULL, "trim-start",    "trimStart",    "trim",       nullptr},
@@ -476,8 +476,8 @@ inline constexpr MultiArray<Schema, STANDARD_PROP_COUNT> kSchemas = {{
     {PROP_BACKGROUND_POSITION, PROP_FLAG_STYLE_RULE,                                                 Channel::Meta,      0u, 0u, 0ULL, "background-position", "backgroundPosition", nullptr, nullptr},
     {PROP_SCALE_X,             PROP_FLAG_KEYFRAMABLE,                                                Channel::Transform, 0u, detail::rbit(reg::SCALE_X), 0ULL, "scale-x", "scaleX", nullptr, nullptr},
     {PROP_SCALE_Y,             PROP_FLAG_KEYFRAMABLE,                                                Channel::Transform, 0u, 0u, 0ULL, "scale-y", "scaleY", nullptr, nullptr},
-    {PROP_TRANSLATE_X,         PROP_FLAG_KEYFRAMABLE,                                                Channel::Transform, 0u, detail::rbit(reg::X0) | detail::rbit(reg::X1), 0ULL, "translate-x", "translateX", "dx", nullptr},
-    {PROP_TRANSLATE_Y,         PROP_FLAG_KEYFRAMABLE,                                                Channel::Transform, 0u, detail::rbit(reg::Y0) | detail::rbit(reg::Y1), 0ULL, "translate-y", "translateY", "dy", nullptr},
+    {PROP_TRANSLATE_X,         PROP_FLAG_KEYFRAMABLE,                                                Channel::Transform, 0u, detail::rbit(reg::X0) | detail::rbit(reg::X1), 0ULL, "translate-x", "translateX", "dx", "x"},
+    {PROP_TRANSLATE_Y,         PROP_FLAG_KEYFRAMABLE,                                                Channel::Transform, 0u, detail::rbit(reg::Y0) | detail::rbit(reg::Y1), 0ULL, "translate-y", "translateY", "dy", "y"},
     {PROP_TEXT_DECORATION,     PROP_FLAG_STYLE_RULE,                                                 Channel::Bit,       text_bit::DECORATION_UNDERLINE, 0u, detail::bmask(text_bit::DECORATION_UNDERLINE, 3u), "text-decoration", "textDecoration", "text-decoration-line", "textDecorationLine"},
     {PROP_MASK_MODE,           PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE,                             Channel::Meta,      0u, 0u, 0ULL, "mask-mode",     "maskMode",     "-webkit-mask-mode",     "webkitMaskMode"},
     {PROP_MASK_SIZE,           PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE,                             Channel::Meta,      0u, 0u, 0ULL, "mask-size",     "maskSize",     "-webkit-mask-size",     "webkitMaskSize"},

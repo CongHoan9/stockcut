@@ -148,7 +148,7 @@ namespace stockcut::timeline::project
                     duration.flags |= PROJECT_DURATION_HAS_PERCENT_TIMES;
                     continue;
                 }
-                if (!json.valueNumber(valueStart, valueEnd, value))
+                if (!json.timeValue(valueStart, valueEnd, value))
                     continue;
                 kEndpointByType[static_cast<usize>(Type)](value, duration);
             }
@@ -158,34 +158,35 @@ namespace stockcut::timeline::project
                 if (hasStart && !json.timeValue(
                                     startValueStart, startValueEnd, itemStartMs))
                     itemStartMs = 0;
-                u32 keyCursor = keyframesStart + 1;
-                while (keyCursor < keyframesEnd)
+                u32 propCur = keyframesStart + 1;
+                while (propCur < keyframesEnd)
                 {
-                    u32 keyframeStart = 0, keyframeEnd = 0;
-                    if (!json.nextArrayValue(keyCursor, keyframesEnd, keyframeStart, keyframeEnd))
+                    u32 kStart = 0, kEnd = 0, arrStart = 0, arrEnd = 0;
+                    if (!json.nextObjectField(propCur, keyframesEnd, kStart, kEnd, arrStart, arrEnd))
                         break;
-                    if (!json.isObject(keyframeStart, keyframeEnd))
+                    if (!json.isArray(arrStart, arrEnd))
                         continue;
-                    double keyframeMs = 0;
-                    u32 msStart = 0, msEnd = 0;
-                    if (json.field(keyframeStart, "ms", msStart, msEnd))
+                    u32 ptCur = arrStart + 1;
+                    while (ptCur < arrEnd)
                     {
-                        json.valueNumber(msStart, msEnd, keyframeMs);
-                    }
-                    else
-                    {
-                        u32 offsetStart = 0, offsetEnd = 0;
-                        if (json.field(keyframeStart, "offset", offsetStart, offsetEnd) &&
-                            !json.valueIsPercent(offsetStart, offsetEnd))
+                        u32 ptStart = 0, ptEnd = 0;
+                        if (!json.nextArrayValue(ptCur, arrEnd, ptStart, ptEnd))
+                            break;
+                        if (!json.isObject(ptStart, ptEnd))
+                            continue;
+                        u32 atStart = 0, atEnd = 0;
+                        double atMs = 0;
+                        if (json.field(ptStart, "at", atStart, atEnd) &&
+                            !json.valueIsPercent(atStart, atEnd) &&
+                            json.timeValue(atStart, atEnd, atMs))
                         {
-                            json.valueNumber(offsetStart, offsetEnd, keyframeMs);
+                            const double candidate = itemStartMs + atMs;
+                            if (atMs > 0 && candidate > duration.maxItem &&
+                                candidate < PROJECT_TIME_SENTINEL_MS)
+                            {
+                                duration.maxItem = candidate;
+                            }
                         }
-                    }
-                    const double candidate = itemStartMs + keyframeMs;
-                    if (keyframeMs > 0 && candidate > duration.maxItem &&
-                        candidate < PROJECT_TIME_SENTINEL_MS)
-                    {
-                        duration.maxItem = candidate;
                     }
                 }
             }
@@ -238,12 +239,12 @@ namespace stockcut::timeline::project
                 continue;
             ++result.itemCount;
             const usize mediaType = static_cast<usize>(mType);
-            u32 keyframesStart = 0, keyframesEnd = 0;
-            const usize hasKeyframes = static_cast<usize>(
-                json.field(itemStart, "keyframes", keyframesStart, keyframesEnd) &&
-                json.isArray(keyframesStart, keyframesEnd));
-            kByType[mediaType][hasKeyframes](
-                json, itemStart, keyframesStart, keyframesEnd, duration);
+            u32 tracksStart = 0, tracksEnd = 0;
+            const usize hasTracks = static_cast<usize>(
+                json.field(itemStart, "tracks", tracksStart, tracksEnd) &&
+                json.isObject(tracksStart, tracksEnd));
+            kByType[mediaType][hasTracks](
+                json, itemStart, tracksStart, tracksEnd, duration);
         }
         result.durationMs = duration.maxItem > duration.maxAudio
                                 ? duration.maxItem

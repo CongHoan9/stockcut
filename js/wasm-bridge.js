@@ -919,7 +919,8 @@
                         6: 'template capacity exceeded',
                         7: 'field capacity exceeded',
                         8: 'invalid timeline time',
-                        9: 'project JSON input capacity exceeded'
+                        9: 'project JSON input capacity exceeded',
+                        10: 'invalid curve or track syntax'
                     };
                     const reason = compileStatusNames[compileStatus] ||
                         `unknown native status ${compileStatus}`;
@@ -2407,7 +2408,7 @@
                 let item = null;
                 if (spec) {
                     const raw = JSON.parse(JSON.stringify(spec));
-                    const RESERVED_ITEM_KEYS = new Set(['type', 'effect', 'start', 'end', 'id', 'src', 'layer', 'z-index', 'inlines', 'spans', 'onInit', 'onAdd', 'params', 'keyframes', 'style', 'css', 'class', 'source']);
+                    const RESERVED_ITEM_KEYS = new Set(['type', 'effect', 'start', 'end', 'id', 'src', 'layer', 'z-index', 'inlines', 'spans', 'onInit', 'onAdd', 'params', 'tracks', 'curves', 'style', 'css', 'class', 'source']);
                     item = {};
                     for (const [k, v] of Object.entries(raw)) {
                         const stripped = (k.startsWith('_') && k.length > 1) ? k.slice(1) : k;

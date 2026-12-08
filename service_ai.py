@@ -150,6 +150,20 @@ def track_vocal_hold(
     return last_vocal_t
 
 
+def _build_lyric_span(content: str, start_ms: int) -> Dict[str, Any]:
+    """Tạo 1 word span theo chuẩn tracks.opacity độc nhất."""
+    return {
+        "content": content,
+        "start": start_ms,
+        "tracks": {
+            "opacity": [
+                {"at": 0, "value": 0, "curve": "out-cubic"},
+                {"at": 100, "value": 1},
+            ]
+        },
+    }
+
+
 def align_lyrics_lines_to_whisper(
     raw_lines: List[str],
     whisper_words: List[Dict[str, Any]],
@@ -178,14 +192,7 @@ def align_lyrics_lines_to_whisper(
             word_dur = dur / max(1, len(words))
             spans = []
             for idx, w in enumerate(words):
-                spans.append({
-                    "content": w if idx == 0 else f" {w}",
-                    "start": int(idx * word_dur),
-                    "keyframes": [
-                        {"offset": 0, "opacity": 0},
-                        {"offset": 100, "opacity": 1}
-                    ]
-                })
+                spans.append(_build_lyric_span(w if idx == 0 else f" {w}", int(idx * word_dur)))
             timeline_items.append({
                 "type": "text",
                 "class": "lyric",
@@ -339,14 +346,7 @@ def align_lyrics_lines_to_whisper(
             w_ts = token_timestamps[tok["global_idx"]]
             offset_ms = 0 if idx == 0 else max(0, int((w_ts[0] - b_start_sec) * 1000))
             content = tok["word"] if idx == 0 else f" {tok['word']}"
-            spans.append({
-                "content": content,
-                "start": offset_ms,
-                "keyframes": [
-                    {"offset": 0, "opacity": 0},
-                    {"offset": 100, "opacity": 1}
-                ]
-            })
+            spans.append(_build_lyric_span(content, offset_ms))
 
         timeline_items.append({
             "type": "text",
@@ -450,14 +450,7 @@ def structure_words_to_timeline(
             clean_text = w["word"].strip()
             offset_ms = max(0, int((float(w["start"]) - b_start) * 1000))
             content = clean_text if idx == 0 else f" {clean_text}"
-            spans.append({
-                "content": content,
-                "start": offset_ms,
-                "keyframes": [
-                    {"offset": 0, "opacity": 0},
-                    {"offset": 100, "opacity": 1}
-                ]
-            })
+            spans.append(_build_lyric_span(content, offset_ms))
 
         timeline_items.append({
             "type": "text",

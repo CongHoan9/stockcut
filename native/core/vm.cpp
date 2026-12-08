@@ -78,6 +78,8 @@ inline bool eq(const char* src, const Tok& t, const char* s) noexcept {
         case fnv1a_32_str("y"):         return IN_Y;
         case fnv1a_32_str("mediaT"):    return IN_MEDIA_T;
         case fnv1a_32_str("env"):       return IN_ENV;
+        case fnv1a_32_str("v0"):        return IN_V0;
+        case fnv1a_32_str("v1"):        return IN_V1;
         default:                        return -1;
     }
 }
@@ -2385,4 +2387,68 @@ void VM::run_bc(u16 id, HookCtx& ctx) noexcept {
 }
 
 } // namespace vm
+
+namespace curve {
+
+float eval_vm_tape(
+    u16 tapeId,
+    float u,
+    float relSec,
+    float spanSec,
+    float nowSec,
+    float bass,
+    float v0,
+    float v1,
+    const AudioMap* audio
+) noexcept {
+    if (tapeId == 0u) return u;
+    const vm::VM& v = vm::VM::get();
+    const vm::Tape* tp = v.at(tapeId);
+    if (!tp || !(tp->flags & vm::tf::CPU)) return u;
+    vm::Env e{};
+    e.audio              = audio;
+    e.in[vm::IN_U]       = u;
+    e.in[vm::IN_T]       = relSec;
+    e.in[vm::IN_T_MS]    = relSec * 1000.0f;
+    e.in[vm::IN_DUR]     = spanSec;
+    e.in[vm::IN_DUR_MS]  = spanSec * 1000.0f;
+    const float remSec   = (spanSec > relSec) ? (spanSec - relSec) : 0.0f;
+    e.in[vm::IN_REM]     = remSec;
+    e.in[vm::IN_REM_MS]  = remSec * 1000.0f;
+    e.in[vm::IN_NOW]     = nowSec;
+    e.in[vm::IN_BASS]    = bass;
+    e.in[vm::IN_V0]      = v0;
+    e.in[vm::IN_V1]      = v1;
+    if (!v.exec(tapeId, e)) return u;
+    const float res = e.out[vm::OUT_PRED];
+    return std::isfinite(res) ? res : u;
+}
+
+u32 compile_fn_spec(
+    KfArena& arena,
+    const char* exprPtr,
+    u32 exprLen
+) noexcept {
+    if (!exprPtr || exprLen == 0u) return CURVE_INVALID;
+    const u16 tid = vm::VM::get().compile(exprPtr, exprLen, static_cast<u8>(HK_EVAL));
+    if (tid == 0u) return CURVE_INVALID;
+    const vm::Tape* tp = vm::VM::get().at(tid);
+    if (!tp || !(tp->flags & vm::tf::CPU) || (tp->outMask & (1u << vm::OUT_PRED)) == 0u) {
+        return CURVE_INVALID;
+    }
+    constexpr u32 kPureUMask = (1u << vm::IN_U);
+    constexpr u32 kValMask   = (1u << vm::IN_V0) | (1u << vm::IN_V1);
+    if ((tp->inMask & ~kPureUMask) == 0u && (tp->deps & DEP_AUDIO) == 0u && tp->paramCount == 0u) {
+        const u64 lutKey = mix64_curve(0x564D464E4C5554ULL, tp->key);
+        return bake_lut16(arena, lutKey != 0ULL ? lutKey : 1ULL, [tid](double ud) noexcept -> double {
+            return static_cast<double>(eval_vm_tape(
+                tid, static_cast<float>(ud), 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, nullptr));
+        });
+    }
+    u32 flags = CURVE_FLAG_OVERSHOOT | CURVE_FLAG_DYNAMIC;
+    if ((tp->inMask & kValMask) != 0u) flags |= CURVE_FLAG_VALUE_SPACE;
+    return CURVE_VM_TAPE | flags | (static_cast<u32>(tid) << 8u);
+}
+
+} // namespace curve
 } // namespace stockcut

@@ -7,6 +7,7 @@
 #include "shared.h"
 #include "ds.h"
 #include "mask.h"
+#include "concepts.h"
 
 namespace stockcut {
 
@@ -29,7 +30,7 @@ struct alignas(16) SlotDelta {
     bool  active;
 };
 
-template <typename Mask> class Position;
+template <law::Bitset Mask> class Position;
 
 class SlotTrack {
 public:

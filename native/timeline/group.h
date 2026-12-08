@@ -18,6 +18,7 @@
 #include "../core/types.h"
 #include "../core/memory.h"
 #include "../core/calc.h"
+#include "../property/block.h"
 #include "../geom/rect.h"
 #include "../cache/zobrist.h"
 #include "../geom/spatial.h"
@@ -142,95 +143,60 @@ static_assert(sizeof(GroupEval) == 64 && alignof(GroupEval) == 64,
               "GroupEval must be exactly 64 bytes (1 L1 cacheline)");
 
 // ============================================================================
-// 2b. GroupKeyframe (32B) & GroupAnimTrack (32B = 1/2 Cacheline, 0B Padding!)
-//     Allocated lazily (0 bytes when no div uses transform/keyframes/spin!)
+// 2b. GroupTrackBlock (using Codec<Block<8,1>>) & GroupAnimTrack (32B, 0B Pad!)
+//     Allocated lazily (0 bytes when no div uses transform/tracks/spin!)
 //     SSOT: baseOpacity lives solely in GroupDesc::baseOpacity (passed in).
+//     Registers: [0]=dx, [1]=dy, [2]=rotDeg, [3]=scaleX, [4]=scaleY, [5]=opacity
 // ============================================================================
-struct alignas(16) GroupKeyframe {
-    i32   offsetMs = 0;      //  0.. 3
-    float dx       = 0.0f;   //  4.. 7
-    float dy       = 0.0f;   //  8..11
-    float rotDeg   = 0.0f;   // 12..15
-    float scaleX   = 1.0f;   // 16..19
-    float scaleY   = 1.0f;   // 20..23
-    float opacity  = 1.0f;   // 24..27
-    u8    easing   = 0u;     // 28 (0=linear, 1=ease-in, 2=ease-out, 3=ease-in-out)
-    u8    pad[3]   = {0,0,0};// 29..31
-};
-static_assert(sizeof(GroupKeyframe) == 32 && alignof(GroupKeyframe) == 16);
+using GroupTrackBlock = Codec<Block<8, 1>, MediaType::Image, 0x3FULL, 0ULL>;
 
 struct alignas(32) GroupAnimTrack {
-    i32   startMs    = 0;     //  0.. 3
-    i32   endMs      = 0;     //  4.. 7
-    float baseRotDeg = 0.0f;  //  8..11
-    float baseScaleX = 1.0f;  // 12..15
-    float baseScaleY = 1.0f;  // 16..19
-    float spinSpeed  = 0.0f;  // 20..23 (deg/sec)
-    u32   kfOffset   = 0u;    // 24..27
-    u16   kfCount    = 0u;    // 28..29
-    u8    easing     = 0u;    // 30
-    u8    hasTrack   = 0u;    // 31
-
-    // Branchless polynomial basis matching Horner<>::bake_quad_mode bit-for-bit!
-    [[nodiscard]] [[gnu::always_inline]] static inline float eval_ease(float t, u8 ease) noexcept {
-        t = clamp(t, 0.0f, 1.0f);
-        static constexpr MultiArray<float, 5, 3> kPoly = {{
-            {{ 0.0f,  1.0f,  0.0f }}, // 0: Linear
-            {{ 0.0f,  0.0f,  1.0f }}, // 1: EaseIn
-            {{ 0.0f,  2.0f, -1.0f }}, // 2: EaseOut
-            {{ 0.0f,  0.0f,  2.0f }}, // 3: EaseInOut low [0..0.5)
-            {{-1.0f,  4.0f, -2.0f }}  // 4: EaseInOut high [0.5..1]
-        }};
-        const u32 mode = (ease == 3u) ? (3u + static_cast<u32>(t >= 0.5f)) : (ease & 3u);
-        const auto& c = kPoly[mode];
-        return (c[2] * t + c[1]) * t + c[0];
-    }
+    i32   startMs    = 0;           //  0.. 3
+    i32   endMs      = 0;           //  4.. 7
+    float baseRotDeg = 0.0f;        //  8..11
+    float baseScaleX = 1.0f;        // 12..15
+    float baseScaleY = 1.0f;        // 16..19
+    float spinSpeed  = 0.0f;        // 20..23 (deg/sec)
+    u32   reserved0  = 0u;          // 24..27
+    u16   trackHead  = INVALID_U16; // 28..29: Head index in ScopeArena::groupTracks
+    u8    flags      = 0u;          // 30
+    u8    hasTrack   = 0u;          // 31
 
     inline void sample(
-        double nowMs, float baseOpacity, const GroupKeyframe* kfs,
+        double nowMs,
+        float baseOpacity,
+        const Track* tracksPool,
+        const u16* trackNextPool,
+        u32 trackPoolCount,
+        const KfArena* kfArena,
+        float liveBass,
+        const AudioMap* audio,
         float& outDx, float& outDy, float& outRot,
         float& outSx, float& outSy, float& outOp
     ) const noexcept {
-        outDx  = 0.0f;
-        outDy  = 0.0f;
-        outRot = baseRotDeg;
-        outSx  = baseScaleX;
-        outSy  = baseScaleY;
-        outOp  = baseOpacity;
+        GroupTrackBlock blk{};
+        blk.reg[0] = 0.0f;
+        blk.reg[1] = 0.0f;
+        blk.reg[2] = baseRotDeg;
+        blk.reg[3] = baseScaleX;
+        blk.reg[4] = baseScaleY;
+        blk.reg[5] = baseOpacity;
 
         const double elapsedMs = nowMs - static_cast<double>(startMs);
-        if (kfCount > 0u) {
-            assert(kfs != nullptr);
-            const float relMs = static_cast<float>(elapsedMs);
-            if (kfCount == 1u || relMs <= static_cast<float>(kfs[kfOffset].offsetMs)) {
-                const GroupKeyframe& k = kfs[kfOffset];
-                outDx = k.dx; outDy = k.dy; outRot = k.rotDeg;
-                outSx = k.scaleX; outSy = k.scaleY; outOp = k.opacity;
-            } else if (relMs >= static_cast<float>(kfs[kfOffset + kfCount - 1u].offsetMs)) {
-                const GroupKeyframe& k = kfs[kfOffset + kfCount - 1u];
-                outDx = k.dx; outDy = k.dy; outRot = k.rotDeg;
-                outSx = k.scaleX; outSy = k.scaleY; outOp = k.opacity;
-            } else {
-                // Binary search O(log K) instead of O(K) linear scan
-                u32 lo = 0u, hi = static_cast<u32>(kfCount) - 1u;
-                while (lo + 1u < hi) {
-                    const u32 mid = (lo + hi) >> 1u;
-                    if (static_cast<float>(kfs[kfOffset + mid].offsetMs) <= relMs) lo = mid;
-                    else hi = mid;
-                }
-                const GroupKeyframe& a = kfs[kfOffset + lo];
-                const GroupKeyframe& b = kfs[kfOffset + lo + 1u];
-                const float span = static_cast<float>(b.offsetMs - a.offsetMs);
-                const float rawT = (span > 1e-4f) ? ((relMs - static_cast<float>(a.offsetMs)) / span) : 1.0f;
-                const float t = eval_ease(rawT, a.easing ? a.easing : easing);
-                outDx  = a.dx      + (b.dx      - a.dx)      * t;
-                outDy  = a.dy      + (b.dy      - a.dy)      * t;
-                outRot = a.rotDeg  + (b.rotDeg  - a.rotDeg)  * t;
-                outSx  = a.scaleX  + (b.scaleX  - a.scaleX)  * t;
-                outSy  = a.scaleY  + (b.scaleY  - a.scaleY)  * t;
-                outOp  = a.opacity + (b.opacity - a.opacity) * t;
+        if (trackHead != INVALID_U16 && tracksPool && kfArena && kfArena->buffer) {
+            const i32 relMs    = static_cast<i32>(std::llround(elapsedMs));
+            const float nowSec = static_cast<float>(nowMs * 0.001);
+            for (u16 ti = trackHead; ti != INVALID_U16 && ti < trackPoolCount;
+                 ti = (trackNextPool ? trackNextPool[ti] : INVALID_U16)) {
+                tracksPool[ti].eval_direct(*kfArena, relMs, blk, nullptr, liveBass, nowSec, audio);
             }
         }
+        outDx  = blk.reg[0];
+        outDy  = blk.reg[1];
+        outRot = blk.reg[2];
+        outSx  = blk.reg[3];
+        outSy  = blk.reg[4];
+        outOp  = blk.reg[5];
         if (spinSpeed != 0.0f && elapsedMs > 0.0) {
             outRot += spinSpeed * static_cast<float>(elapsedMs * 0.001);
         }
@@ -259,13 +225,14 @@ struct ScopeArena {
     MultiArray<GroupDesc[], 0>      desc{};
     MultiArray<GroupEval[], 0>      eval{};
     MultiArray<Mask[], 0>           memberBB{};
-    MultiArray<GroupAnimTrack[], 0> animTracks{};  // Lazy: 0B until a div uses transform/keyframes
-    MultiArray<GroupKeyframe[], 0>  animKfs{};     // Lazy keyframe slab
-    MultiArray<u16[], 0>            slotToGroup{}; // slot -> immediate enclosing groupId (or INVALID_U16)
-    Mask isolatedLeafSlotsBB{};                    // O(1): slot belongs to any Tier-1 / Tier-2 group
-    Key  frameDynamicKey    = 0ULL;                // Combined live Zobrist key of active dynamic/FX groups
+    MultiArray<GroupAnimTrack[], 0> animTracks{};     // Lazy: 0B until a div uses transform/tracks
+    MultiArray<Track[], 0>          groupTracks{};    // Lazy unified 32B Track slab (backed by Position::keyframeArena)
+    MultiArray<u16[], 0>            groupTrackNext{}; // Intrusive per-div multi-track chain
+    MultiArray<u16[], 0>            slotToGroup{};    // slot -> immediate enclosing groupId (or INVALID_U16)
+    Mask isolatedLeafSlotsBB{};                       // O(1): slot belongs to any Tier-1 / Tier-2 group
+    Key  frameDynamicKey    = 0ULL;                   // Combined live Zobrist key of active dynamic/FX groups
     u32  groupCount         = 0u;
-    u32  animKfCount        = 0u;
+    u32  groupTrackCount    = 0u;
     u32  slotCount          = 0u;
     u32  maxDepth           = 0u;
     u32  epoch              = 0u;
@@ -281,7 +248,7 @@ struct ScopeArena {
         isolatedLeafSlotsBB.clear();
         frameDynamicKey     = 0ULL;
         groupCount          = 0u;
-        animKfCount         = 0u;
+        groupTrackCount     = 0u;
         slotCount           = 0u;
         maxDepth            = 0u;
         hasAnyIsolatedGroup = 0u;
@@ -320,12 +287,15 @@ struct ScopeArena {
         hasAnyDynamicGroup = 1u;
     }
 
-    inline u32 add_group_keyframe(const GroupKeyframe& kf) noexcept {
-        const u32 idx = animKfCount++;
-        if (animKfCount > animKfs.capacity()) [[unlikely]] {
-            animKfs.ensure_capacity(animKfCount, GroupKeyframe{});
+    inline u16 add_group_track(const Track& tr, u16 nextHead = INVALID_U16) noexcept {
+        if (groupTrackCount >= 65534u) return INVALID_U16;
+        const u16 idx = static_cast<u16>(groupTrackCount++);
+        if (groupTrackCount > groupTracks.capacity()) [[unlikely]] {
+            groupTracks.ensure_capacity(groupTrackCount, Track{});
+            groupTrackNext.ensure_capacity(groupTrackCount, INVALID_U16);
         }
-        animKfs[idx] = kf;
+        groupTracks[idx]    = tr;
+        groupTrackNext[idx] = nextHead;
         return idx;
     }
 
@@ -544,7 +514,10 @@ struct ScopeArena {
         float scaleX,
         float scaleY,
         LeafBoxFn&& getLiveLeafBox,
-        LeafHashFn&& getLiveLeafHash
+        LeafHashFn&& getLiveLeafHash,
+        const KfArena* kfArena = nullptr,
+        float liveBass = 0.0f,
+        const AudioMap* audio = nullptr
     ) noexcept {
         frameDynamicKey   = 0ULL;
         anyDynamicVisible = 0u;
@@ -562,7 +535,11 @@ struct ScopeArena {
 
             float dx = 0.0f, dy = 0.0f, rotDeg = 0.0f, sx = 1.0f, sy = 1.0f, op = gd.baseOpacity;
             if (g < animTracks.capacity() && animTracks[g].hasTrack != 0u) {
-                animTracks[g].sample(nowMs, gd.baseOpacity, animKfs.data(), dx, dy, rotDeg, sx, sy, op);
+                animTracks[g].sample(
+                    nowMs, gd.baseOpacity,
+                    groupTracks.data(), groupTrackNext.data(), groupTrackCount,
+                    kfArena, liveBass, audio,
+                    dx, dy, rotDeg, sx, sy, op);
             }
 
             const float locX = gd.localX * scaleX;

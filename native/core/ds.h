@@ -1583,19 +1583,10 @@ struct alignas(64) Horner {
         push_cubic(slot, regAddr, a, 0.0f, 3.0f * d, -2.0f * d);
     }
 
-    // Branchless polynomial basis bake matching eval_quad_easing bit-for-bit:
-    // mode: 0=Linear, 1=EaseIn, 2=EaseOut, 3=EaseInOut[0..0.5), 4=EaseInOut[0.5..1]
-    inline void bake_quad_mode(u32 mode, u16 slot, u8 regAddr, float a, float b) noexcept {
-        static constexpr MultiArray<float, 5, 3> kBasis = {{
-            {{ 0.0f,  1.0f,  0.0f }}, // 0: Linear     (0 + 1*t + 0*t^2)
-            {{ 0.0f,  0.0f,  1.0f }}, // 1: EaseIn     (0 + 0*t + 1*t^2)
-            {{ 0.0f,  2.0f, -1.0f }}, // 2: EaseOut    (0 + 2*t - 1*t^2)
-            {{ 0.0f,  0.0f,  2.0f }}, // 3: EaseInOutL (0 + 0*t + 2*t^2)
-            {{-1.0f,  4.0f, -2.0f }}  // 4: EaseInOutH (-1 + 4*t - 2*t^2)
-        }};
+    // Universal degree-3 polynomial basis bake: Val(tau) = a + (b - a) * (((k[3]*tau + k[2])*tau + k[1])*tau + k[0])
+    [[gnu::always_inline]] inline void bake_cubic_coeffs(const float k[4], u16 slot, u8 regAddr, float a, float b) noexcept {
         const float d = b - a;
-        const auto& m = kBasis[mode];
-        push_cubic(slot, regAddr, a + d * m[0], d * m[1], d * m[2], 0.0f);
+        push_cubic(slot, regAddr, a + d * k[0], d * k[1], d * k[2], d * k[3]);
     }
 
     // Compile-time unrolled SIMD128 Horner FMA (0 loop-bound branches -> < 15ns for 64 tracks!)

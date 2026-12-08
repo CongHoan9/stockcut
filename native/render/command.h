@@ -695,9 +695,9 @@ private:
         const Vec4f*    const evalBox4   = pos.eval_box4_ptr();
         const Vec4f*    const evalXform4 = pos.eval_xform4_ptr();
         const EvalMeta* const evalMeta   = pos.eval_meta_ptr();
-        const Mask& evalVisBB            = pos.eval_visible_bb();
-        const Mask& evalCustPivotBB      = pos.eval_custom_pivot_bb();
-        const Mask& evalNonZeroRotBB     = pos.eval_non_zero_rot_bb();
+        const auto evalVisBB             = pos.eval_visible_bb();
+        const auto evalCustPivotBB       = pos.eval_custom_pivot_bb();
+        const auto evalNonZeroRotBB      = pos.eval_non_zero_rot_bb();
 
         const auto compute_slot_caps_flags = [&](
             u32 slot, u8 baseFlags, u8 renderMode, u32 texId, float quadW, float quadH, float alpha
@@ -1083,7 +1083,7 @@ private:
         const auto textActiveExpr =
             (active - culledSlotsBB) & pos.template by_type_bb<MediaType::Text>();
         const bool hasActiveText = textActiveExpr.any();
-        const Mask& bgTypeBB = pos.template by_type_bb<MediaType::Background>();
+        const auto bgTypeBB = pos.template by_type_bb<MediaType::Background>();
         const bool hasBgCandidate = (active & bgTypeBB).any();
 
         constexpr bool kSameRegimeKnown = (Gen == QuadGen::PATCH_GENERAL);
@@ -1389,7 +1389,7 @@ private:
                     const u32 bgInsertRank = pos.base_bg_insert_rank();
                     u16 bgPos = static_cast<u16>(n);
                     u8 varMask = 0u;
-                    const auto& contBB = pos.continuous_tracks_bb();
+                    const auto contBB = pos.continuous_tracks_bb();
                     for (u32 i = 0u; i < n; ++i) {
                         if (bgPos == n && (packed[i] >> 16u) >= bgInsertRank) bgPos = static_cast<u16>(i);
                         const u16 s = static_cast<u16>(packed[i] & 0xFFFFu);

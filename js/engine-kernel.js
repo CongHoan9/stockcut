@@ -421,7 +421,7 @@
                         }
                         const isDynamic = ((dynWord & maskBit) !== 0n) ||
                             Boolean(tlItem && (
-                                (Array.isArray(tlItem.keyframes) && tlItem.keyframes.length > 1) ||
+                                (tlItem.tracks && typeof tlItem.tracks === 'object' && Object.keys(tlItem.tracks).length > 0) ||
                                 Array.isArray(tlItem.spans) || Array.isArray(tlItem.inlines) ||
                                 tlItem.onInit !== undefined || tlItem.onAdd !== undefined ||
                                 tlItem.spin || tlItem.spinSpeed ||

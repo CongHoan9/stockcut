@@ -14,9 +14,10 @@
 #pragma once
 #include "duration.h"
 #include "core/memory.h"
+#include "core/concepts.h"
 
 namespace stockcut {
-template <typename Mask> class Position;
+template <law::Bitset Mask> class Position;
 class TemplateArena;
 class EngineManager;
 class Render;
@@ -37,7 +38,8 @@ enum ProjectCompileStatus : u32 {
     PROJECT_COMPILE_TEMPLATE_CAPACITY_EXCEEDED = 6,
     PROJECT_COMPILE_FIELD_CAPACITY_EXCEEDED = 7,
     PROJECT_COMPILE_INVALID_TIMELINE_TIME = 8,
-    PROJECT_COMPILE_INPUT_CAPACITY_EXCEEDED = 9
+    PROJECT_COMPILE_INPUT_CAPACITY_EXCEEDED = 9,
+    PROJECT_COMPILE_INVALID_SYNTAX = 10
 };
 constexpr u32 PROJECT_COMPILE_MAX_SCENE_LEAVES = 8192;
 constexpr u32 PROJECT_COMPILE_MAX_TEMPLATES = 128;

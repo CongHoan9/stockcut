@@ -26,13 +26,13 @@
         {
             key: 'div',
             purpose: 'Container nhóm lớp con & bố cục Flexbox / Grid',
-            fields: 'inlines: [...], display, padding, gap, width, height, border-radius, overflow, keyframes',
+            fields: 'inlines: [...], display, padding, gap, width, height, border-radius, overflow, tracks, curves',
             copy: '"type": "div", "start": 0, "end": "100%", "left": "50%", "top": "50%", "width": "700px", "height": "700px", "inlines": []'
         },
         {
             key: 'image',
             purpose: 'Ảnh tĩnh GPU Texture (PNG / JPG / WebP)',
-            fields: 'src, object-fit, object-position, border-radius, mask-image, clip-path, keyframes',
+            fields: 'src, object-fit, object-position, border-radius, mask-image, clip-path, tracks, curves',
             copy: '"type": "image", "src": "Asset/image/HotelRoom.png", "start": 0, "end": 5000, "left": "50%", "top": "50%", "width": "100%", "height": "100%", "object-fit": "cover"'
         },
         {
@@ -163,12 +163,12 @@
 
     const WIKI_MOTION_GROUPS = [
         {
-            title: 'KEYFRAMES & EASING',
-            sub: 'Nội suy SIMD128 tự động trên mọi thuộc tính số & màu',
+            title: 'TRACKS & CURVES',
+            sub: 'Đồ thị keyframe theo từng thuộc tính và từng đoạn (6 họ đường cong + SIMD128 Poly4)',
             rows: [
-                { key: 'keyframes', cat: 'ANIM', catCls: 'wiki-cat-accent', val: '[{ offset, transform, opacity, ... }]', desc: 'Mảng mốc biến đổi: offset "0%".."100%" hoặc 0..1 hoặc ms', copy: '"keyframes": [{ "offset": "0%", "opacity": 0, "scale": 0.9 }, { "offset": "100%", "opacity": 1, "scale": 1 }]' },
-                { key: 'easing', cat: 'ANIM', catCls: 'wiki-cat-accent', val: 'linear | ease-in | ease-out | ease-in-out', desc: 'Đường cong tốc độ giữa các mốc keyframe', copy: '"easing": "ease-out"' },
-                { key: 'spinSpeed', cat: 'ANIM', catCls: 'wiki-cat-accent', val: 'deg / sec', desc: 'Xoay đều liên tục giải tích O(1) không cần keyframe', copy: '"spinSpeed": 36' }
+                { key: 'tracks', cat: 'ANIM', catCls: 'wiki-cat-accent', val: '{ prop: [{ at, value, curve?, outSlope?, inSlope? }] }', desc: 'Kênh chuyển động độc lập cho từng thuộc tính: at "0%"/"900ms", value, curve', copy: '"tracks": { "opacity": [{ "at": "0%", "value": 0, "curve": "out-cubic" }, { "at": "100%", "value": 1 }], "scale": [{ "at": "0%", "value": 0.9, "curve": "out-back(1.7)" }, { "at": "100%", "value": 1 }] }' },
+                { key: 'curves', cat: 'ANIM', catCls: 'wiki-cat-accent', val: '{ name: "spring(...) | fn(...) | cubic-bezier(...)" }', desc: 'Định nghĩa đường cong tái sử dụng theo tên (kế thừa từ root -> item -> span)', copy: '"curves": { "softSpring": "spring(140, 14, 1)", "bassPulse": "fn(u + 0.18 * sin(u * 6.283185) * (1.0 - u) * bass)" }' },
+                { key: 'spinSpeed', cat: 'ANIM', catCls: 'wiki-cat-accent', val: 'deg / sec', desc: 'Xoay đều liên tục giải tích O(1) không cần track', copy: '"spinSpeed": 36' }
             ]
         },
         {
@@ -225,10 +225,12 @@
                         width: '79%',
                         height: '79%',
                         'mask-image': 'radial-gradient(circle, transparent 29%, #000 30%)',
-                        keyframes: [
-                            { offset: '0%', transform: 'rotate(0deg)' },
-                            { offset: '100%', transform: 'rotate(360deg)' }
-                        ]
+                        tracks: {
+                            rotate: [
+                                { at: '0%', value: '0deg' },
+                                { at: '100%', value: '360deg' }
+                            ]
+                        }
                     }
                 ]
             }
@@ -257,7 +259,7 @@
             }
         },
         {
-            title: 'Image + Keyframes (Scale / Opacity / Rotate)',
+            title: 'Image + Tracks (Scale / Opacity / Curves)',
             targetTab: 'timeline',
             obj: {
                 type: 'image',
@@ -270,11 +272,18 @@
                 height: '100%',
                 'object-fit': 'cover',
                 'z-index': 0,
-                keyframes: [
-                    { offset: '0%', opacity: 0, transform: 'scale(1.08)', easing: 'ease-out' },
-                    { offset: '20%', opacity: 1, transform: 'scale(1.0)' },
-                    { offset: '100%', opacity: 1, transform: 'scale(1.04)' }
-                ]
+                tracks: {
+                    opacity: [
+                        { at: '0%', value: 0, curve: 'out-cubic' },
+                        { at: '20%', value: 1 },
+                        { at: '100%', value: 1 }
+                    ],
+                    scale: [
+                        { at: '0%', value: 1.08, curve: 'out-cubic' },
+                        { at: '20%', value: 1.0 },
+                        { at: '100%', value: 1.04 }
+                    ]
+                }
             }
         },
         {

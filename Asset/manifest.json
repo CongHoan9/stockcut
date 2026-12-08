@@ -92,7 +92,14 @@
    "path": "/Asset/image/hoannaoh.png",
    "size": 1385511,
    "scope": "builtin"
+  },
+  {
+   "name": "Boss.png",
+   "path": "/Asset/image/Boss.png",
+   "size": 2588889,
+   "scope": "builtin"
   }
+
  ],
  "audio": [
   {

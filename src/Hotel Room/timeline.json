@@ -3,8 +3,8 @@
   "type": "div",
   "start": 0,
   "end": "100%",
-  "width": "700px",
-  "height": "700px",
+  "width": "600px",
+  "height": "600px",
   "left": "70%",
   "top": "50%",
   "z-index": 1,
@@ -19,16 +19,18 @@
     "height": "79%",
     "-webkit-mask-image": "radial-gradient(circle, transparent 29%)",
     "mask-image": "radial-gradient(circle, transparent 29%)",
-    "keyframes": [
-     {
-      "offset": "0%",
-      "transform": "rotate(0deg)"
-     },
-     {
-      "offset": "100%",
-      "transform": "rotate(360deg)"
-     }
-    ]
+    "tracks": {
+     "rotate": [
+      {
+       "at": "0%",
+       "value": "0deg"
+      },
+      {
+       "at": "100%",
+       "value": "360deg"
+      }
+     ]
+    }
    },
    {
     "type": "image",
@@ -42,8 +44,9 @@
     "type": "text",
     "content": "@hoan.naoh",
     "font-size": 50,
-    "left": "72cqw",
-    "top": "2cqh"
+    "left": "70cqw",
+    "top": "0cqh",
+    "rotate": 0
    }
   ]
  },
@@ -97,6 +100,18 @@
   ]
  },
  {
+  "type": "effect",
+  "effect": "water",
+  "amplitude": 0.1,
+  "speed": 1,
+  "frequency": 1.5,
+  "amp_mult": 1,
+  "octaves": 5,
+  "direction": -125,
+  "keep_edge": 1,
+  "z-index": 0
+ },
+ {
   "type": "background",
   "start": 0,
   "end": 3399,
@@ -147,6 +162,97 @@
   "width": "100vw",
   "height": "100vh",
   "z-index": 0
+ },
+ {
+  "type": "effect",
+  "effect": "rain_drop_pro",
+  "strength": 1,
+  "blur_type": "glass",
+  "blur": 0,
+  "inlines": [
+   {
+    "layer": "static1",
+    "enabled": false,
+    "amount": 0.5,
+    "intensity": 1,
+    "scale": 4,
+    "noise": 1.2,
+    "speed": 0.2
+   },
+   {
+    "layer": "static2",
+    "enabled": false,
+    "amount": 0.5,
+    "intensity": 1,
+    "scale": 1.5,
+    "noise": 1.2,
+    "speed": 0.1
+   },
+   {
+    "layer": "dynamic",
+    "enabled": false,
+    "amount": 0.6,
+    "intensity": 1,
+    "scale": 1,
+    "speed": 0.2
+   },
+   {
+    "layer": "trail",
+    "enabled": false,
+    "seed": 0,
+    "speed": 1,
+    "amount": 30,
+    "intensity": 0.8,
+    "scale": 1,
+    "start_size": [
+     0.3,
+     0.5
+    ],
+    "spread": 0.45,
+    "start_lifetime": [
+     1,
+     10
+    ],
+    "start_speed": [
+     0,
+     5
+    ],
+    "direction": 0,
+    "radial": 0.2,
+    "offset": 0,
+    "noise": 0.2,
+    "prewarm": true
+   },
+   {
+    "layer": "trail2",
+    "enabled": false,
+    "seed": 0,
+    "strength": 0.3,
+    "amount": 25,
+    "speed": [
+     5,
+     15
+    ],
+    "scale": [
+     2,
+     5
+    ],
+    "intensity": [
+     0.6,
+     1
+    ],
+    "rotation": 0,
+    "random_rotation": 0.1,
+    "random_pos": 1,
+    "tint": [
+     0,
+     0,
+     0,
+     1
+    ]
+   }
+  ],
+  "z-index": 2
  },
  {
   "type": "text",
@@ -276,19 +382,21 @@
   "start": 0,
   "end": 13800,
   "src": "C:/Users/84352/Desktop/Video/Asset/audio/Hotel Room.mp3",
-  "keyframes": [
-   {
-    "volume": 1,
-    "offset": 0
-   },
-   {
-    "volume": 1,
-    "offset": 12800
-   },
-   {
-    "volume": 0,
-    "offset": 13800
-   }
-  ]
+  "tracks": {
+   "volume": [
+    {
+     "at": "0ms",
+     "value": 1
+    },
+    {
+     "at": "12800ms",
+     "value": 1
+    },
+    {
+     "at": "13800ms",
+     "value": 0
+    }
+   ]
+  }
  }
 ]

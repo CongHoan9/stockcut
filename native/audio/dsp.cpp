@@ -95,6 +95,7 @@ struct AudioDsp {
     alignas(64) MultiArray<AudioSlot, MAX_AUDIO_TRACKS> tracks{};
     alignas(16) SyncInfo                                syncResult{};
     alignas(16) MultiArray<VolEnv, MAX_AUDIO_TRACKS>    volumeEnvelopes{};
+    KfArena kfArena{};
 
     inline AudioSlot& track_slot(u32 slot) noexcept {
         return tracks[slot & (MAX_AUDIO_TRACKS - 1u)];
@@ -109,18 +110,23 @@ struct AudioDsp {
             tr.bakedVal.right_sentinel(0)      = tr.baseVolume;
             tr.bakedInvSpan.left_sentinel()    = 0.0f;
             tr.bakedInvSpan.right_sentinel(0)  = 0.0f;
+            tr.bakedCurve.left_sentinel()      = curve::CURVE_LINEAR;
+            tr.bakedCurve.right_sentinel(0)    = curve::CURVE_LINEAR;
             tr.lastKfCursor                    = 0u;
             return;
         }
         const i32* srcOff   = tr.volKfOffsetMs.data();
         const float* srcVal = tr.volKfVal.data();
+        const u32* srcCrv   = tr.volKfCurve.data();
         i32* dstOff         = tr.bakedOffsetMs.data();
         float* dstVal       = tr.bakedVal.data();
         float* dstInv       = tr.bakedInvSpan.data();
+        u32* dstCrv         = tr.bakedCurve.data();
         for (u32 k = 0; k < n; ++k) {
             dstOff[k] = srcOff[k];
             dstVal[k] = srcVal[k] * tr.baseVolume;
-            if (k + 1u < n) {
+            dstCrv[k] = srcCrv[k];
+            if (k + 1u < n && (srcCrv[k] & curve::CURVE_KIND_MASK) != curve::CURVE_HOLD) {
                 const i32 span = srcOff[k + 1u] - srcOff[k];
                 dstInv[k] = (span > 0) ? (1.0f / static_cast<float>(span)) : 0.0f;
             } else {
@@ -130,9 +136,11 @@ struct AudioDsp {
         tr.bakedOffsetMs.left_sentinel()   = KF_GATEKEEPER_MIN_I32;
         tr.bakedVal.left_sentinel()        = dstVal[0];
         tr.bakedInvSpan.left_sentinel()    = 0.0f;
+        tr.bakedCurve.left_sentinel()      = curve::CURVE_LINEAR;
         tr.bakedOffsetMs.right_sentinel(n) = KF_GATEKEEPER_MAX_I32;
         tr.bakedVal.right_sentinel(n)      = dstVal[n - 1u];
         tr.bakedInvSpan.right_sentinel(n)  = 0.0f;
+        tr.bakedCurve.right_sentinel(n)    = curve::CURVE_LINEAR;
         if (tr.lastKfCursor > n) tr.lastKfCursor = 0u;
     }
 
@@ -160,6 +168,7 @@ struct AudioDsp {
 
     void reset_tracks() noexcept {
         tracks.clear();
+        kfArena.reset_cursor();
         std::memset(&syncResult, 0, sizeof(syncResult));
         volumeEnvelopes.clear();
         for (AudioSlot* tr = tracks.begin(), *const trEnd = tracks.end(); tr < trEnd; ++tr) {
@@ -185,11 +194,12 @@ struct AudioDsp {
         update_volume_envelope(slot & (MAX_AUDIO_TRACKS - 1u));
     }
 
-    void set_vol_kf(u32 slot, u32 kfIdx, i32 offsetMs, float volume) noexcept {
+    void set_vol_kf(u32 slot, u32 kfIdx, i32 offsetMs, float volume, u32 curveTok = 0u) noexcept {
         AudioSlot& tr = track_slot(slot);
         const u32 safeKf = kfIdx & (MAX_AUDIO_VOL_KF - 1u);
         tr.volKfOffsetMs[safeKf] = offsetMs;
         tr.volKfVal[safeKf]      = volume;
+        tr.volKfCurve[safeKf]    = curveTok;
         update_volume_envelope(slot & (MAX_AUDIO_TRACKS - 1u));
     }
 };
@@ -241,6 +251,10 @@ void audio_tracks_reset() {
     default_audio_dsp().reset_tracks();
 }
 
+KfArena& audio_kf_arena() noexcept {
+    return default_audio_dsp().kfArena;
+}
+
 template <MediaType Type>
 void audio_track_configure(u32 slot, i64 startMs, i64 endMs, float trimOffsetSec, float baseVolume, u32 volKfCount) {
     default_audio_dsp().configure_track<Type>(slot, startMs, endMs, trimOffsetSec, baseVolume, volKfCount);
@@ -249,8 +263,8 @@ void audio_track_configure(u32 slot, i64 startMs, i64 endMs, float trimOffsetSec
 template void audio_track_configure<MediaType::Audio>(u32, i64, i64, float, float, u32);
 template void audio_track_configure<MediaType::Video>(u32, i64, i64, float, float, u32);
 
-void audio_track_set_vol_kf(u32 slot, u32 kfIdx, i32 offsetMs, float volume) {
-    default_audio_dsp().set_vol_kf(slot, kfIdx, offsetMs, volume);
+void audio_track_set_vol_kf(u32 slot, u32 kfIdx, i32 offsetMs, float volume, u32 curveTok) {
+    default_audio_dsp().set_vol_kf(slot, kfIdx, offsetMs, volume, curveTok);
 }
 
 SyncInfo* audio_get_sync_result_ptr() {
@@ -265,8 +279,32 @@ inline float evaluate_audio_volume(AudioSlot& tr, double timelineNowMs) noexcept
     const i32 relMs = static_cast<i32>(timelineNowMs - static_cast<double>(tr.startMs));
     const u32 idx = tr.bakedOffsetMs.walk_cursor(tr.lastKfCursor, relMs, [](i32 t) noexcept { return t; });
     tr.lastKfCursor = idx;
-    const float alpha = static_cast<float>(relMs - tr.bakedOffsetMs.sentinel_at(idx)) * tr.bakedInvSpan.sentinel_at(idx);
-    return tr.bakedVal.sentinel_at(idx) + (tr.bakedVal.sentinel_at(idx + 1u) - tr.bakedVal.sentinel_at(idx)) * alpha;
+    const float invSpan = tr.bakedInvSpan.sentinel_at(idx);
+    const float v0      = tr.bakedVal.sentinel_at(idx);
+    if (invSpan == 0.0f) return v0;
+    const float v1      = tr.bakedVal.sentinel_at(idx + 1u);
+    const i32   t0      = tr.bakedOffsetMs.sentinel_at(idx);
+    const i32   t1      = tr.bakedOffsetMs.sentinel_at(idx + 1u);
+    const float alpha   = static_cast<float>(relMs - t0) * invSpan;
+    const u32   segTok  = tr.bakedCurve.sentinel_at(idx);
+    if (segTok == curve::CURVE_LINEAR) {
+        return v0 + (v1 - v0) * alpha;
+    }
+    const auto& pos    = timeline_position();
+    const auto& arena  = default_audio_dsp().kfArena;
+    const float relSec = static_cast<float>(relMs - t0) * 0.001f;
+    const float spSec  = static_cast<float>(t1 - t0) * 0.001f;
+    const float nowSec = static_cast<float>(timelineNowMs * 0.001);
+    const float bass   = ((segTok & curve::CURVE_FLAG_DYNAMIC) != 0u)
+        ? pos.music_script().sample_level(timelineNowMs)
+        : 0.0f;
+    if ((segTok & curve::CURVE_FLAG_VALUE_SPACE) != 0u) {
+        return clamp(curve::eval_scalar(
+            segTok, arena, alpha, relSec, spSec, nowSec, bass, v0, v1, &pos.music_script()), 0.0f, 4.0f);
+    }
+    const float w = curve::eval_scalar(
+        segTok, arena, alpha, relSec, spSec, nowSec, bass, 0.0f, 1.0f, &pos.music_script());
+    return clamp(v0 + (v1 - v0) * w, 0.0f, 4.0f);
 }
 
 template <bool PlayMode, bool IsPaused, bool IsSeeking>
@@ -572,10 +610,31 @@ void timeline_build_audio_volume_envelope(
         // Match preview's sentinel evaluation at t=0. Holding the first point
         // before its timestamp avoids an export-only ramp from baseVolume.
         const u32 cursor = track.bakedOffsetMs.walk_cursor(0u, 0, [](i32 t) noexcept { return t; });
-        const float alpha = -static_cast<float>(track.bakedOffsetMs.sentinel_at(cursor)) *
-                            track.bakedInvSpan.sentinel_at(cursor);
-        envelope.initialVolume = track.bakedVal.sentinel_at(cursor) +
-            (track.bakedVal.sentinel_at(cursor + 1u) - track.bakedVal.sentinel_at(cursor)) * alpha;
+        const float invSpan = track.bakedInvSpan.sentinel_at(cursor);
+        const float v0      = track.bakedVal.sentinel_at(cursor);
+        if (invSpan == 0.0f) {
+            envelope.initialVolume = v0;
+        } else {
+            const float v1    = track.bakedVal.sentinel_at(cursor + 1u);
+            const i32   t0    = track.bakedOffsetMs.sentinel_at(cursor);
+            const i32   t1    = track.bakedOffsetMs.sentinel_at(cursor + 1u);
+            const float alpha = -static_cast<float>(t0) * invSpan;
+            const u32 segTok  = track.bakedCurve.sentinel_at(cursor);
+            if (segTok == curve::CURVE_LINEAR) {
+                envelope.initialVolume = v0 + (v1 - v0) * alpha;
+            } else {
+                const float w = ((segTok & curve::CURVE_FLAG_VALUE_SPACE) != 0u)
+                    ? curve::eval_scalar(
+                          segTok, default_audio_dsp().kfArena, alpha,
+                          -static_cast<float>(t0) * 0.001f, static_cast<float>(t1 - t0) * 0.001f,
+                          static_cast<float>(track.startMs) * 0.001f, 0.0f, v0, v1, nullptr)
+                    : (v0 + (v1 - v0) * curve::eval_scalar(
+                          segTok, default_audio_dsp().kfArena, alpha,
+                          -static_cast<float>(t0) * 0.001f, static_cast<float>(t1 - t0) * 0.001f,
+                          static_cast<float>(track.startMs) * 0.001f, 0.0f, 0.0f, 1.0f, nullptr));
+                envelope.initialVolume = clamp(w, 0.0f, 4.0f);
+            }
+        }
         for (u32 i = 0; i < count; ++i) {
             // Past points are already represented by initialVolume, so WebAudio
             // never receives automation events before the clip starts.

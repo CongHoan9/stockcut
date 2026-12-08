@@ -9,7 +9,7 @@ const ROOT = path.resolve(__dirname, '..');
 const runtimeFactory = require(path.join(ROOT, 'js', 'stockcut_runtime.js'));
 const wasmBytes = fs.readFileSync(path.join(ROOT, 'js', 'stockcut.wasm'));
 
-const IN_NB = 25;
+const IN_NB = 27;
 const OUT_COUNT = 10;
 const IN_STRIDE_F32 = IN_NB * 4;   // 100 floats = 400 bytes per 4-node chunk
 const OUT_STRIDE_F32 = OUT_COUNT * 4; // 40 floats = 160 bytes per 4-node chunk
@@ -570,10 +570,20 @@ async function main() {
                     color: col
                 };
                 if (isMoving) {
-                    item.keyframes = [
-                        { time: 0, left: `${(i * 19) % 1800}px`, top: `${(i * 13) % 980}px`, opacity: 0.9 },
-                        { time: 5000, left: `${((i * 19) + 120) % 1800}px`, top: `${((i * 13) + 80) % 980}px`, opacity: 0.9 }
-                    ];
+                    item.tracks = {
+                        left: [
+                            { at: '0ms', value: `${(i * 19) % 1800}px` },
+                            { at: '5000ms', value: `${((i * 19) + 120) % 1800}px` }
+                        ],
+                        top: [
+                            { at: '0ms', value: `${(i * 13) % 980}px` },
+                            { at: '5000ms', value: `${((i * 13) + 80) % 980}px` }
+                        ],
+                        opacity: [
+                            { at: '0ms', value: 0.9 },
+                            { at: '5000ms', value: 0.9 }
+                        ]
+                    };
                 }
                 items.push(item);
             }

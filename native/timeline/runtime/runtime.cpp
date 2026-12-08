@@ -722,10 +722,10 @@ bool parseSlotPostFxConfigImpl(
 
     if (item.effect == EffectKind::Zoom ||
         item.effect == EffectKind::Shake) {
-        u32 keyframesStart = 0;
-        u32 keyframesEnd = 0;
+        u32 tracksStart = 0;
+        u32 tracksEnd = 0;
         if (item.effect == EffectKind::Zoom &&
-            json.field(itemStart, "keyframes", keyframesStart, keyframesEnd))
+            json.field(itemStart, "tracks", tracksStart, tracksEnd))
             return false;
         bool bassSource = false;
         if (!readEffectBassSource(json, itemStart, params, bassSource))

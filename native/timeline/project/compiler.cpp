@@ -99,6 +99,456 @@ namespace stockcut::timeline::project
             return false;
         }
 
+        [[nodiscard]] inline u32 jsonContainerBodyStart(const JsonReader& json, u32 s, u32 e) noexcept {
+            const char* d = json.data();
+            while (s < e && curve::is_space_ch(d[s])) ++s;
+            return (s < e) ? (s + 1u) : e;
+        }
+
+        // Scoped Declarative Curve Registry ("curves": { "name": "spec" }) with Lexical Inheritance
+        struct CurveTable {
+            static constexpr u32 MAX_ENTRIES = 32u;
+            MultiArray<u64, MAX_ENTRIES> hashes{};
+            MultiArray<u32, MAX_ENTRIES> tokens{};
+            u32 count = 0u;
+            const CurveTable* parent = nullptr;
+
+            explicit CurveTable(const CurveTable* parentTable = nullptr) noexcept
+                : parent(parentTable) {}
+
+            [[nodiscard]] static inline u64 hashName64(const char* s, u32 n) noexcept {
+                u64 h = FNV1A_64_OFFSET;
+                for (u32 i = 0u; i < n; ++i) h = fnv1a_64_step(h, static_cast<u8>(s[i]));
+                return h;
+            }
+
+            [[nodiscard]] inline u32 findLocal(const char* name, u32 len) const noexcept {
+                if (!name || len == 0u) return curve::CURVE_INVALID;
+                const u64 h = hashName64(name, len);
+                for (u32 i = count; i > 0u; --i) {
+                    if (hashes[i - 1u] == h) return tokens[i - 1u];
+                }
+                return curve::CURVE_INVALID;
+            }
+
+            [[nodiscard]] inline u32 resolve(
+                KfArena& arena, const char* spec, u32 len
+            ) const noexcept {
+                if (!spec) return curve::CURVE_INVALID;
+                while (len > 0u && curve::is_space_ch(*spec)) { ++spec; --len; }
+                while (len > 0u && curve::is_space_ch(spec[len - 1u])) --len;
+                if (len == 0u) return curve::CURVE_INVALID;
+
+                for (const CurveTable* cur = this; cur != nullptr; cur = cur->parent) {
+                    const u32 found = cur->findLocal(spec, len);
+                    if (found != curve::CURVE_INVALID) return found;
+                }
+                return curve::parse(arena, spec, len);
+            }
+
+            [[nodiscard]] inline u32 resolveField(
+                KfArena& arena, const JsonReader& json, u32 valStart, u32 valEnd
+            ) const noexcept {
+                MultiArray<char, 512> specBuf{};
+                if (!json.readStringValue(valStart, valEnd, specBuf.data(), static_cast<u32>(specBuf.size()))) {
+                    return curve::CURVE_INVALID;
+                }
+                const u32 specLen = static_cast<u32>(std::strlen(specBuf.data()));
+                return resolve(arena, specBuf.data(), specLen);
+            }
+
+            [[nodiscard]] inline bool load(
+                const JsonReader& json, u32 objStart, KfArena& arena
+            ) noexcept {
+                u32 cs = 0u, ce = 0u;
+                if (!json.field(objStart, "curves", cs, ce)) return true;
+                if (!json.isObject(cs, ce)) return false;
+
+                MultiArray<char, 64>  keyBuf{};
+                MultiArray<char, 512> valBuf{};
+                u32 cursor = jsonContainerBodyStart(json, cs, ce);
+                u32 ks = 0u, ke = 0u, vs = 0u, ve = 0u;
+                while (json.nextObjectField(cursor, ce, ks, ke, vs, ve)) {
+                    if (!json.readStringValue(ks, ke, keyBuf.data(), static_cast<u32>(keyBuf.size()))) return false;
+                    if (!json.readStringValue(vs, ve, valBuf.data(), static_cast<u32>(valBuf.size()))) return false;
+                    const u32 keyLen = static_cast<u32>(std::strlen(keyBuf.data()));
+                    const u32 valLen = static_cast<u32>(std::strlen(valBuf.data()));
+                    if (keyLen == 0u || valLen == 0u) return false;
+
+                    // Allow aliasing a parent curve OR baking any 6-family curve spec
+                    const u32 tok = parent
+                        ? parent->resolve(arena, valBuf.data(), valLen)
+                        : curve::parse(arena, valBuf.data(), valLen);
+                    if (tok == curve::CURVE_INVALID) return false;
+
+                    const u64 kh = hashName64(keyBuf.data(), keyLen);
+                    bool updated = false;
+                    for (u32 i = 0u; i < count; ++i) {
+                        if (hashes[i] == kh) {
+                            tokens[i] = tok;
+                            updated = true;
+                            break;
+                        }
+                    }
+                    if (!updated) {
+                        if (count >= MAX_ENTRIES) return false;
+                        hashes[count] = kh;
+                        tokens[count] = tok;
+                        ++count;
+                    }
+                }
+                return true;
+            }
+        };
+
+        struct ParsedTrackPointMeta {
+            u32    origIdx     = 0u;
+            i32    offsetMs    = 0;
+            u32    valueStart  = 0u;
+            u32    valueEnd    = 0u;
+            u32    curveToken  = curve::CURVE_LINEAR;
+            double outSlope    = 0.0;
+            double inSlope     = 0.0;
+            bool   hasCurve    = false;
+            bool   hasOutSlope = false;
+            bool   hasInSlope  = false;
+        };
+
+        [[nodiscard]] inline bool resolveTrackAtMs(
+            const JsonReader& json,
+            u32 atStart,
+            u32 atEnd,
+            double durationMs,
+            bool allowUnresolvedPercent,
+            i32& outOffsetMs
+        ) noexcept {
+            double rawTime = 0.0;
+            if (!json.timeValue(atStart, atEnd, rawTime) || !std::isfinite(rawTime)) {
+                return false;
+            }
+            if (json.valueIsPercent(atStart, atEnd)) {
+                const double frac = rawTime / DEFAULT_DURATION_1H_MS;
+                if (std::isfinite(durationMs) && durationMs >= 0.0) {
+                    const double ms = frac * durationMs;
+                    if (!std::isfinite(ms)) return false;
+                    outOffsetMs = static_cast<i32>(std::llround(ms));
+                    return true;
+                }
+                if (allowUnresolvedPercent) {
+                    outOffsetMs = static_cast<i32>(std::llround(frac * 1000.0));
+                    return true;
+                }
+                if (std::fabs(rawTime) < 1e-9) {
+                    outOffsetMs = 0;
+                    return true;
+                }
+                return false;
+            }
+            outOffsetMs = static_cast<i32>(std::llround(rawTime));
+            return true;
+        }
+
+        // Strict single-contract parser for { "at": ..., "value": ..., "curve"?: ..., "outSlope"?: ..., "inSlope"?: ... }
+        [[nodiscard]] inline bool parseStrictTrackPoint(
+            const JsonReader& json,
+            u32 ptStart,
+            u32 ptEnd,
+            u32 origIdx,
+            double durationMs,
+            bool allowUnresolvedPercent,
+            const CurveTable& curves,
+            KfArena& arena,
+            ParsedTrackPointMeta& outMeta
+        ) noexcept {
+            if (!json.isObject(ptStart, ptEnd)) return false;
+            outMeta = ParsedTrackPointMeta{};
+            outMeta.origIdx = origIdx;
+
+            bool hasAt = false;
+            bool hasVal = false;
+            u32 atS = 0u, atE = 0u;
+            u32 cursor = jsonContainerBodyStart(json, ptStart, ptEnd);
+            u32 ks = 0u, ke = 0u, vs = 0u, ve = 0u;
+            MultiArray<char, 32> keyBuf{};
+
+            while (json.nextObjectField(cursor, ptEnd, ks, ke, vs, ve)) {
+                if (!json.readStringValue(ks, ke, keyBuf.data(), static_cast<u32>(keyBuf.size()))) {
+                    return false;
+                }
+                if (cstr_equal(keyBuf.data(), "at")) {
+                    if (hasAt) return false;
+                    hasAt = true;
+                    atS = vs;
+                    atE = ve;
+                } else if (cstr_equal(keyBuf.data(), "value")) {
+                    if (hasVal || vs >= ve) return false;
+                    hasVal = true;
+                    outMeta.valueStart = vs;
+                    outMeta.valueEnd   = ve;
+                } else if (cstr_equal(keyBuf.data(), "curve")) {
+                    if (outMeta.hasCurve) return false;
+                    const u32 tok = curves.resolveField(arena, json, vs, ve);
+                    if (tok == curve::CURVE_INVALID) return false;
+                    outMeta.curveToken = tok;
+                    outMeta.hasCurve   = true;
+                } else if (cstr_equal(keyBuf.data(), "outSlope")) {
+                    if (outMeta.hasOutSlope) return false;
+                    double s = 0.0;
+                    if (!json.valueNumber(vs, ve, s) || !std::isfinite(s)) return false;
+                    outMeta.outSlope    = s;
+                    outMeta.hasOutSlope = true;
+                } else if (cstr_equal(keyBuf.data(), "inSlope")) {
+                    if (outMeta.hasInSlope) return false;
+                    double s = 0.0;
+                    if (!json.valueNumber(vs, ve, s) || !std::isfinite(s)) return false;
+                    outMeta.inSlope    = s;
+                    outMeta.hasInSlope = true;
+                } else {
+                    // Reject any alias/legacy key ("v", "val", "offset", "offsetMs", "time", "t", "ms", "easing", ...)
+                    return false;
+                }
+            }
+            if (!hasAt || !hasVal) return false;
+            return resolveTrackAtMs(json, atS, atE, durationMs, allowUnresolvedPercent, outMeta.offsetMs);
+        }
+
+        inline void sortAndResolveTrackSegments(
+            ParsedTrackPointMeta* pts,
+            u32 count,
+            KfArena& arena,
+            u32* outSegCurves
+        ) noexcept {
+            for (u32 i = 1u; i < count; ++i) {
+                const ParsedTrackPointMeta key = pts[i];
+                u32 j = i;
+                while (j > 0u &&
+                       (pts[j - 1u].offsetMs > key.offsetMs ||
+                        (pts[j - 1u].offsetMs == key.offsetMs && pts[j - 1u].origIdx > key.origIdx))) {
+                    pts[j] = pts[j - 1u];
+                    --j;
+                }
+                pts[j] = key;
+            }
+            for (u32 i = 0u; i + 1u < count; ++i) {
+                const ParsedTrackPointMeta& a = pts[i];
+                const ParsedTrackPointMeta& b = pts[i + 1u];
+                if (a.hasCurve) {
+                    outSegCurves[i] = a.curveToken;
+                } else if (a.hasOutSlope || b.hasInSlope || a.hasInSlope) {
+                    const double m0 = a.hasOutSlope ? a.outSlope : 0.0;
+                    const double m1 = b.hasInSlope ? b.inSlope : (a.hasInSlope ? a.inSlope : 0.0);
+                    outSegCurves[i] = curve::bake_hermite(arena, m0, m1);
+                } else {
+                    outSegCurves[i] = curve::CURVE_LINEAR;
+                }
+            }
+            if (count > 0u) {
+                outSegCurves[count - 1u] = curve::CURVE_LINEAR;
+            }
+        }
+
+        template <u32 MaxPts>
+        inline void sortAndResolveTrackSegments(
+            ParsedTrackPointMeta (&pts)[MaxPts],
+            u32 count,
+            KfArena& arena,
+            u32 (&outSegCurves)[MaxPts]
+        ) noexcept {
+            sortAndResolveTrackSegments(static_cast<ParsedTrackPointMeta*>(pts), count, arena, static_cast<u32*>(outSegCurves));
+        }
+
+        [[nodiscard]] inline bool parseTrackScalarOrPercent(
+            const JsonReader& json,
+            u32 valStart,
+            u32 valEnd,
+            bool clampUnit,
+            double& outVal
+        ) noexcept {
+            double v = 0.0;
+            if (json.valueIsPercent(valStart, valEnd)) {
+                double scaled = 0.0;
+                if (!json.timeValue(valStart, valEnd, scaled) || !std::isfinite(scaled)) return false;
+                v = scaled / DEFAULT_DURATION_1H_MS;
+            } else {
+                if (!json.valueNumber(valStart, valEnd, v) || !std::isfinite(v)) return false;
+            }
+            if (clampUnit) {
+                v = (v < 0.0) ? 0.0 : ((v > 1.0) ? 1.0 : v);
+            }
+            outVal = v;
+            return true;
+        }
+
+        [[nodiscard]] inline bool parseTrackAngleDeg(
+            const JsonReader& json,
+            u32 valStart,
+            u32 valEnd,
+            double& outDeg
+        ) noexcept {
+            double directNum = 0.0;
+            if (json.valueNumber(valStart, valEnd, directNum) && std::isfinite(directNum)) {
+                outDeg = directNum;
+                return true;
+            }
+            MultiArray<char, 64> txt{};
+            if (!json.readStringValue(valStart, valEnd, txt.data(), static_cast<u32>(txt.size()))) {
+                return false;
+            }
+            const char* s = txt.data();
+            while (*s && curve::is_space_ch(*s)) ++s;
+            char* endPtr = nullptr;
+            const double val = std::strtod(s, &endPtr);
+            if (!endPtr || endPtr == s || !std::isfinite(val)) return false;
+            const char* uPtr = endPtr;
+            while (*uPtr && curve::is_space_ch(*uPtr)) ++uPtr;
+            u32 uLen = static_cast<u32>(std::strlen(uPtr));
+            while (uLen > 0u && curve::is_space_ch(uPtr[uLen - 1u])) --uLen;
+            if (uLen == 0u || curve::eq_icase(uPtr, uLen, "deg")) {
+                outDeg = val;
+                return true;
+            }
+            if (curve::eq_icase(uPtr, uLen, "turn")) {
+                outDeg = val * 360.0;
+                return true;
+            }
+            if (curve::eq_icase(uPtr, uLen, "rad")) {
+                outDeg = val * (180.0 / 3.14159265358979323846);
+                return true;
+            }
+            if (curve::eq_icase(uPtr, uLen, "grad")) {
+                outDeg = val * 0.9;
+                return true;
+            }
+            return false;
+        }
+
+        [[nodiscard]] inline bool isForbiddenLegacySyntaxKey(const char* key) noexcept {
+            return cstr_equal(key, "keyframes") ||
+                   cstr_equal(key, "keyframe") ||
+                   cstr_equal(key, "keyFrames") ||
+                   cstr_equal(key, "spanKeyframes") ||
+                   cstr_equal(key, "easing");
+        }
+
+        [[nodiscard]] inline bool validateTracksObject(
+            const JsonReader& json,
+            u32 tracksStart,
+            u32 tracksEnd,
+            const CurveTable& curves,
+            KfArena& arena
+        ) noexcept {
+            if (!json.isObject(tracksStart, tracksEnd)) return false;
+            u32 tCur = jsonContainerBodyStart(json, tracksStart, tracksEnd);
+            u32 propKs = 0u, propKe = 0u, arrS = 0u, arrE = 0u;
+            MultiArray<char, 64> propKey{};
+            while (json.nextObjectField(tCur, tracksEnd, propKs, propKe, arrS, arrE)) {
+                if (!json.readStringValue(propKs, propKe, propKey.data(), static_cast<u32>(propKey.size())) ||
+                    propKey[0] == '\0') {
+                    return false;
+                }
+                if (!json.isArray(arrS, arrE)) return false;
+                u32 pCur = jsonContainerBodyStart(json, arrS, arrE);
+                u32 ptS = 0u, ptE = 0u;
+                u32 ptCount = 0u;
+                ParsedTrackPointMeta meta{};
+                while (json.nextArrayValue(pCur, arrE, ptS, ptE)) {
+                    if (!parseStrictTrackPoint(json, ptS, ptE, ptCount, 1000.0, true, curves, arena, meta)) {
+                        return false;
+                    }
+                    ++ptCount;
+                }
+                if (ptCount == 0u) return false;
+            }
+            return true;
+        }
+
+        [[nodiscard]] inline bool validateValueRecursive(
+            const JsonReader& json,
+            u32 valStart,
+            u32 valEnd,
+            const CurveTable& parentCurves,
+            KfArena& arena,
+            u32 depth
+        ) noexcept {
+            if (depth > 32u) return true;
+            if (json.isArray(valStart, valEnd)) {
+                u32 cur = jsonContainerBodyStart(json, valStart, valEnd);
+                u32 elS = 0u, elE = 0u;
+                while (json.nextArrayValue(cur, valEnd, elS, elE)) {
+                    if (!validateValueRecursive(json, elS, elE, parentCurves, arena, depth + 1u)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            if (!json.isObject(valStart, valEnd)) return true;
+
+            CurveTable localCurves(&parentCurves);
+            if (!localCurves.load(json, valStart, arena)) return false;
+
+            u32 cur = jsonContainerBodyStart(json, valStart, valEnd);
+            u32 ks = 0u, ke = 0u, vs = 0u, ve = 0u;
+            MultiArray<char, 64> keyBuf{};
+            while (json.nextObjectField(cur, valEnd, ks, ke, vs, ve)) {
+                if (!json.readStringValue(ks, ke, keyBuf.data(), static_cast<u32>(keyBuf.size()))) {
+                    return false;
+                }
+                if (isForbiddenLegacySyntaxKey(keyBuf.data())) {
+                    return false;
+                }
+                if (cstr_equal(keyBuf.data(), "tracks") || cstr_equal(keyBuf.data(), "spanTracks")) {
+                    if (!validateTracksObject(json, vs, ve, localCurves, arena)) {
+                        return false;
+                    }
+                    continue;
+                }
+                if (cstr_equal(keyBuf.data(), "curves")) {
+                    continue; // Already validated cleanly by localCurves.load(...)
+                }
+                if (json.isObject(vs, ve) || json.isArray(vs, ve)) {
+                    if (!validateValueRecursive(json, vs, ve, localCurves, arena, depth + 1u)) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
+        [[nodiscard]] inline bool validateProjectCurveAndTrackSyntax(
+            const JsonReader& json,
+            u32 timelineStart,
+            u32 timelineEnd
+        ) noexcept {
+            KfArena scratchArena;
+            CurveTable rootCurves(nullptr);
+            if (!rootCurves.load(json, 0u, scratchArena)) return false;
+
+            u32 cur = jsonContainerBodyStart(json, 0u, json.size());
+            u32 ks = 0u, ke = 0u, vs = 0u, ve = 0u;
+            MultiArray<char, 64> keyBuf{};
+            while (json.nextObjectField(cur, json.size(), ks, ke, vs, ve)) {
+                if (!json.readStringValue(ks, ke, keyBuf.data(), static_cast<u32>(keyBuf.size()))) {
+                    return false;
+                }
+                if (isForbiddenLegacySyntaxKey(keyBuf.data()) ||
+                    cstr_equal(keyBuf.data(), "tracks") ||
+                    cstr_equal(keyBuf.data(), "spanTracks")) {
+                    return false;
+                }
+                if (cstr_equal(keyBuf.data(), "curves")) {
+                    continue;
+                }
+                if (json.isObject(vs, ve) || json.isArray(vs, ve)) {
+                    if (!validateValueRecursive(json, vs, ve, rootCurves, scratchArena, 1u)) {
+                        return false;
+                    }
+                }
+            }
+            (void)timelineStart;
+            (void)timelineEnd;
+            return true;
+        }
+
         // Shared parser for "effects": [ "name" | { named OR anonymous 0-prop/N-prop effect + nested sub-effects } ]
         template <typename AttachFn>
         inline void compileEffectsArrayInto(
@@ -110,7 +560,8 @@ namespace stockcut::timeline::project
             Position<>* position = nullptr,
             u16 parentFxSlot = effect_catalog::FxArena::kInvalidSlot,
             u32 metaDepth = 0u,
-            txt::SpanDesc* outSpanDesc = nullptr
+            txt::SpanDesc* outSpanDesc = nullptr,
+            const CurveTable* parentCurves = nullptr
         ) noexcept {
             if (metaDepth >= 4u) return;
             u32 fxArrStart = 0u, fxArrEnd = 0u;
@@ -120,6 +571,10 @@ namespace stockcut::timeline::project
             auto& reg    = effect_registry::EffectRegistry::instance();
             auto& arena  = ownerPos.fx_arena();
             auto& engine = vm::VM::get();
+            CurveTable itemCurves(parentCurves);
+            if (position) {
+                (void)itemCurves.load(json, objStartNode, position->keyframe_arena_mut());
+            }
 
             u32 cursor = fxArrStart + 1u;
             u32 elStart = 0u, elEnd = 0u;
@@ -155,19 +610,11 @@ namespace stockcut::timeline::project
                 return -1;
             };
 
-            auto parseFxEasing = [](const char* s) noexcept -> u8 {
-                if (!s || !s[0]) return 0u;
-                if (cstr_equal(s, "ease-in"))     return 1u;
-                if (cstr_equal(s, "ease-out"))    return 2u;
-                if (cstr_equal(s, "ease-in-out")) return 3u;
-                return 0u;
-            };
-
-            auto compileFxKeyframes = [&](u32 oStart, u16 fxSlot, bool namedSchema) noexcept -> bool {
+            auto compileFxTracks = [&](u32 oStart, u16 fxSlot, bool namedSchema) noexcept -> bool {
                 if (!position || targetSlot == INVALID_U32 ||
                     fxSlot == effect_catalog::FxArena::kInvalidSlot) return false;
-                u32 kfArrS = 0u, kfArrE = 0u;
-                if (!json.field(oStart, "keyframes", kfArrS, kfArrE) || !json.isArray(kfArrS, kfArrE)) return false;
+                u32 trS = 0u, trE = 0u;
+                if (!json.field(oStart, "tracks", trS, trE) || !json.isObject(trS, trE)) return false;
 
                 const Fx& fx = arena.item(fxSlot);
                 const u32 fCnt = fx.floats();
@@ -179,98 +626,131 @@ namespace stockcut::timeline::project
                 effect_catalog::FxParamBlock baseState{};
                 std::memcpy(baseState.reg.data(), baseRegs, static_cast<usize>(copyCnt) * sizeof(float));
 
-                u8 defEasing = 0u;
-                u32 efS = 0u, efE = 0u;
-                if (json.field(oStart, "easing", efS, efE) &&
-                    json.readStringValue(efS, efE, tokBuf.data(), static_cast<u32>(tokBuf.size()))) {
-                    defEasing = parseFxEasing(tokBuf.data());
-                }
+                KfArena& kfArena = position->keyframe_arena_mut();
+                CurveTable fxCurves(&itemCurves);
+                (void)fxCurves.load(json, oStart, kfArena);
 
                 const TimelineItem& ownerIt = position->item(targetSlot);
                 const double itemDurMs = max<double>(0.0, static_cast<double>(ownerIt.endMs - ownerIt.startMs));
 
+                AlignedPtr<ParsedTrackPointMeta[]> metasPtr =
+                    make_unique_aligned_uninit<ParsedTrackPointMeta[]>(MAX_KEYFRAMES_PER_SLOT);
+                AlignedPtr<u32[]> segCurvesPtr =
+                    make_unique_aligned_uninit<u32[]>(MAX_KEYFRAMES_PER_SLOT);
                 AlignedPtr<Keyframe<effect_catalog::FxParamBlock>[]> kfsPtr =
                     make_unique_aligned_uninit<Keyframe<effect_catalog::FxParamBlock>[]>(MAX_KEYFRAMES_PER_SLOT);
-                auto* kfs = kfsPtr.get();
-                u32 kfCount = 0u;
-                u32 kCur = kfArrS + 1u, ks = 0u, ke = 0u;
-                while (kfCount < MAX_KEYFRAMES_PER_SLOT && json.nextArrayValue(kCur, kfArrE, ks, ke)) {
-                    if (!json.isObject(ks, ke)) continue;
-                    Keyframe<effect_catalog::FxParamBlock>& kf = kfs[kfCount];
-                    kf.offsetMs = 0;
-                    kf.easing   = defEasing;
-                    kf.state    = baseState;
+                auto* metas     = metasPtr.get();
+                auto* segCurves = segCurvesPtr.get();
+                auto* kfs       = kfsPtr.get();
 
-                    u32 oc = ks + 1u, kfsK = 0u, kfeK = 0u, kfsV = 0u, kfeV = 0u;
-                    while (json.nextObjectField(oc, ke, kfsK, kfeK, kfsV, kfeV)) {
-                        if (!json.readStringValue(kfsK, kfeK, pKey.data(), static_cast<u32>(pKey.size()))) continue;
-                        if (cstr_equal(pKey.data(), "offset")) {
-                            double offMs = 0.0;
-                            if (json.timeValue(kfsV, kfeV, offMs)) {
-                                if (json.valueIsPercent(kfsV, kfeV)) {
-                                    offMs = offMs * itemDurMs / DEFAULT_DURATION_1H_MS;
+                u32 addedTracks = 0u;
+                u32 tCur = jsonContainerBodyStart(json, trS, trE);
+                u32 pKs = 0u, pKe = 0u, arrS = 0u, arrE = 0u;
+                while (json.nextObjectField(tCur, trE, pKs, pKe, arrS, arrE)) {
+                    if (!json.readStringValue(pKs, pKe, pKey.data(), static_cast<u32>(pKey.size()))) continue;
+                    if (!json.isArray(arrS, arrE)) continue;
+
+                    u32 ptCount = 0u;
+                    u32 pCur = jsonContainerBodyStart(json, arrS, arrE);
+                    u32 ptS = 0u, ptE = 0u;
+                    while (ptCount < MAX_KEYFRAMES_PER_SLOT && json.nextArrayValue(pCur, arrE, ptS, ptE)) {
+                        ParsedTrackPointMeta meta{};
+                        if (!parseStrictTrackPoint(json, ptS, ptE, ptCount, itemDurMs, false, fxCurves, kfArena, meta)) {
+                            ptCount = 0u;
+                            break;
+                        }
+                        metas[ptCount++] = meta;
+                    }
+                    if (ptCount == 0u) continue;
+                    sortAndResolveTrackSegments(metas, ptCount, kfArena, segCurves);
+
+                    Mask<u64[1]> propMask{};
+                    const bool isPArrayProp = cstr_equal(pKey.data(), "p");
+                    const i32 pIdx = isPArrayProp ? -1 : parseFxParamIdx(pKey.data());
+                    const auto* sp =
+                        (!isPArrayProp && pIdx < 0 && namedSchema)
+                            ? reg.find_param(fx.schema(), effect_catalog::fnv1a_canon(pKey.data()))
+                            : nullptr;
+                    if (!isPArrayProp && (pIdx < 0 || static_cast<u32>(pIdx) >= copyCnt) &&
+                        (!sp || sp->regOff >= copyCnt)) {
+                        continue;
+                    }
+
+                    for (u32 i = 0u; i < ptCount; ++i) {
+                        Keyframe<effect_catalog::FxParamBlock>& kf = kfs[i];
+                        kf.offsetMs = metas[i].offsetMs;
+                        kf.curve    = segCurves[i];
+                        kf.state    = baseState;
+
+                        const u32 vs = metas[i].valueStart;
+                        const u32 ve = metas[i].valueEnd;
+                        if (isPArrayProp) {
+                            if (json.isArray(vs, ve)) {
+                                u32 pc = jsonContainerBodyStart(json, vs, ve), ps = 0u, pe = 0u, k = 0u;
+                                while (k < copyCnt && json.nextArrayValue(pc, ve, ps, pe)) {
+                                    double d = 0.0;
+                                    if (json.valueNumber(ps, pe, d)) kf.state.reg[k] = static_cast<float>(d);
+                                    propMask.words[0] |= (1ULL << k);
+                                    ++k;
                                 }
-                                kf.offsetMs = static_cast<i32>(offMs);
-                            }
-                            continue;
-                        }
-                        if (cstr_equal(pKey.data(), "easing")) {
-                            if (json.readStringValue(kfsV, kfeV, tokBuf.data(), static_cast<u32>(tokBuf.size()))) {
-                                kf.easing = parseFxEasing(tokBuf.data());
-                            }
-                            continue;
-                        }
-                        if (cstr_equal(pKey.data(), "p") && json.isArray(kfsV, kfeV)) {
-                            u32 pc = kfsV + 1u, ps = 0u, pe = 0u, k = 0u;
-                            while (k < copyCnt && json.nextArrayValue(pc, kfeV, ps, pe)) {
+                            } else {
                                 double d = 0.0;
-                                if (json.valueNumber(ps, pe, d)) kf.state.reg[k] = static_cast<float>(d);
-                                ++k;
+                                if (json.valueNumber(vs, ve, d)) kf.state.reg[0] = static_cast<float>(d);
+                                propMask.words[0] |= 1ULL;
                             }
-                            continue;
-                        }
-                        const i32 pIdx = parseFxParamIdx(pKey.data());
-                        if (pIdx >= 0 && static_cast<u32>(pIdx) < copyCnt) {
+                        } else if (pIdx >= 0) {
+                            propMask.words[0] |= (1ULL << static_cast<u32>(pIdx));
                             double d = 0.0;
-                            if (json.valueNumber(kfsV, kfeV, d)) kf.state.reg[static_cast<u32>(pIdx)] = static_cast<float>(d);
-                            continue;
-                        }
-                        if (namedSchema) {
-                            const auto* sp = reg.find_param(fx.schema(), effect_catalog::fnv1a_canon(pKey.data()));
-                            if (sp && sp->regOff < copyCnt) {
-                                double num = 0.0;
-                                if (json.valueNumber(kfsV, kfeV, num)) {
-                                    const u8 cc = (sp->compCount <= 3u) ? sp->compCount : 1u;
-                                    for (u8 c = 0u; c < cc && (sp->regOff + c) < copyCnt; ++c) {
-                                        kf.state.reg[sp->regOff + c] = static_cast<float>(num);
+                            if (parseTrackScalarOrPercent(json, vs, ve, false, d)) {
+                                kf.state.reg[static_cast<u32>(pIdx)] = static_cast<float>(d);
+                            }
+                        } else if (sp) {
+                            const u8 ccMax = static_cast<u8>(min<u32>(sp->compCount, copyCnt - sp->regOff));
+                            for (u8 c = 0u; c < ccMax; ++c) {
+                                propMask.words[0] |= (1ULL << (sp->regOff + c));
+                            }
+                            double num = 0.0;
+                            if (json.valueNumber(vs, ve, num)) {
+                                const u8 cc = (sp->compCount <= 3u) ? ccMax : 1u;
+                                for (u8 c = 0u; c < cc; ++c) {
+                                    kf.state.reg[sp->regOff + c] = static_cast<float>(num);
+                                }
+                            } else if (json.isArray(vs, ve)) {
+                                u32 ac = jsonContainerBodyStart(json, vs, ve), as = 0u, ae = 0u;
+                                u8 c = 0u;
+                                while (c < ccMax && json.nextArrayValue(ac, ve, as, ae)) {
+                                    double d = 0.0;
+                                    if (json.valueNumber(as, ae, d)) kf.state.reg[sp->regOff + c] = static_cast<float>(d);
+                                    ++c;
+                                }
+                            } else {
+                                MultiArray<char, 64> bBuf{};
+                                u32 bLen = 0u;
+                                if (json.readStringValue(vs, ve, bBuf.data(), static_cast<u32>(bBuf.size()))) {
+                                    if (sp->compCount >= 3u) {
+                                        float rgba[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+                                        if (parse_cold_json_color_f32<false>(StringSpan::from_cstr(bBuf.data()), pKey.data(), rgba)) {
+                                            for (u8 c = 0u; c < ccMax && c < 4u; ++c) {
+                                                kf.state.reg[sp->regOff + c] = rgba[c];
+                                            }
+                                        }
+                                    } else if (parseTrackScalarOrPercent(json, vs, ve, false, num)) {
+                                        kf.state.reg[sp->regOff] = static_cast<float>(num);
                                     }
-                                } else if (json.isArray(kfsV, kfeV)) {
-                                    u32 ac = kfsV + 1u, as = 0u, ae = 0u;
-                                    u8 c = 0u;
-                                    while (c < sp->compCount && (sp->regOff + c) < copyCnt &&
-                                           json.nextArrayValue(ac, kfeV, as, ae)) {
-                                        double d = 0.0;
-                                        if (json.valueNumber(as, ae, d)) kf.state.reg[sp->regOff + c] = static_cast<float>(d);
-                                        ++c;
-                                    }
+                                } else if (json.copySpan(vs, ve, bBuf.data(), static_cast<u32>(bBuf.size()), bLen) && bLen < bBuf.size()) {
+                                    bBuf[bLen] = '\0';
+                                    if (cstr_iequal(bBuf.data(), "true"))       kf.state.reg[sp->regOff] = 1.0f;
+                                    else if (cstr_iequal(bBuf.data(), "false")) kf.state.reg[sp->regOff] = 0.0f;
                                 }
                             }
                         }
                     }
-                    ++kfCount;
-                }
-                if (kfCount == 0u) return false;
-
-                for (u32 i = 1u; i < kfCount; ++i) {
-                    const auto cur = kfs[i];
-                    u32 j = i;
-                    while (j > 0u && kfs[j - 1u].offsetMs > cur.offsetMs) {
-                        kfs[j] = kfs[j - 1u];
-                        --j;
+                    if (propMask.words[0] != 0ULL &&
+                        arena.add_keyframe_track(fxSlot, kfArena, kfs, ptCount, curve::CURVE_LINEAR, propMask, addedTracks == 0u)) {
+                        ++addedTracks;
                     }
-                    kfs[j] = cur;
                 }
-                return arena.set_keyframes(fxSlot, position->keyframe_arena_mut(), kfs, kfCount, defEasing);
+                return addedTracks > 0u;
             };
 
             u16 slotCloneId = 0u;
@@ -324,23 +804,26 @@ namespace stockcut::timeline::project
                         }
                         if (k > initPCnt) initPCnt = k;
                     }
-                    // Pre-scan optional "keyframes" so regSlab reserves enough p[k] slots even if "p" was omitted
-                    u32 kfScanS = 0u, kfScanE = 0u;
-                    if (json.field(objStart, "keyframes", kfScanS, kfScanE) && json.isArray(kfScanS, kfScanE)) {
-                        u32 kc = kfScanS + 1u, ks = 0u, ke = 0u;
-                        while (json.nextArrayValue(kc, kfScanE, ks, ke)) {
-                            if (!json.isObject(ks, ke)) continue;
-                            u32 oc = ks + 1u, k1 = 0u, k2 = 0u, v1 = 0u, v2 = 0u;
-                            while (json.nextObjectField(oc, ke, k1, k2, v1, v2)) {
-                                if (!json.readStringValue(k1, k2, pKey.data(), static_cast<u32>(pKey.size()))) continue;
-                                if (cstr_equal(pKey.data(), "p") && json.isArray(v1, v2)) {
-                                    u32 pc = v1 + 1u, ps = 0u, pe = 0u, cnt = 0u;
-                                    while (cnt < vm::MAX_PARAMS && json.nextArrayValue(pc, v2, ps, pe)) ++cnt;
-                                    if (cnt > initPCnt) initPCnt = cnt;
-                                } else {
-                                    const i32 idx = parseFxParamIdx(pKey.data());
-                                    if (idx >= 0 && static_cast<u32>(idx + 1) > initPCnt) initPCnt = static_cast<u32>(idx + 1);
+                    // Pre-scan optional "tracks" so regSlab reserves enough p[k] slots even if "p" was omitted
+                    u32 trScanS = 0u, trScanE = 0u;
+                    if (json.field(objStart, "tracks", trScanS, trScanE) && json.isObject(trScanS, trScanE)) {
+                        u32 tc = jsonContainerBodyStart(json, trScanS, trScanE);
+                        u32 k1 = 0u, k2 = 0u, v1 = 0u, v2 = 0u;
+                        while (json.nextObjectField(tc, trScanE, k1, k2, v1, v2)) {
+                            if (!json.readStringValue(k1, k2, pKey.data(), static_cast<u32>(pKey.size()))) continue;
+                            if (cstr_equal(pKey.data(), "p") && json.isArray(v1, v2)) {
+                                u32 kc = jsonContainerBodyStart(json, v1, v2), ks = 0u, ke = 0u;
+                                while (json.nextArrayValue(kc, v2, ks, ke)) {
+                                    u32 valS = 0u, valE = 0u;
+                                    if (json.field(ks, "value", valS, valE) && json.isArray(valS, valE)) {
+                                        u32 pc = jsonContainerBodyStart(json, valS, valE), ps = 0u, pe = 0u, cnt = 0u;
+                                        while (cnt < vm::MAX_PARAMS && json.nextArrayValue(pc, valE, ps, pe)) ++cnt;
+                                        if (cnt > initPCnt) initPCnt = cnt;
+                                    }
                                 }
+                            } else {
+                                const i32 idx = parseFxParamIdx(pKey.data());
+                                if (idx >= 0 && static_cast<u32>(idx + 1) > initPCnt) initPCnt = static_cast<u32>(idx + 1);
                             }
                         }
                     }
@@ -423,10 +906,10 @@ namespace stockcut::timeline::project
                             } else if (position && targetSlot != INVALID_U32) {
                                 position->effects(targetSlot).attach(anonFxSlot);
                             }
-                            if (compileFxKeyframes(objStart, anonFxSlot, false)) {
+                            if (compileFxTracks(objStart, anonFxSlot, false)) {
                                 extraDeps |= DEP_TIME;
                             }
-                            compileEffectsArrayInto(json, objStart, attachHashFn, ownerPos, targetSlot, position, anonFxSlot, metaDepth + 1u);
+                            compileEffectsArrayInto(json, objStart, attachHashFn, ownerPos, targetSlot, position, anonFxSlot, metaDepth + 1u, nullptr, &itemCurves);
                         }
                     }
 
@@ -568,7 +1051,7 @@ namespace stockcut::timeline::project
                         if (cstr_equal(pKey.data(), "type") || cstr_equal(pKey.data(), "effect") ||
                             cstr_equal(pKey.data(), "name") || cstr_equal(pKey.data(), "params") ||
                             cstr_equal(pKey.data(), "id") || cstr_equal(pKey.data(), "effects") ||
-                            cstr_equal(pKey.data(), "keyframes") || cstr_equal(pKey.data(), "easing")) continue;
+                            cstr_equal(pKey.data(), "tracks") || cstr_equal(pKey.data(), "curves")) continue;
                         double num = 0.0;
                         if (json.valueNumber(vs, ve, num)) {
                             arena.set_param_by_name(fxSlot, pKey.data(), static_cast<float>(num));
@@ -613,7 +1096,7 @@ namespace stockcut::timeline::project
                 if (json.field(objStart, "params", ps, pe) && json.isObject(ps, pe)) {
                     applyObjParams(ps, pe);
                 }
-                if (compileFxKeyframes(objStart, fxSlot, true)) {
+                if (compileFxTracks(objStart, fxSlot, true)) {
                     // Bounded keyframed effect parameters -> DEP_FX (Temporal Moments + Settle -> STATIC_PURE!)
                     extraDeps |= DEP_FX;
                 }
@@ -632,7 +1115,7 @@ namespace stockcut::timeline::project
                         if (sc->algebraWord & effect_algebra::DOM_D6_AUDIO_SYNC) extraDeps |= DEP_AUDIO;
                     }
                 }
-                compileEffectsArrayInto(json, objStart, attachHashFn, ownerPos, targetSlot, position, fxSlot, metaDepth + 1u);
+                compileEffectsArrayInto(json, objStart, attachHashFn, ownerPos, targetSlot, position, fxSlot, metaDepth + 1u, nullptr, &itemCurves);
                 if (arena.has_sub(fxSlot)) {
                     extraDeps |= (DEP_TIME | DEP_AUDIO | DEP_FX);
                 }
@@ -845,13 +1328,14 @@ namespace stockcut::timeline::project
             u32 itemEnd,
             u32 slot,
             bool isStageFx,
-            Position<>& position
+            Position<>& position,
+            const CurveTable* parentCurves = nullptr
         ) noexcept {
             auto fxList = isStageFx ? position.stage_effects() : position.effects(slot);
             const u32 tgtSlot = isStageFx ? INVALID_U32 : slot;
             compileEffectsArrayInto(json, itemStart, [&](u32 h) noexcept -> u16 {
                 return fxList.push_hash(h);
-            }, position, tgtSlot, &position);
+            }, position, tgtSlot, &position, effect_catalog::FxArena::kInvalidSlot, 0u, nullptr, parentCurves);
             if (!isStageFx) {
                 compile_hooks(json, itemStart, itemEnd, slot, position);
                 const auto *fs = position.flows().get_slot(slot);
@@ -1123,6 +1607,7 @@ namespace stockcut::timeline::project
             float baseVolume;
             u32 keyframeCount;
             MultiArray<VolPt, MAX_AUDIO_VOL_KF> keyframes; // KHONG CO {}
+            MultiArray<u32, MAX_AUDIO_VOL_KF>   curves;    // KHONG CO {}
         };
     } // namespace
 
@@ -1746,11 +2231,11 @@ namespace stockcut::timeline::project
                 pm.explicitMask |= 32u;
             }
 
-            // 5. Declarative "spanKeyframes":[...] (write once in controls.json/item -> applies to all spans!)
-            if (parseSpanKfField && json.field(objStart, "spanKeyframes", fs, fe) && json.isArray(fs, fe))
+            // 5. Declarative "spanTracks":{...} (write once in controls.json/item -> applies to all spans!)
+            if (parseSpanKfField && json.field(objStart, "spanTracks", fs, fe) && json.isObject(fs, fe))
             {
-                ioDef.spanKfJsonStart = fs;
-                ioDef.spanKfJsonEnd   = fe;
+                ioDef.spanTracksJsonStart = fs;
+                ioDef.spanTracksJsonEnd   = fe;
                 ioDef.flags |= 128u;
                 pm.explicitMask |= 64u;
             }
@@ -3658,27 +4143,28 @@ namespace stockcut::timeline::project
         inline bool hasAnimatedDisplayOrLayout(
             const JsonReader &json,
             u32 objectStart,
-            prop::Bag &tmpBag,
+            prop::Bag & /*tmpBag*/,
             bool displayOnly) noexcept
         {
-            u32 kfS = 0u, kfE = 0u;
-            if (!json.field(objectStart, "keyframes", kfS, kfE) || !json.isArray(kfS, kfE))
+            u32 trS = 0u, trE = 0u;
+            if (!json.field(objectStart, "tracks", trS, trE) || !json.isObject(trS, trE))
                 return false;
-            u32 cur = kfS + 1u;
-            while (cur < kfE)
+            u32 cur = jsonContainerBodyStart(json, trS, trE);
+            u32 ks = 0u, ke = 0u, vs = 0u, ve = 0u;
+            MultiArray<char, 64> pk{};
+            while (json.nextObjectField(cur, trE, ks, ke, vs, ve))
             {
-                u32 ks = 0u, ke = 0u;
-                if (!json.nextArrayValue(cur, kfE, ks, ke) || !json.isObject(ks, ke)) break;
-                scanScenePropsSinglePass<false>(json, ks, ke, tmpBag);
-                if (tmpBag.has(prop::PROP_DISPLAY)) return true;
+                if (!json.readStringValue(ks, ke, pk.data(), static_cast<u32>(pk.size()))) continue;
+                if (cstr_equal(pk.data(), "display")) return true;
                 if (!displayOnly)
                 {
-                    if (tmpBag.has(prop::PROP_WIDTH) || tmpBag.has(prop::PROP_HEIGHT) ||
-                        tmpBag.has(prop::PROP_LEFT) || tmpBag.has(prop::PROP_TOP) ||
-                        tmpBag.has(prop::PROP_GAP) || tmpBag.has(prop::PROP_MARGIN) ||
-                        tmpBag.has(prop::PROP_PADDING) || tmpBag.has(prop::PROP_ORDER) ||
-                        tmpBag.has(prop::PROP_FLEX_GROW) || tmpBag.has(prop::PROP_FLEX_BASIS) ||
-                        tmpBag.has(prop::PROP_FONT_SIZE))
+                    if (cstr_equal(pk.data(), "width") || cstr_equal(pk.data(), "height") ||
+                        cstr_equal(pk.data(), "left") || cstr_equal(pk.data(), "top") ||
+                        cstr_equal(pk.data(), "gap") || cstr_equal(pk.data(), "margin") ||
+                        cstr_equal(pk.data(), "padding") || cstr_equal(pk.data(), "order") ||
+                        cstr_equal(pk.data(), "flex-grow") || cstr_equal(pk.data(), "flexGrow") ||
+                        cstr_equal(pk.data(), "flex-basis") || cstr_equal(pk.data(), "flexBasis") ||
+                        cstr_equal(pk.data(), "font-size") || cstr_equal(pk.data(), "fontSize"))
                         return true;
                 }
             }
@@ -5109,39 +5595,33 @@ namespace stockcut::timeline::project
                 double itemStartMs = 0.0;
                 if (hasStart && !json.timeValue(startStart, startEnd, itemStartMs))
                     itemStartMs = 0.0;
-                u32 keyframesStart = 0;
-                u32 keyframesEnd = 0;
-                if (!json.field(node.sourceStart, "keyframes", keyframesStart,
-                                keyframesEnd) ||
-                    !json.isArray(keyframesStart, keyframesEnd))
+                u32 tracksStart = 0;
+                u32 tracksEnd = 0;
+                if (!json.field(node.sourceStart, "tracks", tracksStart, tracksEnd) ||
+                    !json.isObject(tracksStart, tracksEnd))
                     continue;
-                u32 keyCursor = keyframesStart + 1;
-                while (keyCursor < keyframesEnd)
+                u32 trCur = jsonContainerBodyStart(json, tracksStart, tracksEnd);
+                u32 tKs = 0u, tKe = 0u, arrS = 0u, arrE = 0u;
+                while (json.nextObjectField(trCur, tracksEnd, tKs, tKe, arrS, arrE))
                 {
-                    u32 keyframeStart = 0;
-                    u32 keyframeEnd = 0;
-                    if (!json.nextArrayValue(
-                            keyCursor, keyframesEnd, keyframeStart, keyframeEnd))
-                        break;
-                    if (!json.isObject(keyframeStart, keyframeEnd))
-                        continue;
-                    double keyframeMs = 0.0;
-                    u32 valueStart = 0;
-                    u32 valueEnd = 0;
-                    if (json.field(keyframeStart, "ms", valueStart, valueEnd))
+                    if (!json.isArray(arrS, arrE)) continue;
+                    u32 ptCur = jsonContainerBodyStart(json, arrS, arrE);
+                    u32 ptS = 0u, ptE = 0u;
+                    while (json.nextArrayValue(ptCur, arrE, ptS, ptE))
                     {
-                        json.valueNumber(valueStart, valueEnd, keyframeMs);
+                        if (!json.isObject(ptS, ptE)) continue;
+                        u32 atS = 0u, atE = 0u;
+                        double keyframeMs = 0.0;
+                        if (json.field(ptS, "at", atS, atE) &&
+                            !json.valueIsPercent(atS, atE) &&
+                            json.timeValue(atS, atE, keyframeMs))
+                        {
+                            const double candidate = itemStartMs + keyframeMs;
+                            if (keyframeMs > 0.0 && candidate > maxItem &&
+                                candidate < PROJECT_TIME_SENTINEL_MS)
+                                maxItem = candidate;
+                        }
                     }
-                    else if (json.field(
-                                 keyframeStart, "offset", valueStart, valueEnd) &&
-                             !json.valueIsPercent(valueStart, valueEnd))
-                    {
-                        json.valueNumber(valueStart, valueEnd, keyframeMs);
-                    }
-                    const double candidate = itemStartMs + keyframeMs;
-                    if (keyframeMs > 0.0 && candidate > maxItem &&
-                        candidate < PROJECT_TIME_SENTINEL_MS)
-                        maxItem = candidate;
                 }
             }
             result.durationMs = maxItem > maxAudio ? maxItem : maxAudio;
@@ -5939,7 +6419,8 @@ namespace stockcut::timeline::project
             {
                 if (sceneLayout.surface && (keyEquals(json, rootFields[i], "inlines") ||
                                             keyEquals(json, rootFields[i], "effects") ||
-                                            keyEquals(json, rootFields[i], "keyframes") ||
+                                            keyEquals(json, rootFields[i], "tracks") ||
+                                            keyEquals(json, rootFields[i], "curves") ||
                                             keyEquals(json, rootFields[i], "filter") ||
                                             keyEquals(json, rootFields[i], "overflow") ||
                                             keyEquals(json, rootFields[i], "mix-blend-mode") ||
@@ -6495,10 +6976,10 @@ namespace stockcut::timeline::project
                 if (scratch.divBag.has(prop::PROP_FILTER))
                     gctx.isoFlags |= GRP_ISO_HAS_FX;
 
-                // Div-level static/dynamic transform (keyframes / spin / rotate / scale / transform)
-                u32 divKfS = 0u, divKfE = 0u;
+                // Div-level static/dynamic transform (tracks / spin / rotate / scale / transform)
+                u32 divTrS = 0u, divTrE = 0u;
                 double divSpin = 0.0;
-                const bool hasDivKf = json.field(entry.start, "keyframes", divKfS, divKfE) && json.isArray(divKfS, divKfE);
+                const bool hasDivKf = json.field(entry.start, "tracks", divTrS, divTrE) && json.isObject(divTrS, divTrE);
                 const bool hasDivSpin = json.numberField(entry.start, "spin", divSpin) && std::isfinite(divSpin) && divSpin != 0.0;
                 if (hasDivKf || hasDivSpin)
                 {
@@ -6827,34 +7308,6 @@ namespace stockcut::timeline::project
             }
             return json.valueNumber(start, end, value) && std::isfinite(value);
         }
-        static bool readAudioOffset(const JsonReader& json, u32 start, u32 end,
-                             double duration, bool explicitMs, double& value)
-        {
-            if (json.valueIsPercent(start, end))
-            {
-                if (!json.timeValue(start, end, value)) return false;
-                value *= duration / DEFAULT_DURATION_1H_MS;
-                return true;
-            }
-            MultiArray<char, 96> text;
-            if (json.readStringValue(start, end, text.data(), static_cast<u32>(text.size())))
-            {
-                char* suffix = nullptr;
-                value = std::strtod(text.data(), &suffix);
-                if (suffix == text.data() || !std::isfinite(value)) return false;
-                while (is_ascii_space(*suffix)) ++suffix;
-                char* last = suffix + std::strlen(suffix);
-                while (last > suffix && is_ascii_space(last[-1])) --last;
-                *last = '\0';
-                if (cstr_equal(suffix, "ms")) return true;
-                if (cstr_equal(suffix, "s")) { value *= 1000.0; return true; }
-                if (*suffix) return false;
-            }
-            else if (!json.valueNumber(start, end, value)) return false;
-            if (!explicitMs && value > 0.0 && value <= 1.0 && duration > DEFAULT_ITEM_DURATION_MS)
-                value *= duration;
-            return std::isfinite(value);
-        }
         static void parseInlineVolumeDeclaration(
             const char *text,
             u32 start,
@@ -6995,80 +7448,50 @@ namespace stockcut::timeline::project
             if (hasVolume && valid) volume = std::clamp(volume, 0.0, MAX_AUDIO_VOLUME);
             return !hasVolume || valid;
         }
-        static bool readAudioKeyframes(
+        static bool readAudioTracks(
             const JsonReader &json,
             u32 itemStart,
             double durationMs,
+            const CurveTable &parentCurves,
             CompiledAudioTrackSetup &setup)
         {
-            u32 keyframesStart = 0;
-            u32 keyframesEnd = 0;
-            if (!json.field(itemStart, "keyframes", keyframesStart, keyframesEnd) &&
-                !json.field(itemStart, "keyframe", keyframesStart, keyframesEnd) &&
-                !json.field(itemStart, "keyFrames", keyframesStart, keyframesEnd))
+            u32 tracksStart = 0u, tracksEnd = 0u;
+            if (!json.field(itemStart, "tracks", tracksStart, tracksEnd) ||
+                !json.isObject(tracksStart, tracksEnd))
+                return true;
+            u32 volArrS = 0u, volArrE = 0u;
+            if (!json.field(tracksStart, "volume", volArrS, volArrE) ||
+                !json.isArray(volArrS, volArrE))
+                return true;
+
+            KfArena& kfArena = audio_kf_arena();
+            CurveTable itemCurves(&parentCurves);
+            (void)itemCurves.load(json, itemStart, kfArena);
+
+            MultiArray<ParsedTrackPointMeta, MAX_AUDIO_VOL_KF> metas{};
+            MultiArray<u32, MAX_AUDIO_VOL_KF> segCurves{};
+            u32 ptCount = 0u;
+            u32 cursor = jsonContainerBodyStart(json, volArrS, volArrE);
+            u32 ptS = 0u, ptE = 0u;
+            while (ptCount < MAX_AUDIO_VOL_KF && json.nextArrayValue(cursor, volArrE, ptS, ptE))
             {
-                u32 styleStart = 0, styleEnd = 0;
-                bool found = false;
-                for (const char* container : {"css", "style"})
-                    if (json.field(itemStart, container, styleStart, styleEnd) &&
-                        json.isObject(styleStart, styleEnd) &&
-                        (json.field(styleStart, "keyframes", keyframesStart, keyframesEnd) ||
-                         json.field(styleStart, "keyframe", keyframesStart, keyframesEnd)))
-                    { found = true; break; }
-                if (!found) return true;
+                if (!parseStrictTrackPoint(json, ptS, ptE, ptCount, durationMs, false, itemCurves, kfArena, metas[ptCount]))
+                    return false;
+                ++ptCount;
             }
-            if (!json.isArray(keyframesStart, keyframesEnd))
-                return false;
-            const double duration = durationMs;
-            u32 cursor = keyframesStart + 1;
-            while (cursor < keyframesEnd)
+            if (ptCount == 0u) return true;
+
+            sortAndResolveTrackSegments(metas.data(), ptCount, kfArena, segCurves.data());
+            for (u32 i = 0u; i < ptCount; ++i)
             {
-                u32 keyframeStart = 0;
-                u32 keyframeEnd = 0;
-                if (!json.nextArrayValue(
-                        cursor, keyframesEnd, keyframeStart, keyframeEnd))
-                    break;
-                if (!json.isObject(keyframeStart, keyframeEnd))
+                double volume = 1.0;
+                if (!readAudioVolumeValue(json, metas[i].valueStart, metas[i].valueEnd, volume))
                     return false;
-                bool hasVolume = false;
-                double volume = 0.0;
-                if (!readKeyframeVolume(
-                        json, keyframeStart, hasVolume, volume))
-                    return false;
-                if (!hasVolume)
-                    continue;
-                double offsetMs = 0.0;
-                u32 offsetStart = 0;
-                u32 offsetEnd = 0;
-                const bool hasOffset = json.field(keyframeStart, "offset", offsetStart, offsetEnd);
-                const bool explicitMs = !hasOffset && json.field(keyframeStart, "offsetMs", offsetStart, offsetEnd);
-                if (hasOffset || explicitMs ||
-                    json.field(keyframeStart, "time", offsetStart, offsetEnd) ||
-                    json.field(keyframeStart, "t", offsetStart, offsetEnd) ||
-                    json.field(keyframeStart, "at", offsetStart, offsetEnd))
-                {
-                    if (!readAudioOffset(json, offsetStart, offsetEnd, duration, explicitMs, offsetMs))
-                        return false;
-                }
-                if (!std::isfinite(offsetMs) ||
-                    offsetMs < static_cast<double>(std::numeric_limits<i32>::min()) ||
-                    offsetMs > static_cast<double>(std::numeric_limits<i32>::max()))
-                    return false;
-                if (setup.keyframeCount >= MAX_AUDIO_VOL_KF) break;
-                const i32 offset = static_cast<i32>(offsetMs);
-                u32 insertion = setup.keyframeCount;
-                while (insertion > 0 &&
-                       setup.keyframes[insertion - 1].offsetMs >
-                           offset)
-                {
-                    setup.keyframes[insertion] = setup.keyframes[insertion - 1];
-                    --insertion;
-                }
-                setup.keyframes[insertion] = {
-                    offset,
-                    static_cast<float>(volume)};
-                ++setup.keyframeCount;
+                volume = std::clamp(volume, 0.0, MAX_AUDIO_VOLUME);
+                setup.keyframes[i] = { metas[i].offsetMs, static_cast<float>(volume) };
+                setup.curves[i]    = segCurves[i];
             }
+            setup.keyframeCount = ptCount;
             return true;
         }
         static bool readOptionalNumber(
@@ -7092,6 +7515,7 @@ namespace stockcut::timeline::project
             const JsonReader &json,
             u32 itemStart,
             u32 slot,
+            const CurveTable &parentCurves,
             CompiledAudioTrackSetup &setup)
         {
             const bool isAudio = json.stringFieldEquals(itemStart, "type", "audio");
@@ -7127,7 +7551,7 @@ namespace stockcut::timeline::project
             setup.endMs = static_cast<i64>(std::llround(endMs));
             setup.trimOffsetSec = static_cast<float>(trim);
             setup.baseVolume = static_cast<float>(volume);
-            return readAudioKeyframes(json, itemStart, durationMs, setup);
+            return readAudioTracks(json, itemStart, durationMs, parentCurves, setup);
         }
         double leadingNumberCstr(const char *text, double fallback)
         {
@@ -8909,9 +9333,9 @@ void main() {
         struct KeyframeCompileContext
         {
             const JsonReader &json;
-            u32 keyframesStart = 0;
-            u32 keyframesEnd = 0;
-            u32 keyframeCount = 0;
+            u32 itemStart = 0;
+            u32 tracksStart = 0;
+            u32 tracksEnd = 0;
             double durationMs = 0.0;
             u32 slot = 0;
             const TimelineItem &item;
@@ -8925,8 +9349,6 @@ void main() {
             EngineManager &manager;
             char *setupInput = nullptr;
             Position<> *position = nullptr;
-            bool hasKeyframeContent = false;
-            u32 easing = 0;
             const char *baseContentUtf8 = nullptr;
             u32 baseContentLen = 0;
             char *scratchBuf = nullptr;
@@ -8934,6 +9356,7 @@ void main() {
             prop::Bits blockedKfProps{};
             Surface baseSurface{};
             bool hasBaseSurface = false;
+            const CurveTable *parentCurves = nullptr;
         };
 
         struct KeyframeCompileResult
@@ -9185,129 +9608,55 @@ void main() {
                 out.resolve_vars_inplace();
         }
 
-        inline void scanKeyframeSinglePass(
-            const JsonReader &json,
-            u32 keyframeStart,
-            u32 keyframeEnd,
-            prop::Bag &out)
-        {
-            scanScenePropsSinglePass<true>(json, keyframeStart, keyframeEnd, out);
-        }
-
         using UniversalKfMedia = Media<MediaType::Text, TextBlock>;
 
-        struct StagingKfFrame
+        [[nodiscard]] inline bool isSpatialTrackPropId(prop::Id pid) noexcept
         {
-            i32 offsetMs;
-            prop::Bits presentMask;
-            UniversalKfMedia state;
-            Surface surface;
-            ColorRGBA fillColor;
-            ColorRGBA strokeColor;
-            ColorRGBA bgColor;
-            ColorRGBA surfBorderCol;
-            ColorRGBA surfShadowCol;
-            u32 surfRegMask;
-            bool surfStepTouched;
-            double unscaledX;
-            double unscaledY;
-            double unscaledW;
-            double unscaledH;
-            CssTransformOrigin origin;
-            double sx;
-            double sy;
-            u32 contentStart;
-            u32 contentEnd;
-            // KHONG CO {}: avoids zero-initializing all MAX_KEYFRAMES_PER_SLOT stack entries per item
-            StagingKfFrame() noexcept {}
-        };
-
-        template <typename Pred, typename Accessor>
-        inline void fuseStagingByPred(
-            StagingKfFrame *frames,
-            u32 count,
-            Pred &&hasProp,
-            Accessor &&acc,
-            double baseVal) noexcept
-        {
-            bool anySet = false;
-            for (u32 i = 0; i < count; ++i)
-            {
-                if (hasProp(frames[i]))
-                {
-                    anySet = true;
-                    break;
-                }
-            }
-            if (!anySet)
-                return;
-
-            for (u32 i = 0; i < count; ++i)
-            {
-                if (hasProp(frames[i]))
-                    continue;
-                i32 prevIdx = -1;
-                for (i32 p = static_cast<i32>(i) - 1; p >= 0; --p)
-                {
-                    if (hasProp(frames[p])) { prevIdx = p; break; }
-                }
-                i32 nextIdx = -1;
-                for (u32 n = i + 1; n < count; ++n)
-                {
-                    if (hasProp(frames[n])) { nextIdx = static_cast<i32>(n); break; }
-                }
-                if (prevIdx >= 0 && nextIdx >= 0)
-                {
-                    const double dt = static_cast<double>(frames[nextIdx].offsetMs - frames[prevIdx].offsetMs);
-                    const double alpha = (dt > 0.0)
-                                             ? static_cast<double>(frames[i].offsetMs - frames[prevIdx].offsetMs) / dt
-                                             : 0.0;
-                    const double v0 = static_cast<double>(acc(frames[prevIdx]));
-                    const double v1 = static_cast<double>(acc(frames[nextIdx]));
-                    acc(frames[i]) = static_cast<std::remove_reference_t<decltype(acc(frames[i]))>>(v0 + alpha * (v1 - v0));
-                }
-                else if (prevIdx >= 0)
-                {
-                    acc(frames[i]) = acc(frames[prevIdx]);
-                }
-                else if (nextIdx >= 0)
-                {
-                    const double dt = static_cast<double>(frames[nextIdx].offsetMs);
-                    const double alpha = (dt > 0.0) ? static_cast<double>(frames[i].offsetMs) / dt : 0.0;
-                    const double v1 = static_cast<double>(acc(frames[nextIdx]));
-                    acc(frames[i]) = static_cast<std::remove_reference_t<decltype(acc(frames[i]))>>(baseVal + alpha * (v1 - baseVal));
-                }
-            }
+            return pid == prop::PROP_LEFT || pid == prop::PROP_TOP ||
+                   pid == prop::PROP_WIDTH || pid == prop::PROP_HEIGHT ||
+                   pid == prop::PROP_TRANSLATE_X || pid == prop::PROP_TRANSLATE_Y ||
+                   pid == prop::PROP_SCALE || pid == prop::PROP_SCALE_X || pid == prop::PROP_SCALE_Y;
         }
 
-        template <typename Accessor>
-        inline void fuseStagingScalar(
-            StagingKfFrame *frames,
-            u32 count,
-            prop::Key reqA,
-            prop::Key reqB,
-            Accessor &&acc,
-            double baseVal) noexcept
+        [[nodiscard]] inline bool checkObjectTracksHaveSpatial(
+            const JsonReader &json,
+            u32 tracksStart,
+            u32 tracksEnd) noexcept
         {
-            fuseStagingByPred(
-                frames, count,
-                [reqA, reqB](const StagingKfFrame &f) noexcept -> bool {
-                    return f.presentMask.test_bit(static_cast<u32>(reqA)) ||
-                           (reqB != reqA && f.presentMask.test_bit(static_cast<u32>(reqB)));
-                },
-                acc, baseVal);
+            if (!json.isObject(tracksStart, tracksEnd)) return false;
+            u32 cur = jsonContainerBodyStart(json, tracksStart, tracksEnd);
+            u32 ks = 0u, ke = 0u, vs = 0u, ve = 0u;
+            MultiArray<char, 64> pk{};
+            while (json.nextObjectField(cur, tracksEnd, ks, ke, vs, ve))
+            {
+                if (!json.readStringValue(ks, ke, pk.data(), static_cast<u32>(pk.size()))) continue;
+                const prop::Id pid = prop::find_prop_id(StringSpan::from_cstr(pk.data()));
+                if (isSpatialTrackPropId(pid)) return true;
+            }
+            return false;
         }
 
-        KeyframeCompileResult compileItemKeyframes(
+        KeyframeCompileResult compileItemTracks(
             KeyframeCompileContext &ctx,
             MediaType mediaType)
         {
-            const bool hasSpatialGroup = (mediaType != MediaType::Audio && mediaType != MediaType::None);
+            KeyframeCompileResult res{};
+            if (!ctx.position) return res;
+            ctx.position->clear_slot_tracks(ctx.slot);
+
+            const bool hasSpatialGroup    = (mediaType != MediaType::Audio && mediaType != MediaType::None);
             const bool hasStyleColorGroup = (mediaType != MediaType::Audio && mediaType != MediaType::None);
             const bool hasTypographyGroup = (mediaType == MediaType::Text);
+            if (!hasSpatialGroup || ctx.tracksStart >= ctx.tracksEnd ||
+                !ctx.json.isObject(ctx.tracksStart, ctx.tracksEnd))
+            {
+                ctx.position->finalize_slot_tracks(ctx.slot, &res.kfProps, 0u);
+                return res;
+            }
+
             const prop::Bits &blocked = ctx.blockedKfProps;
             auto isBlocked = [&](prop::Id id) noexcept -> bool {
-                return blocked.test_bit(id);
+                return id < prop::STANDARD_PROP_COUNT && blocked.test_bit(id);
             };
             static const prop::Bits kSurfaceKfMask = []() noexcept {
                 prop::Bits m{};
@@ -9324,625 +9673,606 @@ void main() {
                 return m;
             }();
 
-            MultiArray<StagingKfFrame, MAX_KEYFRAMES_PER_SLOT> frames;
-            StagingKfFrame baseSentinel;
-            baseSentinel.offsetMs = 0;
-            baseSentinel.presentMask.clear();
-            baseSentinel.fillColor = ColorRGBA(1.0f, 1.0f, 1.0f, 1.0f);
-            baseSentinel.strokeColor = ColorRGBA(0.0f, 0.0f, 0.0f, 1.0f);
-            baseSentinel.bgColor = ColorRGBA(0.0f, 0.0f, 0.0f, 0.0f);
-            baseSentinel.surface = ctx.hasBaseSurface ? ctx.baseSurface : surf::make_default();
-            baseSentinel.surfBorderCol = ColorRGBA::from_packed(
-                baseSentinel.surface.template get_value<u32, surf::reg::BORDER_COLOR>());
-            baseSentinel.surfShadowCol = ColorRGBA::from_packed(
-                baseSentinel.surface.template get_value<u32, surf::reg::SHADOW_COLOR>());
-            baseSentinel.surfRegMask = 0u;
-            baseSentinel.surfStepTouched = false;
+            KfArena &kfArena = ctx.position->keyframe_arena_mut();
+            CurveTable itemCurves(ctx.parentCurves);
+            (void)itemCurves.load(ctx.json, ctx.itemStart, kfArena);
+
             const TextBlock &bSlot = ctx.position->base_slot_block(ctx.slot);
-            static_cast<TextBlock&>(baseSentinel.state) = bSlot;
+            UniversalKfMedia baseUniversal{};
+            static_cast<TextBlock&>(baseUniversal) = bSlot;
+            baseUniversal.reg[0] = ctx.item.baseX;
+            baseUniversal.reg[1] = ctx.item.baseY;
+            baseUniversal.reg[2] = ctx.item.baseX + ctx.item.baseW;
+            baseUniversal.reg[3] = ctx.item.baseY + ctx.item.baseH;
+            baseUniversal.reg[4] = ctx.item.rotateDeg;
+            baseUniversal.reg[5] = static_cast<float>(ctx.baseScaleX);
+            baseUniversal.reg[6] = ctx.baseOpacity;
+            baseUniversal.reg[text_reg::SHADOW_BLUR] = 0.0f;
 
-            if (hasSpatialGroup)
+            const Surface baseSurf = ctx.hasBaseSurface ? ctx.baseSurface : surf::make_default();
+
+            constexpr u32 kMaxTracks = 64u;
+            struct ParsedItemTrack {
+                prop::Id propId = prop::INVALID_PROPERTY_ID;
+                u32 count = 0u;
+                MultiArray<ParsedTrackPointMeta, MAX_KEYFRAMES_PER_SLOT> metas{};
+                MultiArray<u32, MAX_KEYFRAMES_PER_SLOT> segCurves{};
+            };
+            AlignedPtr<ParsedItemTrack[]> trArrPtr = make_unique_aligned_uninit<ParsedItemTrack[]>(kMaxTracks);
+            auto *trArr = trArrPtr.get();
+            u32 trCount = 0u;
+            bool hasExplicitFillOrColorTrack = false;
+
+            MultiArray<char, 64> propKey{};
+            u32 tCur = jsonContainerBodyStart(ctx.json, ctx.tracksStart, ctx.tracksEnd);
+            u32 pKs = 0u, pKe = 0u, arrS = 0u, arrE = 0u;
+            while (trCount < kMaxTracks && ctx.json.nextObjectField(tCur, ctx.tracksEnd, pKs, pKe, arrS, arrE))
             {
-                baseSentinel.state.reg[0] = ctx.item.baseX;
-                baseSentinel.state.reg[1] = ctx.item.baseY;
-                baseSentinel.state.reg[2] = ctx.item.baseX + ctx.item.baseW;
-                baseSentinel.state.reg[3] = ctx.item.baseY + ctx.item.baseH;
-                baseSentinel.state.reg[4] = ctx.item.rotateDeg;
-                baseSentinel.state.reg[5] = static_cast<float>(ctx.baseScaleX);
-                baseSentinel.state.reg[6] = ctx.baseOpacity;
-            }
-            if (hasStyleColorGroup)
-            {
-                const u32 baseFill = bSlot.get_value<u32, text_reg::COLOR>();
-                const u32 baseStroke = bSlot.get_value<u32, text_reg::STROKE_COLOR>();
-                const u32 baseBg = bSlot.get_value<u32, text_reg::BG_COLOR>();
-                baseSentinel.fillColor   = ColorRGBA::from_packed(baseFill);
-                baseSentinel.strokeColor = ColorRGBA::from_packed(baseStroke);
-                baseSentinel.bgColor     = ColorRGBA::from_packed(baseBg);
-                baseSentinel.state.reg[text_reg::SHADOW_BLUR] = 0.0f;
-            }
+                if (!ctx.json.readStringValue(pKs, pKe, propKey.data(), static_cast<u32>(propKey.size()))) continue;
+                if (!ctx.json.isArray(arrS, arrE)) continue;
+                const u32 keyLen = static_cast<u32>(std::strlen(propKey.data()));
+                prop::Id pid = prop::find_prop_id(StringSpan{propKey.data(), keyLen});
+                if (pid == prop::INVALID_PROPERTY_ID && cstr_equal(propKey.data(), "text"))
+                    pid = prop::PROP_CONTENT;
+                if (pid >= prop::STANDARD_PROP_COUNT || isBlocked(pid))
+                    continue;
+                if ((pid == prop::PROP_COLOR || pid == prop::PROP_FILL) &&
+                    (isBlocked(prop::PROP_COLOR) || isBlocked(prop::PROP_FILL)))
+                    continue;
+                if ((pid == prop::PROP_BACKGROUND_COLOR || pid == prop::PROP_BACKGROUND) &&
+                    (isBlocked(prop::PROP_BACKGROUND_COLOR) || isBlocked(prop::PROP_BACKGROUND)))
+                    continue;
+                if ((pid == prop::PROP_STROKE || pid == prop::PROP_STROKE_COLOR) &&
+                    (isBlocked(prop::PROP_STROKE) || isBlocked(prop::PROP_STROKE_COLOR)))
+                    continue;
 
-            prop::Bag props;
-            u32 keyCursor = ctx.keyframesStart + 1;
-            bool anySurfaceKf = false;
-            u32 anySurfRegMask = 0u;
-            prop::Bits surfPresentProps{};
-
-            for (u32 keyIndex = 0; keyIndex < ctx.keyframeCount; ++keyIndex)
-            {
-                u32 keyframeStart = 0;
-                u32 keyframeEnd = 0;
-                if (!ctx.json.nextArrayValue(keyCursor, ctx.keyframesEnd, keyframeStart, keyframeEnd))
-                    break;
-
-                scanKeyframeSinglePass(ctx.json, keyframeStart, keyframeEnd, props);
-
-                double offsetMs = 0.0;
-                if (props.hasOffset)
+                ParsedItemTrack &pt = trArr[trCount];
+                pt.propId = pid;
+                pt.count  = 0u;
+                u32 ptCur = jsonContainerBodyStart(ctx.json, arrS, arrE);
+                u32 ptS = 0u, ptE = 0u;
+                while (pt.count < MAX_KEYFRAMES_PER_SLOT && ctx.json.nextArrayValue(ptCur, arrE, ptS, ptE))
                 {
-                    if (!ctx.json.timeValue(props.offsetStart, props.offsetEnd, offsetMs))
-                        offsetMs = 0.0;
-                    if (ctx.json.valueIsPercent(props.offsetStart, props.offsetEnd))
-                        offsetMs *= ctx.durationMs / DEFAULT_DURATION_1H_MS;
+                    ParsedTrackPointMeta meta{};
+                    if (!parseStrictTrackPoint(ctx.json, ptS, ptE, pt.count, ctx.durationMs, false, itemCurves, kfArena, meta))
+                    {
+                        pt.count = 0u;
+                        break;
+                    }
+                    pt.metas[pt.count++] = meta;
                 }
-                offsetMs = std::clamp(offsetMs, 0.0, ctx.durationMs);
-
-                StagingKfFrame &frame = frames[keyIndex];
-                frame.offsetMs = static_cast<i32>(offsetMs);
-                frame.presentMask.clear();
-                frame.state = baseSentinel.state;
-                frame.surface = baseSentinel.surface;
-                frame.fillColor = baseSentinel.fillColor;
-                frame.strokeColor = baseSentinel.strokeColor;
-                frame.bgColor = baseSentinel.bgColor;
-                frame.surfBorderCol = baseSentinel.surfBorderCol;
-                frame.surfShadowCol = baseSentinel.surfShadowCol;
-                frame.surfRegMask = 0u;
-                frame.surfStepTouched = false;
-                frame.contentStart = 0;
-                frame.contentEnd = 0;
-
-                if (hasSpatialGroup)
-                {
-                    frame.sx = ctx.baseScaleX;
-                    frame.sy = ctx.baseScaleY;
-                    frame.unscaledX = ctx.geometry[0];
-                    frame.unscaledY = ctx.geometry[1];
-                    frame.unscaledW = ctx.geometry[2];
-                    frame.unscaledH = ctx.geometry[3];
-                    frame.origin = ctx.baseOrigin;
-
-                    if (props.has(prop::PROP_OPACITY) && !isBlocked(prop::PROP_OPACITY))
-                    {
-                        double opacity = props.lead_num(prop::PROP_OPACITY, 1.0);
-                        if (opacity > 1.0)
-                            opacity /= 100.0;
-                        frame.state.reg[text_reg::OPACITY] = static_cast<float>(opacity);
-                        frame.presentMask.set_bit(prop::PROP_OPACITY);
-                    }
-                    if (props.has(prop::PROP_TRANSFORM) && !isBlocked(prop::PROP_ROTATE))
-                    {
-                        double rotAngle = 0.0;
-                        if (parse_css_transform_rotate<false>(props.span(prop::PROP_TRANSFORM), rotAngle))
-                        {
-                            frame.state.reg[text_reg::ROTATE_DEG] = static_cast<float>(rotAngle);
-                            frame.presentMask.set_bit(prop::PROP_ROTATE);
-                        }
-                    }
-                    if (!frame.presentMask.test_bit(prop::PROP_ROTATE) && props.has(prop::PROP_ROTATE) && !isBlocked(prop::PROP_ROTATE))
-                    {
-                        frame.state.reg[text_reg::ROTATE_DEG] = static_cast<float>(
-                            props.lead_num(prop::PROP_ROTATE, ctx.item.rotateDeg));
-                        frame.presentMask.set_bit(prop::PROP_ROTATE);
-                    }
-                    if (props.has(prop::PROP_SCALE) && !isBlocked(prop::PROP_SCALE))
-                    {
-                        parse_css_scale_property(props.span(prop::PROP_SCALE), frame.sx, frame.sy);
-                        frame.presentMask.set_bit(prop::PROP_SCALE);
-                    }
-                    if (props.has(prop::PROP_TRANSFORM) && !isBlocked(prop::PROP_SCALE))
-                    {
-                        if (parse_css_transform_scale(props.span(prop::PROP_TRANSFORM), frame.sx, frame.sy))
-                            frame.presentMask.set_bit(prop::PROP_SCALE);
-                    }
-
-                    double kfAnchorX = ctx.geometry[4], kfAnchorY = ctx.geometry[5];
-                    double kfTxPx = 0.0, kfTyPx = 0.0;
-                    bool kfHasTranslate = false;
-                    if (props.has(prop::PROP_TRANSLATE) && !isBlocked(prop::PROP_LEFT) && !isBlocked(prop::PROP_TOP))
-                    {
-                        if (parse_css_translate_property(props.span(prop::PROP_TRANSLATE), kfAnchorX, kfAnchorY, &kfTxPx, &kfTyPx, ctx.stageWidth, ctx.stageHeight))
-                        {
-                            kfHasTranslate = true;
-                            frame.presentMask.set_bit(prop::PROP_LEFT);
-                            frame.presentMask.set_bit(prop::PROP_TOP);
-                        }
-                    }
-                    if (props.has(prop::PROP_TRANSFORM) && !isBlocked(prop::PROP_LEFT) && !isBlocked(prop::PROP_TOP))
-                    {
-                        if (parse_css_transform_translate(props.span(prop::PROP_TRANSFORM), kfAnchorX, kfAnchorY, &kfTxPx, &kfTyPx, ctx.stageWidth, ctx.stageHeight))
-                        {
-                            kfHasTranslate = true;
-                            frame.presentMask.set_bit(prop::PROP_LEFT);
-                            frame.presentMask.set_bit(prop::PROP_TOP);
-                        }
-                    }
-                    const bool kfHasLeft   = props.has(prop::PROP_LEFT)   && !isBlocked(prop::PROP_LEFT);
-                    const bool kfHasTop    = props.has(prop::PROP_TOP)    && !isBlocked(prop::PROP_TOP);
-                    const bool kfHasWidth  = props.has(prop::PROP_WIDTH)  && !isBlocked(prop::PROP_WIDTH);
-                    const bool kfHasHeight = props.has(prop::PROP_HEIGHT) && !isBlocked(prop::PROP_HEIGHT);
-                    if (kfHasLeft) frame.presentMask.set_bit(prop::PROP_LEFT);
-                    if (kfHasTop) frame.presentMask.set_bit(prop::PROP_TOP);
-                    if (kfHasWidth) frame.presentMask.set_bit(prop::PROP_WIDTH);
-                    if (kfHasHeight) frame.presentMask.set_bit(prop::PROP_HEIGHT);
-
-                    if (props.has(prop::PROP_ORIGIN_X) || props.has(prop::PROP_TRANSFORM_ORIGIN))
-                    {
-                        const prop::Id oId = props.has(prop::PROP_ORIGIN_X) ? prop::PROP_ORIGIN_X : prop::PROP_TRANSFORM_ORIGIN;
-                        parse_css_transform_origin(props.span(oId), frame.origin);
-                    }
-
-                    if (kfHasLeft || kfHasTop || kfHasWidth || kfHasHeight)
-                    {
-                        u32 kfInputOffset = 0;
-                        const auto stageKfText = [&](prop::Id id) -> u32
-                        {
-                            if (!props.has(id) || isBlocked(id)) return 0u;
-                            const StringSpan sp = props.span(id);
-                            if (kfInputOffset + sp.length > TIMELINE_SETUP_INPUT_CAPACITY) return 0u;
-                            std::memcpy(ctx.setupInput + kfInputOffset, sp.data, sp.length);
-                            kfInputOffset += sp.length;
-                            return sp.length;
-                        };
-                        const u32 kfWidthLength = stageKfText(prop::PROP_WIDTH);
-                        const u32 kfHeightLength = stageKfText(prop::PROP_HEIGHT);
-                        const u32 kfLeftLength = stageKfText(prop::PROP_LEFT);
-                        const u32 kfTopLength = stageKfText(prop::PROP_TOP);
-                        const u32 kfFlags =
-                            (kfHasWidth ? TIMELINE_GEOMETRY_HAS_WIDTH : 0u) |
-                            (kfHasHeight ? TIMELINE_GEOMETRY_HAS_HEIGHT : 0u) |
-                            (kfHasLeft ? TIMELINE_GEOMETRY_HAS_LEFT : 0u) |
-                            (kfHasTop ? TIMELINE_GEOMETRY_HAS_TOP : 0u);
-                        double *kfGeometry = ctx.manager.computeTimelineKeyframeGeometry(
-                            kfFlags, ctx.stageWidth, ctx.stageHeight, kfAnchorX, kfAnchorY,
-                            ctx.geometry[0], ctx.geometry[1], ctx.geometry[2], ctx.geometry[3],
-                            kfWidthLength, kfHeightLength, kfLeftLength, kfTopLength);
-                        if (kfGeometry)
-                        {
-                            frame.unscaledX = kfGeometry[0];
-                            frame.unscaledY = kfGeometry[1];
-                            frame.unscaledW = kfGeometry[2];
-                            frame.unscaledH = kfGeometry[3];
-                        }
-                    }
-                    if (kfHasTranslate)
-                    {
-                        if (!kfHasLeft)
-                            frame.unscaledX += (ctx.geometry[4] - kfAnchorX) * frame.unscaledW;
-                        if (!kfHasTop)
-                            frame.unscaledY += (ctx.geometry[5] - kfAnchorY) * frame.unscaledH;
-                        frame.unscaledX += kfTxPx;
-                        frame.unscaledY += kfTyPx;
-                    }
-                }
-
-                if (hasStyleColorGroup)
-                {
-                    prop::Id fillId = prop::INVALID_PROPERTY_ID;
-                    if (props.has(prop::PROP_FILL)) fillId = prop::PROP_FILL;
-                    else if (props.has(prop::PROP_COLOR)) fillId = prop::PROP_COLOR;
-                    else if (!hasTypographyGroup && props.has(prop::PROP_BACKGROUND_COLOR)) fillId = prop::PROP_BACKGROUND_COLOR;
-                    else if (!hasTypographyGroup && props.has(prop::PROP_BACKGROUND)) fillId = prop::PROP_BACKGROUND;
-                    if (fillId != prop::INVALID_PROPERTY_ID && !isBlocked(prop::PROP_COLOR) && !isBlocked(prop::PROP_FILL))
-                    {
-                        const u32 packed = parseStagedTimelineColor(
-                            ctx.manager, ctx.setupInput, props.cstr(fillId), bSlot.get_value<u32, text_reg::COLOR>());
-                        frame.fillColor = ColorRGBA::from_packed(packed);
-                        frame.presentMask.set_bit(prop::PROP_FILL);
-                    }
-
-                    if (hasTypographyGroup &&
-                        (props.has(prop::PROP_BACKGROUND_COLOR) || props.has(prop::PROP_BACKGROUND)) &&
-                        !isBlocked(prop::PROP_BACKGROUND_COLOR) && !isBlocked(prop::PROP_BACKGROUND))
-                    {
-                        const prop::Id bgId = props.has(prop::PROP_BACKGROUND_COLOR) ? prop::PROP_BACKGROUND_COLOR : prop::PROP_BACKGROUND;
-                        const u32 packed = parseStagedTimelineColor(
-                            ctx.manager, ctx.setupInput, props.cstr(bgId), bSlot.get_value<u32, text_reg::BG_COLOR>());
-                        frame.bgColor = ColorRGBA::from_packed(packed);
-                        frame.presentMask.set_bit(prop::PROP_BACKGROUND_COLOR);
-                    }
-
-                    prop::Id strokeId = prop::INVALID_PROPERTY_ID;
-                    if (props.has(prop::PROP_STROKE)) strokeId = prop::PROP_STROKE;
-                    else if (props.has(prop::PROP_STROKE_COLOR)) strokeId = prop::PROP_STROKE_COLOR;
-                    if (strokeId != prop::INVALID_PROPERTY_ID && !isBlocked(prop::PROP_STROKE_COLOR) && !isBlocked(prop::PROP_STROKE))
-                    {
-                        const u32 packed = parseStagedTimelineColor(
-                            ctx.manager, ctx.setupInput, props.cstr(strokeId), bSlot.get_value<u32, text_reg::STROKE_COLOR>());
-                        frame.strokeColor = ColorRGBA::from_packed(packed);
-                        frame.presentMask.set_bit(prop::PROP_STROKE_COLOR);
-                    }
-
-                    if (props.has(prop::PROP_VISIBILITY) && !isBlocked(prop::PROP_VISIBILITY))
-                    {
-                        const StringSpan vSp = props.span(prop::PROP_VISIBILITY);
-                        const bool hid = span_equals_icase_n(vSp, "hidden", 6) || span_equals_icase_n(vSp, "collapse", 8);
-                        frame.state.template set_value<text_bit::CSS_HIDDEN, 1>(hid);
-                        frame.presentMask.set_bit(prop::PROP_VISIBILITY);
-                    }
-                    if (props.has(prop::PROP_DISPLAY) && !isBlocked(prop::PROP_DISPLAY))
-                    {
-                        const StringSpan dSp = props.span(prop::PROP_DISPLAY);
-                        const bool hid = span_equals_icase_n(dSp, "none", 4);
-                        frame.state.template set_value<text_bit::CSS_HIDDEN, 1>(hid);
-                        frame.presentMask.set_bit(prop::PROP_DISPLAY);
-                    }
-
-                    // Universal Schema-Driven Surface Keyframes (borderRadius, border, boxShadow, clipPath, objectPosition)
-                    const prop::Bits activeSurf = (props.found & ~blocked) & kSurfaceKfMask;
-                    if (!activeSurf.empty())
-                    {
-                        bool kfSurfFlag = ctx.hasBaseSurface;
-                        u32 modReg = 0u;
-                        populateSurfaceFromBag(
-                            props, mediaType, frame.unscaledW, frame.unscaledH,
-                            ctx.stageWidth, ctx.stageHeight, ctx.manager, ctx.setupInput,
-                            &blocked, frame.surface, kfSurfFlag, &modReg);
-                        frame.surfRegMask = modReg;
-                        frame.surfStepTouched = true;
-                        anySurfRegMask |= modReg;
-                        surfPresentProps |= activeSurf;
-                        if (modReg != 0u ||
-                            frame.surface.bits.words[0] != baseSentinel.surface.bits.words[0])
-                        {
-                            anySurfaceKf = true;
-                        }
-                        frame.surfBorderCol = ColorRGBA::from_packed(
-                            frame.surface.template get_value<u32, surf::reg::BORDER_COLOR>());
-                        frame.surfShadowCol = ColorRGBA::from_packed(
-                            frame.surface.template get_value<u32, surf::reg::SHADOW_COLOR>());
-                    }
-                }
-
-                // Data-Driven Channel::Scalar Keyframes (STROKE_WIDTH, BLUR, FONT_SIZE, LINE_HEIGHT, LETTER_SPACING, + future 1000+ props!)
-                const prop::Bits kfAllowed = props.found & ~blocked;
-                kfAllowed.for_each_active([&](u32 pid) noexcept {
-                    const prop::Schema &sc = prop::kSchemas[pid];
-                    if (sc.chan != prop::Channel::Scalar) return;
-                    const bool isTypo = (sc.flags & prop::PROP_FLAG_INHERITABLE) != 0u;
-                    if (isTypo ? !hasTypographyGroup : !hasStyleColorGroup) return;
-                    const double defV = static_cast<double>(bSlot.reg[sc.slot]);
-                    double val = props.lead_num(pid, defV);
-                    if ((sc.flags & prop::PROP_FLAG_POS_GT0) != 0u)
-                    {
-                        const double minV = (pid == prop::PROP_FONT_SIZE) ? 1.0 : 0.1;
-                        if (val < minV) val = minV;
-                    }
-                    else if ((sc.flags & prop::PROP_FLAG_NON_NEG) != 0u)
-                    {
-                        if (val < 0.0) val = 0.0;
-                    }
-                    frame.state.reg[sc.slot] = static_cast<float>(val);
-                    frame.presentMask.set_bit(pid);
-                });
-
-                if (hasTypographyGroup && props.hasContent)
-                {
-                    frame.contentStart = props.contentStart;
-                    frame.contentEnd = props.contentEnd;
-                    frame.presentMask.set_bit(prop::PROP_CONTENT);
-                }
+                if (pt.count == 0u) continue;
+                sortAndResolveTrackSegments(pt.metas.data(), pt.count, kfArena, pt.segCurves.data());
+                if (pid == prop::PROP_COLOR || pid == prop::PROP_FILL)
+                    hasExplicitFillOrColorTrack = true;
+                ++trCount;
             }
 
-            // Sort chronologically by offsetMs
-            for (u32 index = 1; index < ctx.keyframeCount; ++index)
+            if (trCount == 0u)
             {
-                StagingKfFrame record = frames[index];
-                u32 insertion = index;
-                while (insertion && frames[insertion - 1].offsetMs > record.offsetMs)
-                {
-                    frames[insertion] = frames[insertion - 1];
-                    --insertion;
-                }
-                frames[insertion] = record;
+                ctx.position->finalize_slot_tracks(ctx.slot, &res.kfProps, 0u);
+                return res;
             }
 
-            if (hasSpatialGroup)
+            // Helpers for reading scalar/length/color track point values into registers
+            auto readValSpan = [&](u32 vs, u32 ve, char *buf, u32 cap, u32 &outLen) noexcept -> bool {
+                if (ctx.json.readStringValue(vs, ve, buf, cap))
+                {
+                    outLen = static_cast<u32>(std::strlen(buf));
+                    return true;
+                }
+                u32 used = 0u;
+                if (ctx.json.copySpan(vs, ve, buf, cap, used) && used < cap)
+                {
+                    buf[used] = '\0';
+                    outLen = used;
+                    return true;
+                }
+                return false;
+            };
+            auto stageSingleBoxGeom = [&](u32 flags, u32 widthS, u32 widthE, u32 heightS, u32 heightE,
+                                          u32 leftS, u32 leftE, u32 topS, u32 topE) noexcept -> const double* {
+                MultiArray<char, 128> tmp{};
+                u32 kfInputOffset = 0u;
+                auto stageField = [&](bool present, u32 fs, u32 fe) noexcept -> u32 {
+                    if (!present || fs >= fe) return 0u;
+                    u32 len = 0u;
+                    if (!readValSpan(fs, fe, tmp.data(), static_cast<u32>(tmp.size()), len) || len == 0u) return 0u;
+                    if (kfInputOffset + len > TIMELINE_SETUP_INPUT_CAPACITY) return 0u;
+                    std::memcpy(ctx.setupInput + kfInputOffset, tmp.data(), len);
+                    kfInputOffset += len;
+                    return len;
+                };
+                const u32 wL = stageField((flags & TIMELINE_GEOMETRY_HAS_WIDTH) != 0u, widthS, widthE);
+                const u32 hL = stageField((flags & TIMELINE_GEOMETRY_HAS_HEIGHT) != 0u, heightS, heightE);
+                const u32 lL = stageField((flags & TIMELINE_GEOMETRY_HAS_LEFT) != 0u, leftS, leftE);
+                const u32 tL = stageField((flags & TIMELINE_GEOMETRY_HAS_TOP) != 0u, topS, topE);
+                return ctx.manager.computeTimelineKeyframeGeometry(
+                    flags, ctx.stageWidth, ctx.stageHeight, ctx.geometry[4], ctx.geometry[5],
+                    ctx.geometry[0], ctx.geometry[1], ctx.geometry[2], ctx.geometry[3],
+                    wL, hL, lL, tL);
+            };
+            auto parseTranslateVal = [&](u32 vs, u32 ve, double refLen, double &outPx) noexcept -> bool {
+                double n = 0.0;
+                if (ctx.json.valueNumber(vs, ve, n) && std::isfinite(n))
+                {
+                    outPx = n;
+                    return true;
+                }
+                MultiArray<char, 128> tmp{};
+                u32 len = 0u;
+                if (!readValSpan(vs, ve, tmp.data(), static_cast<u32>(tmp.size()), len) || len == 0u)
+                    return false;
+                return resolveStageLen(StringSpan{tmp.data(), len}, refLen, ctx.stageWidth, ctx.stageHeight, 0.0, outPx, ctx.stageWidth, ctx.stageHeight);
+            };
+            auto parseScalePairVal = [&](u32 vs, u32 ve, double &outSx, double &outSy) noexcept -> void {
+                double n = 0.0;
+                if (ctx.json.valueNumber(vs, ve, n) && std::isfinite(n))
+                {
+                    outSx = n;
+                    outSy = n;
+                    return;
+                }
+                MultiArray<char, 128> tmp{};
+                u32 len = 0u;
+                if (readValSpan(vs, ve, tmp.data(), static_cast<u32>(tmp.size()), len) && len > 0u)
+                {
+                    parse_css_scale_property(StringSpan{tmp.data(), len}, outSx, outSy);
+                }
+            };
+
+            // Partition tracks: spatial vs non-spatial (UniversalKfMedia, Surface, Content)
+            MultiArray<u32, kMaxTracks> spatialIdx{};
+            u32 spatialCount = 0u;
+            u32 surfTrackIdx = 0u;
+
+            AlignedPtr<Keyframe<UniversalKfMedia>[]> kfBufPtr =
+                make_unique_aligned_uninit<Keyframe<UniversalKfMedia>[]>(MAX_KEYFRAMES_PER_SLOT);
+            auto *kfBuf = kfBufPtr.get();
+
+            for (u32 ti = 0u; ti < trCount; ++ti)
             {
-                fuseStagingScalar(frames.data(), ctx.keyframeCount, prop::PROP_OPACITY, prop::PROP_OPACITY,
-                    [](StagingKfFrame &k) -> float& { return k.state.reg[text_reg::OPACITY]; }, static_cast<double>(ctx.baseOpacity));
-                fuseStagingScalar(frames.data(), ctx.keyframeCount, prop::PROP_ROTATE, prop::PROP_ROTATE,
-                    [](StagingKfFrame &k) -> float& { return k.state.reg[text_reg::ROTATE_DEG]; }, static_cast<double>(ctx.item.rotateDeg));
-                fuseStagingScalar(frames.data(), ctx.keyframeCount, prop::PROP_SCALE, prop::PROP_SCALE,
-                    [](StagingKfFrame &k) -> double& { return k.sx; }, ctx.baseScaleX);
-                fuseStagingScalar(frames.data(), ctx.keyframeCount, prop::PROP_SCALE, prop::PROP_SCALE,
-                    [](StagingKfFrame &k) -> double& { return k.sy; }, ctx.baseScaleY);
-                fuseStagingScalar(frames.data(), ctx.keyframeCount, prop::PROP_LEFT, prop::PROP_TOP,
-                    [](StagingKfFrame &k) -> double& { return k.unscaledX; }, ctx.geometry[0]);
-                fuseStagingScalar(frames.data(), ctx.keyframeCount, prop::PROP_LEFT, prop::PROP_TOP,
-                    [](StagingKfFrame &k) -> double& { return k.unscaledY; }, ctx.geometry[1]);
-                fuseStagingScalar(frames.data(), ctx.keyframeCount, prop::PROP_WIDTH, prop::PROP_HEIGHT,
-                    [](StagingKfFrame &k) -> double& { return k.unscaledW; }, ctx.geometry[2]);
-                fuseStagingScalar(frames.data(), ctx.keyframeCount, prop::PROP_WIDTH, prop::PROP_HEIGHT,
-                    [](StagingKfFrame &k) -> double& { return k.unscaledH; }, ctx.geometry[3]);
-
-                for (u32 index = 0; index < ctx.keyframeCount; ++index)
+                const ParsedItemTrack &pt = trArr[ti];
+                const prop::Id pid = pt.propId;
+                if (isSpatialTrackPropId(pid))
                 {
-                    StagingKfFrame &frame = frames[index];
-                    double kfPxX = 0.0, kfPxY = 0.0;
-                    frame.origin.resolve(frame.unscaledW, frame.unscaledH, kfPxX, kfPxY);
-                    const double stageOriginX = frame.unscaledX + kfPxX;
-                    const double stageOriginY = frame.unscaledY + kfPxY;
-                    const float w = static_cast<float>(frame.unscaledW * frame.sx);
-                    const float h = static_cast<float>(frame.unscaledH * frame.sy);
-                    const float x = static_cast<float>(stageOriginX + (frame.unscaledX - stageOriginX) * frame.sx);
-                    const float y = static_cast<float>(stageOriginY + (frame.unscaledY - stageOriginY) * frame.sy);
-                    frame.state.reg[0] = x;
-                    frame.state.reg[1] = y;
-                    frame.state.reg[2] = x + w;
-                    frame.state.reg[3] = y + h;
-                    frame.state.reg[5] = static_cast<float>(frame.sx);
-                }
-            }
-
-            if (hasStyleColorGroup)
-            {
-                fuseStagingScalar(frames.data(), ctx.keyframeCount, prop::PROP_FILL, prop::PROP_FILL,
-                    [](StagingKfFrame &k) -> float& { return k.fillColor.r; }, baseSentinel.fillColor.r);
-                fuseStagingScalar(frames.data(), ctx.keyframeCount, prop::PROP_FILL, prop::PROP_FILL,
-                    [](StagingKfFrame &k) -> float& { return k.fillColor.g; }, baseSentinel.fillColor.g);
-                fuseStagingScalar(frames.data(), ctx.keyframeCount, prop::PROP_FILL, prop::PROP_FILL,
-                    [](StagingKfFrame &k) -> float& { return k.fillColor.b; }, baseSentinel.fillColor.b);
-                fuseStagingScalar(frames.data(), ctx.keyframeCount, prop::PROP_FILL, prop::PROP_FILL,
-                    [](StagingKfFrame &k) -> float& { return k.fillColor.a; }, baseSentinel.fillColor.a);
-
-                fuseStagingScalar(frames.data(), ctx.keyframeCount, prop::PROP_STROKE_COLOR, prop::PROP_STROKE_COLOR,
-                    [](StagingKfFrame &k) -> float& { return k.strokeColor.r; }, baseSentinel.strokeColor.r);
-                fuseStagingScalar(frames.data(), ctx.keyframeCount, prop::PROP_STROKE_COLOR, prop::PROP_STROKE_COLOR,
-                    [](StagingKfFrame &k) -> float& { return k.strokeColor.g; }, baseSentinel.strokeColor.g);
-                fuseStagingScalar(frames.data(), ctx.keyframeCount, prop::PROP_STROKE_COLOR, prop::PROP_STROKE_COLOR,
-                    [](StagingKfFrame &k) -> float& { return k.strokeColor.b; }, baseSentinel.strokeColor.b);
-                fuseStagingScalar(frames.data(), ctx.keyframeCount, prop::PROP_STROKE_COLOR, prop::PROP_STROKE_COLOR,
-                    [](StagingKfFrame &k) -> float& { return k.strokeColor.a; }, baseSentinel.strokeColor.a);
-
-                if (hasTypographyGroup)
-                {
-                    fuseStagingScalar(frames.data(), ctx.keyframeCount, prop::PROP_BACKGROUND_COLOR, prop::PROP_BACKGROUND_COLOR,
-                        [](StagingKfFrame &k) -> float& { return k.bgColor.r; }, baseSentinel.bgColor.r);
-                    fuseStagingScalar(frames.data(), ctx.keyframeCount, prop::PROP_BACKGROUND_COLOR, prop::PROP_BACKGROUND_COLOR,
-                        [](StagingKfFrame &k) -> float& { return k.bgColor.g; }, baseSentinel.bgColor.g);
-                    fuseStagingScalar(frames.data(), ctx.keyframeCount, prop::PROP_BACKGROUND_COLOR, prop::PROP_BACKGROUND_COLOR,
-                        [](StagingKfFrame &k) -> float& { return k.bgColor.b; }, baseSentinel.bgColor.b);
-                    fuseStagingScalar(frames.data(), ctx.keyframeCount, prop::PROP_BACKGROUND_COLOR, prop::PROP_BACKGROUND_COLOR,
-                        [](StagingKfFrame &k) -> float& { return k.bgColor.a; }, baseSentinel.bgColor.a);
+                    spatialIdx[spatialCount++] = ti;
+                    continue;
                 }
 
-                // Generic Channel::Scalar fusion loop over kSchemas
-                for (u32 pid = 0u; pid < prop::STANDARD_PROP_COUNT; ++pid)
+                // 1. Leaf Text Content Step Track
+                if (pid == prop::PROP_CONTENT)
                 {
-                    const prop::Schema &sc = prop::kSchemas[pid];
-                    if (sc.chan != prop::Channel::Scalar) continue;
-                    const bool isTypo = (sc.flags & prop::PROP_FLAG_INHERITABLE) != 0u;
-                    if (isTypo && !hasTypographyGroup) continue;
-                    const float baseV = (pid == prop::PROP_BLUR) ? 0.0f : baseSentinel.state.reg[sc.slot];
-                    fuseStagingScalar(frames.data(), ctx.keyframeCount,
-                        static_cast<prop::Key>(pid), static_cast<prop::Key>(pid),
-                        [slotR = sc.slot](StagingKfFrame &k) -> float& { return k.state.reg[slotR]; }, baseV);
-                }
-
-                // Generic Surface Register & Color Fusion
-                if (anySurfaceKf && anySurfRegMask != 0u)
-                {
-                    for (u32 r = 0u; r < Surface::kFloatCount; ++r)
+                    if (hasTypographyGroup && ctx.scratchBuf)
                     {
-                        const u32 rBit = 1u << r;
-                        if ((anySurfRegMask & rBit) == 0u) continue;
-                        if (r == surf::reg::BORDER_COLOR || r == surf::reg::SHADOW_COLOR) continue;
-                        fuseStagingByPred(
-                            frames.data(), ctx.keyframeCount,
-                            [rBit](const StagingKfFrame &f) noexcept { return (f.surfRegMask & rBit) != 0u; },
-                            [r](StagingKfFrame &f) noexcept -> float& { return f.surface.reg[r]; },
-                            static_cast<double>(baseSentinel.surface.reg[r]));
-                    }
-                    auto fuseSurfColor = [&](u32 rIdx, ColorRGBA StagingKfFrame::*colMem, const ColorRGBA &baseCol) noexcept {
-                        const u32 rBit = 1u << rIdx;
-                        if ((anySurfRegMask & rBit) == 0u) return;
-                        auto pred = [rBit](const StagingKfFrame &f) noexcept { return (f.surfRegMask & rBit) != 0u; };
-                        fuseStagingByPred(frames.data(), ctx.keyframeCount, pred, [colMem](StagingKfFrame &f) noexcept -> float& { return (f.*colMem).r; }, baseCol.r);
-                        fuseStagingByPred(frames.data(), ctx.keyframeCount, pred, [colMem](StagingKfFrame &f) noexcept -> float& { return (f.*colMem).g; }, baseCol.g);
-                        fuseStagingByPred(frames.data(), ctx.keyframeCount, pred, [colMem](StagingKfFrame &f) noexcept -> float& { return (f.*colMem).b; }, baseCol.b);
-                        fuseStagingByPred(frames.data(), ctx.keyframeCount, pred, [colMem](StagingKfFrame &f) noexcept -> float& { return (f.*colMem).a; }, baseCol.a);
-                        for (u32 i = 0u; i < ctx.keyframeCount; ++i)
-                            frames[i].surface.set_value<u32>(rIdx, (frames[i].*colMem).to_packed());
-                    };
-                    fuseSurfColor(surf::reg::BORDER_COLOR, &StagingKfFrame::surfBorderCol, baseSentinel.surfBorderCol);
-                    fuseSurfColor(surf::reg::SHADOW_COLOR, &StagingKfFrame::surfShadowCol, baseSentinel.surfShadowCol);
-
-                    // Carry step bits cleanly across intermediate non-surface frames and refresh HAS_* flags
-                    u64 curSurfStep = baseSentinel.surface.bits.words[0];
-                    for (u32 i = 0u; i < ctx.keyframeCount; ++i)
-                    {
-                        Surface &sf = frames[i].surface;
-                        if (frames[i].surfStepTouched) curSurfStep = sf.bits.words[0];
-                        else sf.bits.words[0] = curSurfStep;
-                        const bool anyR = (sf.reg[surf::reg::RADIUS_TL] > 0.0f) || (sf.reg[surf::reg::RADIUS_TR] > 0.0f) ||
-                                          (sf.reg[surf::reg::RADIUS_BR] > 0.0f) || (sf.reg[surf::reg::RADIUS_BL] > 0.0f);
-                        sf.set_value<surf::bit::HAS_RADIUS, 1>(anyR);
-                        const u32 bc = sf.get_value<u32, surf::reg::BORDER_COLOR>();
-                        const u8 bs = sf.get_value<u8, surf::bit::STROKE_LO, 2>();
-                        sf.set_value<surf::bit::HAS_BORDER, 1>(
-                            sf.reg[surf::reg::BORDER_WIDTH] > 0.0f && bs != static_cast<u8>(surf::Stroke::None) && (bc >> 24) != 0u);
-                        const u32 sc = sf.get_value<u32, surf::reg::SHADOW_COLOR>();
-                        sf.set_value<surf::bit::HAS_SHADOW, 1>(
-                            (sc >> 24) != 0u &&
-                            (sf.reg[surf::reg::SHADOW_BLUR] > 0.0f || sf.reg[surf::reg::SHADOW_SPREAD] != 0.0f ||
-                             sf.reg[surf::reg::SHADOW_OFF_X] != 0.0f || sf.reg[surf::reg::SHADOW_OFF_Y] != 0.0f));
-                    }
-                }
-            }
-
-            KeyframeCompileResult res{};
-            Mask<u64[1]> forceAnimMask{};
-            Mask<u64[Surface::kRegBlocks]> forceSurfMask{};
-            MultiArray<Keyframe<UniversalKfMedia>, MAX_KEYFRAMES_PER_SLOT> kfArr;
-            MultiArray<Keyframe<surf::TrackCodec>, MAX_KEYFRAMES_PER_SLOT> skfArr;
-            bool emitSurfaceTrack = false;
-
-            for (u32 index = 0; index < ctx.keyframeCount; ++index)
-            {
-                StagingKfFrame &frame = frames[index];
-                if (hasStyleColorGroup)
-                {
-                    frame.state.template set_value<text_reg::COLOR>(frame.fillColor.to_packed());
-                    frame.state.template set_value<text_reg::STROKE_COLOR>(frame.strokeColor.to_packed());
-                    if (hasTypographyGroup)
-                        frame.state.template set_value<text_reg::BG_COLOR>(frame.bgColor.to_packed());
-                }
-
-                if (hasTypographyGroup && frame.presentMask.test_bit(prop::PROP_CONTENT))
-                    res.contentMask |= (1u << index);
-
-                if (hasSpatialGroup)
-                {
-                    const bool frameHasSpatial = frame.presentMask.test_bit(prop::PROP_OPACITY) ||
-                                                 frame.presentMask.test_bit(prop::PROP_ROTATE) ||
-                                                 frame.presentMask.test_bit(prop::PROP_SCALE) ||
-                                                 frame.presentMask.test_bit(prop::PROP_LEFT) ||
-                                                 frame.presentMask.test_bit(prop::PROP_TOP) ||
-                                                 frame.presentMask.test_bit(prop::PROP_WIDTH) ||
-                                                 frame.presentMask.test_bit(prop::PROP_HEIGHT);
-                    if (frameHasSpatial)
-                    {
-                        res.hasSpatial = 1;
-                        if (frame.state.reg[0] != baseSentinel.state.reg[0]) res.kfProps.set_bit(prop::PROP_LEFT);
-                        if (frame.state.reg[1] != baseSentinel.state.reg[1]) res.kfProps.set_bit(prop::PROP_TOP);
-                        if (frame.state.reg[2] != baseSentinel.state.reg[2]) res.kfProps.set_bit(prop::PROP_WIDTH);
-                        if (frame.state.reg[3] != baseSentinel.state.reg[3]) res.kfProps.set_bit(prop::PROP_HEIGHT);
-                        if (frame.state.reg[4] != baseSentinel.state.reg[4]) res.kfProps.set_bit(prop::PROP_ROTATE);
-                        if (frame.state.reg[5] != baseSentinel.state.reg[5]) res.kfProps.set_bit(prop::PROP_SCALE);
-                        if (frame.state.reg[6] != baseSentinel.state.reg[6]) res.kfProps.set_bit(prop::PROP_OPACITY);
-                    }
-                }
-                if (hasStyleColorGroup)
-                {
-                    if (frame.fillColor != baseSentinel.fillColor || frame.presentMask.test_bit(prop::PROP_FILL))
-                    {
-                        res.kfProps.set_bit(prop::PROP_COLOR);
-                        forceAnimMask.set_bit(text_reg::COLOR);
-                        res.hasSpatial = 1;
-                    }
-                    if (frame.strokeColor != baseSentinel.strokeColor || frame.presentMask.test_bit(prop::PROP_STROKE_COLOR))
-                    {
-                        res.kfProps.set_bit(prop::PROP_STROKE_COLOR);
-                        forceAnimMask.set_bit(text_reg::STROKE_COLOR);
-                        res.hasSpatial = 1;
-                    }
-                    if (frame.bgColor != baseSentinel.bgColor || frame.presentMask.test_bit(prop::PROP_BACKGROUND_COLOR))
-                    {
-                        res.kfProps.set_bit(prop::PROP_BACKGROUND_COLOR);
-                        forceAnimMask.set_bit(text_reg::BG_COLOR);
-                        res.hasSpatial = 1;
-                    }
-                    if (frame.state.bits.words[0] != baseSentinel.state.bits.words[0] ||
-                        frame.presentMask.test_bit(prop::PROP_VISIBILITY) ||
-                        frame.presentMask.test_bit(prop::PROP_DISPLAY))
-                    {
-                        res.kfProps.set_bit(prop::PROP_VISIBILITY);
-                        res.hasSpatial = 1;
-                    }
-                    for (u32 pid = 0u; pid < prop::STANDARD_PROP_COUNT; ++pid)
-                    {
-                        const prop::Schema &sc = prop::kSchemas[pid];
-                        if (sc.chan != prop::Channel::Scalar) continue;
-                        const bool isTypo = (sc.flags & prop::PROP_FLAG_INHERITABLE) != 0u;
-                        if (isTypo && !hasTypographyGroup) continue;
-                        if ((frame.state.reg[sc.slot] != baseSentinel.state.reg[sc.slot]) || frame.presentMask.test_bit(pid))
+                        auto &stepArena = ctx.position->steps();
+                        stepArena.begin_slot(ctx.slot);
+                        i32 earliest = std::numeric_limits<i32>::max();
+                        for (u32 k = 0u; k < pt.count; ++k)
                         {
-                            res.kfProps.set_bit(pid);
-                            forceAnimMask.set_bit(sc.slot);
-                            res.hasSpatial = 1;
+                            if (pt.metas[k].offsetMs < earliest) earliest = pt.metas[k].offsetMs;
                         }
-                    }
-                    if (anySurfaceKf)
-                    {
-                        for (u32 r = 0u; r < Surface::kFloatCount; ++r)
+                        if (ctx.baseContentUtf8 && ctx.baseContentLen > 0u && earliest > 0)
                         {
-                            if ((anySurfRegMask & (1u << r)) != 0u ||
-                                std::bit_cast<u32>(frame.surface.reg[r]) != std::bit_cast<u32>(baseSentinel.surface.reg[r]))
+                            stepArena.add_step(ctx.slot, 0, ctx.baseContentUtf8, ctx.baseContentLen);
+                        }
+                        for (u32 k = 0u; k < pt.count; ++k)
+                        {
+                            if (ctx.json.readStringValue(pt.metas[k].valueStart, pt.metas[k].valueEnd, ctx.scratchBuf, ctx.scratchCap))
                             {
-                                forceSurfMask.set_bit(r);
-                                emitSurfaceTrack = true;
+                                const u32 slen = static_cast<u32>(std::strlen(ctx.scratchBuf));
+                                stepArena.add_step(ctx.slot, pt.metas[k].offsetMs, ctx.scratchBuf, slen);
+                                res.contentMask |= (1u << k);
                             }
                         }
-                        if (frame.surface.bits.words[0] != baseSentinel.surface.bits.words[0])
-                            emitSurfaceTrack = true;
-                        skfArr[index].offsetMs = frame.offsetMs;
-                        skfArr[index].easing = static_cast<u8>(ctx.easing & TRACK_EASING_MASK);
-                        static_cast<Surface&>(skfArr[index].state) = frame.surface;
+                        stepArena.finalize_slot(ctx.slot);
+                        res.kfProps.set_bit(prop::PROP_CONTENT);
                     }
-                }
-                if (hasTypographyGroup && frame.presentMask.test_bit(prop::PROP_CONTENT))
-                {
-                    res.kfProps.set_bit(prop::PROP_CONTENT);
+                    continue;
                 }
 
-                kfArr[index].offsetMs = frame.offsetMs;
-                kfArr[index].easing = static_cast<u8>(ctx.easing & TRACK_EASING_MASK);
-                kfArr[index].state = frame.state;
-            }
-
-            if (emitSurfaceTrack && ctx.position)
-            {
-                res.kfProps |= surfPresentProps;
-                res.hasSpatial = 1;
-                ctx.position->set_surface_keyframes(
-                    ctx.slot, skfArr.data(), ctx.keyframeCount, baseSentinel.surface,
-                    static_cast<u8>(ctx.easing & TRACK_EASING_MASK), forceSurfMask);
-            }
-
-            // Pure Step Content Keyframes for Leaf Text ONLY (ZERO reveal / STRICT overwrite!)
-            if (mediaType == MediaType::Text && ctx.hasKeyframeContent && ctx.scratchBuf && ctx.position)
-            {
-                auto &stepArena = ctx.position->steps();
-                stepArena.begin_slot(ctx.slot);
-                i32 earliestContentOff = std::numeric_limits<i32>::max();
-                for (u32 k = 0; k < ctx.keyframeCount; ++k)
+                // 2. Surface Track (borderRadius, border, boxShadow, clipPath, objectPosition, ...)
+                if (kSurfaceKfMask.test_bit(pid))
                 {
-                    if (frames[k].presentMask.test_bit(prop::PROP_CONTENT) && kfArr[k].offsetMs < earliestContentOff)
+                    AlignedPtr<Keyframe<surf::TrackCodec>[]> skfPtr =
+                        make_unique_aligned_uninit<Keyframe<surf::TrackCodec>[]>(MAX_KEYFRAMES_PER_SLOT);
+                    auto *skfArr = skfPtr.get();
+                    u32 unionSurfModReg = 0u;
+                    bool surfChangedBits = false;
+                    prop::Bag tmpBag;
+                    for (u32 k = 0u; k < pt.count; ++k)
                     {
-                        earliestContentOff = kfArr[k].offsetMs;
+                        Surface sFrame = baseSurf;
+                        bool kfSurfFlag = ctx.hasBaseSurface;
+                        u32 modReg = 0u;
+                        tmpBag.reset();
+                        storeSceneJsonSpanValue(ctx.json, pt.metas[k].valueStart, pt.metas[k].valueEnd, pid, tmpBag, prop::ORIGIN_STYLE);
+                        populateSurfaceFromBag(tmpBag, mediaType, ctx.geometry[2], ctx.geometry[3],
+                                               ctx.stageWidth, ctx.stageHeight, ctx.manager, ctx.setupInput,
+                                               &blocked, sFrame, kfSurfFlag, &modReg);
+                        unionSurfModReg |= modReg;
+                        if (sFrame.bits.words[0] != baseSurf.bits.words[0]) surfChangedBits = true;
+                        skfArr[k].offsetMs = pt.metas[k].offsetMs;
+                        skfArr[k].curve    = pt.segCurves[k];
+                        static_cast<Surface&>(skfArr[k].state) = sFrame;
                     }
-                }
-                if (ctx.baseContentUtf8 && ctx.baseContentLen > 0u && earliestContentOff > 0)
-                {
-                    stepArena.add_step(ctx.slot, 0, ctx.baseContentUtf8, ctx.baseContentLen);
-                }
-                for (u32 k = 0; k < ctx.keyframeCount; ++k)
-                {
-                    if (frames[k].presentMask.test_bit(prop::PROP_CONTENT) &&
-                        ctx.json.readStringValue(frames[k].contentStart, frames[k].contentEnd, ctx.scratchBuf, ctx.scratchCap))
+                    Mask<u64[Surface::kRegBlocks]> surfForceMask{};
+                    for (u32 r = 0u; r < Surface::kFloatCount; ++r)
                     {
-                        const u32 stepLen = static_cast<u32>(std::strlen(ctx.scratchBuf));
-                        stepArena.add_step(ctx.slot, kfArr[k].offsetMs, ctx.scratchBuf, stepLen);
+                        if ((unionSurfModReg & (1u << r)) != 0u) surfForceMask.set_bit(r);
+                    }
+                    if (unionSurfModReg != 0u || surfChangedBits)
+                    {
+                        ctx.position->add_surface_track(
+                            ctx.slot, skfArr, pt.count, baseSurf, curve::CURVE_LINEAR, surfForceMask, surfTrackIdx == 0u);
+                        ++surfTrackIdx;
+                        res.kfProps.set_bit(pid);
+                        res.hasSpatial = 1u;
+                    }
+                    continue;
+                }
+
+                // 3. UniversalKfMedia Non-Spatial Properties (opacity, rotate, colors, visibility, Channel::Scalar)
+                Mask<u64[1]> propForceMask{};
+                MultiArray<char, 256> txtVal{};
+                u32 txtLen = 0u;
+                bool touched = false;
+
+                const bool isNonTextBgAsFill = (!hasTypographyGroup && !hasExplicitFillOrColorTrack &&
+                                                (pid == prop::PROP_BACKGROUND_COLOR || pid == prop::PROP_BACKGROUND));
+                const bool isFillProp = (pid == prop::PROP_FILL || pid == prop::PROP_COLOR || isNonTextBgAsFill);
+                const bool isBgProp   = (hasTypographyGroup && (pid == prop::PROP_BACKGROUND_COLOR || pid == prop::PROP_BACKGROUND));
+                const bool isStkProp  = (pid == prop::PROP_STROKE || pid == prop::PROP_STROKE_COLOR);
+                const prop::Schema &sc = prop::kSchemas[pid];
+                const bool isScalarSchema = (!isFillProp && !isBgProp && !isStkProp &&
+                                             pid != prop::PROP_OPACITY && pid != prop::PROP_ROTATE &&
+                                             pid != prop::PROP_VISIBILITY && pid != prop::PROP_DISPLAY &&
+                                             sc.chan == prop::Channel::Scalar &&
+                                             (((sc.flags & prop::PROP_FLAG_INHERITABLE) == 0u) || hasTypographyGroup));
+
+                for (u32 k = 0u; k < pt.count; ++k)
+                {
+                    kfBuf[k].offsetMs = pt.metas[k].offsetMs;
+                    kfBuf[k].curve    = pt.segCurves[k];
+                    kfBuf[k].state    = baseUniversal;
+                    const u32 vs = pt.metas[k].valueStart;
+                    const u32 ve = pt.metas[k].valueEnd;
+
+                    if (pid == prop::PROP_OPACITY)
+                    {
+                        double op = ctx.baseOpacity;
+                        if (parseTrackScalarOrPercent(ctx.json, vs, ve, true, op))
+                        {
+                            kfBuf[k].state.reg[text_reg::OPACITY] = static_cast<float>(op);
+                        }
+                        propForceMask.set_bit(text_reg::OPACITY);
+                        touched = true;
+                    }
+                    else if (pid == prop::PROP_ROTATE)
+                    {
+                        double deg = ctx.item.rotateDeg;
+                        if (parseTrackAngleDeg(ctx.json, vs, ve, deg))
+                        {
+                            kfBuf[k].state.reg[text_reg::ROTATE_DEG] = static_cast<float>(deg);
+                        }
+                        propForceMask.set_bit(text_reg::ROTATE_DEG);
+                        touched = true;
+                    }
+                    else if (isFillProp)
+                    {
+                        if (readValSpan(vs, ve, txtVal.data(), static_cast<u32>(txtVal.size()), txtLen))
+                        {
+                            const u32 packed = parseStagedTimelineColor(
+                                ctx.manager, ctx.setupInput, txtVal.data(), baseUniversal.template get_value<u32, text_reg::COLOR>());
+                            kfBuf[k].state.template set_value<text_reg::COLOR>(packed);
+                        }
+                        propForceMask.set_bit(text_reg::COLOR);
+                        touched = true;
+                    }
+                    else if (isBgProp)
+                    {
+                        if (readValSpan(vs, ve, txtVal.data(), static_cast<u32>(txtVal.size()), txtLen))
+                        {
+                            const u32 packed = parseStagedTimelineColor(
+                                ctx.manager, ctx.setupInput, txtVal.data(), baseUniversal.template get_value<u32, text_reg::BG_COLOR>());
+                            kfBuf[k].state.template set_value<text_reg::BG_COLOR>(packed);
+                        }
+                        propForceMask.set_bit(text_reg::BG_COLOR);
+                        touched = true;
+                    }
+                    else if (isStkProp)
+                    {
+                        if (readValSpan(vs, ve, txtVal.data(), static_cast<u32>(txtVal.size()), txtLen))
+                        {
+                            const u32 packed = parseStagedTimelineColor(
+                                ctx.manager, ctx.setupInput, txtVal.data(), baseUniversal.template get_value<u32, text_reg::STROKE_COLOR>());
+                            kfBuf[k].state.template set_value<text_reg::STROKE_COLOR>(packed);
+                        }
+                        propForceMask.set_bit(text_reg::STROKE_COLOR);
+                        touched = true;
+                    }
+                    else if (pid == prop::PROP_VISIBILITY || pid == prop::PROP_DISPLAY)
+                    {
+                        if (readValSpan(vs, ve, txtVal.data(), static_cast<u32>(txtVal.size()), txtLen))
+                        {
+                            const StringSpan vSp{txtVal.data(), txtLen};
+                            const bool hid = (pid == prop::PROP_VISIBILITY)
+                                ? (span_equals_icase_n(vSp, "hidden", 6u) || span_equals_icase_n(vSp, "collapse", 8u) ||
+                                   span_equals_icase_n(vSp, "false", 5u))
+                                : span_equals_icase_n(vSp, "none", 4u);
+                            kfBuf[k].state.template set_value<text_bit::CSS_HIDDEN, 1>(hid);
+                        }
+                        touched = true;
+                    }
+                    else if (isScalarSchema)
+                    {
+                        double val = static_cast<double>(baseUniversal.reg[sc.slot]);
+                        bool gotVal = ctx.json.valueNumber(vs, ve, val);
+                        if (!gotVal && readValSpan(vs, ve, txtVal.data(), static_cast<u32>(txtVal.size()), txtLen))
+                        {
+                            double parsed = val;
+                            if (parse_css_number_prefix(StringSpan{txtVal.data(), txtLen}, parsed))
+                            {
+                                val = parsed;
+                                gotVal = true;
+                            }
+                        }
+                        if (gotVal && std::isfinite(val))
+                        {
+                            if ((sc.flags & prop::PROP_FLAG_POS_GT0) != 0u)
+                            {
+                                const double minV = (pid == prop::PROP_FONT_SIZE) ? 1.0 : 0.1;
+                                if (val < minV) val = minV;
+                            }
+                            else if ((sc.flags & prop::PROP_FLAG_NON_NEG) != 0u)
+                            {
+                                if (val < 0.0) val = 0.0;
+                            }
+                            kfBuf[k].state.reg[sc.slot] = static_cast<float>(val);
+                        }
+                        propForceMask.set_bit(sc.slot);
+                        touched = true;
                     }
                 }
-                stepArena.finalize_slot(ctx.slot);
+
+                if (touched)
+                {
+                    ctx.position->add_slot_track<UniversalKfMedia>(
+                        ctx.slot, kfBuf, pt.count, baseUniversal, curve::CURVE_LINEAR, false, true, propForceMask);
+                    if (isFillProp) res.kfProps.set_bit(prop::PROP_COLOR);
+                    else if (isBgProp) res.kfProps.set_bit(prop::PROP_BACKGROUND_COLOR);
+                    else if (isStkProp) res.kfProps.set_bit(prop::PROP_STROKE_COLOR);
+                    else if (pid == prop::PROP_VISIBILITY || pid == prop::PROP_DISPLAY) res.kfProps.set_bit(prop::PROP_VISIBILITY);
+                    else res.kfProps.set_bit(pid);
+                    res.hasSpatial = 1u;
+                }
             }
 
-            if (hasSpatialGroup || hasStyleColorGroup || hasTypographyGroup)
+            // 4. Spatial Geometry Tracks: Case 1 (Unified Pure Box Fast Path) vs Case 2 (SpatialFrame Decomp)
+            if (spatialCount > 0u)
             {
-                ctx.position->set_keyframes<UniversalKfMedia>(
-                    ctx.slot,
-                    kfArr.data(),
-                    ctx.keyframeCount,
-                    baseSentinel.state,
-                    ctx.easing,
-                    res.contentMask,
-                    res.kfProps.words[0],
-                    res.hasSpatial != 0u,
-                    forceAnimMask);
+                bool useUnifiedFastPath = true;
+                const ParsedItemTrack &refTr = trArr[spatialIdx[0]];
+                for (u32 k = 0u; k + 1u < refTr.count; ++k)
+                {
+                    if ((refTr.segCurves[k] & curve::CURVE_FLAG_DYNAMIC) != 0u)
+                    {
+                        useUnifiedFastPath = false;
+                        break;
+                    }
+                }
+                for (u32 si = 1u; si < spatialCount && useUnifiedFastPath; ++si)
+                {
+                    const ParsedItemTrack &other = trArr[spatialIdx[si]];
+                    if (other.count != refTr.count)
+                    {
+                        useUnifiedFastPath = false;
+                        break;
+                    }
+                    for (u32 k = 0u; k < refTr.count; ++k)
+                    {
+                        if (other.metas[k].offsetMs != refTr.metas[k].offsetMs ||
+                            other.segCurves[k] != refTr.segCurves[k])
+                        {
+                            useUnifiedFastPath = false;
+                            break;
+                        }
+                    }
+                }
+
+                Position<>::SpatialFrame baseSf{};
+                baseSf.reg[0] = static_cast<float>(ctx.geometry[0]);
+                baseSf.reg[1] = static_cast<float>(ctx.geometry[1]);
+                baseSf.reg[2] = static_cast<float>(ctx.geometry[2]);
+                baseSf.reg[3] = static_cast<float>(ctx.geometry[3]);
+                baseSf.reg[4] = 0.0f;
+                baseSf.reg[5] = 0.0f;
+                baseSf.reg[6] = static_cast<float>(ctx.baseScaleX);
+                baseSf.reg[7] = static_cast<float>(ctx.baseScaleY);
+                baseSf.reg[8] = static_cast<float>(ctx.baseOrigin.x);
+                baseSf.reg[9] = static_cast<float>(ctx.baseOrigin.y);
+                baseSf.bits.set_bit(0u, ctx.baseOrigin.isPixelX);
+                baseSf.bits.set_bit(1u, ctx.baseOrigin.isPixelY);
+
+                if (useUnifiedFastPath)
+                {
+                    Mask<u64[1]> spatialForceMask{};
+                    for (u32 k = 0u; k < refTr.count; ++k)
+                    {
+                        u32 geomFlags = 0u;
+                        u32 wS = 0u, wE = 0u, hS = 0u, hE = 0u, lS = 0u, lE = 0u, tS = 0u, tE = 0u;
+                        double tx = 0.0, ty = 0.0;
+                        double sx = ctx.baseScaleX, sy = ctx.baseScaleY;
+
+                        for (u32 si = 0u; si < spatialCount; ++si)
+                        {
+                            const ParsedItemTrack &spTr = trArr[spatialIdx[si]];
+                            const u32 vs = spTr.metas[k].valueStart;
+                            const u32 ve = spTr.metas[k].valueEnd;
+                            switch (spTr.propId)
+                            {
+                                case prop::PROP_LEFT:        geomFlags |= TIMELINE_GEOMETRY_HAS_LEFT;   lS = vs; lE = ve; break;
+                                case prop::PROP_TOP:         geomFlags |= TIMELINE_GEOMETRY_HAS_TOP;    tS = vs; tE = ve; break;
+                                case prop::PROP_WIDTH:       geomFlags |= TIMELINE_GEOMETRY_HAS_WIDTH;  wS = vs; wE = ve; break;
+                                case prop::PROP_HEIGHT:      geomFlags |= TIMELINE_GEOMETRY_HAS_HEIGHT; hS = vs; hE = ve; break;
+                                case prop::PROP_TRANSLATE_X: (void)parseTranslateVal(vs, ve, ctx.geometry[2], tx); break;
+                                case prop::PROP_TRANSLATE_Y: (void)parseTranslateVal(vs, ve, ctx.geometry[3], ty); break;
+                                case prop::PROP_SCALE:       parseScalePairVal(vs, ve, sx, sy); break;
+                                case prop::PROP_SCALE_X:     (void)parseTrackScalarOrPercent(ctx.json, vs, ve, false, sx); break;
+                                case prop::PROP_SCALE_Y:     (void)parseTrackScalarOrPercent(ctx.json, vs, ve, false, sy); break;
+                                default: break;
+                            }
+                        }
+
+                        double ux = ctx.geometry[0], uy = ctx.geometry[1];
+                        double uw = ctx.geometry[2], uh = ctx.geometry[3];
+                        if (geomFlags != 0u)
+                        {
+                            if (const double *g = stageSingleBoxGeom(geomFlags, wS, wE, hS, hE, lS, lE, tS, tE))
+                            {
+                                ux = g[0]; uy = g[1]; uw = g[2]; uh = g[3];
+                            }
+                        }
+                        ux += tx;
+                        uy += ty;
+
+                        double oxPx = 0.0, oyPx = 0.0;
+                        ctx.baseOrigin.resolve(uw, uh, oxPx, oyPx);
+                        const double stageOx = ux + oxPx;
+                        const double stageOy = uy + oyPx;
+                        const float fx = static_cast<float>(stageOx + (ux - stageOx) * sx);
+                        const float fy = static_cast<float>(stageOy + (uy - stageOy) * sy);
+                        const float fw = static_cast<float>(uw * sx);
+                        const float fh = static_cast<float>(uh * sy);
+
+                        kfBuf[k].offsetMs = refTr.metas[k].offsetMs;
+                        kfBuf[k].curve    = refTr.segCurves[k];
+                        kfBuf[k].state    = baseUniversal;
+                        kfBuf[k].state.reg[0] = fx;
+                        kfBuf[k].state.reg[1] = fy;
+                        kfBuf[k].state.reg[2] = fx + fw;
+                        kfBuf[k].state.reg[3] = fy + fh;
+                        kfBuf[k].state.reg[5] = static_cast<float>(sx);
+                    }
+                    for (u32 si = 0u; si < spatialCount; ++si)
+                    {
+                        const prop::Id pid = trArr[spatialIdx[si]].propId;
+                        res.kfProps.set_bit(pid);
+                        if (pid == prop::PROP_TRANSLATE_X || pid == prop::PROP_LEFT) {
+                            res.kfProps.set_bit(prop::PROP_LEFT);
+                            spatialForceMask.set_bit(0u);
+                            spatialForceMask.set_bit(2u);
+                        } else if (pid == prop::PROP_TRANSLATE_Y || pid == prop::PROP_TOP) {
+                            res.kfProps.set_bit(prop::PROP_TOP);
+                            spatialForceMask.set_bit(1u);
+                            spatialForceMask.set_bit(3u);
+                        } else if (pid == prop::PROP_WIDTH) {
+                            spatialForceMask.set_bit(0u);
+                            spatialForceMask.set_bit(2u);
+                        } else if (pid == prop::PROP_HEIGHT) {
+                            spatialForceMask.set_bit(1u);
+                            spatialForceMask.set_bit(3u);
+                        } else if (pid == prop::PROP_SCALE || pid == prop::PROP_SCALE_X || pid == prop::PROP_SCALE_Y) {
+                            spatialForceMask.words[0] |= 0x2Fu; // scale shifts x0/y0/x1/y1 around origin + reg[5]
+                        }
+                    }
+                    ctx.position->add_slot_track<UniversalKfMedia>(
+                        ctx.slot, kfBuf, refTr.count, baseUniversal, curve::CURVE_LINEAR, false, true, spatialForceMask);
+                    res.hasSpatial = 1u;
+                }
+                else
+                {
+                    // Case 2: Multiple independent or dynamic spatial tracks -> SpatialFrame decomposition!
+                    ctx.position->set_slot_spatial_decomp(ctx.slot, baseSf);
+                    AlignedPtr<Keyframe<Position<>::SpatialFrame>[]> sfArrPtr =
+                        make_unique_aligned_uninit<Keyframe<Position<>::SpatialFrame>[]>(MAX_KEYFRAMES_PER_SLOT);
+                    auto *sfArr = sfArrPtr.get();
+
+                    for (u32 si = 0u; si < spatialCount; ++si)
+                    {
+                        const ParsedItemTrack &spTr = trArr[spatialIdx[si]];
+                        Mask<u64[Position<>::SpatialFrame::kRegBlocks]> sfMask{};
+                        for (u32 k = 0u; k < spTr.count; ++k)
+                        {
+                            sfArr[k].offsetMs = spTr.metas[k].offsetMs;
+                            sfArr[k].curve    = spTr.segCurves[k];
+                            sfArr[k].state    = baseSf;
+                            const u32 vs = spTr.metas[k].valueStart;
+                            const u32 ve = spTr.metas[k].valueEnd;
+
+                            switch (spTr.propId)
+                            {
+                                case prop::PROP_LEFT:
+                                    if (const double *g = stageSingleBoxGeom(TIMELINE_GEOMETRY_HAS_LEFT, 0u, 0u, 0u, 0u, vs, ve, 0u, 0u))
+                                        sfArr[k].state.reg[0] = static_cast<float>(g[0]);
+                                    sfMask.set_bit(0u);
+                                    break;
+                                case prop::PROP_TOP:
+                                    if (const double *g = stageSingleBoxGeom(TIMELINE_GEOMETRY_HAS_TOP, 0u, 0u, 0u, 0u, 0u, 0u, vs, ve))
+                                        sfArr[k].state.reg[1] = static_cast<float>(g[1]);
+                                    sfMask.set_bit(1u);
+                                    break;
+                                case prop::PROP_WIDTH:
+                                    if (const double *g = stageSingleBoxGeom(TIMELINE_GEOMETRY_HAS_WIDTH, vs, ve, 0u, 0u, 0u, 0u, 0u, 0u))
+                                        sfArr[k].state.reg[2] = static_cast<float>(g[2]);
+                                    sfMask.set_bit(2u);
+                                    break;
+                                case prop::PROP_HEIGHT:
+                                    if (const double *g = stageSingleBoxGeom(TIMELINE_GEOMETRY_HAS_HEIGHT, 0u, 0u, vs, ve, 0u, 0u, 0u, 0u))
+                                        sfArr[k].state.reg[3] = static_cast<float>(g[3]);
+                                    sfMask.set_bit(3u);
+                                    break;
+                                case prop::PROP_TRANSLATE_X: {
+                                    double tx = 0.0;
+                                    if (parseTranslateVal(vs, ve, ctx.geometry[2], tx))
+                                        sfArr[k].state.reg[4] = static_cast<float>(tx);
+                                    sfMask.set_bit(4u);
+                                    break;
+                                }
+                                case prop::PROP_TRANSLATE_Y: {
+                                    double ty = 0.0;
+                                    if (parseTranslateVal(vs, ve, ctx.geometry[3], ty))
+                                        sfArr[k].state.reg[5] = static_cast<float>(ty);
+                                    sfMask.set_bit(5u);
+                                    break;
+                                }
+                                case prop::PROP_SCALE: {
+                                    double sx = ctx.baseScaleX, sy = ctx.baseScaleY;
+                                    parseScalePairVal(vs, ve, sx, sy);
+                                    sfArr[k].state.reg[6] = static_cast<float>(sx);
+                                    sfArr[k].state.reg[7] = static_cast<float>(sy);
+                                    sfMask.set_bit(6u);
+                                    sfMask.set_bit(7u);
+                                    break;
+                                }
+                                case prop::PROP_SCALE_X: {
+                                    double sx = ctx.baseScaleX;
+                                    if (parseTrackScalarOrPercent(ctx.json, vs, ve, false, sx))
+                                        sfArr[k].state.reg[6] = static_cast<float>(sx);
+                                    sfMask.set_bit(6u);
+                                    break;
+                                }
+                                case prop::PROP_SCALE_Y: {
+                                    double sy = ctx.baseScaleY;
+                                    if (parseTrackScalarOrPercent(ctx.json, vs, ve, false, sy))
+                                        sfArr[k].state.reg[7] = static_cast<float>(sy);
+                                    sfMask.set_bit(7u);
+                                    break;
+                                }
+                                default: break;
+                            }
+                        }
+                        ctx.position->add_slot_track<Position<>::SpatialFrame>(
+                            ctx.slot, sfArr, spTr.count, baseSf, curve::CURVE_LINEAR, true, true, sfMask);
+                        res.kfProps.set_bit(spTr.propId);
+                        if (spTr.propId == prop::PROP_TRANSLATE_X) res.kfProps.set_bit(prop::PROP_LEFT);
+                        if (spTr.propId == prop::PROP_TRANSLATE_Y) res.kfProps.set_bit(prop::PROP_TOP);
+                    }
+                    res.hasSpatial = 1u;
+                }
             }
 
+            ctx.position->finalize_slot_tracks(ctx.slot, &res.kfProps, res.contentMask);
             return res;
         }
 
@@ -9981,6 +10311,11 @@ void main() {
             fa.begin_flow(slot, parentStartMs, parentEndMs, textAlign, flowFlags, explicitW, explicitH, wordGap, fontFamily);
 
             const double parentDurationMs = std::max(0.0, parentEndMs - parentStartMs);
+            CurveTable rootCurves(nullptr);
+            if (sourceJson.size() > 0u)
+                (void)rootCurves.load(sourceJson, 0u, fa.span_kf_arena_mut());
+            CurveTable itemCurves(&rootCurves);
+            (void)itemCurves.load(json, itemStart, fa.span_kf_arena_mut());
 
             // Resolve active CtrlAddDefaults (control-level + 2-Axis TextPreset + optional item-level "onAdd")
             CtrlAddDefaults addDefaults = itemPresetDef;
@@ -10054,31 +10389,6 @@ void main() {
                 return defaultRelMs;
             };
 
-            auto resolveKfOffset = [&](const JsonReader &jr, u32 kfStart, double spanDurationMs) noexcept -> i32 {
-                u32 vs = 0u, ve = 0u;
-                if (!jr.field(kfStart, "offset", vs, ve))
-                    return 0;
-                double num = 0.0;
-                if (jr.valueNumber(vs, ve, num) && std::isfinite(num))
-                    return static_cast<i32>(std::llround(num));
-                MultiArray<char, 64> tBuf;
-                if (jr.readStringValue(vs, ve, tBuf.data(), static_cast<u32>(tBuf.size())))
-                {
-                    const StringSpan trimmed = trim_span(StringSpan::from_cstr(tBuf.data()));
-                    double pct = 0.0;
-                    if (span_ends_with(trimmed, "%", 1))
-                    {
-                        const StringSpan numSpan{trimmed.data, trimmed.length - 1u};
-                        if (parse_css_number_prefix(numSpan, pct) && std::isfinite(pct))
-                            return static_cast<i32>(std::llround((pct * 0.01) * spanDurationMs));
-                    }
-                    double parsed = 0.0;
-                    if (parse_css_number_prefix(trimmed, parsed) && std::isfinite(parsed))
-                        return static_cast<i32>(std::llround(parsed));
-                }
-                return 0;
-            };
-
             auto parseTranslateXY = [](StringSpan sp, float &outTx, float &outTy) noexcept {
                 const char *s = sp.data;
                 const u32 n = sp.length;
@@ -10109,105 +10419,191 @@ void main() {
                 }
             };
 
-            // Shared Span Keyframes array compiler (used for per-span "keyframes" AND inherited "spanKeyframes")
-            auto compileSpanKfArray = [&](
-                const JsonReader &kfJr, u32 kfArrS, u32 kfArrE,
-                const TextBlock &baseSpanBlock, const prop::Bag &runProps, float baseTx, float baseTy, u8 defEasing,
-                double rDur,
-                MultiArray<Keyframe<txt::SpanMedia>, MAX_KEYFRAMES_PER_SLOT> &outKfs) noexcept -> u32
+            // Shared Span Tracks compiler (used for per-span "tracks" AND inherited "spanTracks")
+            auto compileSpanTracksObject = [&](
+                const JsonReader &trJr, u32 trObjS, u32 trObjE,
+                const CurveTable &scopeCurves,
+                const TextBlock &baseSpanBlock, const prop::Bag &runProps,
+                float baseTx, float baseTy, double rDur,
+                u32 targetLocalIdx) noexcept -> u32
             {
-                u32 kfCount = 0u;
-                u32 kfCursor = kfArrS + 1u;
-                while (kfCursor < kfArrE && kfCount < MAX_KEYFRAMES_PER_SLOT)
+                if (!trJr.isObject(trObjS, trObjE)) return 0u;
+                KfArena &spanKfArena = fa.span_kf_arena_mut();
+                const float refFontPx = std::max(1.0f, baseSpanBlock.get_value<float, text_reg::FONT_SIZE>());
+
+                MultiArray<ParsedTrackPointMeta, MAX_KEYFRAMES_PER_SLOT> metas{};
+                MultiArray<u32, MAX_KEYFRAMES_PER_SLOT> segCurves{};
+                MultiArray<Keyframe<txt::SpanMedia>, MAX_KEYFRAMES_PER_SLOT> outKfs{};
+                MultiArray<char, 64> pKey{};
+
+                u32 addedTracks = 0u;
+                u32 tCur = jsonContainerBodyStart(trJr, trObjS, trObjE);
+                u32 pKs = 0u, pKe = 0u, arrS = 0u, arrE = 0u;
+                while (trJr.nextObjectField(tCur, trObjE, pKs, pKe, arrS, arrE))
                 {
-                    u32 ks = 0u, ke = 0u;
-                    if (!kfJr.nextArrayValue(kfCursor, kfArrE, ks, ke) || !kfJr.isObject(ks, ke))
-                        break;
-                    prop::Bag kfProps;
-                    scanScenePropsSinglePass<false>(kfJr, ks, ke, kfProps);
-                    Keyframe<txt::SpanMedia> &kf = outKfs[kfCount];
-                    kf.offsetMs = resolveKfOffset(kfJr, ks, rDur);
-                    kf.easing = defEasing;
-                    static_cast<TextBlock &>(kf.state) = baseSpanBlock;
-                    if (kfProps.has(prop::PROP_OPACITY) && !runProps.is_important(prop::PROP_OPACITY))
+                    if (!trJr.readStringValue(pKs, pKe, pKey.data(), static_cast<u32>(pKey.size()))) continue;
+                    if (!trJr.isArray(arrS, arrE)) continue;
+                    const prop::Id pid = prop::find_prop_id(StringSpan::from_cstr(pKey.data()));
+                    if (pid >= prop::STANDARD_PROP_COUNT || runProps.is_important(pid)) continue;
+                    if ((pid == prop::PROP_COLOR || pid == prop::PROP_FILL) &&
+                        (runProps.is_important(prop::PROP_COLOR) || runProps.is_important(prop::PROP_FILL)))
+                        continue;
+                    if ((pid == prop::PROP_BACKGROUND_COLOR || pid == prop::PROP_BACKGROUND) &&
+                        (runProps.is_important(prop::PROP_BACKGROUND_COLOR) || runProps.is_important(prop::PROP_BACKGROUND)))
+                        continue;
+                    if ((pid == prop::PROP_TRANSLATE_X && runProps.is_important(prop::PROP_TRANSLATE)) ||
+                        (pid == prop::PROP_TRANSLATE_Y && runProps.is_important(prop::PROP_TRANSLATE)) ||
+                        (pid == prop::PROP_SCALE_X && runProps.is_important(prop::PROP_SCALE)) ||
+                        (pid == prop::PROP_SCALE_Y && runProps.is_important(prop::PROP_SCALE)))
+                        continue;
+
+                    u32 ptCount = 0u;
+                    u32 ptCur = jsonContainerBodyStart(trJr, arrS, arrE);
+                    u32 ptS = 0u, ptE = 0u;
+                    while (ptCount < MAX_KEYFRAMES_PER_SLOT && trJr.nextArrayValue(ptCur, arrE, ptS, ptE))
                     {
-                        double op = kfProps.lead_num(prop::PROP_OPACITY, 1.0);
-                        if (op > 1.0) op *= 0.01;
-                        kf.state.set_value<text_reg::OPACITY>(static_cast<float>(std::clamp(op, 0.0, 1.0)));
-                    }
-                    if (kfProps.has(prop::PROP_COLOR) && !runProps.is_important(prop::PROP_COLOR))
-                    {
-                        const u32 kCol = parseStagedTimelineColor(manager, setupInput, kfProps.cstr(prop::PROP_COLOR), RGBA_OPAQUE_WHITE);
-                        kf.state.set_value<text_reg::COLOR>(kCol);
-                    }
-                    if ((kfProps.has(prop::PROP_BACKGROUND_COLOR) || kfProps.has(prop::PROP_BACKGROUND)) &&
-                        !runProps.is_important(prop::PROP_BACKGROUND_COLOR) && !runProps.is_important(prop::PROP_BACKGROUND))
-                    {
-                        const char *bgTxt = kfProps.has(prop::PROP_BACKGROUND_COLOR) ? kfProps.cstr(prop::PROP_BACKGROUND_COLOR) : kfProps.cstr(prop::PROP_BACKGROUND);
-                        kf.state.set_value<text_reg::BG_COLOR>(parseStagedTimelineColor(manager, setupInput, bgTxt, 0u));
-                    }
-                    if (kfProps.has(prop::PROP_FLOW_WEIGHT) && !runProps.is_important(prop::PROP_FLOW_WEIGHT))
-                    {
-                        kf.state.set_value<text_reg::FLOW_WEIGHT>(static_cast<float>(std::clamp(kfProps.lead_num(prop::PROP_FLOW_WEIGHT, 1.0), 0.0, 1.0)));
-                    }
-                    if (kfProps.has(prop::PROP_SCALE) && !runProps.is_important(prop::PROP_SCALE))
-                    {
-                        double sx = 1.0, sy = 1.0;
-                        parse_css_scale_property(kfProps.span(prop::PROP_SCALE), sx, sy);
-                        kf.state.set_value<text_reg::SCALE_X>(static_cast<float>(sx));
-                        kf.state.set_value<text_reg::Y1>(static_cast<float>(sy));
-                    }
-                    if (kfProps.has(prop::PROP_SCALE_X) && !runProps.is_important(prop::PROP_SCALE_X) && !runProps.is_important(prop::PROP_SCALE))
-                        kf.state.set_value<text_reg::SCALE_X>(static_cast<float>(kfProps.lead_num(prop::PROP_SCALE_X, 1.0)));
-                    if (kfProps.has(prop::PROP_SCALE_Y) && !runProps.is_important(prop::PROP_SCALE_Y) && !runProps.is_important(prop::PROP_SCALE))
-                        kf.state.set_value<text_reg::Y1>(static_cast<float>(kfProps.lead_num(prop::PROP_SCALE_Y, 1.0)));
-                    if (kfProps.has(prop::PROP_ROTATE) && !runProps.is_important(prop::PROP_ROTATE))
-                    {
-                        kf.state.set_value<text_reg::ROTATE_DEG>(static_cast<float>(kfProps.lead_num(prop::PROP_ROTATE, 0.0)));
-                    }
-                    if (kfProps.has(prop::PROP_TRANSFORM))
-                    {
-                        double sx = 1.0, sy = 1.0;
-                        if (!runProps.is_important(prop::PROP_SCALE) && !runProps.is_important(prop::PROP_TRANSFORM) &&
-                            std::strstr(kfProps.cstr(prop::PROP_TRANSFORM), "scale") != nullptr)
+                        ParsedTrackPointMeta meta{};
+                        if (!parseStrictTrackPoint(trJr, ptS, ptE, ptCount, rDur, false, scopeCurves, spanKfArena, meta))
                         {
-                            parse_css_transform_scale(kfProps.span(prop::PROP_TRANSFORM), sx, sy);
+                            ptCount = 0u;
+                            break;
+                        }
+                        metas[ptCount++] = meta;
+                    }
+                    if (ptCount == 0u) continue;
+                    sortAndResolveTrackSegments(metas.data(), ptCount, spanKfArena, segCurves.data());
+
+                    Mask<u64[1]> propForceMask{};
+                    MultiArray<char, 128> valStr{};
+                    auto readSpanValStr = [&](u32 vs, u32 ve, u32 &outLen) noexcept -> bool {
+                        if (trJr.readStringValue(vs, ve, valStr.data(), static_cast<u32>(valStr.size())))
+                        {
+                            outLen = static_cast<u32>(std::strlen(valStr.data()));
+                            return true;
+                        }
+                        u32 used = 0u;
+                        if (trJr.copySpan(vs, ve, valStr.data(), static_cast<u32>(valStr.size()), used) && used < valStr.size())
+                        {
+                            valStr[used] = '\0';
+                            outLen = used;
+                            return true;
+                        }
+                        return false;
+                    };
+
+                    for (u32 i = 0u; i < ptCount; ++i)
+                    {
+                        Keyframe<txt::SpanMedia> &kf = outKfs[i];
+                        kf.offsetMs = metas[i].offsetMs;
+                        kf.curve    = segCurves[i];
+                        static_cast<TextBlock &>(kf.state) = baseSpanBlock;
+                        const u32 vs = metas[i].valueStart;
+                        const u32 ve = metas[i].valueEnd;
+
+                        if (pid == prop::PROP_OPACITY)
+                        {
+                            double op = 1.0;
+                            if (parseTrackScalarOrPercent(trJr, vs, ve, true, op))
+                                kf.state.set_value<text_reg::OPACITY>(static_cast<float>(op));
+                            propForceMask.set_bit(text_reg::OPACITY);
+                        }
+                        else if (pid == prop::PROP_COLOR || pid == prop::PROP_FILL)
+                        {
+                            u32 vl = 0u;
+                            if (readSpanValStr(vs, ve, vl))
+                                kf.state.set_value<text_reg::COLOR>(
+                                    parseStagedTimelineColor(manager, setupInput, valStr.data(), RGBA_OPAQUE_WHITE));
+                            propForceMask.set_bit(text_reg::COLOR);
+                        }
+                        else if (pid == prop::PROP_BACKGROUND_COLOR || pid == prop::PROP_BACKGROUND)
+                        {
+                            u32 vl = 0u;
+                            if (readSpanValStr(vs, ve, vl))
+                                kf.state.set_value<text_reg::BG_COLOR>(
+                                    parseStagedTimelineColor(manager, setupInput, valStr.data(), 0u));
+                            propForceMask.set_bit(text_reg::BG_COLOR);
+                        }
+                        else if (pid == prop::PROP_FLOW_WEIGHT)
+                        {
+                            double fw = 1.0;
+                            if (parseTrackScalarOrPercent(trJr, vs, ve, true, fw))
+                                kf.state.set_value<text_reg::FLOW_WEIGHT>(static_cast<float>(fw));
+                            propForceMask.set_bit(text_reg::FLOW_WEIGHT);
+                        }
+                        else if (pid == prop::PROP_SCALE)
+                        {
+                            double sx = 1.0, sy = 1.0, num = 1.0;
+                            u32 vl = 0u;
+                            if (trJr.valueNumber(vs, ve, num) && std::isfinite(num))
+                            {
+                                sx = num; sy = num;
+                            }
+                            else if (readSpanValStr(vs, ve, vl) && vl > 0u)
+                            {
+                                parse_css_scale_property(StringSpan{valStr.data(), vl}, sx, sy);
+                            }
                             kf.state.set_value<text_reg::SCALE_X>(static_cast<float>(sx));
                             kf.state.set_value<text_reg::Y1>(static_cast<float>(sy));
+                            propForceMask.set_bit(text_reg::SCALE_X);
+                            propForceMask.set_bit(text_reg::Y1);
                         }
-                        double rot = 0.0;
-                        if (!runProps.is_important(prop::PROP_ROTATE) && !runProps.is_important(prop::PROP_TRANSFORM) &&
-                            extractRotateDegFromTransformCstr(kfProps.cstr(prop::PROP_TRANSFORM), rot))
+                        else if (pid == prop::PROP_SCALE_X)
                         {
-                            kf.state.set_value<text_reg::ROTATE_DEG>(static_cast<float>(rot));
+                            double sx = 1.0;
+                            if (parseTrackScalarOrPercent(trJr, vs, ve, false, sx))
+                                kf.state.set_value<text_reg::SCALE_X>(static_cast<float>(sx));
+                            propForceMask.set_bit(text_reg::SCALE_X);
                         }
-                        float ktx = baseTx, kty = baseTy;
-                        if (!runProps.is_important(prop::PROP_TRANSFORM) && !runProps.is_important(prop::PROP_TRANSLATE) &&
-                            std::strstr(kfProps.cstr(prop::PROP_TRANSFORM), "translate") != nullptr)
+                        else if (pid == prop::PROP_SCALE_Y)
                         {
-                            parseTranslateXY(kfProps.span(prop::PROP_TRANSFORM), ktx, kty);
-                            kf.state.set_value<text_reg::X0>(ktx);
-                            kf.state.set_value<text_reg::Y0>(kty);
+                            double sy = 1.0;
+                            if (parseTrackScalarOrPercent(trJr, vs, ve, false, sy))
+                                kf.state.set_value<text_reg::Y1>(static_cast<float>(sy));
+                            propForceMask.set_bit(text_reg::Y1);
+                        }
+                        else if (pid == prop::PROP_ROTATE)
+                        {
+                            double rot = 0.0;
+                            if (parseTrackAngleDeg(trJr, vs, ve, rot))
+                                kf.state.set_value<text_reg::ROTATE_DEG>(static_cast<float>(rot));
+                            propForceMask.set_bit(text_reg::ROTATE_DEG);
+                        }
+                        else if (pid == prop::PROP_TRANSLATE_X)
+                        {
+                            double tx = baseTx;
+                            u32 vl = 0u;
+                            if (trJr.valueNumber(vs, ve, tx) && std::isfinite(tx)) {}
+                            else if (readSpanValStr(vs, ve, vl) && vl > 0u)
+                            {
+                                (void)resolveStageLen(StringSpan{valStr.data(), vl}, refFontPx,
+                                                      1920.0, 1080.0, baseTx, tx, 1920.0, 1080.0);
+                            }
+                            kf.state.set_value<text_reg::X0>(static_cast<float>(tx));
+                            propForceMask.set_bit(text_reg::X0);
+                        }
+                        else if (pid == prop::PROP_TRANSLATE_Y)
+                        {
+                            double ty = baseTy;
+                            u32 vl = 0u;
+                            if (trJr.valueNumber(vs, ve, ty) && std::isfinite(ty)) {}
+                            else if (readSpanValStr(vs, ve, vl) && vl > 0u)
+                            {
+                                (void)resolveStageLen(StringSpan{valStr.data(), vl}, refFontPx,
+                                                      1920.0, 1080.0, baseTy, ty, 1920.0, 1080.0);
+                            }
+                            kf.state.set_value<text_reg::Y0>(static_cast<float>(ty));
+                            propForceMask.set_bit(text_reg::Y0);
                         }
                     }
-                    if (kfProps.has(prop::PROP_TRANSLATE_X) && !runProps.is_important(prop::PROP_TRANSLATE_X) && !runProps.is_important(prop::PROP_TRANSLATE))
-                        kf.state.set_value<text_reg::X0>(static_cast<float>(kfProps.lead_num(prop::PROP_TRANSLATE_X, baseTx)));
-                    if (kfProps.has(prop::PROP_TRANSLATE_Y) && !runProps.is_important(prop::PROP_TRANSLATE_Y) && !runProps.is_important(prop::PROP_TRANSLATE))
-                        kf.state.set_value<text_reg::Y0>(static_cast<float>(kfProps.lead_num(prop::PROP_TRANSLATE_Y, baseTy)));
-                    ++kfCount;
-                }
-                for (u32 i = 1u; i < kfCount; ++i)
-                {
-                    const auto cur = outKfs[i];
-                    u32 j = i;
-                    while (j > 0u && outKfs[j - 1u].offsetMs > cur.offsetMs)
+
+                    if (propForceMask.words[0] != 0ULL &&
+                        builder.add_track(targetLocalIdx, outKfs.data(), ptCount,
+                                          curve::CURVE_LINEAR, propForceMask, addedTracks == 0u))
                     {
-                        outKfs[j] = outKfs[j - 1u];
-                        --j;
+                        ++addedTracks;
                     }
-                    outKfs[j] = cur;
                 }
-                return kfCount;
+                return addedTracks;
             };
 
             // Single shared Span JSON object compiler (reused by both item."spans" AND control."onInit" array!)
@@ -10552,35 +10948,18 @@ void main() {
                     }
                 }
 
-                // 4. Span keyframes baked via unified Keyframe<SpanMedia> (per-span OR inherited "spanKeyframes")
-                u8 rEasing = 0u;
-                MultiArray<char, 32> easeBuf;
-                if (readStringField(jr, rStart, "easing", easeBuf.data(), static_cast<u32>(easeBuf.size())))
-                {
-                    if (cstr_equal(easeBuf.data(), "ease-in")) rEasing = 1u;
-                    else if (cstr_equal(easeBuf.data(), "ease-out")) rEasing = 2u;
-                    else if (cstr_equal(easeBuf.data(), "ease-in-out")) rEasing = 3u;
-                }
-                MultiArray<Keyframe<txt::SpanMedia>, MAX_KEYFRAMES_PER_SLOT> spanKfs;
-                u32 kfCount = 0u;
-                u32 rKfStart = 0u, rKfEnd = 0u;
+                // 4. Scoped "curves" & per-span "tracks" (or inherited "spanTracks")
+                CurveTable spanCurves(&itemCurves);
+                (void)spanCurves.load(jr, rStart, fa.span_kf_arena_mut());
+
+                u32 rTrS = 0u, rTrE = 0u;
                 const double rDur = std::max(0.0, static_cast<double>(desc.endRelMs - desc.startRelMs));
-                if (jr.field(rStart, "keyframes", rKfStart, rKfEnd) && jr.isArray(rKfStart, rKfEnd))
+                const bool hasSpanTr = jr.field(rStart, "tracks", rTrS, rTrE) && jr.isObject(rTrS, rTrE);
+                const bool hasInheritedSpanTr = !hasSpanTr && (addDefaults.flags & 128u) != 0u &&
+                                                addDefaults.spanTracksJsonEnd > addDefaults.spanTracksJsonStart;
+                if (hasSpanTr || hasInheritedSpanTr)
                 {
-                    kfCount = compileSpanKfArray(jr, rKfStart, rKfEnd, spanBlock, runProps, rTx, rTy, rEasing, rDur, spanKfs);
-                }
-                else if ((addDefaults.flags & 128u) != 0u && addDefaults.spanKfJsonEnd > addDefaults.spanKfJsonStart)
-                {
-                    const JsonReader &kfSrcJr = ((itemPresetMask.explicitMask & 64u) != 0u) ? json : sourceJson;
-                    kfCount = compileSpanKfArray(kfSrcJr, addDefaults.spanKfJsonStart, addDefaults.spanKfJsonEnd,
-                                                 spanBlock, runProps, rTx, rTy, rEasing, rDur, spanKfs);
-                }
-                if (kfCount > 0u)
-                {
-                    desc.keyframes     = spanKfs.data();
-                    desc.kfCount       = kfCount;
-                    desc.defaultEasing = rEasing;
-                    needStyle          = true;
+                    needStyle = true;
                 }
 
                 // 5. VisualPreset GPU FX + Per-span .effects[] attached into intrusive EffectArena head on SpanDesc
@@ -10595,7 +10974,7 @@ void main() {
                         }
                         return fxSlot;
                     }, *position, INVALID_U32, nullptr, effect_catalog::FxArena::kInvalidSlot, 0u,
-                       &desc);
+                       &desc, &spanCurves);
                 }
 
                 if (needStyle)
@@ -10604,15 +10983,34 @@ void main() {
                     desc.style    = spanBlock;
                 }
 
+                const u32 targetLocalIdx = builder.span_count();
+                u32 addedGIdx = INVALID_U32;
                 if (hasSpanMotionSwap)
                 {
                     const CtrlAddDefaults savedDef = builder.addDefaults;
                     builder.addDefaults = spanMergedDef;
-                    const u32 addedIdx = builder.add(desc);
+                    addedGIdx = builder.add(desc);
                     builder.addDefaults = savedDef;
-                    return addedIdx != INVALID_U32;
                 }
-                return builder.add(desc) != INVALID_U32;
+                else
+                {
+                    addedGIdx = builder.add(desc);
+                }
+                if (addedGIdx == INVALID_U32) return false;
+
+                if (hasSpanTr)
+                {
+                    compileSpanTracksObject(jr, rTrS, rTrE, spanCurves, spanBlock, runProps,
+                                            rTx, rTy, rDur, targetLocalIdx);
+                }
+                else if (hasInheritedSpanTr)
+                {
+                    const JsonReader &kfSrcJr = ((itemPresetMask.explicitMask & 64u) != 0u) ? json : sourceJson;
+                    const CurveTable &inhCurves = ((itemPresetMask.explicitMask & 64u) != 0u) ? itemCurves : rootCurves;
+                    compileSpanTracksObject(kfSrcJr, addDefaults.spanTracksJsonStart, addDefaults.spanTracksJsonEnd,
+                                            inhCurves, spanBlock, runProps, rTx, rTy, rDur, targetLocalIdx);
+                }
+                return true;
             };
 
             // Cold-Path executor for JSON "onInit": supports BOTH array of Span objects AND DSL "add('for', 0); add('get', 350);"
@@ -10752,10 +11150,11 @@ void main() {
                 d.endRelMs   = static_cast<i32>(std::llround(parentDurationMs));
                 compileVisualPresetEffectsToSpan(itemVisualPreset, slot, d, *position);
 
-                MultiArray<Keyframe<txt::SpanMedia>, MAX_KEYFRAMES_PER_SLOT> implKfs;
-                if ((addDefaults.flags & 128u) != 0u && addDefaults.spanKfJsonEnd > addDefaults.spanKfJsonStart)
+                const bool hasInheritedImplTr = (addDefaults.flags & 128u) != 0u &&
+                                                addDefaults.spanTracksJsonEnd > addDefaults.spanTracksJsonStart;
+                TextBlock implBlock = parentBlock;
+                if (hasInheritedImplTr)
                 {
-                    TextBlock implBlock = parentBlock;
                     implBlock.set_value<text_reg::X0>(0.0f);
                     implBlock.set_value<text_reg::Y0>(0.0f);
                     implBlock.set_value<text_reg::X1>(1.0f);
@@ -10764,20 +11163,20 @@ void main() {
                     implBlock.set_value<text_reg::SCALE_X>(1.0f);
                     implBlock.set_value<text_reg::ROTATE_DEG>(0.0f);
                     implBlock.set_value<text_reg::FLOW_WEIGHT>(1.0f);
-                    const JsonReader &kfSrcJr = ((itemPresetMask.explicitMask & 64u) != 0u) ? json : sourceJson;
-                    const prop::Bag emptySpanProps{};
-                    const u32 kCnt = compileSpanKfArray(
-                        kfSrcJr, addDefaults.spanKfJsonStart, addDefaults.spanKfJsonEnd,
-                        implBlock, emptySpanProps, 0.0f, 0.0f, 0u, parentDurationMs, implKfs);
-                    if (kCnt > 0u)
-                    {
-                        d.hasStyle  = true;
-                        d.style     = implBlock;
-                        d.keyframes = implKfs.data();
-                        d.kfCount   = kCnt;
-                    }
+                    d.hasStyle = true;
+                    d.style    = implBlock;
                 }
-                builder.add(d);
+                const u32 implLocalIdx = builder.span_count();
+                const u32 implGIdx = builder.add(d);
+                if (implGIdx != INVALID_U32 && hasInheritedImplTr)
+                {
+                    const JsonReader &kfSrcJr = ((itemPresetMask.explicitMask & 64u) != 0u) ? json : sourceJson;
+                    const CurveTable &inhCurves = ((itemPresetMask.explicitMask & 64u) != 0u) ? itemCurves : rootCurves;
+                    const prop::Bag emptySpanProps{};
+                    compileSpanTracksObject(
+                        kfSrcJr, addDefaults.spanTracksJsonStart, addDefaults.spanTracksJsonEnd,
+                        inhCurves, implBlock, emptySpanProps, 0.0f, 0.0f, parentDurationMs, implLocalIdx);
+                }
             }
 
             fa.refresh_slot_flags(slot, position->fx_arena());
@@ -10814,6 +11213,11 @@ void main() {
                 json, timelineStart, timelineEnd, result.topLevelItemCount))
         {
             result.status = PROJECT_COMPILE_INVALID_TIMELINE;
+            return result;
+        }
+        if (!validateProjectCurveAndTrackSyntax(json, timelineStart, timelineEnd))
+        {
+            result.status = PROJECT_COMPILE_INVALID_SYNTAX;
             return result;
         }
         sourceJsonPtr_ = source;
@@ -10877,6 +11281,13 @@ void main() {
         const JsonReader json(outputJson.data(), outputLength);
         if (!json.isArray(0, outputLength))
             return;
+        audio_tracks_reset();
+        CurveTable rootCurves(nullptr);
+        if (sourceJsonPtr_ && sourceJsonLen_ > 0u)
+        {
+            const JsonReader srcJson(sourceJsonPtr_, sourceJsonLen_);
+            (void)rootCurves.load(srcJson, 0u, audio_kf_arena());
+        }
         MultiArray<CompiledAudioTrackSetup, MAX_COMPILED_AUDIO_CLIPS> setups;
         u32 setupCount = 0;
         u32 slot = 0;
@@ -10895,7 +11306,7 @@ void main() {
                 if (slot >= MAX_COMPILED_AUDIO_CLIPS ||
                     setupCount >= MAX_COMPILED_AUDIO_CLIPS ||
                     !collectAudioTrackSetup(
-                        json, itemStart, slot, setups[setupCount]))
+                        json, itemStart, slot, rootCurves, setups[setupCount]))
                 {
                     ++slot;
                     continue;
@@ -10904,7 +11315,6 @@ void main() {
             }
             ++slot;
         }
-        audio_tracks_reset();
         const i64 masterEnd = projectDurationMs > 0.0
                                   ? static_cast<i64>(std::llround(projectDurationMs))
                                   : static_cast<i64>(DEFAULT_DURATION_1H_MS);
@@ -10930,7 +11340,8 @@ void main() {
                 audio_track_set_vol_kf(
                     setup.slot, keyframe,
                     setup.keyframes[keyframe].offsetMs,
-                    setup.keyframes[keyframe].volume);
+                    setup.keyframes[keyframe].volume,
+                    setup.curves[keyframe]);
             }
         }
     }
@@ -11120,6 +11531,12 @@ void main() {
                 styleContextHash = MerkleDiff<MAX_TIMELINE_SLOTS>::hash_span_64(
                     sourceJsonPtr_ + ctrlS, ctrlE - ctrlS, styleContextHash);
             }
+            u32 curvesS = 0u, curvesE = 0u;
+            if (sourceJson.field(0u, "curves", curvesS, curvesE) && curvesE > curvesS && curvesE <= sourceJsonLen_)
+            {
+                styleContextHash = MerkleDiff<MAX_TIMELINE_SLOTS>::hash_span_64(
+                    sourceJsonPtr_ + curvesS, curvesE - curvesS, styleContextHash);
+            }
         }
         // Mix composite div group topology & source spans into styleContextHash so any div edit
         // (opacity/effects/overflow/mix-blend-mode/transform/keyframes/z-index) triggers clean ScopeArena rebuild!
@@ -11187,6 +11604,11 @@ void main() {
             position->planes().ensure_capacity(totalSpans);
         }
         position->begin_batch();
+        CurveTable rootCurves(nullptr);
+        if (sourceJsonPtr_ != nullptr && sourceJsonLen_ > 0u)
+        {
+            (void)rootCurves.load(sourceJson, 0u, position->keyframe_arena_mut());
+        }
         u32 slot = 0;
         for (u32 spanIdx = 0u; spanIdx < totalSpans && slot < static_cast<u32>(ROOT_SLOT_SENTINEL); ++spanIdx)
         {
@@ -11345,16 +11767,18 @@ void main() {
             if (hasOpacity && parsedBaseOpacity > 1.0)
                 parsedBaseOpacity /= 100.0;
             const float baseOpacity = static_cast<float>(std::clamp(parsedBaseOpacity, 0.0, 1.0));
-            u32 keyframesStart = 0;
-            u32 keyframesEnd = 0;
-            u32 keyframeCount = 0;
-            const bool hasKeyframes = json.field(
-                itemStart, "keyframes", keyframesStart, keyframesEnd);
-            if (hasKeyframes && !countArrayValues(
-                                    json, keyframesStart, keyframesEnd, keyframeCount))
-                keyframeCount = 0;
-            if (keyframeCount > MAX_KEYFRAMES_PER_SLOT)
-                keyframeCount = MAX_KEYFRAMES_PER_SLOT;
+            u32 tracksStart = 0u;
+            u32 tracksEnd = 0u;
+            u32 trackCount = 0u;
+            const bool hasTracks = json.field(itemStart, "tracks", tracksStart, tracksEnd) &&
+                                   json.isObject(tracksStart, tracksEnd);
+            const bool hasSpatialTracks = hasTracks && checkObjectTracksHaveSpatial(json, tracksStart, tracksEnd);
+            if (hasTracks)
+            {
+                u32 tc = jsonContainerBodyStart(json, tracksStart, tracksEnd);
+                u32 pKs = 0u, pKe = 0u, aS = 0u, aE = 0u;
+                while (json.nextObjectField(tc, tracksEnd, pKs, pKe, aS, aE)) ++trackCount;
+            }
             struct TextMeasure
             {
                 u32 lineCount = 1;
@@ -11444,24 +11868,26 @@ void main() {
                         hasContent = json.field(itemStart, "text", contentStart, contentEnd);
                     if (hasContent)
                         appendTextMeasure(contentStart, contentEnd);
-                    if (keyframeCount)
+                    if (hasTracks)
                     {
-                        u32 keyCursor = keyframesStart + 1;
-                        for (u32 keyIndex = 0; keyIndex < keyframeCount; ++keyIndex)
+                        u32 ctArrS = 0u, ctArrE = 0u;
+                        if ((json.field(tracksStart, "content", ctArrS, ctArrE) ||
+                             json.field(tracksStart, "text", ctArrS, ctArrE)) &&
+                            json.isArray(ctArrS, ctArrE))
                         {
-                            u32 keyframeStart = 0;
-                            u32 keyframeEnd = 0;
-                            if (!json.nextArrayValue(
-                                    keyCursor, keyframesEnd, keyframeStart, keyframeEnd))
-                                break;
-                            u32 kfContentStart = 0u, kfContentEnd = 0u;
-                            if (json.field(keyframeStart, "content", kfContentStart, kfContentEnd))
+                            u32 ptCur = jsonContainerBodyStart(json, ctArrS, ctArrE);
+                            u32 ptS = 0u, ptE = 0u;
+                            while (json.nextArrayValue(ptCur, ctArrE, ptS, ptE))
                             {
-                                hasKeyframeContent = true;
-                                // Pure overwrite: take max line chars across individual steps, not sum
-                                measure.maxLineChars = std::max(measure.maxLineChars, measure.currentLine);
-                                measure.currentLine = 0;
-                                appendTextMeasure(kfContentStart, kfContentEnd);
+                                u32 kvS = 0u, kvE = 0u;
+                                if (json.field(ptS, "value", kvS, kvE))
+                                {
+                                    hasKeyframeContent = true;
+                                    // Pure overwrite: take max line chars across individual steps, not sum
+                                    measure.maxLineChars = std::max(measure.maxLineChars, measure.currentLine);
+                                    measure.currentLine = 0;
+                                    appendTextMeasure(kvS, kvE);
+                                }
                             }
                         }
                     }
@@ -11652,7 +12078,7 @@ void main() {
             const double stageOriginY = geometry[1] + basePxY;
             const bool hasCustomOrigin = eff.has(prop::PROP_ORIGIN_X) || eff.has(prop::PROP_TRANSFORM_ORIGIN);
 
-            if (!keyframeCount && (baseScaleX != 1.0 || baseScaleY != 1.0))
+            if (!hasSpatialTracks && (baseScaleX != 1.0 || baseScaleY != 1.0))
             {
                 geometry[0] = stageOriginX + (geometry[0] - stageOriginX) * baseScaleX;
                 geometry[1] = stageOriginY + (geometry[1] - stageOriginY) * baseScaleY;
@@ -11685,7 +12111,7 @@ void main() {
                 mediaType == MediaType::Background && bassItem;
             const u8 tier = (isAudio || isEffect)                                                         ? static_cast<u8>(MediaTier::Static)
                             : (mediaType == MediaType::Video || spin != 0.0 || silk || infiniteAnimation) ? static_cast<u8>(MediaTier::Continuous)
-                            : (hasAnimation || keyframeCount || hasDynamicText || bassBackground)         ? static_cast<u8>(MediaTier::Finite)
+                            : (hasAnimation || hasTracks || hasDynamicText || bassBackground)             ? static_cast<u8>(MediaTier::Finite)
                                                                                                           : static_cast<u8>(MediaTier::Static);
             MultiArray<char, MAX_KEY_TEXT> id;
             MultiArray<char, MAX_SOURCE_PATH_TEXT> source;
@@ -11792,7 +12218,7 @@ void main() {
             MultiArray<u32, 5> textStyleCodes{};
             bool hasTextStyleCodes = false;
             bool firedInitInTextFlow = false;
-            if (isText || keyframeCount)
+            if (isText || hasTracks)
             {
                 char presetWeightBuf[16]{};
                 const char *defaultWeightStr = "400";
@@ -11806,12 +12232,6 @@ void main() {
                 const char *defaultTransformStr =
                     (isText && itemVisualPreset && (itemVisualPreset->flags & txt::vp_f::UPPERCASE)) ? "uppercase" : "none";
                 const char *textTransformText = eff.has(prop::PROP_TEXT_TRANSFORM) ? eff.cstr(prop::PROP_TEXT_TRANSFORM) : defaultTransformStr;
-                u32 easingStart = 0;
-                u32 easingEnd = 0;
-                MultiArray<char, MAX_TEMPLATE_NAME> easing;
-                if (!json.field(itemStart, "easing", easingStart, easingEnd) ||
-                    !json.readStringValue(easingStart, easingEnd, easing.data(), static_cast<u32>(easing.size())))
-                    easing[0] = '\0';
                 inputOffset = 0;
                 const auto stageChars = [&](const char *value)
                 {
@@ -11828,7 +12248,7 @@ void main() {
                 const u32 weightLength = stageChars(fontWeightText);
                 const u32 alignLength = stageChars(textAlignText);
                 const u32 transformTextLength = stageChars(textTransformText);
-                const u32 easingLength = stageChars(easing.data());
+                const u32 easingLength = 0u;
                 u32 *normalizedTextStyle = manager.normalizeTimelineTextStyle(
                     fontLength, weightLength, alignLength,
                     transformTextLength, easingLength);
@@ -12073,7 +12493,7 @@ void main() {
             u64 impBitMask = 0ULL;
             prop::project_masks(slotImpProps, mediaType == MediaType::Background, impRegMask, impBitMask);
             position->set_slot_important_masks(slot, slotImpProps, impRegMask, impBitMask);
-            if (!keyframeCount) position->set_property_masks(slot, defProps, prop::Bits{});
+            if (!hasTracks) position->set_property_masks(slot, defProps, prop::Bits{});
 
             Surface slotSurface = surf::make_default();
             bool hasSlotSurface = false;
@@ -12114,7 +12534,7 @@ void main() {
                     }
                 }
             }
-            if (keyframeCount)
+            if (hasTracks)
             {
                 MultiArray<char, MAX_FULL_TEXT_BYTES> baseTextBuf;
                 baseTextBuf[0] = '\0';
@@ -12129,30 +12549,23 @@ void main() {
                     }
                 }
 
-                const u32 easing = hasTextStyleCodes ? textStyleCodes[4] : 0u;
                 KeyframeCompileContext kfCtx{
-                    json, keyframesStart, keyframesEnd, keyframeCount,
+                    json, itemStart, tracksStart, tracksEnd,
                     durationMs, slot, item, baseOpacity, baseScaleX, baseScaleY,
                     geometry, baseOrigin, stageWidth, stageHeight,
-                    manager, setupInput, position, hasKeyframeContent, easing,
+                    manager, setupInput, position,
                     (mediaType == MediaType::Text && baseTextLen > 0u) ? baseTextBuf.data() : nullptr,
                     (mediaType == MediaType::Text) ? baseTextLen : 0u,
                     (mediaType == MediaType::Text) ? contentScratch.data() : nullptr,
                     (mediaType == MediaType::Text) ? static_cast<u32>(contentScratch.size()) : 0u,
                     slotImpProps,
                     slotSurface,
-                    hasSlotSurface
+                    hasSlotSurface,
+                    &rootCurves
                 };
 
-                const KeyframeCompileResult kfRes = compileItemKeyframes(kfCtx, mediaType);
-
-                const u32 contentMask = kfRes.contentMask;
-                const u32 hasSpatial = kfRes.hasSpatial;
-                const prop::Bits &kfProps = kfRes.kfProps;
-
-                position->set_property_masks(slot, defProps, kfProps);
-                position->set_track_info(
-                    slot, keyframeCount, easing, contentMask, hasSpatial, kfProps.words[0]);
+                const KeyframeCompileResult kfRes = compileItemTracks(kfCtx, mediaType);
+                position->set_property_masks(slot, defProps, kfRes.kfProps);
                 if (mediaType == MediaType::Text && !useTextFlow)
                 {
                     MultiArray<char, MAX_TEMPLATE_NAME> fontFamilyStr;
@@ -12171,7 +12584,13 @@ void main() {
                     render.ensure_slot_text_shaped(slot, 1.0f);
                 }
             }
-            else if (mediaType == MediaType::Text && !useTextFlow && hasContent)
+            else
+            {
+                const prop::Bits emptyKf{};
+                position->clear_slot_tracks(slot);
+                position->finalize_slot_tracks(slot, &emptyKf, 0u);
+            }
+            if (!hasTracks && mediaType == MediaType::Text && !useTextFlow && hasContent)
             {
                 u32 cs = 0, ce = 0;
                 const bool gotText = json.field(itemStart, "content", cs, ce) ||
@@ -12338,7 +12757,7 @@ void main() {
                 }
             }
             // Control Framework wiring: attach .effects[], link VisualTree, fire HK_CREATE
-            compileCtrlEffectsArray(json, itemStart, itemEnd, slot, isEffect, *position);
+            compileCtrlEffectsArray(json, itemStart, itemEnd, slot, isEffect, *position, &rootCurves);
             {
                 const u32 tl = static_cast<u32>(static_cast<u16>(topLevel));
                 u32 parentSlot = ROOT_SLOT_SENTINEL;
@@ -12440,7 +12859,7 @@ void main() {
                     compileEffectsArrayInto(
                         sourceJson, gc.sourceStart,
                         [&](u32 h) noexcept -> u16 { return fxArena.instantiate_by_hash_or_builtin(h); },
-                        *position, divSpecSlot, nullptr);
+                        *position, divSpecSlot, nullptr, effect_catalog::FxArena::kInvalidSlot, 0u, nullptr, &rootCurves);
                     SceneStyleValue divFiltVal{};
                     findSceneStyleProperty<prop::PROP_FILTER>(sourceJson, gc.sourceStart, gc.sourceEnd, divFiltVal);
                     if (divFiltVal.found && divFiltVal.text[0])
@@ -12542,93 +12961,160 @@ void main() {
                     tr.baseScaleX = static_cast<float>(bsx);
                     tr.baseScaleY = static_cast<float>(bsy);
 
-                    MultiArray<char, 32> easeBuf;
-                    if (readStringField(sourceJson, gc.sourceStart, "easing", easeBuf.data(), static_cast<u32>(easeBuf.size())))
-                    {
-                        if (cstr_equal(easeBuf.data(), "ease-in")) tr.easing = 1u;
-                        else if (cstr_equal(easeBuf.data(), "ease-out")) tr.easing = 2u;
-                        else if (cstr_equal(easeBuf.data(), "ease-in-out")) tr.easing = 3u;
-                    }
+                    KfArena &gKfArena = posRef.keyframe_arena_mut();
+                    CurveTable divCurves(&rootCurves);
+                    (void)divCurves.load(sourceJson, gc.sourceStart, gKfArena);
 
-                    u32 kfS = 0u, kfE = 0u;
-                    if (sourceJson.field(gc.sourceStart, "keyframes", kfS, kfE) && sourceJson.isArray(kfS, kfE))
+                    u32 dTrS = 0u, dTrE = 0u;
+                    if (sourceJson.field(gc.sourceStart, "tracks", dTrS, dTrE) && sourceJson.isObject(dTrS, dTrE))
                     {
                         const double gDur = std::max(0.0, static_cast<double>(tr.endMs - tr.startMs));
-                        MultiArray<timeline::GroupKeyframe, MAX_KEYFRAMES_PER_SLOT> gKfs;
-                        u32 gKfCount = 0u;
-                        u32 kc = kfS + 1u;
-                        while (kc < kfE && gKfCount < MAX_KEYFRAMES_PER_SLOT)
+                        timeline::GroupTrackBlock baseG{};
+                        baseG.reg[0] = 0.0f;
+                        baseG.reg[1] = 0.0f;
+                        baseG.reg[2] = tr.baseRotDeg;
+                        baseG.reg[3] = tr.baseScaleX;
+                        baseG.reg[4] = tr.baseScaleY;
+                        baseG.reg[5] = gd.baseOpacity;
+
+                        MultiArray<ParsedTrackPointMeta, MAX_KEYFRAMES_PER_SLOT> gMetas{};
+                        MultiArray<u32, MAX_KEYFRAMES_PER_SLOT> gSegCurves{};
+                        MultiArray<Keyframe<timeline::GroupTrackBlock>, MAX_KEYFRAMES_PER_SLOT> gKfs{};
+                        MultiArray<char, 64> gKey{};
+
+                        u32 dCur = jsonContainerBodyStart(sourceJson, dTrS, dTrE);
+                        u32 gKs = 0u, gKe = 0u, gArrS = 0u, gArrE = 0u;
+                        while (sourceJson.nextObjectField(dCur, dTrE, gKs, gKe, gArrS, gArrE))
                         {
-                            u32 ks = 0u, ke = 0u;
-                            if (!sourceJson.nextArrayValue(kc, kfE, ks, ke) || !sourceJson.isObject(ks, ke))
-                                break;
-                            timeline::GroupKeyframe kf{};
-                            kf.dx = 0.0f; kf.dy = 0.0f;
-                            kf.rotDeg = tr.baseRotDeg;
-                            kf.scaleX = tr.baseScaleX; kf.scaleY = tr.baseScaleY;
-                            kf.opacity = gd.baseOpacity;
-                            kf.easing = tr.easing;
-                            u32 os = 0u, oe = 0u;
-                            if (sourceJson.field(ks, "offset", os, oe) || sourceJson.field(ks, "time", os, oe))
+                            if (!sourceJson.readStringValue(gKs, gKe, gKey.data(), static_cast<u32>(gKey.size()))) continue;
+                            if (!sourceJson.isArray(gArrS, gArrE)) continue;
+                            const prop::Id pid = prop::find_prop_id(StringSpan::from_cstr(gKey.data()));
+                            if (pid >= prop::STANDARD_PROP_COUNT) continue;
+
+                            u32 ptCnt = 0u;
+                            u32 ptCur = jsonContainerBodyStart(sourceJson, gArrS, gArrE);
+                            u32 ptS = 0u, ptE = 0u;
+                            while (ptCnt < MAX_KEYFRAMES_PER_SLOT && sourceJson.nextArrayValue(ptCur, gArrE, ptS, ptE))
                             {
-                                FieldSpan offSp{0, 0, os, oe, 0};
-                                double offMs = 0.0;
-                                if (resolveTimelineField(sourceJson, &offSp, gDur, 0.0, offMs))
-                                    kf.offsetMs = static_cast<i32>(std::llround(offMs));
-                            }
-                            double nv = 0.0;
-                            if (sourceJson.numberField(ks, "translateX", nv) && std::isfinite(nv)) kf.dx = static_cast<float>(nv);
-                            if (sourceJson.numberField(ks, "translateY", nv) && std::isfinite(nv)) kf.dy = static_cast<float>(nv);
-                            SceneStyleValue kOp{}, kRot{}, kScl{}, kXf{};
-                            if (findSceneStyleProperty<prop::PROP_OPACITY>(sourceJson, ks, ke, kOp) && kOp.text[0])
-                            {
-                                double op = std::strtod(kOp.text.data(), nullptr);
-                                if (kOp.numericSource && op > 1.0) op *= 0.01;
-                                kf.opacity = static_cast<float>(std::clamp(op, 0.0, 1.0));
-                                if (kf.opacity < 0.9999f)
-                                    scopeArena.desc[addedGid].isoFlags |= timeline::GRP_ISO_OPACITY_LT_1;
-                            }
-                            if (findSceneStyleProperty<prop::PROP_ROTATE>(sourceJson, ks, ke, kRot) && kRot.text[0])
-                                kf.rotDeg = static_cast<float>(std::strtod(kRot.text.data(), nullptr));
-                            if (findSceneStyleProperty<prop::PROP_SCALE>(sourceJson, ks, ke, kScl) && kScl.text[0])
-                            {
-                                double ksx = 1.0, ksy = 1.0;
-                                parse_css_scale_property(StringSpan::from_cstr(kScl.text.data()), ksx, ksy);
-                                kf.scaleX = static_cast<float>(ksx);
-                                kf.scaleY = static_cast<float>(ksy);
-                            }
-                            if (findSceneStyleProperty<prop::PROP_TRANSFORM>(sourceJson, ks, ke, kXf) && kXf.text[0])
-                            {
-                                double ksx = kf.scaleX, ksy = kf.scaleY;
-                                if (std::strstr(kXf.text.data(), "scale") != nullptr)
+                                ParsedTrackPointMeta meta{};
+                                if (!parseStrictTrackPoint(sourceJson, ptS, ptE, ptCnt, gDur, false, divCurves, gKfArena, meta))
                                 {
-                                    parse_css_transform_scale(StringSpan::from_cstr(kXf.text.data()), ksx, ksy);
-                                    kf.scaleX = static_cast<float>(ksx);
-                                    kf.scaleY = static_cast<float>(ksy);
+                                    ptCnt = 0u;
+                                    break;
                                 }
-                                double kr = 0.0;
-                                if (extractRotateDegFromTransformCstr(kXf.text.data(), kr))
-                                    kf.rotDeg = static_cast<float>(kr);
+                                gMetas[ptCnt++] = meta;
                             }
-                            gKfs[gKfCount++] = kf;
-                        }
-                        for (u32 ki = 1u; ki < gKfCount; ++ki)
-                        {
-                            const auto cur = gKfs[ki];
-                            u32 kj = ki;
-                            while (kj > 0u && gKfs[kj - 1u].offsetMs > cur.offsetMs)
+                            if (ptCnt == 0u) continue;
+                            sortAndResolveTrackSegments(gMetas.data(), ptCnt, gKfArena, gSegCurves.data());
+
+                            Mask<u64[timeline::GroupTrackBlock::kRegBlocks]> gMask{};
+                            MultiArray<char, 128> vStr{};
+                            auto readDivStr = [&](u32 vs, u32 ve, u32 &outL) noexcept -> bool {
+                                if (sourceJson.readStringValue(vs, ve, vStr.data(), static_cast<u32>(vStr.size())))
+                                {
+                                    outL = static_cast<u32>(std::strlen(vStr.data()));
+                                    return true;
+                                }
+                                u32 used = 0u;
+                                if (sourceJson.copySpan(vs, ve, vStr.data(), static_cast<u32>(vStr.size()), used) && used < vStr.size())
+                                {
+                                    vStr[used] = '\0';
+                                    outL = used;
+                                    return true;
+                                }
+                                return false;
+                            };
+
+                            for (u32 ki = 0u; ki < ptCnt; ++ki)
                             {
-                                gKfs[kj] = gKfs[kj - 1u];
-                                --kj;
+                                gKfs[ki].offsetMs = gMetas[ki].offsetMs;
+                                gKfs[ki].curve    = gSegCurves[ki];
+                                gKfs[ki].state    = baseG;
+                                const u32 vs = gMetas[ki].valueStart;
+                                const u32 ve = gMetas[ki].valueEnd;
+
+                                if (pid == prop::PROP_TRANSLATE_X)
+                                {
+                                    double dx = 0.0;
+                                    u32 vl = 0u;
+                                    if (sourceJson.valueNumber(vs, ve, dx) && std::isfinite(dx)) {}
+                                    else if (readDivStr(vs, ve, vl) && vl > 0u)
+                                        (void)resolveStageLen(StringSpan{vStr.data(), vl}, gd.localW, stageWidth, stageHeight, 0.0, dx, stageWidth, stageHeight);
+                                    gKfs[ki].state.reg[0] = static_cast<float>(dx);
+                                    gMask.set_bit(0u);
+                                }
+                                else if (pid == prop::PROP_TRANSLATE_Y)
+                                {
+                                    double dy = 0.0;
+                                    u32 vl = 0u;
+                                    if (sourceJson.valueNumber(vs, ve, dy) && std::isfinite(dy)) {}
+                                    else if (readDivStr(vs, ve, vl) && vl > 0u)
+                                        (void)resolveStageLen(StringSpan{vStr.data(), vl}, gd.localH, stageWidth, stageHeight, 0.0, dy, stageWidth, stageHeight);
+                                    gKfs[ki].state.reg[1] = static_cast<float>(dy);
+                                    gMask.set_bit(1u);
+                                }
+                                else if (pid == prop::PROP_ROTATE)
+                                {
+                                    double deg = tr.baseRotDeg;
+                                    if (parseTrackAngleDeg(sourceJson, vs, ve, deg))
+                                        gKfs[ki].state.reg[2] = static_cast<float>(deg);
+                                    gMask.set_bit(2u);
+                                }
+                                else if (pid == prop::PROP_SCALE)
+                                {
+                                    double sx = tr.baseScaleX, sy = tr.baseScaleY, num = 1.0;
+                                    u32 vl = 0u;
+                                    if (sourceJson.valueNumber(vs, ve, num) && std::isfinite(num))
+                                    {
+                                        sx = num; sy = num;
+                                    }
+                                    else if (readDivStr(vs, ve, vl) && vl > 0u)
+                                    {
+                                        parse_css_scale_property(StringSpan{vStr.data(), vl}, sx, sy);
+                                    }
+                                    gKfs[ki].state.reg[3] = static_cast<float>(sx);
+                                    gKfs[ki].state.reg[4] = static_cast<float>(sy);
+                                    gMask.set_bit(3u);
+                                    gMask.set_bit(4u);
+                                }
+                                else if (pid == prop::PROP_SCALE_X)
+                                {
+                                    double sx = tr.baseScaleX;
+                                    if (parseTrackScalarOrPercent(sourceJson, vs, ve, false, sx))
+                                        gKfs[ki].state.reg[3] = static_cast<float>(sx);
+                                    gMask.set_bit(3u);
+                                }
+                                else if (pid == prop::PROP_SCALE_Y)
+                                {
+                                    double sy = tr.baseScaleY;
+                                    if (parseTrackScalarOrPercent(sourceJson, vs, ve, false, sy))
+                                        gKfs[ki].state.reg[4] = static_cast<float>(sy);
+                                    gMask.set_bit(4u);
+                                }
+                                else if (pid == prop::PROP_OPACITY)
+                                {
+                                    double op = gd.baseOpacity;
+                                    if (parseTrackScalarOrPercent(sourceJson, vs, ve, true, op))
+                                    {
+                                        gKfs[ki].state.reg[5] = static_cast<float>(op);
+                                        if (op < 0.9999)
+                                            scopeArena.desc[addedGid].isoFlags |= timeline::GRP_ISO_OPACITY_LT_1;
+                                    }
+                                    gMask.set_bit(5u);
+                                }
                             }
-                            gKfs[kj] = cur;
-                        }
-                        if (gKfCount > 0u)
-                        {
-                            tr.kfOffset = scopeArena.animKfCount;
-                            tr.kfCount  = static_cast<u16>(gKfCount);
-                            for (u32 ki = 0u; ki < gKfCount; ++ki)
-                                scopeArena.add_group_keyframe(gKfs[ki]);
+
+                            if (gMask.words[0] != 0ULL)
+                            {
+                                Track bakedG{};
+                                bakedG.template bake_from_keyframes<timeline::GroupTrackBlock>(
+                                    gKfArena, gKfs.data(), ptCnt, baseG, curve::CURVE_LINEAR, 0u, false, gMask);
+                                if (bakedG.has_any_anim() || bakedG.has_dynamic_curve())
+                                {
+                                    const u16 nextH = scopeArena.add_group_track(bakedG, tr.trackHead);
+                                    if (nextH != INVALID_U16) tr.trackHead = nextH;
+                                }
+                            }
                         }
                     }
                     scopeArena.set_group_anim(addedGid, tr);

@@ -86,6 +86,7 @@ struct alignas(64) EffectArena {
     MultiArray<Track[], 8>                  kfTracks_;
     MultiArray<Horner<16>[], 4>             kfHorner_;
     MultiArray<u64[], 8>                    kfKeys_;
+    MultiArray<u16[], 8>                    kfNext_;
     u32 instanceCount = 0u;
     u32 regUsed       = 0u;
     u32 bitUsed       = 0u;
@@ -213,13 +214,15 @@ struct alignas(64) EffectArena {
         return dirty;
     }
 
-    // Bind sparse keyframes for Fx p[0..15] directly into Position's shared KfArena (0 extra KfArena!)
-    inline bool set_keyframes(
+    // Bind sparse keyframes for Fx p[0..15] directly into Position's shared KfArena (supports multi-track chains!)
+    inline bool add_keyframe_track(
         u16 fxSlot,
         KfArena& kfArena,
         const Keyframe<FxParamBlock>* inKfs,
         u32 count,
-        u8 defaultEasing = 0u
+        u32 defaultCurve = curve::CURVE_LINEAR,
+        Mask<u64[1]> forceAnimMask = Mask<u64[1]>{},
+        bool resetChain = false
     ) noexcept {
         if (fxSlot >= instanceCount || !inKfs || count == 0u) return false;
         const Fx& fx = items[fxSlot];
@@ -231,32 +234,50 @@ struct alignas(64) EffectArena {
         const u32 copyCnt = min<u32>(fCnt, 16u);
         std::memcpy(baseState.reg.data(), regSlab.data() + fx.roff(), static_cast<usize>(copyCnt) * sizeof(float));
 
-        u16 ki = meta_[fxSlot].kfIdx;
-        if (ki == INVALID_U16) {
-            if (kfCount >= kMaxDynamicInstances) return false;
-            ki = static_cast<u16>(kfCount++);
-            if (kfCount > kfTracks_.capacity()) [[unlikely]] {
-                kfTracks_.ensure_capacity(kfCount);
-                kfKeys_.ensure_zeroed(kfCount);
-            }
-            if (kfCount > kfHorner_.capacity()) [[unlikely]] {
-                kfHorner_.ensure_capacity(kfCount);
-            }
-            meta_[fxSlot].kfIdx = ki;
+        if (resetChain) meta_[fxSlot].kfIdx = INVALID_U16;
+        if (kfCount >= kMaxDynamicInstances) return false;
+        const u16 ki = static_cast<u16>(kfCount++);
+        if (kfCount > kfTracks_.capacity()) [[unlikely]] {
+            kfTracks_.ensure_capacity(kfCount);
+            kfKeys_.ensure_zeroed(kfCount);
+            kfNext_.ensure_capacity(kfCount, INVALID_U16);
+        }
+        if (kfCount > kfHorner_.capacity()) [[unlikely]] {
+            kfHorner_.ensure_capacity(kfCount);
         }
         kfKeys_[ki] = 0ULL;
-        meta_[fxSlot].kfEpoch = ++kfEpoch_;
-        if (!kfTracks_[ki].template bake_from_keyframes<FxParamBlock>(kfArena, inKfs, count, baseState, defaultEasing)) {
+        kfNext_[ki] = meta_[fxSlot].kfIdx;
+        if (!kfTracks_[ki].template bake_from_keyframes<FxParamBlock>(
+                kfArena, inKfs, count, baseState, defaultCurve, 0u, false, forceAnimMask)) {
             return false;
         }
+        meta_[fxSlot].kfIdx   = ki;
+        meta_[fxSlot].kfEpoch = ++kfEpoch_;
         kfSlots.set_bit(fxSlot, true);
         return true;
     }
 
-    // Data-Plane Overwrite: evaluate keyframed p[0..15] via SIMD128 Horner directly into regSlab!
-    // Checked=false (Hot Path after has_kf(fxSlot)) guarantees zero redundant runtime bounds branches!
+    inline bool set_keyframes(
+        u16 fxSlot,
+        KfArena& kfArena,
+        const Keyframe<FxParamBlock>* inKfs,
+        u32 count,
+        u32 defaultCurve = curve::CURVE_LINEAR
+    ) noexcept {
+        return add_keyframe_track(fxSlot, kfArena, inKfs, count, defaultCurve, Mask<u64[1]>{}, true);
+    }
+
+    // Data-Plane Overwrite: evaluate keyframed p[0..15] chain via SIMD128 Horner directly into regSlab!
     template <bool Checked = true>
-    inline bool eval_kf(u16 fxSlot, const KfArena& kfArena, i32 localMs, bool* outRamping = nullptr) noexcept {
+    inline bool eval_kf(
+        u16 fxSlot,
+        const KfArena& kfArena,
+        i32 localMs,
+        bool* outRamping = nullptr,
+        float liveBass = 0.0f,
+        float nowSec = 0.0f,
+        const AudioMap* audio = nullptr
+    ) noexcept {
         if constexpr (Checked) {
             if (fxSlot >= instanceCount || !kfSlots.test_bit(fxSlot)) {
                 if (outRamping) *outRamping = false;
@@ -265,9 +286,6 @@ struct alignas(64) EffectArena {
         }
         assert(fxSlot < instanceCount && fxSlot < meta_.capacity() && kfSlots.test_bit(fxSlot));
         const Meta& m = meta_[fxSlot];
-        const u16 ki = m.kfIdx;
-        assert(ki < kfCount && ki < kfTracks_.capacity() && ki < kfHorner_.capacity());
-
         Fx& fx = items[fxSlot];
         const u32 copyCnt = min<u32>(fx.floats(), static_cast<u32>(FxParamBlock::kFloatCount));
         assert(copyCnt > 0u);
@@ -275,15 +293,34 @@ struct alignas(64) EffectArena {
         FxParamBlock tmp{};
         std::memcpy(tmp.reg.data(), dst, static_cast<usize>(copyCnt) * sizeof(float));
 
-        bool ramping = false;
-        if (!kfTracks_[ki].eval_into(kfArena, localMs, tmp, kfHorner_[ki], kfKeys_[ki], m.kfEpoch, fxSlot, ramping)) {
+        bool anyEval = false;
+        bool anyRamp = false;
+        for (u16 ki = m.kfIdx; ki != INVALID_U16; ki = (ki < kfNext_.capacity() ? kfNext_[ki] : INVALID_U16)) {
+            assert(ki < kfCount && ki < kfTracks_.capacity() && ki < kfHorner_.capacity());
+            bool ramping = false;
+            if (kfTracks_[ki].eval_into(
+                    kfArena, localMs, tmp, kfHorner_[ki], kfKeys_[ki],
+                    m.kfEpoch, fxSlot, ramping, nullptr, liveBass, nowSec, audio)) {
+                anyEval = true;
+                anyRamp |= ramping;
+            }
+        }
+        if (!anyEval) {
             if (outRamping) *outRamping = false;
             return false;
         }
-        if (outRamping) *outRamping = ramping;
+        if (outRamping) *outRamping = anyRamp;
         std::memcpy(dst, tmp.reg.data(), static_cast<usize>(copyCnt) * sizeof(float));
         fx.or_flags(fx_h::F_DIRTY);
         return true;
+    }
+
+    template <typename Fn>
+    inline void for_each_kf_track(u16 fxSlot, Fn&& fn) const noexcept {
+        if (fxSlot >= instanceCount || !kfSlots.test_bit(fxSlot)) return;
+        for (u16 ki = meta_[fxSlot].kfIdx; ki != INVALID_U16; ki = (ki < kfNext_.capacity() ? kfNext_[ki] : INVALID_U16)) {
+            if (ki < kfCount && ki < kfTracks_.capacity()) fn(kfTracks_[ki]);
+        }
     }
 
     [[nodiscard]] inline const Track* kf_track(u16 fxSlot) const noexcept {
