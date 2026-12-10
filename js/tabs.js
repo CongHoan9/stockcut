@@ -260,6 +260,12 @@ async function renderCardFrame(card, canvas, eff, tMs, expectedBindGen) {
     const wp = getReadyWorkerPresenter();
     if (!wp) return false;
 
+    // The catalog is metadata only. The Render Worker owns a separate native
+    // registry, so make sure this effect's GLSL/ZIP schema is registered and
+    // forwarded to that worker before asking it to render the preview.
+    const schemaId = await ensureSingleEffectSchema(eff.id);
+    if (!schemaId) return false;
+
     const reqGen = (canvas._previewGen = (canvas._previewGen || 0) + 1);
     const bmp = await wp.renderEffectPreview(eff.id, PREVIEW_SRC_URL, sampleMs, 1000, w, h, isStatic ? 15000 : 2000);
     if (!bmp) return false;
