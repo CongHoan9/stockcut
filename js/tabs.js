@@ -260,12 +260,6 @@ async function renderCardFrame(card, canvas, eff, tMs, expectedBindGen) {
     const wp = getReadyWorkerPresenter();
     if (!wp) return false;
 
-    // The catalog is metadata only. The Render Worker owns a separate native
-    // registry, so make sure this effect's GLSL/ZIP schema is registered and
-    // forwarded to that worker before asking it to render the preview.
-    const schemaId = await ensureSingleEffectSchema(eff.id);
-    if (!schemaId) return false;
-
     const reqGen = (canvas._previewGen = (canvas._previewGen || 0) + 1);
     const bmp = await wp.renderEffectPreview(eff.id, PREVIEW_SRC_URL, sampleMs, 1000, w, h, isStatic ? 15000 : 2000);
     if (!bmp) return false;
@@ -342,9 +336,16 @@ function startHoverPreview(card) {
         hoverDebounceTimer = null;
     }
     stopHoverPreview();
-    hoverDebounceTimer = setTimeout(() => {
+    hoverDebounceTimer = setTimeout(async () => {
         hoverDebounceTimer = null;
         if (card._bindGen !== bindGen || card._boundEffect !== eff) return;
+        try {
+            const schemaId = await ensureSingleEffectSchema(eff.id);
+            if (!schemaId || card._bindGen !== bindGen || card._boundEffect !== eff) return;
+        } catch (err) {
+            console.warn(`[EffectsTab] Hover schema load failed for '${eff.id}':`, err);
+            return;
+        }
         currentHoverCard = card;
         const startT = performance.now();
         let inFlight = false;
@@ -354,8 +355,11 @@ function startHoverPreview(card) {
                 inFlight = true;
                 const tMs = (now - startT) % 1000;
                 try {
-                    await ensureSingleEffectSchema(eff.id);
                     await renderCardFrame(card, canvas, eff, tMs, bindGen);
+                } catch (err) {
+                    console.warn(`[EffectsTab] Hover preview failed for '${eff.id}':`, err);
+                    stopHoverPreview();
+                    return;
                 } finally {
                     inFlight = false;
                 }
