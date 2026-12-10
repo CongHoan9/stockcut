@@ -1,0 +1,14 @@
+{
+  "id": "depth_motion",
+  "name": "Depth Motion",
+  "category": "Camera",
+  "aliases": ["parallax_camera", "depth_camera"],
+  "shader": "shaders/depth_motion.glsl",
+  "options": [
+    {"key":"depth","uniform":"_depth","type":"float","default":0.35,"range":[0.0,1.0]},
+    {"key":"motion","uniform":"_motion","type":"float","default":0.35,"range":[0.0,1.0]},
+    {"key":"period","uniform":"_period","type":"float","default":8.0,"range":[1.0,60.0]},
+    {"key":"orbit","uniform":"_orbit","type":"float","default":0.65,"range":[0.0,1.0]},
+    {"key":"edge_mode","uniform":"_edge_mode","type":"int","default":1,"range":[0,1]}
+  ]
+}
