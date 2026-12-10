@@ -505,6 +505,12 @@ namespace stockcut::timeline::project
                 if (cstr_equal(keyBuf.data(), "curves")) {
                     continue; // Already validated cleanly by localCurves.load(...)
                 }
+                if (cstr_equal(keyBuf.data(), "effects")) {
+                    // Effect objects have their own parameter/track grammar. Let
+                    // compileEffectsArrayInto validate them instead of interpreting
+                    // effect metadata as timeline curve declarations.
+                    continue;
+                }
                 if (json.isObject(vs, ve) || json.isArray(vs, ve)) {
                     if (!validateValueRecursive(json, vs, ve, localCurves, arena, depth + 1u)) {
                         return false;
@@ -536,6 +542,9 @@ namespace stockcut::timeline::project
                     return false;
                 }
                 if (cstr_equal(keyBuf.data(), "curves")) {
+                    continue;
+                }
+                if (cstr_equal(keyBuf.data(), "effects")) {
                     continue;
                 }
                 if (json.isObject(vs, ve) || json.isArray(vs, ve)) {

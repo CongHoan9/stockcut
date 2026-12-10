@@ -13,7 +13,7 @@
 // ============================================================================
 'use strict';
 
-const WORKER_CACHE_VER = '20261202_v3';
+const WORKER_CACHE_VER = '20261210_v1';
 
 function resolveWorkerScriptUrl(filename) {
     const pathname = (typeof self !== 'undefined' && self.location && self.location.pathname) ? self.location.pathname : '';
