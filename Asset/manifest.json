@@ -98,7 +98,14 @@
    "path": "/Asset/image/Boss.png",
    "size": 2588889,
    "scope": "builtin"
+  },
+  {
+   "name": "cd-cover-mini.png",
+   "path": "/Asset/image/cd-cover-mini.png",
+   "size": 1919345,
+   "scope": "builtin"
   }
+
 
  ],
  "audio": [
