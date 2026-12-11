@@ -1,4 +1,4 @@
-{
+﻿{
  "scope": "builtin",
  "video": [
   {
@@ -102,7 +102,7 @@
   {
    "name": "cd-cover-mini.png",
    "path": "/Asset/image/cd-cover-mini.png",
-   "size": 1919345,
+   "size": 1824859,
    "scope": "builtin"
   }
 
