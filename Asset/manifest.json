@@ -104,6 +104,12 @@
    "path": "/Asset/image/cd-cover-mini.png",
    "size": 1628709,
    "scope": "builtin"
+  },
+  {
+   "name": "cd-cover-mini-v2.png",
+   "path": "/Asset/image/cd-cover-mini-v2.png",
+   "size": 1997997,
+   "scope": "builtin"
   }
 
 
