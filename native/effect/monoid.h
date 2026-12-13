@@ -230,47 +230,14 @@ static_assert(sizeof(UberFx) == 64, "UberFx must be exactly 64 bytes");
 // SELF-CONTAINED MONOID GROUP & SEQUENCE TYPE ALIASES (Bảo toàn Stockfish & GEMINI.md)
 // Đóng gói sẵn toàn bộ kích thước biên dịch, triệt tiêu việc gọi sizeof(T) rải rác.
 // ============================================================================
-template <>
-struct MonoidTraits<Transform2D> {
-    static constexpr usize GroupCapacity = 16;
-    static constexpr usize MaxNodes      = 16;
-    static constexpr usize MaxChildren   = 64;
-};
-
-template <>
-struct MonoidTraits<ColorOp> {
-    static constexpr usize GroupCapacity = 16;
-    static constexpr usize MaxNodes      = 16;
-    static constexpr usize MaxChildren   = 64;
-};
-
-template <>
-struct MonoidTraits<UberFx> {
-    static constexpr usize GroupCapacity = 16;
-    static constexpr usize MaxNodes      = 64;
-    static constexpr usize MaxChildren   = 256;
-};
-
-template <>
-struct MonoidTraits<Phasor> {
-    static constexpr usize GroupCapacity = 16;
-    static constexpr usize MaxNodes      = 16;
-    static constexpr usize MaxChildren   = 1;
-};
+template <> struct MonoidTraits<Transform2D> { static constexpr usize GroupCapacity = 16; };
+template <> struct MonoidTraits<ColorOp>     { static constexpr usize GroupCapacity = 16; };
+template <> struct MonoidTraits<UberFx>      { static constexpr usize GroupCapacity = 16; };
+template <> struct MonoidTraits<Phasor>      { static constexpr usize GroupCapacity = 16; };
 
 using EffectGroup       = Group<UberFx>;
 using TransformGroup    = Group<Transform2D>;
 using ColorGroup        = Group<ColorOp>;
 using WavefrontGroup    = Group<Phasor>;
-
-using EffectPipeline    = Pipelines<UberFx>;
-using TransformPipeline = Pipelines<Transform2D>;
-using ColorPipeline     = Pipelines<ColorOp>;
-using WavefrontPipeline = Pipelines<Phasor>;
-
-using EffectSequence    = MonoidSeq<UberFx>;
-using TransformSequence = MonoidSeq<Transform2D>;
-using ColorSequence     = MonoidSeq<ColorOp>;
-using WavefrontSequence = MonoidSeq<Phasor>;
 
 } // namespace stockcut

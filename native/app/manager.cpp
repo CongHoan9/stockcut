@@ -476,6 +476,59 @@ char* EngineManager::timelineSetupInputBuffer() {
     return timelineSetupInputBuffer_.data();
 }
 
+double* EngineManager::computeTimelineGeometrySpans(
+    u32 flags, double stageW, double stageH,
+    double intrinsicW, double intrinsicH,
+    StringSpan widthValue, StringSpan heightValue,
+    StringSpan leftValue, StringSpan topValue,
+    StringSpan transformValue, StringSpan translateValue
+) {
+    const bool hasWidth  = (flags & TIMELINE_GEOMETRY_HAS_WIDTH) != 0;
+    const bool hasHeight = (flags & TIMELINE_GEOMETRY_HAS_HEIGHT) != 0;
+    const bool hasLeft   = (flags & TIMELINE_GEOMETRY_HAS_LEFT) != 0;
+    const bool hasTop    = (flags & TIMELINE_GEOMETRY_HAS_TOP) != 0;
+
+    double width = intrinsicW;
+    double height = intrinsicH;
+    if (hasWidth && widthValue.length > 0) {
+        width = cssDimension(widthValue, stageW, intrinsicW, stageW, stageH);
+    }
+    if (hasHeight && heightValue.length > 0) {
+        height = cssDimension(heightValue, stageH, intrinsicH, stageW, stageH);
+    }
+
+    // Chính sách toàn hệ thống: Mọi item mặc định left = 50%, top = 50%
+    double x = (hasLeft && leftValue.length > 0)
+        ? cssDimension(leftValue, stageW, 0.5 * stageW, stageW, stageH)
+        : (0.5 * stageW);
+    double y = (hasTop && topValue.length > 0)
+        ? cssDimension(topValue, stageH, 0.5 * stageH, stageW, stageH)
+        : (0.5 * stageH);
+
+    // Mọi item mặc định anchor = (0.5, 0.5), tương đương translate(-50%, -50%)
+    double anchorX = 0.5;
+    double anchorY = 0.5;
+    double txPx = 0.0;
+    double tyPx = 0.0;
+    if (translateValue.length > 0) {
+        parse_css_translate_property(translateValue, anchorX, anchorY, &txPx, &tyPx, stageW, stageH);
+    }
+    if (transformValue.length > 0) {
+        parse_css_transform_translate(transformValue, anchorX, anchorY, &txPx, &tyPx, stageW, stageH);
+    }
+
+    x = x - anchorX * width + txPx;
+    y = y - anchorY * height + tyPx;
+
+    timelineGeometryResult_[0] = x;
+    timelineGeometryResult_[1] = y;
+    timelineGeometryResult_[2] = width;
+    timelineGeometryResult_[3] = height;
+    timelineGeometryResult_[4] = anchorX;
+    timelineGeometryResult_[5] = anchorY;
+    return timelineGeometryResult_.data();
+}
+
 double* EngineManager::computeTimelineGeometry(
     u32 flags, double stageW, double stageH,
     double intrinsicW, double intrinsicH,
@@ -492,51 +545,9 @@ double* EngineManager::computeTimelineGeometry(
     const StringSpan topValue{cursor, topLength};             cursor += topLength;
     const StringSpan transformValue{cursor, transformLength}; cursor += transformLength;
     const StringSpan translateValue{cursor, translateLength};
-
-    const bool hasWidth  = (flags & TIMELINE_GEOMETRY_HAS_WIDTH) != 0;
-    const bool hasHeight = (flags & TIMELINE_GEOMETRY_HAS_HEIGHT) != 0;
-    const bool hasLeft   = (flags & TIMELINE_GEOMETRY_HAS_LEFT) != 0;
-    const bool hasTop    = (flags & TIMELINE_GEOMETRY_HAS_TOP) != 0;
-
-    double width = intrinsicW;
-    double height = intrinsicH;
-    if (hasWidth && widthLength > 0) {
-        width = cssDimension(widthValue, stageW, intrinsicW, stageW, stageH);
-    }
-    if (hasHeight && heightLength > 0) {
-        height = cssDimension(heightValue, stageH, intrinsicH, stageW, stageH);
-    }
-
-    // Chính sách toàn hệ thống: Mọi item mặc định left = 50%, top = 50%
-    double x = (hasLeft && leftLength > 0)
-        ? cssDimension(leftValue, stageW, 0.5 * stageW, stageW, stageH)
-        : (0.5 * stageW);
-    double y = (hasTop && topLength > 0)
-        ? cssDimension(topValue, stageH, 0.5 * stageH, stageW, stageH)
-        : (0.5 * stageH);
-
-    // Mọi item mặc định anchor = (0.5, 0.5), tương đương translate(-50%, -50%)
-    double anchorX = 0.5;
-    double anchorY = 0.5;
-    double txPx = 0.0;
-    double tyPx = 0.0;
-    if (translateLength > 0) {
-        parse_css_translate_property(translateValue, anchorX, anchorY, &txPx, &tyPx, stageW, stageH);
-    }
-    if (transformLength > 0) {
-        parse_css_transform_translate(transformValue, anchorX, anchorY, &txPx, &tyPx, stageW, stageH);
-    }
-
-    x = x - anchorX * width + txPx;
-    y = y - anchorY * height + tyPx;
-
-    timelineGeometryResult_[0] = x;
-    timelineGeometryResult_[1] = y;
-    timelineGeometryResult_[2] = width;
-    timelineGeometryResult_[3] = height;
-    timelineGeometryResult_[4] = anchorX;
-    timelineGeometryResult_[5] = anchorY;
-    return timelineGeometryResult_.data();
+    return computeTimelineGeometrySpans(
+        flags, stageW, stageH, intrinsicW, intrinsicH,
+        widthValue, heightValue, leftValue, topValue, transformValue, translateValue);
 }
 
 double* EngineManager::computeTimelineKeyframeGeometry(

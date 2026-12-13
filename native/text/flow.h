@@ -29,6 +29,7 @@
 #include "../property/block.h"
 #include "../property/media.h"
 #include "../property/text.h"
+#include "../property/box.h"
 
 namespace stockcut {
 namespace txt {
@@ -235,6 +236,7 @@ struct FlowSlot {
     u8     flowFlags         = 0u; // FLOW_*
     float  explicitW         = 0.0f;
     float  explicitH         = 0.0f;
+    box::BoxPad pad{};
     float  wordGap           = 0.0f;
     float  resolvedBoxW      = 0.0f;
     float  resolvedBoxH      = 0.0f;

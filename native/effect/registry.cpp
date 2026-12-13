@@ -6,6 +6,7 @@
 #include "algebra.h"
 #include "../core/zip.h"
 #include "../core/vm.h"
+#include "../property/color.h"
 #include "../timeline/project/json.h"
 #include <cstdio>
 #include <cstdlib>
@@ -2084,29 +2085,16 @@ void EffectRegistry::release_zip_upload_scratch() noexcept {
 namespace {
 
 inline bool parse_hex_color(const char* s, float out[4], bool toLinear) noexcept {
-    if (!s || s[0] != '#') return false;
-    auto nib = [](char c) noexcept -> int {
-        if (c >= '0' && c <= '9') return c - '0';
-        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-        return -1;
-    };
-    auto byte2 = [&](const char* q) noexcept -> int {
-        const int hi = nib(q[0]), lo = nib(q[1]);
-        return (hi >= 0 && lo >= 0) ? ((hi << 4) | lo) : -1;
-    };
+    if (!s || !s[0]) return false;
+    ColorRGBA c;
+    if (!ColorRGBA::parse_hex(StringSpan::from_cstr(s), c)) return false;
     auto srgb2lin = [](float v) noexcept -> float {
         return (v <= 0.04045f) ? (v / 12.92f) : std::pow((v + 0.055f) / 1.055f, 2.4f);
     };
-    const usize len = std::strlen(s + 1);
-    if (len != 6u && len != 8u) return false;
-    const int r = byte2(s + 1), g = byte2(s + 3), b = byte2(s + 5);
-    const int a = (len == 8u) ? byte2(s + 7) : 255;
-    if (r < 0 || g < 0 || b < 0 || a < 0) return false;
-    out[0] = r / 255.0f; out[1] = g / 255.0f; out[2] = b / 255.0f; out[3] = a / 255.0f;
-    if (toLinear) {
-        out[0] = srgb2lin(out[0]); out[1] = srgb2lin(out[1]); out[2] = srgb2lin(out[2]);
-    }
+    out[0] = toLinear ? srgb2lin(c.r) : c.r;
+    out[1] = toLinear ? srgb2lin(c.g) : c.g;
+    out[2] = toLinear ? srgb2lin(c.b) : c.b;
+    out[3] = c.a;
     return true;
 }
 

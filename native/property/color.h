@@ -76,49 +76,12 @@ struct alignas(16) ColorRGBA {
         };
     }
 
-    // ------------------------------------------------------------------------
-    // Parse CSS Hex Color (#RGB, #RGBA, #RRGGBB, #RRGGBBAA)
-    // ------------------------------------------------------------------------
+    // Parse CSS Color via SSOT parse_css_color (#RGB/#RGBA/#RRGGBB/#RRGGBBAA/rgb/hsl/named)
     static bool parse_hex(StringSpan span, ColorRGBA& outColor) noexcept {
-        span = trim_span(span);
-        if (span.empty() || span.data[0] != '#') return false;
-        const char* hex = span.data + 1;
-        const u32 len = span.length - 1;
-
-        const auto hexVal = [](char c) -> int {
-            if (c >= '0' && c <= '9') return c - '0';
-            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-            return -1;
-        };
-
-        if (len == 3 || len == 4) {
-            const int r = hexVal(hex[0]);
-            const int g = hexVal(hex[1]);
-            const int b = hexVal(hex[2]);
-            const int a = (len == 4) ? hexVal(hex[3]) : 15;
-            if (r < 0 || g < 0 || b < 0 || a < 0) return false;
-            constexpr float INV_15 = 1.0f / 15.0f;
-            outColor = { r * INV_15, g * INV_15, b * INV_15, a * INV_15 };
-            return true;
-        }
-        if (len == 6 || len == 8) {
-            const int r1 = hexVal(hex[0]), r2 = hexVal(hex[1]);
-            const int g1 = hexVal(hex[2]), g2 = hexVal(hex[3]);
-            const int b1 = hexVal(hex[4]), b2 = hexVal(hex[5]);
-            const int a1 = (len == 8) ? hexVal(hex[6]) : 15;
-            const int a2 = (len == 8) ? hexVal(hex[7]) : 15;
-            if (r1 < 0 || r2 < 0 || g1 < 0 || g2 < 0 || b1 < 0 || b2 < 0 || a1 < 0 || a2 < 0) return false;
-            constexpr float INV_255 = 1.0f / 255.0f;
-            outColor = {
-                ((r1 << 4) | r2) * INV_255,
-                ((g1 << 4) | g2) * INV_255,
-                ((b1 << 4) | b2) * INV_255,
-                ((a1 << 4) | a2) * INV_255
-            };
-            return true;
-        }
-        return false;
+        const ColorParseResult res = parse_css_color(span);
+        if (!res.ok) return false;
+        outColor = from_packed(res.rgba);
+        return true;
     }
 
     constexpr bool operator==(const ColorRGBA& o) const noexcept {

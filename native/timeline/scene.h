@@ -20,9 +20,11 @@
 #include "../geom/rect.h"
 #include "../geom/spatial.h"
 #include "../geom/path.h"
+#include "../geom/curve.h"
 #include "../audio/script.h"
 #include "../property/surface.h"
 #include "../property/planes.h"
+#include "../property/box.h"
 #include "../property/color.h"
 #include "../property/props.h"
 #include "../property/block.h"
@@ -96,11 +98,6 @@ template <u32 Idx = 1u, typename Fn>
         }
         return visit_media_type<Idx + 1u>(t, static_cast<Fn&&>(fn));
     }
-}
-
-template <MediaType Type>
-constexpr u16 media_opcode_T() noexcept {
-    return MediaTraits<Type>::kOpCode;
 }
 
 static_assert(MEDIA_TYPE_NB == 7u && TRACK_MODE_NB == 4u, "MediaType/TrackMode contract");
@@ -287,6 +284,7 @@ struct alignas(64) Scene {
     Sparse<Surface>            surfaces{};
     Sparse<SpatialFrame>       spatials{};
     Sparse<Pivot>              pivots{};
+    Sparse<box::BoxPad>        textPads{};
 
     // 4. Domain Arenas & Cold Bulk Slabs (isolated at tail so ~385KB planes/styles never pollute hot lines)
     txt::FlowArena             flows{};
@@ -295,6 +293,7 @@ struct alignas(64) Scene {
     BassHitArena               hits{};
     timeline::ScopeArena<Mask> scopes{};
     path::PathArena            paths{};
+    curve_path::CurveArena     curves{};
     surf::Slab                 slab{};
     Sentinel<Style, MAX_STYLE_SEGMENTS, 0, 1>     styles;
     css::Planes<limits::Timeline::MAX_HIER_SLOTS> planes{};
@@ -518,9 +517,11 @@ struct alignas(64) Scene {
         surfaces.clear();
         spatials.clear();
         pivots.clear();
+        textPads.clear();
         slab.clear();
         planes.reset();
         paths.reset();
+        curves.clear();
         units.clear();
         specs.clear();
         flows.clear();

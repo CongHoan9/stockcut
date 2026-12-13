@@ -21,6 +21,7 @@
 #include "shared.h"
 #include "ds.h"
 #include "geom/dirty.h"
+#include "property/box.h"
 #include "manager.h"
 #include "font.h"
 #include "cache/tt.h"
@@ -67,6 +68,7 @@ namespace stockcut
         u8 decoFlags;
         u8 hasExplicitWidth;
         u8 hasExplicitHeight;
+        box::BoxPad pad;
         MultiArray<float, MAX_LINES_PER_CACHED_RUN> lineWidths;
         MultiArray<GlyphQuad, MAX_GLYPHS_PER_CACHED_RUN> glyphs;
     };

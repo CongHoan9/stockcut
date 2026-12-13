@@ -230,6 +230,8 @@ struct ScopeArena {
     MultiArray<u16[], 0>            groupTrackNext{}; // Intrusive per-div multi-track chain
     MultiArray<u16[], 0>            slotToGroup{};    // slot -> immediate enclosing groupId (or INVALID_U16)
     Mask isolatedLeafSlotsBB{};                       // O(1): slot belongs to any Tier-1 / Tier-2 group
+    Mask dynamicGroupMembersBB{};                     // O(1): union of members in dynamic-xform or FX groups (0-loop L0 gate!)
+    Mask fxGroupMembersBB{};                          // O(1): union of members in FX groups (0-loop L0 gate!)
     Key  frameDynamicKey    = 0ULL;                   // Combined live Zobrist key of active dynamic/FX groups
     u32  groupCount         = 0u;
     u32  groupTrackCount    = 0u;
@@ -246,6 +248,8 @@ struct ScopeArena {
             memberBB[g].clear();
         }
         isolatedLeafSlotsBB.clear();
+        dynamicGroupMembersBB.clear();
+        fxGroupMembersBB.clear();
         frameDynamicKey     = 0ULL;
         groupCount          = 0u;
         groupTrackCount     = 0u;
@@ -369,9 +373,18 @@ struct ScopeArena {
 
     [[nodiscard]] [[gnu::always_inline]] inline bool has_groups() const noexcept { return groupCount > 0u; }
 
-    // 0-ns Hot-Path Bypass Gate: static Tier-0 scenes (e.g. Hotel Room) skip evaluate_groups completely!
+    // 0-ns Hot-Path Bypass Gates (O(1) single bitboard AND, 0 loops!)
     [[nodiscard]] [[gnu::always_inline]] inline bool needs_frame_eval() const noexcept {
         return (hasAnyIsolatedGroup | hasAnyDynamicGroup) != 0u;
+    }
+    [[nodiscard]] [[gnu::always_inline]] inline bool has_active_dynamic_group(const Mask& activeBB) const noexcept {
+        return (dynamicGroupMembersBB & activeBB).any();
+    }
+    [[nodiscard]] [[gnu::always_inline]] inline bool has_active_fx_group(const Mask& activeBB) const noexcept {
+        return (fxGroupMembersBB & activeBB).any();
+    }
+    [[nodiscard]] [[gnu::always_inline]] inline bool has_active_isolated_group(const Mask& activeBB) const noexcept {
+        return (isolatedLeafSlotsBB & activeBB).any();
     }
 
     // Pure Algebraic 3-Tier Classifier (Bottom-Up Topological Sweep — Unlimited Depth, O(G)!)
@@ -381,6 +394,8 @@ struct ScopeArena {
         hasAnyIsolatedGroup = 0u;
         hasAnyDynamicGroup  = 0u;
         isolatedLeafSlotsBB.clear();
+        dynamicGroupMembersBB.clear();
+        fxGroupMembersBB.clear();
         if (groupCount == 0u) return;
 
         for (u32 g = 0u; g < groupCount; ++g) {
@@ -396,6 +411,12 @@ struct ScopeArena {
             if ((gd.isoFlags & GRP_ISO_DYNAMIC_XFORM) != 0u ||
                 (gd.extraFlags & GRP_EX_HAS_STATIC_XFORM) != 0u) {
                 hasAnyDynamicGroup = 1u;
+            }
+            if ((gd.isoFlags & (GRP_ISO_DYNAMIC_XFORM | GRP_ISO_HAS_FX)) != 0u) {
+                dynamicGroupMembersBB |= memberBB[g];
+            }
+            if ((gd.isoFlags & GRP_ISO_HAS_FX) != 0u) {
+                fxGroupMembersBB |= memberBB[g];
             }
 
             if (gd.is_empty_range()) {

@@ -6,7 +6,7 @@
 //   * types.h: Kiểu vô hướng nguyên thủy, hằng số, BitOps<T>, toán tử mặt nạ không rẽ nhánh.
 //   * memory.h: Quản lý bộ nhớ căn lề, MultiArray, SentinelArray, ValueList, LinearStream, Span.
 //   * history.h: RelaxedAtomic, StatsEntry, BoundVal, Envelopes, DynStats.
-//   * data_structures.h: MonoidComposer, Group<T>, MonoidSeq, TrackBucket, ZRankArena.
+//   * ds.h: MonoidComposer, Group<T>, Ring<T>, BucketList, Packed, Cluster, Sparse.
 //   * scientific_foundations.h: 5 trụ cột toán lý (Symplectic, Sheaf, Gibbs, Wavefront, Galois).
 // ============================================================================
 #pragma once
@@ -413,7 +413,7 @@ namespace stockcut
 // - memory.h: Continuous memory containers, MultiArray, ValueList, Span.
 // - history.h: Heuristic decay, RelaxedAtomic, StatsEntry, BoundedGravity, Envelopes.
 // - mask.h: Mask<Blocks> & Radix-64 Arena<T, Capacity> (Zero 64-slot limit).
-// - ds.h: Monoid algebra, Group, MonoidSeq, TrackBucket, BucketList, TypeMap.
+// - ds.h: Monoid algebra, Group, Ring, BucketList, Packed, Cluster, Horner, Sparse.
 // - wave.h: 5 scientific pillars (Hamiltonian, Sheaf, Gibbs, Wavefront, Galois).
 // ============================================================================
 #include "memory.h"

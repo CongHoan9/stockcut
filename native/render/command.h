@@ -146,7 +146,6 @@ public:
     [[nodiscard]] inline u32 topo_gen() const noexcept { return streamTopoGen_; }
     [[nodiscard]] inline const SlotMask& emitted_bb() const noexcept { return lastEmittedBB_; }
     [[nodiscard]] inline u16 cmd_index_of(u32 slot) const noexcept { return slotToCmd_[slot]; }
-    [[nodiscard]] inline u32 slot_to_cmd_cap() const noexcept { return slotToCmd_.capacity(); }
     [[nodiscard]] inline const Vec4f*    rect4_data() const noexcept { return rect4_.data(); }
     [[nodiscard]] inline const Vec4f*    xform4_data() const noexcept { return xform4_.data(); }
     [[nodiscard]] inline const Vec4f*    color4_data() const noexcept { return color4_.data(); }
@@ -157,7 +156,6 @@ public:
     [[nodiscard]] inline const Vec4f&    xform4_at(u32 idx) const noexcept { return xform4_[idx]; }
     [[nodiscard]] inline const Vec4f&    color4_at(u32 idx) const noexcept { return color4_[idx]; }
     [[nodiscard]] inline const QuadMeta& meta_at(u32 idx) const noexcept { return meta_[idx]; }
-    [[nodiscard]] inline u8              flag_at(u32 idx) const noexcept { return flags_[idx]; }
     [[nodiscard]] inline u32             tex_id_at(u32 idx) const noexcept { return texIds_[idx]; }
     [[nodiscard]] inline QuadPlanes      planes() const noexcept {
         return QuadPlanes{ rect4_.data(), xform4_.data(), color4_.data(), meta_.data(), flags_.data(), texIds_.data() };

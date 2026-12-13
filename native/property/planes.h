@@ -16,6 +16,7 @@
 #include "../core/ssot.h"
 #include "../core/parse.h"
 #include "props.h"
+#include "box.h"
 #include <cmath>
 #include <cstring>
 #include <algorithm>
@@ -450,6 +451,36 @@ struct alignas(64) Planes {
         time[slot] = Vec4f{ startMs, endMs, 0.0f, std::max(1.0f, endMs - startMs) };
 
         const double refDim = std::min(static_cast<double>(w), static_cast<double>(h));
+        auto syncBoxShorthand = [&](prop::Key shortP, const prop::Key sideP[4], Plane targetPlane, float minV, float maxV) noexcept {
+            if (!bag.has(shortP)) return;
+            const u16 sPrec = bag.precedence(shortP);
+            StringSpan toks[4]{};
+            const u32 tc = box::split_css_shorthand_tokens(bag.span(shortP), toks);
+            if (tc == 0u) return;
+            if ((allocMask_ & (1u << static_cast<u8>(targetPlane))) == 0u) [[unlikely]] {
+                ensure_plane(targetPlane, slot + 1u);
+            }
+            auto* planeArr = static_cast<Vec4f*>(ptrs_[static_cast<u8>(targetPlane)]);
+            for (u32 side = 0u; side < 4u; ++side) {
+                if (bag.has(sideP[side]) && bag.precedence(sideP[side]) >= sPrec) continue;
+                const StringSpan tk = toks[box::kShorthandSideMap[tc - 1u][side]];
+                if (span_equals_icase_n(tk, "auto", 4u)) continue;
+                double v = 0.0;
+                if (parse_length(tk, static_cast<double>(w), static_cast<double>(stageW), static_cast<double>(stageH), 16.0, v, v)) {
+                    planeArr[slot].data()[side] = std::clamp(static_cast<float>(v), minV, maxV);
+                }
+            }
+            layoutDirty.set_bit(slot);
+        };
+        static constexpr prop::Key kPadSides[4] = {
+            prop::PROP_PADDING_TOP, prop::PROP_PADDING_RIGHT, prop::PROP_PADDING_BOTTOM, prop::PROP_PADDING_LEFT
+        };
+        static constexpr prop::Key kMarSides[4] = {
+            prop::PROP_MARGIN_TOP, prop::PROP_MARGIN_RIGHT, prop::PROP_MARGIN_BOTTOM, prop::PROP_MARGIN_LEFT
+        };
+        syncBoxShorthand(prop::PROP_PADDING, kPadSides, Plane::Padding, 0.0f, 16384.0f);
+        syncBoxShorthand(prop::PROP_MARGIN,  kMarSides, Plane::Margin, -16384.0f, 16384.0f);
+
         bag.found.for_each_active([&](u32 pid) noexcept {
             const u16 lawIdx = kLawOfProp[pid];
             if (lawIdx == kNoLaw) return;

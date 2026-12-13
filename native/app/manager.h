@@ -94,6 +94,13 @@ public:
     double* compositeCssColorResultBuffer();
     double* parseCompositeCssColor(u32 length, double opacity);
     char* timelineSetupInputBuffer();
+    double* computeTimelineGeometrySpans(
+        u32 flags, double stageW, double stageH,
+        double intrinsicW, double intrinsicH,
+        StringSpan widthValue, StringSpan heightValue,
+        StringSpan leftValue, StringSpan topValue,
+        StringSpan transformValue, StringSpan translateValue
+    );
     double* computeTimelineGeometry(
         u32 flags, double stageW, double stageH,
         double intrinsicW, double intrinsicH,

@@ -3,22 +3,23 @@
   "type": "div",
   "start": 0,
   "end": "100%",
-  "width": "600px",
-  "height": "600px",
+  "width": "700px",
+  "height": "700px",
   "left": "70%",
   "top": "50%",
   "z-index": 1,
+  "transform-style": "preserve-3d",
+  "rotateY": "-30deg",
   "inlines": [
    {
     "type": "image",
     "src": "C:/Users/84352/Desktop/Video/Asset/image/HotelRoom.png",
     "border-radius": "100%",
-    "left": "49%",
-    "top": "49%",
-    "width": "79%",
-    "height": "79%",
-    "-webkit-mask-image": "radial-gradient(circle, transparent 29%)",
-    "mask-image": "radial-gradient(circle, transparent 29%)",
+    "left": "51.8%",
+    "top": "50%",
+    "width": "80%",
+    "height": "80%",
+    "mask-image": "radial-gradient(circle, transparent 25%)",
     "tracks": {
      "rotate": [
       {
@@ -38,14 +39,14 @@
     "height": "100%",
     "left": "50%",
     "top": "50%",
-    "src": "C:/Users/84352/Desktop/Video/Asset/image/cd-cover.png"
+    "src": "C:/Users/84352/Desktop/Video/Asset/image/cd-cover-mini-v2.png"
    },
    {
     "type": "text",
     "content": "@hoan.naoh",
     "font-size": 50,
-    "left": "70cqw",
-    "top": "0cqh",
+    "left": "76cqw",
+    "top": "2cqh",
     "rotate": 0
    }
   ]
@@ -75,41 +76,29 @@
    },
    {
     "content": "get",
-    "start": 350
+    "start": "15%"
    },
    {
     "content": "\na",
-    "start": 700
+    "start": "25%"
    },
    {
     "content": "bout",
-    "start": 1100
+    "start": "40%"
    },
    {
     "content": " your",
-    "start": 1500
+    "start": "50%"
    },
    {
     "content": "\nboy",
-    "start": 1900
+    "start": "65%"
    },
    {
     "content": "friend",
-    "start": 2350
+    "start": "85%"
    }
   ]
- },
- {
-  "type": "effect",
-  "effect": "water",
-  "amplitude": 0.1,
-  "speed": 1,
-  "frequency": 1.5,
-  "amp_mult": 1,
-  "octaves": 5,
-  "direction": -125,
-  "keep_edge": 1,
-  "z-index": 0
  },
  {
   "type": "background",
@@ -131,27 +120,27 @@
    },
    {
     "content": " ven",
-    "start": 350
+    "start": "10%"
    },
    {
     "content": "te",
-    "start": 700
+    "start": "20%"
    },
    {
     "content": "\npara",
-    "start": 1100
+    "start": "30%"
    },
    {
     "content": " el",
-    "start": 1500
+    "start": "40%"
    },
    {
     "content": "\nhotel",
-    "start": 1900
+    "start": "55%"
    },
    {
     "content": " room",
-    "start": 2400
+    "start": "70%"
    }
   ]
  },
@@ -162,97 +151,6 @@
   "width": "100vw",
   "height": "100vh",
   "z-index": 0
- },
- {
-  "type": "effect",
-  "effect": "rain_drop_pro",
-  "strength": 1,
-  "blur_type": "glass",
-  "blur": 0,
-  "inlines": [
-   {
-    "layer": "static1",
-    "enabled": false,
-    "amount": 0.5,
-    "intensity": 1,
-    "scale": 4,
-    "noise": 1.2,
-    "speed": 0.2
-   },
-   {
-    "layer": "static2",
-    "enabled": false,
-    "amount": 0.5,
-    "intensity": 1,
-    "scale": 1.5,
-    "noise": 1.2,
-    "speed": 0.1
-   },
-   {
-    "layer": "dynamic",
-    "enabled": false,
-    "amount": 0.6,
-    "intensity": 1,
-    "scale": 1,
-    "speed": 0.2
-   },
-   {
-    "layer": "trail",
-    "enabled": false,
-    "seed": 0,
-    "speed": 1,
-    "amount": 30,
-    "intensity": 0.8,
-    "scale": 1,
-    "start_size": [
-     0.3,
-     0.5
-    ],
-    "spread": 0.45,
-    "start_lifetime": [
-     1,
-     10
-    ],
-    "start_speed": [
-     0,
-     5
-    ],
-    "direction": 0,
-    "radial": 0.2,
-    "offset": 0,
-    "noise": 0.2,
-    "prewarm": true
-   },
-   {
-    "layer": "trail2",
-    "enabled": false,
-    "seed": 0,
-    "strength": 0.3,
-    "amount": 25,
-    "speed": [
-     5,
-     15
-    ],
-    "scale": [
-     2,
-     5
-    ],
-    "intensity": [
-     0.6,
-     1
-    ],
-    "rotation": 0,
-    "random_rotation": 0.1,
-    "random_pos": 1,
-    "tint": [
-     0,
-     0,
-     0,
-     1
-    ]
-   }
-  ],
-  "z-index": 2
  },
  {
   "type": "text",
@@ -266,23 +164,23 @@
    },
    {
     "content": " a",
-    "start": 400
+    "start": "12%"
    },
    {
     "content": "\ntus",
-    "start": 800
+    "start": "25%"
    },
    {
     "content": "\na",
-    "start": 1200
+    "start": "42%"
    },
    {
     "content": "mi",
-    "start": 1600
+    "start": "55%"
    },
    {
     "content": "gas",
-    "start": 2100
+    "start": "75%"
    }
   ]
  },
@@ -306,7 +204,7 @@
    },
    {
     "content": ", ven",
-    "start": 300
+    "start": "10%"
    },
    {
     "content": "te",

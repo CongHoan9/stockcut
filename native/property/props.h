@@ -245,8 +245,12 @@ enum Key : Id {
     PROP_GRID_ROW_END        = 185,
     PROP_GRID_TEMPLATE       = 186,
     PROP_GRID_TEMPLATE_AREAS = 187,
+    PROP_TEXT_PATH           = 188,
+    PROP_START_OFFSET        = 189,
+    PROP_TEXT_ANCHOR         = 190,
+    PROP_PATH_SIDE           = 191,
 
-    STANDARD_PROP_COUNT      = 188
+    STANDARD_PROP_COUNT      = 192
 };
 
 [[nodiscard]] constexpr u32 block_reg_addr(Key id) noexcept { return static_cast<u32>(id); }
@@ -254,7 +258,7 @@ enum Key : Id {
 
 inline constexpr u32 kPropWords = (static_cast<u32>(STANDARD_PROP_COUNT) + 63u) / 64u;
 inline constexpr u32 kPropSlots = (static_cast<u32>(STANDARD_PROP_COUNT) + 7u) & ~7u;
-static_assert(kPropWords == 3u, "188 properties fit cleanly in 3x64-bit Mask words (0 extra memory)");
+static_assert(kPropWords == 3u, "192 properties fit cleanly in 3x64-bit Mask words (0 extra memory)");
 using Bits = Mask<u64[kPropWords]>;
 
 [[nodiscard]] constexpr bool is_custom_property_id(Id id) noexcept {
@@ -532,7 +536,11 @@ inline constexpr MultiArray<Schema, STANDARD_PROP_COUNT> kSchemas = {{
     {PROP_GRID_ROW_START,       PROP_FLAG_STYLE_RULE,                                                 Channel::Geom,      0u, 0u, 0ULL, "grid-row-start",       "gridRowStart",        nullptr, nullptr},
     {PROP_GRID_ROW_END,         PROP_FLAG_STYLE_RULE,                                                 Channel::Geom,      0u, 0u, 0ULL, "grid-row-end",         "gridRowEnd",          nullptr, nullptr},
     {PROP_GRID_TEMPLATE,        PROP_FLAG_ARRAY | PROP_FLAG_STYLE_RULE,                               Channel::Geom,      0u, 0u, 0ULL, "grid-template",        "gridTemplate",        nullptr, nullptr},
-    {PROP_GRID_TEMPLATE_AREAS,  PROP_FLAG_ARRAY | PROP_FLAG_STYLE_RULE,                               Channel::Geom,      0u, 0u, 0ULL, "grid-template-areas",  "gridTemplateAreas",   nullptr, nullptr}
+    {PROP_GRID_TEMPLATE_AREAS,  PROP_FLAG_ARRAY | PROP_FLAG_STYLE_RULE,                               Channel::Geom,      0u, 0u, 0ULL, "grid-template-areas",  "gridTemplateAreas",   nullptr, nullptr},
+    {PROP_TEXT_PATH,            PROP_FLAG_STYLE_RULE,                                                 Channel::Meta,      0u, 0u, 0ULL, "text-path",            "textPath",            nullptr, nullptr},
+    {PROP_START_OFFSET,         PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE,                         Channel::Meta,      0u, 0u, 0ULL, "start-offset",         "startOffset",         "path-offset", "pathOffset"},
+    {PROP_TEXT_ANCHOR,          PROP_FLAG_STYLE_RULE,                                                 Channel::Meta,      0u, 0u, 0ULL, "text-anchor",          "textAnchor",          nullptr, nullptr},
+    {PROP_PATH_SIDE,            PROP_FLAG_STYLE_RULE,                                                 Channel::Meta,      0u, 0u, 0ULL, "path-side",            "pathSide",            "side", nullptr}
 }};
 
 // Declarative 2-Axis Logical Shorthand Law (auto-expanded inside Bag::set, 0 hardcode in compiler)

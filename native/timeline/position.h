@@ -227,9 +227,6 @@ public:
     [[nodiscard]] [[gnu::always_inline]] inline u64 regime_token() const noexcept {
         return regimeToken_;
     }
-    [[nodiscard]] [[gnu::always_inline]] inline u32 current_live_visual_count() const noexcept {
-        return regime_->entry(regimeId_).liveVisualCount;
-    }
 
     [[gnu::always_inline]] inline void invalidate_horizon() noexcept {
         horizonStart_ = 1;
@@ -499,17 +496,6 @@ public:
         touch();
     }
 
-    inline void set_surface_keyframes(
-        u32 slot,
-        const Keyframe<surf::TrackCodec>* frames,
-        u32 count,
-        const Surface& baseSurf,
-        u32 defaultCurve = curve::CURVE_LINEAR,
-        const stockcut::Mask<u64[Surface::kRegBlocks]>& forceMask = stockcut::Mask<u64[Surface::kRegBlocks]>(0ULL)
-    ) noexcept {
-        add_surface_track(slot, frames, count, baseSurf, defaultCurve, forceMask, true);
-    }
-
     [[gnu::always_inline]] inline void eval_surface_at(u32 slot, i32 relMs, TimePoint nowMs = 0) noexcept {
         if (__builtin_expect(!srow(SceneT::SurfAnim).test_bit(slot), 1)) return;
         const Surface* baseSurf = scene_->surfaces.find(slot);
@@ -567,12 +553,13 @@ public:
         pose_.reset_slot(slot);
         cache_.slotDynKey[slot] = 0ULL;
         cache_.surfaces.erase(slot);
+        scene_->textPads.erase(slot);
+        scene_->curves.clear_slot(slot);
         cache_.blocks[slot]     = scene_->blocks[slot];
         touch();
     }
 
     [[nodiscard]] inline const Item&        item(u32 slot) const noexcept        { return scene_->items[slot]; }
-    [[nodiscard]] inline const Rect<float>& static_aabb(u32 slot) const noexcept { return regime_->slots[slot].aabb; }
 
     inline void set_slot_top_level(u32 slot, u16 topLevel, bool isGroupChild) noexcept {
         ensure_slot_capacity(slot + 1u);
@@ -716,7 +703,6 @@ public:
         assert(slot < capacity_slots());
         return cache_.blocks[slot].template get_value<bool, 1>(bitIdx);
     }
-    [[nodiscard]] inline bool          has_warm_dirty(u32 slot) const noexcept { assert(slot < capacity_slots()); return prow(PoseT::WarmDirty).test_bit(slot); }
     [[nodiscard]] inline ConstMaskView warm_dirty_mask() const noexcept        { return prow(PoseT::WarmDirty); }
     [[nodiscard]] inline const SlotDiff<CAPACITY>& diff_accumulator() const noexcept { return cache_.diff; }
     [[nodiscard]] inline SlotDiff<CAPACITY>&       diff_accumulator() noexcept       { return cache_.diff; }
@@ -792,6 +778,21 @@ public:
     [[nodiscard]] [[gnu::always_inline]] inline const timeline::ScopeArena<Mask>& scopes() const noexcept       { return scene_->scopes; }
     [[nodiscard]] [[gnu::always_inline]] inline path::PathArena&                  paths() noexcept              { return scene_->paths; }
     [[nodiscard]] [[gnu::always_inline]] inline const path::PathArena&            paths() const noexcept        { return scene_->paths; }
+    [[nodiscard]] [[gnu::always_inline]] inline curve_path::CurveArena&           curves() noexcept             { return scene_->curves; }
+    [[nodiscard]] [[gnu::always_inline]] inline const curve_path::CurveArena&     curves() const noexcept       { return scene_->curves; }
+
+    inline void set_slot_text_pad(u32 slot, const box::BoxPad& pad) noexcept {
+        const u32 s = clamp_slot(slot);
+        if (pad.any()) scene_->textPads.ensure_slot(s, box::BoxPad{}) = pad;
+        else           scene_->textPads.erase(s);
+    }
+    [[nodiscard]] [[gnu::always_inline]] inline bool has_text_pad(u32 slot) const noexcept {
+        return scene_->textPads.has(clamp_slot(slot));
+    }
+    [[nodiscard]] [[gnu::always_inline]] inline box::BoxPad text_pad(u32 slot) const noexcept {
+        if (const box::BoxPad* p = scene_->textPads.find(clamp_slot(slot))) return *p;
+        return box::BoxPad{};
+    }
 
     inline bool solve_flow(u32 slot, double nowMs, float scaleX, float bass = 0.0f) noexcept {
         return scene_->flows.solve_flow(slot, nowMs, scaleX, slot_block(slot), scene_->units, scene_->specs, scene_->fx, bass);
@@ -1109,7 +1110,6 @@ public:
         scene_->bass[s].hitOffset = scene_->hits.append(hits, n);
         touch();
     }
-    [[nodiscard]] inline bool           is_bass_active(u32 slot) const noexcept  { return scene_->bass[clamp_slot(slot)].isBassActive != 0u; }
     [[nodiscard]] inline const BassCfg& get_bass_params(u32 slot) const noexcept { return scene_->bass[clamp_slot(slot)]; }
 
     [[nodiscard]] inline u32 resolve_bass_hit_index(u32 slot, TimePoint nowMs) const noexcept {
@@ -1483,22 +1483,12 @@ public:
         scene_->bump_slot(s);
         touch();
     }
-    inline void clear_slot_custom_origin(u32 slot) noexcept {
-        ensure_slot_capacity(slot + 1u);
-        const u32 s = clamp_slot(slot);
-        scene_->pivots.erase(s);
-        srow(SceneT::Origin).clear_bit(s);
-        prow(PoseT::Pivot).clear_bit(s);
-        pose_.xform[s].z = 0.0f;
-        pose_.xform[s].w = 0.0f;
-        scene_->bump_slot(s);
-    }
 
     inline void update_slot_text_bounds(u32 slot, float realW, float realH) noexcept {
         if (realW <= 0.0f || realH <= 0.0f) return;
         const u32 s = clamp_slot(slot);
         Item& it    = scene_->items[s];
-        if (it.type != MediaType::Text) return;
+        if (it.type != MediaType::Text || scene_->curves.has(s)) return;
 
         const float anchorX           = cache_.blocks[s].template get_value<float, text_reg::ANCHOR_X>();
         const float anchorY           = cache_.blocks[s].template get_value<float, text_reg::ANCHOR_Y>();
@@ -1506,8 +1496,9 @@ public:
         const float originY           = it.baseY + anchorY * it.baseH;
         const bool hasExplicitWidth   = (it.flags & ITEM_FLAG_EXPLICIT_WIDTH) != 0u;
         const bool hasExplicitHeight  = (it.flags & ITEM_FLAG_EXPLICIT_HEIGHT) != 0u;
-        const float effW              = hasExplicitWidth ? it.baseW : realW;
-        const float effH              = hasExplicitHeight ? it.baseH : realH;
+        const box::BoxPad pad         = text_pad(s);
+        const float effW              = hasExplicitWidth ? it.baseW : (realW + pad.horiz());
+        const float effH              = hasExplicitHeight ? it.baseH : (realH + pad.vert());
         const float newX0             = originX - anchorX * effW;
         const float newY0             = originY - anchorY * effH;
         constexpr float TEXT_BOUNDS_EPSILON_F32 = 0.05f;
@@ -1654,21 +1645,7 @@ public:
     }
     [[nodiscard]] inline const prop::Bits& keyframed_prop_mask(u32 slot) const noexcept { return scene_->kfProps[clamp_slot(slot)]; }
     [[nodiscard]] inline const prop::Bits& important_prop_mask(u32 slot) const noexcept { return scene_->impProps[clamp_slot(slot)]; }
-    [[nodiscard]] inline u32               important_reg_mask(u32 slot) const noexcept  { return scene_->impReg[clamp_slot(slot)]; }
     [[nodiscard]] inline Key               static_zobrist_key(u32 slot) const noexcept  { return regime_->slots[clamp_slot(slot)].staticKey; }
-
-    [[nodiscard]] inline bool is_property_defined(u32 slot, prop::Id prop) const noexcept {
-        const u32 s = clamp_slot(slot);
-        if (prop >= prop::STANDARD_PROP_COUNT) return false;
-        if (scene_->defProps[s].any()) return scene_->defProps[s].test_bit(prop);
-        return (prop < 64u) && scene_->blocks[s].active.test_bit(prop);
-    }
-    [[nodiscard]] inline bool is_property_keyframed(u32 slot, prop::Id prop) const noexcept {
-        return (prop < prop::STANDARD_PROP_COUNT) && scene_->kfProps[clamp_slot(slot)].test_bit(prop);
-    }
-    [[nodiscard]] inline bool is_property_important(u32 slot, prop::Id prop) const noexcept {
-        return (prop < prop::STANDARD_PROP_COUNT) && scene_->impProps[clamp_slot(slot)].test_bit(prop);
-    }
 
     [[gnu::always_inline]] inline void ensure_z_shadows() const noexcept {
         if (__builtin_expect(regime_->zDirty, 0)) {
@@ -1681,7 +1658,6 @@ public:
 
     [[nodiscard]] inline u32  z_bucket_count() const noexcept              { return regime_->zBucketCount; }
     [[nodiscard]] inline i32  z_bucket_level(u32 index) const noexcept     { return index < regime_->zBucketCount ? regime_->zLevels[index] : 0; }
-    [[nodiscard]] inline Mask z_bucket(u32 index) const noexcept           { return index < regime_->zBucketCount ? Mask(regime_->zBuckets[index]) : Mask{}; }
     [[nodiscard]] [[gnu::always_inline]] inline stockcut::Mask<const u64*> z_bucket_view(u32 index) const noexcept {
         return (index < regime_->zBucketCount) ? regime_->zBuckets[index] : stockcut::Mask<const u64*>{};
     }
@@ -1790,10 +1766,6 @@ public:
         outRotate            = tmp.reg[text_reg::ROTATE_DEG];
         const_cast<PoseT&>(pose_).row(PoseT::Ramp).set_bit(s, evaluated & isRamping);
     }
-    template <MediaType Type = MediaType::None>
-    inline void interpolate_kinematic_T(u32 slot, TimePoint nowMs, Rect<float>& outBox, float& outOpacity, float& outRotate) const noexcept {
-        interpolate_kinematic(slot, nowMs, outBox, outOpacity, outRotate);
-    }
 
     [[nodiscard]] inline u64 kinematic_state_key(u32 slot, TimePoint nowMs) const noexcept {
         constexpr float KINEMATIC_GEOM_QUANT    = 16.0f;
@@ -1809,23 +1781,6 @@ public:
         h = (h ^ q(box.y1, KINEMATIC_GEOM_QUANT))    * SPLITMIX_MUL1;
         h = (h ^ q(op,     KINEMATIC_OPACITY_QUANT)) * SPLITMIX_MUL1;
         h = (h ^ q(rot,    KINEMATIC_GEOM_QUANT))    * SPLITMIX_MUL1;
-        return h ^ (h >> 31);
-    }
-
-    [[nodiscard]] inline u64 opacity_state_key(u32 slot, TimePoint nowMs) const noexcept {
-        constexpr float OPACITY_HASH_QUANT = 1024.0f;
-        const u32 s       = clamp_slot(slot);
-        const Item& it    = scene_->items[s];
-        const Track& tr   = scene_->primary_track(s);
-        float op          = scene_->blocks[s].template get_value<float, text_reg::OPACITY>();
-        if (scene_->kfProps[s].test_bit(prop::PROP_OPACITY) ||
-            (!tr.is_spatial_decomp() && tr.has_frames() && (tr.animRegMaskLo & (1u << text_reg::OPACITY)) != 0u)) {
-            TextBlock tmp = scene_->blocks[s];
-            eval_slot_tracks_direct(s, static_cast<i32>(nowMs - it.startMs), tmp, nowMs);
-            op = tmp.reg[text_reg::OPACITY];
-        }
-        const u64 qOp = static_cast<u64>(static_cast<i64>(op * OPACITY_HASH_QUANT));
-        const u64 h   = HASH_GOLDEN_64 ^ (qOp * SPLITMIX_MUL1);
         return h ^ (h >> 31);
     }
 
@@ -2013,11 +1968,6 @@ public:
     }
     inline void query_active_bb_into(TimePoint timeMs, Mask& outActive) noexcept {
         (void)query_regime_into(timeMs, outActive);
-    }
-    [[nodiscard]] inline Mask query_active_bb(TimePoint timeMs) noexcept {
-        Mask res{};
-        query_active_bb_into(timeMs, res);
-        return res;
     }
 
     [[nodiscard]] inline bool is_current(TimePoint t) const noexcept {

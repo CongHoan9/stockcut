@@ -1205,12 +1205,14 @@ bool FlowArena::solve_flow(
     const bool noWrap       = (fs.flowFlags & FLOW_NOWRAP) != 0u;
     const bool wantEllipsis = (fs.flowFlags & FLOW_ELLIPSIS) != 0u;
 
-    const float maxW = hasExplicitW ? (fs.explicitW * safeSx) : 1.0e9f;
+    const float contentExplicitW = std::max(1.0f, fs.explicitW - fs.pad.horiz());
+    const float contentExplicitH = std::max(1.0f, fs.explicitH - fs.pad.vert());
+    const float maxW = hasExplicitW ? (contentExplicitW * safeSx) : 1.0e9f;
     u32 maxLines = MAX_FLOW_LINES;
     if (noWrap) {
         maxLines = 1u;
     } else if (hasExplicitH) {
-        const u32 fitLines = static_cast<u32>(std::floor((fs.explicitH * safeSx) / lineHeightPx));
+        const u32 fitLines = static_cast<u32>(std::floor((contentExplicitH * safeSx) / lineHeightPx));
         maxLines = std::max(1u, std::min(MAX_FLOW_LINES, fitLines));
     }
 

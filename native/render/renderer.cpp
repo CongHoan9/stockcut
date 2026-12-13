@@ -1511,23 +1511,6 @@ void main() {
                (((streamCapsMask & QCMD_HAS_SURFACE) != 0u) ? RENDER_CAP_SURFACE : 0u);
     }
 
-    // ========================================================================
-    // ZERO-IF HOMOGENEOUS MICRO-STREAM POLICIES & TEMPLATE EXECUTORS
-    // [STOCKFISH TEMPLATE-CENTRIC]: Unified PassPolicy<PassKindId, Param, ContractFlags>
-    // ========================================================================
-    template <u32 PassKindId, typename Param = void, u32 ContractFlags = FRAME_FLAG_NONE, u8 Caps = 0u>
-    struct PassPolicy {};
-
-    template <u32 ContractFlags = FRAME_FLAG_NONE>
-    using ClearPassPolicy = PassPolicy<0, void, ContractFlags>;
-    template <bool Scissored, u32 ContractFlags = FRAME_FLAG_NONE, u8 Caps = RENDER_CAP_NONE>
-    using DirectDrawSpanPolicy = PassPolicy<1, std::bool_constant<Scissored>, ContractFlags, Caps>;
-    using OffscreenDrawPolicy = PassPolicy<2>;
-    template <bool PremultipliedBlend>
-    using CopyPassPolicy = PassPolicy<3, std::bool_constant<PremultipliedBlend>>;
-    template <bool IsVertical>
-    using BlurPassPolicy = PassPolicy<4, std::bool_constant<IsVertical>>;
-
     struct alignas(64) PassContext
     {
         Render::Impl &r;
@@ -1937,33 +1920,22 @@ void main() {
         }
     }
 #endif
-    void rehash_tex_array_table(u32 newCap) noexcept {
-        MultiArray<Render::TexArrayRef[], 64> nextTable{};
+    // Unified Stockfish open-addressing u32-key table rehash (replaces duplicated rehash_* helpers)
+    template <typename EntryT, u32 EntryT::* KeyField, usize MinCap>
+    static inline void rehash_u32_table(MultiArray<EntryT[], MinCap>& table, u32 newCap) noexcept {
+        MultiArray<EntryT[], MinCap> nextTable{};
         nextTable.ensure_zeroed(newCap);
         const u32 mask = nextTable.capacity() - 1u;
-        const u32 oldCap = texArrayTable_.capacity();
+        const u32 oldCap = table.capacity();
         for (u32 i = 0u; i < oldCap; ++i) {
-            const Render::TexArrayRef& e = texArrayTable_[i];
-            if (e.texId == 0u) continue;
-            u32 idx = hash_resource_id(e.texId) & mask;
-            while (nextTable[idx].texId != 0u) idx = (idx + 1u) & mask;
+            const EntryT& e = table[i];
+            const u32 k = e.*KeyField;
+            if (k == 0u) continue;
+            u32 idx = hash_resource_id(k) & mask;
+            while (nextTable[idx].*KeyField != 0u) idx = (idx + 1u) & mask;
             nextTable[idx] = e;
         }
-        texArrayTable_ = std::move(nextTable);
-    }
-    void rehash_resource_textures(u32 newCap) noexcept {
-        MultiArray<TextureEntry[], 64> nextTable{};
-        nextTable.ensure_zeroed(newCap);
-        const u32 mask = nextTable.capacity() - 1u;
-        const u32 oldCap = resourceTexTable_.capacity();
-        for (u32 i = 0u; i < oldCap; ++i) {
-            const TextureEntry& e = resourceTexTable_[i];
-            if (e.resourceId == 0u) continue;
-            u32 idx = hash_resource_id(e.resourceId) & mask;
-            while (nextTable[idx].resourceId != 0u) idx = (idx + 1u) & mask;
-            nextTable[idx] = e;
-        }
-        resourceTexTable_ = std::move(nextTable);
+        table = std::move(nextTable);
     }
         [[nodiscard]] [[gnu::always_inline]] inline float active_origin_x() const noexcept {
             return targetStack_.empty() ? 0.0f : targetStack_.top().originX;
@@ -3079,6 +3051,91 @@ void main() {
             }
         }
 
+        // Axiom B2 & B3: Existence-Driven Curved Text Renderer (0 `if`, 0 inner `for` per glyph!)
+        inline void emit_curved_text_glyphs(
+            const Position<> &pos,
+            const curve_path::ArcCurve &cv,
+            const GlyphRun &run,
+            const QuadPlanes &qp,
+            u32 idx,
+            float boxX,
+            float boxY,
+            float boxW,
+            float boxH,
+            float contentX,
+            float contentY,
+            float contentW,
+            float contentH,
+            float effPivotX,
+            float effPivotY,
+            GLuint glyphAtlasTex,
+            GLuint whiteTex) noexcept
+        {
+            const float rotRad = qp.xform4[idx].z;
+            const Vec4f c4 = qp.color4[idx];
+            const QuadMeta m = qp.meta[idx];
+            const float r = c4.x;
+            const float g = c4.y;
+            const float b = c4.z;
+            const float a = c4.w;
+
+            const bool skipSharpBg = (m.slot != ROOT_SLOT_SENTINEL) && pos.has_surface(m.slot);
+            const u32 bgPacked = (m.textBgFlag && !skipSharpBg) ? pos.text_bg_rgba(m.slot) : 0u;
+            const bool hasBg = (bgPacked >> 24) != 0u;
+            if (hasBg && boxW > 0.05f && boxH > 0.05f)
+            {
+                const ColorRGBA bgCol = ColorRGBA::from_packed(bgPacked);
+                push_batch_quad(
+                    boxX, boxY, boxW, boxH,
+                    effPivotX, effPivotY, rotRad,
+                    bgCol.r, bgCol.g, bgCol.b, bgCol.a,
+                    0, static_cast<float>(QUAD_MODE_COLOR), 0u,
+                    0.0f, 0.0f, 1.0f, 1.0f,
+                    whiteTex);
+            }
+            if (a <= OPACITY_EPSILON)
+                return;
+
+            const float safeCW = (contentW > 1.0f) ? contentW : cv.vbW;
+            const float safeCH = (contentH > 1.0f) ? contentH : cv.vbH;
+            const float scaleX = safeCW / cv.vbW;
+            const float scaleY = safeCH / cv.vbH;
+            const float avgScale = 0.5f * (scaleX + scaleY);
+            const float invCurveScale = 1.0f / std::max(1e-4f, avgScale);
+
+            float rawStart = cv.startOffsetVal;
+            if ((cv.flags & 2u) != 0u && m.slot != ROOT_SLOT_SENTINEL)
+            {
+                rawStart = pos.slot_block(m.slot).get_value<float, text_reg::FLOW_WEIGHT>();
+            }
+            const float liveStartOffPx =
+                cv.startOffsetPct * (rawStart * cv.totalLength * avgScale) +
+                (1.0f - cv.startOffsetPct) * (rawStart * avgScale);
+            const float effAlign = (cv.anchorFactor >= 0.0f) ? cv.anchorFactor : run.alignFactor;
+            const float parentCos = std::cos(rotRad);
+            const float parentSin = std::sin(rotRad);
+
+            for (u32 gi = 0u; gi < run.glyphCount; ++gi)
+            {
+                const GlyphQuad &q = run.glyphs[gi];
+                const float glyphMidX = q.x + q.gw * 0.5f;
+                const float glyphNormOff = q.y + q.gh * 0.5f;
+                const curve_path::GlyphPlacement pl = cv.place_glyph(
+                    glyphMidX, glyphNormOff, q.gw, q.gh,
+                    run.lineWidths[q.line], static_cast<float>(q.line), run.lineHeight,
+                    effAlign, liveStartOffPx,
+                    contentX, contentY, scaleX, scaleY, invCurveScale,
+                    effPivotX, effPivotY, parentCos, parentSin, rotRad);
+                push_batch_quad(
+                    pl.quadX, pl.quadY, q.gw, q.gh,
+                    pl.pivotX, pl.pivotY, pl.rotRad,
+                    r, g, b, a * pl.visMask,
+                    glyphAtlasTex, static_cast<float>(QUAD_MODE_TEXT), 0u,
+                    q.u0, q.v0, q.u1, q.v1,
+                    whiteTex);
+            }
+        }
+
         inline void emit_text_flow(
             Position<> &pos,
             const QuadPlanes &qp,
@@ -3139,38 +3196,32 @@ void main() {
             const float anchorX = parentTb.get_value<float, text_reg::ANCHOR_X>();
             const float anchorY = parentTb.get_value<float, text_reg::ANCHOR_Y>();
             const float safeSx = (fs->lastScaleX > 0.01f) ? fs->lastScaleX : 1.0f;
+            const box::BoxPad scaledPad = fs->pad.scaled(safeSx, safeSx);
+            const box::ResolvedTextBoxes rb = box::resolve_text_boxes(
+                boundsX, boundsY, boundsW, boundsH,
+                fs->resolvedBoxW, fs->resolvedBoxH,
+                anchorX, anchorY,
+                hasExplicitW, hasExplicitH,
+                scaledPad);
 
-            float boxW = boundsW;
-            float boxH = boundsH;
-            float boxX = boundsX;
-            float boxY = boundsY;
-            float topMargin = boundsY;
-            if (!hasExplicitW)
-            {
-                const float newBoxW = (fs->resolvedBoxW > 0.0f) ? fs->resolvedBoxW : boundsW;
-                const float originX = boundsX + anchorX * boundsW;
-                boxX = originX - anchorX * newBoxW;
-                boxW = newBoxW;
-            }
-            if (!hasExplicitH)
-            {
-                const float newBoxH = (fs->resolvedBoxH > 0.0f) ? fs->resolvedBoxH : boundsH;
-                const float originY = boundsY + anchorY * boundsH;
-                boxY = originY - anchorY * newBoxH;
-                boxH = newBoxH;
-                topMargin = boxY;
-            }
-            else
+            const float boxW = rb.borderW;
+            const float boxH = rb.borderH;
+            const float boxX = rb.borderX;
+            const float boxY = rb.borderY;
+            const float contentX = rb.contentX;
+            float topMargin = rb.contentY;
+            if (hasExplicitH)
             {
                 const float totalLinesH = (fs->resolvedBoxH > 0.0f) ? fs->resolvedBoxH
                                                                     : (static_cast<float>(fs->resolvedLineCount) * fs->lineHeightPx);
-                topMargin = boundsY + (boundsH - totalLinesH) * 0.5f;
+                topMargin = rb.contentY + (rb.contentH - totalLinesH) * 0.5f;
             }
 
             const float effPivotX = boxX + boxW * 0.5f;
             const float effPivotY = boxY + boxH * 0.5f;
             const float rotRad = xf.z;
-            const u32 bgPacked = m.textBgFlag ? pos.text_bg_rgba(m.slot) : 0u;
+            const bool skipSharpFlowBg = (m.slot != ROOT_SLOT_SENTINEL) && pos.has_surface(m.slot);
+            const u32 bgPacked = (m.textBgFlag && !skipSharpFlowBg) ? pos.text_bg_rgba(m.slot) : 0u;
             const bool hasParentBg = (bgPacked >> 24) != 0u;
 
             if (hasParentBg && boxW > 0.05f && boxH > 0.05f)
@@ -3257,7 +3308,7 @@ void main() {
                         const txt::FlowGlyph &g = glyphs[sp->glyphBegin + gi];
                         if ((g.flags() & (txt::GF_VIS | txt::GF_BMP)) != (txt::GF_VIS | txt::GF_BMP))
                             continue;
-                        const float gx0 = boxX + g.x + g.bx + tx;
+                        const float gx0 = contentX + g.x + g.bx + tx;
                         const float gy0 = topMargin + g.y + g.by + ty;
                         cMinX = std::fmin(cMinX, gx0);
                         cMaxX = std::fmax(cMaxX, gx0 + static_cast<float>(g.gw));
@@ -3292,7 +3343,7 @@ void main() {
                         const txt::FlowGlyph &g = glyphs[gPoolIdx];
                         if ((g.flags() & (txt::GF_VIS | txt::GF_BMP)) != (txt::GF_VIS | txt::GF_BMP))
                             continue;
-                        float gx = boxX + g.x + g.bx + tx;
+                        float gx = contentX + g.x + g.bx + tx;
                         float gy = topMargin + g.y + g.by + ty;
                         float gw = static_cast<float>(g.gw);
                         float gh = static_cast<float>(g.gh);
@@ -3886,7 +3937,22 @@ void main() {
 
                     if ((cmdFlags & QCMD_FLOW_TEXT) != 0u)
                     {
-                        emit_text_sdf_bg(boundsX, boundsY, boundsW, boundsH, pivotX, pivotY);
+                        float fBx = boundsX, fBy = boundsY, fBw = boundsW, fBh = boundsH;
+                        if (const auto *fsBg = pos.flows().get_slot(m.slot))
+                        {
+                            const TextBlock &pTb = pos.slot_block(m.slot);
+                            const float sSx = (fsBg->lastScaleX > 0.01f) ? fsBg->lastScaleX : 1.0f;
+                            const box::ResolvedTextBoxes frb = box::resolve_text_boxes(
+                                boundsX, boundsY, boundsW, boundsH,
+                                fsBg->resolvedBoxW, fsBg->resolvedBoxH,
+                                pTb.get_value<float, text_reg::ANCHOR_X>(),
+                                pTb.get_value<float, text_reg::ANCHOR_Y>(),
+                                (fsBg->flowFlags & txt::FLOW_EXPLICIT_W) != 0u,
+                                (fsBg->flowFlags & txt::FLOW_EXPLICIT_H) != 0u,
+                                fsBg->pad.scaled(sSx, sSx));
+                            fBx = frb.borderX; fBy = frb.borderY; fBw = frb.borderW; fBh = frb.borderH;
+                        }
+                        emit_text_sdf_bg(fBx, fBy, fBw, fBh, fBx + fBw * 0.5f, fBy + fBh * 0.5f);
                         emit_text_flow(pos, qp, idx, glyphAtlasTex, whiteTex);
                         return;
                     }
@@ -3901,40 +3967,41 @@ void main() {
                     const bool hasExplicitHeight = run.hasExplicitHeight != 0;
                     const float anchorX = run.anchorX;
                     const float anchorY = run.anchorY;
-                    float boxW = boundsW;
-                    float boxH = boundsH;
-                    float boxX = boundsX;
-                    float boxY = boundsY;
-                    float topMargin = boundsY;
-                    if (!hasExplicitWidth)
-                    {
-                        const float newBoxW = (maxLineWidth > 0.0f) ? maxLineWidth : boundsW;
-                        const float originX = boundsX + anchorX * boundsW;
-                        boxX = originX - anchorX * newBoxW;
-                        boxW = newBoxW;
-                    }
-                    if (!hasExplicitHeight)
-                    {
-                        boxH = (totalLinesH > 0.0f) ? totalLinesH : boundsH;
-                        const float originY = boundsY + anchorY * boundsH;
-                        boxY = originY - anchorY * boxH;
-                        topMargin = boxY;
-                    }
-                    else
-                    {
-                        topMargin = boundsY + (boundsH - totalLinesH) * 0.5f;
-                    }
+                    const box::ResolvedTextBoxes rb = box::resolve_text_boxes(
+                        boundsX, boundsY, boundsW, boundsH,
+                        maxLineWidth, totalLinesH,
+                        anchorX, anchorY,
+                        hasExplicitWidth, hasExplicitHeight,
+                        run.pad);
+                    const float boxX = rb.borderX;
+                    const float boxY = rb.borderY;
+                    const float boxW = rb.borderW;
+                    const float boxH = rb.borderH;
+                    const float topMargin = hasExplicitHeight
+                        ? (rb.contentY + (rb.contentH - totalLinesH) * 0.5f)
+                        : rb.contentY;
                     const float effPivotX = boxX + boxW * 0.5f;
                     const float effPivotY = boxY + boxH * 0.5f;
                     const bool wantDecoLines = (run.decoFlags & (TextDecoration::Underline | TextDecoration::Strikethrough)) != 0;
-                    const float alignBaseX = boxX + boxW * run.alignFactor;
+                    const float alignBaseX = rb.contentX + rb.contentW * run.alignFactor;
                     const float baseTopY = topMargin + run.supShift;
 
                     emit_text_sdf_bg(boxX, boxY, boxW, boxH, effPivotX, effPivotY);
                     if constexpr (kHasSpec) { if (hwBlend != Blend::Normal) [[unlikely]] apply_blend(hwBlend, whiteTex); }
-                    emit_text_glyphs(
-                        pos, run, qp, idx, boxX, boxY, boxW, boxH, alignBaseX, baseTopY, topMargin,
-                        effPivotX, effPivotY, glyphAtlasTex, whiteTex, wantDecoLines);
+                    if (const curve_path::ArcCurve *cv = pos.curves().find(m.slot); cv && cv->valid != 0u) [[unlikely]]
+                    {
+                        emit_curved_text_glyphs(
+                            pos, *cv, run, qp, idx,
+                            boxX, boxY, boxW, boxH,
+                            rb.contentX, rb.contentY, rb.contentW, rb.contentH,
+                            effPivotX, effPivotY, glyphAtlasTex, whiteTex);
+                    }
+                    else
+                    {
+                        emit_text_glyphs(
+                            pos, run, qp, idx, boxX, boxY, boxW, boxH, alignBaseX, baseTopY, topMargin,
+                            effPivotX, effPivotY, glyphAtlasTex, whiteTex, wantDecoLines);
+                    }
                     if constexpr (kHasSpec) { if (hwBlend != Blend::Normal) [[unlikely]] apply_blend(Blend::Normal, whiteTex); }
                     return;
                 }
@@ -5355,7 +5422,7 @@ void main() {
         if (texArrayTable_.capacity() == 0u || (texArrayCount_ + 1u) * 2u >= texArrayTable_.capacity()) [[unlikely]]
         {
             const u32 curCap = texArrayTable_.capacity();
-            rehash_tex_array_table(curCap == 0u ? 64u : (curCap << 1u));
+            rehash_u32_table<Render::TexArrayRef, &Render::TexArrayRef::texId>(texArrayTable_, curCap == 0u ? 64u : (curCap << 1u));
         }
         const u32 mask = texArrayTable_.capacity() - 1u;
         u32 idx = hash_resource_id(texId) & mask;
@@ -5681,7 +5748,7 @@ void main() {
         if (resourceTexTable_.capacity() == 0u || (resourceTexCount_ + 1u) * 2u >= resourceTexTable_.capacity()) [[unlikely]]
         {
             const u32 curCap = resourceTexTable_.capacity();
-            rehash_resource_textures(curCap == 0u ? 64u : (curCap << 1u));
+            rehash_u32_table<TextureEntry, &TextureEntry::resourceId>(resourceTexTable_, curCap == 0u ? 64u : (curCap << 1u));
         }
         const u32 mask = resourceTexTable_.capacity() - 1u;
         u32 idx = hash_resource_id(resourceId) & mask;
@@ -5753,12 +5820,11 @@ void main() {
             run.anchorY = tb.get_value<float, text_reg::ANCHOR_Y>();
             run.decoFlags = tb.get_value<u8, text_bit::DECORATION_UNDERLINE, 3>();
             run.supShift = -static_cast<float>((run.decoFlags >> 2) & 1u) * (run.ascender * 0.40f);
+            const TextSource &ts = slot_text_sources_buf(slot + 1u)[slot];
+            const float sx = (ts.lastShapedScaleX > OPACITY_EPSILON) ? ts.lastShapedScaleX : 1.0f;
+            run.pad = pos.text_pad(slot).scaled(sx, sx);
             if (run.glyphCount > 0 && run.lineCount > 0 && run.maxLineWidth > 0.0f && run.totalLinesH > 0.0f)
             {
-                const TextSource &ts = slot_text_sources_buf(slot + 1u)[slot];
-                const float sx = (ts.lastShapedScaleX > OPACITY_EPSILON)
-                                     ? ts.lastShapedScaleX
-                                     : 1.0f;
                 pos.update_slot_text_bounds(slot, run.maxLineWidth / sx, run.totalLinesH / sx);
             }
         }
@@ -8671,36 +8737,50 @@ void main() {
         const TimePoint nextTimeMs = static_cast<TimePoint>(nowMs);
         StateInfo<Mask> &nextSt = *reinterpret_cast<StateInfo<Mask>*>(timeline_position_advance(nextTimeMs));
         // ========================================================================
-        // TẦNG 0: ZERO-COST ZOBRIST CIRCUIT BREAKER SKIP (STOCKFISH INVARIANT)
+        // TẦNG 0: O(1) ZERO-LOOP ZOBRIST CIRCUIT BREAKER SKIP (STOCKFISH INVARIANT)
         // ========================================================================
         auto &scopes = pos.scopes();
-        const bool hasIsolatedGroups = (scopes.hasAnyIsolatedGroup != 0u);
-        bool hasActiveGroupMotion = false;
-        bool hasActiveGroupFx = false;
-        u64 groupAuxMask = 0ULL;
-        if (scopes.needs_frame_eval())
-        {
-            for (u32 g = 0u; g < scopes.groupCount; ++g)
+        const bool hasIsolatedGroups    = scopes.has_active_isolated_group(nextSt.activeBB);
+        const bool hasActiveGroupMotion = scopes.has_active_dynamic_group(nextSt.activeBB);
+        const bool hasActiveGroupFx     = scopes.has_active_fx_group(nextSt.activeBB);
+
+        auto presentZobristSkip = [&](Key skipKey, u32 visCnt, u32 fxCnt, double minSkipMs,
+                                      u32 stageFxCnt, u32 bloomOps, u32 cmdCnt, bool recordUfe) noexcept -> u32 {
+            if (blitToScreen != 0u)
             {
-                const auto &gd = scopes.desc[g];
-                const u32 dynFlags = gd.isoFlags & (timeline::GRP_ISO_DYNAMIC_XFORM | timeline::GRP_ISO_HAS_FX);
-                if (dynFlags != 0u && (scopes.memberBB[g] & nextSt.activeBB).any())
-                {
-                    hasActiveGroupMotion = true;
-                    if ((gd.isoFlags & timeline::GRP_ISO_HAS_FX) != 0u)
-                    {
-                        hasActiveGroupFx = true;
-                        if (gd.ownerSlot != INVALID_U16)
-                        {
-                            if (const Spec *gsp = pos.specs().at(gd.ownerSlot))
-                            {
-                                groupAuxMask |= gsp->auxMask;
-                            }
-                        }
-                    }
-                }
+                gpuTimer_.begin_frame_probe(0ULL, executedJitArm_, activeJitTier_, tFrameStart);
+                blit_scene_to_screen(width, height);
             }
-        }
+            const double tSkipEnd = gpuState_.now_ms();
+            if (blitToScreen != 0u)
+            {
+                gpuTimer_.end_frame_probe(tSkipEnd);
+                vsyncPacer_.on_frame_presented(tSkipEnd);
+            }
+            double skipMs = tSkipEnd - tFrameStart;
+            if (skipMs <= 0.0) skipMs = minSkipMs;
+            telemetry_record_frame_time(skipMs);
+            telem.cpuTimeMs = skipMs;
+            write_telemetry_frame_header(telem, nowMs, frameTick, skipKey, visCnt, fxCnt, width, height);
+            sync_jit_telemetry(telem);
+            if (recordUfe)
+            {
+                telem.regimePlanHits   = quadStream.regime_plan_hits();
+                ss.ufeDrawCalls        = 0u;
+                ss.ufeStageFxCount     = stageFxCnt;
+                ss.ufeBloomOps         = bloomOps;
+                ss.ufeCpuFolded        = telem.cpuFoldedFxCount;
+                ss.ufeDirectPullFrames = telem.unifiedPullCount;
+                ss.activeQuadCount     = cmdCnt;
+                ss.activeVisualCount   = visCnt;
+            }
+            telem.zobristBreakers++;
+            telem.renderMode = TELEMETRY_MODE_NONE;
+            telem.noneCount++;
+            lastNowMs_ = nowMs;
+            return (lastCmdCount_ > 0u) ? lastCmdCount_ : cmdCnt;
+        };
+
         const bool isStaticTopology = (sceneValid != 0) && (!isSeeked) &&
                                       (width == lastW_) && (height == lastH_) &&
                                       (lastParamKey_ != 0ULL) && (sceneTex_ != 0) &&
@@ -8712,32 +8792,25 @@ void main() {
         const bool animatedPlayback = (ss.playbackState == PLAYBACK_PLAYING) && hasActiveVisualMotion;
         if (isStaticTopology && !hasActiveVisualMotion)
         {
-            if (blitToScreen != 0u)
+            return presentZobristSkip(lastParamKey_, nextSt.activeCount, 0u, MIN_SKIP_L0_TIME_MS, 0u, 0u, 0u, false);
+        }
+        // Only collect groupAuxMask AFTER L0 skip miss AND ONLY if an FX group is actually active!
+        u64 groupAuxMask = 0ULL;
+        if (hasActiveGroupFx)
+        {
+            for (u32 g = 0u; g < scopes.groupCount; ++g)
             {
-                // Unified Swapchain Present Invariant: preserveDrawingBuffer:false requires fbo=0 populated on every present tick
-                gpuTimer_.begin_frame_probe(0ULL, executedJitArm_, activeJitTier_, tFrameStart);
-                blit_scene_to_screen(width, height);
+                const auto &gd = scopes.desc[g];
+                if ((gd.isoFlags & timeline::GRP_ISO_HAS_FX) != 0u &&
+                    gd.ownerSlot != INVALID_U16 &&
+                    (scopes.memberBB[g] & nextSt.activeBB).any())
+                {
+                    if (const Spec *gsp = pos.specs().at(gd.ownerSlot))
+                    {
+                        groupAuxMask |= gsp->auxMask;
+                    }
+                }
             }
-            const double tSkipEnd = gpuState_.now_ms();
-            if (blitToScreen != 0u)
-            {
-                gpuTimer_.end_frame_probe(tSkipEnd);
-                vsyncPacer_.on_frame_presented(tSkipEnd);
-            }
-            double skipMs = tSkipEnd - tFrameStart;
-            if (skipMs <= 0.0)
-                skipMs = MIN_SKIP_L0_TIME_MS;
-            telemetry_record_frame_time(skipMs);
-            telem.cpuTimeMs = skipMs;
-            write_telemetry_frame_header(
-                telem, nowMs, frameTick, lastParamKey_,
-                nextSt.activeCount, 0u, width, height);
-            sync_jit_telemetry(telem);
-            telem.zobristBreakers++;
-            telem.renderMode = TELEMETRY_MODE_NONE;
-            telem.noneCount++;
-            lastNowMs_ = nowMs;
-            return lastCmdCount_;
         }
         // 2. Direct Pure SoA QuadPlanes Packing + Composite Entity (div) Evaluation
         //    Builds exact viewport-space quads & shapes text BEFORE computing tight Group AABBs!
@@ -8798,7 +8871,7 @@ void main() {
                     return pos.slot_leaf_hash(s);
                 },
                 &pos.keyframe_arena(),
-                pos.music_script().sample_level(nowMs),
+                currentFrameBass_,
                 &pos.music_script());
             if (scopes.hasAnyDynamicGroup != 0u)
             {
@@ -8882,6 +8955,83 @@ void main() {
         const u32 movingVisCount = movingVisBB.popcount();
         const u32 curRootColorPacked = pos.active_root_color_packed() ^ ss.activeBgColorRgba;
 
+        const u32 fxCount = plan.activeEffectCount;
+        const bool hasBassReactiveItem = (plan.hasBassReactiveItem != 0);
+        const bool hasZoomTiltBass = ((plan.hasZoomTiltBass & 1u) != 0);
+        const bool canDirectBase = (!usesHistoryRing) && (blitToScreen != 0u) &&
+                                   (animatedPlayback || (blitToScreen == 2u && hasActiveVisualMotion));
+        const bool willBeDirectNoPost = canDirectBase && !hasPostProcessingEffect;
+
+        // Pure-Reader Zobrist Pyramid Builder (called BEFORE FrameJit/Dirty256 on coherency paths
+        // so L2 Zobrist hits skip 100% of area-stats, JIT bandit, and tile classification!)
+        auto buildCoherencyParamKey = [&]() noexcept -> Key {
+            zobristPyramid_.build_leaf_hashes(pos, nextSt, activeDynamicFxBB);
+            Key dynamicFlowKey = 0ULL;
+            if ((streamCapsMask & QCMD_FLOW_TEXT) != 0u) [[unlikely]]
+            {
+                const auto &fa = pos.flows();
+                for (u32 ci = 0u; ci < cmdCount; ++ci)
+                {
+                    if ((qp.flags[ci] & QCMD_FLOW_TEXT) == 0u) continue;
+                    const QuadMeta m = qp.meta[ci];
+                    const u64 flHash = fa.compute_state_hash(m.slot, nowMs, pos.slot_block(m.slot), currentFrameBass_);
+                    const Key flowTok = hzobrist_channel_token_T<HZobristChannel::Resource>(static_cast<u32>(m.slot), flHash);
+                    dynamicFlowKey ^= flowTok;
+                    zobristPyramid_.bind_slot_resource(m.slot, flowTok, true);
+                }
+            }
+            const Key envKey = hzobrist_viewport_env(
+                width, height,
+                telem.styleEpoch,
+                telem.fontsVer,
+                0u,
+                telem.mediaVer ^ mediaEpoch_,
+                curRootColorPacked);
+            if (plan.passCount > 0u)
+                zobristPyramid_.build_pyramid(plan, envKey, scopes);
+            else
+                zobristPyramid_.build_pyramid_from_quads(qp.meta, cmdCount, envKey);
+
+            Key kp = zobristPyramid_.root_hash() ^ dynamicFlowKey ^ plan.effectDynamicZobrist;
+            if (scopes.frameDynamicKey != 0ULL) kp = hzobrist_mix64(kp ^ scopes.frameDynamicKey);
+            if (scopes.anyFxVisible != 0u || hasActiveGroupFx)
+            {
+                const u64 qTime = static_cast<u64>(static_cast<i64>(nowMs * 10.0));
+                kp ^= hzobrist_mix64(qTime * SPLITMIX_MUL1);
+            }
+            if (hasBassReactiveItem)
+            {
+                const auto &script = pos.music_script();
+                if (script.totalSamples > 0)
+                {
+                    const u32 qLvl = static_cast<u32>(clamp(currentFrameBass_ * BASS_QUANT_MAX_F32, 0.0f, BASS_QUANT_MAX_F32));
+                    u64 bassHash = static_cast<u64>(qLvl);
+                    if (hasZoomTiltBass)
+                    {
+                        bassHash = (bassHash << 1) | static_cast<u64>(script.sample_hit_index(nowMs) & 1u);
+                    }
+                    kp ^= hzobrist_mix64(bassHash * SPLITMIX_MUL1);
+                }
+            }
+            kp |= static_cast<Key>(kp == 0ULL);
+            return kp;
+        };
+
+        // TẦNG 1 (L2) ZOBRIST BREAKER SKIP: Evaluated BEFORE FrameJit/AreaStats/Dirty256!
+        Key kParam = 0ULL;
+        bool kParamBuilt = false;
+        if (!willBeDirectNoPost)
+        {
+            kParam = buildCoherencyParamKey();
+            kParamBuilt = true;
+            if (blitToScreen != 0u && sceneValid != 0 && !isSeeked && !hasBassReactiveItem &&
+                sceneFboValid_ && kParam == lastParamKey_ && width == lastW_ && height == lastH_)
+            {
+                return presentZobristSkip(kParam, visualLayersCount, fxCount, MIN_SKIP_L2_TIME_MS,
+                                          plan.stageFxCount, plan.bloomOpCount, cmdCount, true);
+            }
+        }
+
         // ====================================================================
         // CONTINUOUS SELF-EVALUATING FRAME JIT: REGIME FINGERPRINT & ARM BANDIT
         // Evaluates structural Feature in < 20ns (0 nowMs -> stable per regime)
@@ -8944,9 +9094,6 @@ void main() {
 
         u32 eligibleArmMask = render::jit_arm_bit(render::JIT_ARM_DIRECT_PAINTER);
         u8  defaultArm      = render::JIT_ARM_DIRECT_PAINTER;
-        const bool canDirectBase = (!usesHistoryRing) && (blitToScreen != 0u) &&
-                                   (animatedPlayback || (blitToScreen == 2u && hasActiveVisualMotion));
-        const bool willBeDirectNoPost = canDirectBase && !hasPostProcessingEffect;
         const u64 jitFramePixels = static_cast<u64>(width) * static_cast<u64>(height);
         // SSOT Arm Eligibility (matches execute_policy preconditions 1:1 -> zero warmup deadlock!)
         if (!willBeDirectNoPost && !hasIsolatedGroups && !hasProjective && jitOpaqueCount >= 1u)
@@ -9164,21 +9311,13 @@ void main() {
         // transferToImageBitmap() + GPU SyncToken to Main bitmaprenderer on hardware VSync!).
         // During animatedPlayback, direct scanout into Worker's offscreen fbo=0 eliminates the redundant
         // sceneFbo_ -> fbo=0 copy (~2x faster GPU!) while staying 100% Double-Buffered & Tear-Free!
-        const bool isDirectScanoutMode =
-            (!needSeedDirty256) && (!usesHistoryRing) && (blitToScreen != 0) &&
-            (animatedPlayback || (blitToScreen == 2u && hasActiveVisualMotion));
+        const bool isDirectScanoutMode = (!needSeedDirty256) && canDirectBase;
         const bool isDirectNoPost = isDirectScanoutMode && !hasPostProcessingEffect;
         allowDirectToScreen_ = isDirectScanoutMode;
 
-        const u32 fxCount = plan.activeEffectCount;
-        const bool hasBassReactiveItem = (plan.hasBassReactiveItem != 0);
-        const bool hasZoomTiltBass = ((plan.hasZoomTiltBass & 1u) != 0);
-        Key kParam = 0ULL;
-
         if (isDirectNoPost)
         {
-            // PURE-READER FAST SILICON PATH (60 FPS Direct-to-Screen Playback without Stage Post-FX):
-            // 0 per-quad loops, 0 asset-readiness branches! Cold-path media binder owns mediaEpoch_ & cache invalidation.
+            // PURE-READER FAST SILICON PATH (60 FPS Direct-to-Screen Playback without Stage Post-FX)
             kParam = nextSt.key ^ plan.effectDynamicZobrist ^
                      hzobrist_mix64((static_cast<u64>(width) << 32) | static_cast<u64>(height) ^ (static_cast<u64>(mediaEpoch_) << 48));
             kParam |= static_cast<Key>(kParam == 0ULL);
@@ -9186,103 +9325,8 @@ void main() {
         }
         else
         {
-            // PURE-READER COHERENCY PATH (Paused / Post-FX / HistoryRing / Static Reuse):
-            // 0 asset-readiness polling! mediaEpoch_ captures all cold-path texture/mask/font bindings in O(1).
-            zobristPyramid_.build_leaf_hashes(pos, nextSt, activeDynamicFxBB);
-            Key dynamicFlowKey = 0ULL;
-            if ((streamCapsMask & QCMD_FLOW_TEXT) != 0u) [[unlikely]]
-            {
-                const auto &fa = pos.flows();
-                for (u32 ci = 0u; ci < cmdCount; ++ci)
-                {
-                    if ((qp.flags[ci] & QCMD_FLOW_TEXT) == 0u) continue;
-                    const QuadMeta m = qp.meta[ci];
-                    const u64 flHash = fa.compute_state_hash(m.slot, nowMs, pos.slot_block(m.slot), currentFrameBass_);
-                    const Key flowTok = hzobrist_channel_token_T<HZobristChannel::Resource>(static_cast<u32>(m.slot), flHash);
-                    dynamicFlowKey ^= flowTok;
-                    zobristPyramid_.bind_slot_resource(m.slot, flowTok, true);
-                }
-            }
-            const u32 rootBgPacked = pos.active_root_color_packed() ^ ss.activeBgColorRgba;
-            const Key envKey = hzobrist_viewport_env(
-                width, height,
-                telem.styleEpoch,
-                telem.fontsVer,
-                0u,
-                telem.mediaVer ^ mediaEpoch_,
-                rootBgPacked);
-            if (plan.passCount > 0u)
-            {
-                zobristPyramid_.build_pyramid(plan, envKey, scopes);
-            }
-            else
-            {
-                zobristPyramid_.build_pyramid_from_quads(qp.meta, cmdCount, envKey);
-            }
-
-            kParam = zobristPyramid_.root_hash() ^
-                     dynamicFlowKey ^
-                     plan.effectDynamicZobrist;
-            if (scopes.frameDynamicKey != 0ULL)
-            {
-                kParam = hzobrist_mix64(kParam ^ scopes.frameDynamicKey);
-            }
-            if (scopes.anyFxVisible != 0u || hasActiveGroupFx)
-            {
-                const u64 qTime = static_cast<u64>(static_cast<i64>(nowMs * 10.0));
-                kParam ^= hzobrist_mix64(qTime * SPLITMIX_MUL1);
-            }
-            if (hasBassReactiveItem)
-            {
-                const auto &script = pos.music_script();
-                if (script.totalSamples > 0)
-                {
-                    const float lvl = script.sample_level(nowMs);
-                    const u32 qLvl = static_cast<u32>(clamp(lvl * BASS_QUANT_MAX_F32, 0.0f, BASS_QUANT_MAX_F32));
-                    u64 bassHash = static_cast<u64>(qLvl);
-                    if (hasZoomTiltBass)
-                    {
-                        const u32 hit = script.sample_hit_index(nowMs);
-                        const u32 hitBit = (hit & 1u);
-                        bassHash = (bassHash << 1) | static_cast<u64>(hitBit);
-                    }
-                    kParam ^= hzobrist_mix64(bassHash * SPLITMIX_MUL1);
-                }
-            }
-            kParam |= static_cast<Key>(kParam == 0ULL);
+            if (!kParamBuilt) kParam = buildCoherencyParamKey();
             lastNowMs_ = nowMs;
-            if (blitToScreen != 0)
-            {
-                // L2 ZOBRIST BREAKER SKIP: Trùng trạng thái thị giác khung trước -> 0 scene redraw, 0 spatial diff, 1 swapchain present!
-                if (sceneValid != 0 && !isSeeked && !hasBassReactiveItem && sceneFboValid_ &&
-                    kParam == lastParamKey_ && width == lastW_ && height == lastH_)
-                {
-                    gpuTimer_.begin_frame_probe(0ULL, executedJitArm_, activeJitTier_, tFrameStart);
-                    blit_scene_to_screen(width, height);
-                    const double tSkipEnd = gpuState_.now_ms();
-                    gpuTimer_.end_frame_probe(tSkipEnd);
-                    vsyncPacer_.on_frame_presented(tSkipEnd);
-                    double skipMs = tSkipEnd - tFrameStart;
-                    if (skipMs <= 0.0)
-                        skipMs = MIN_SKIP_L2_TIME_MS;
-                    telemetry_record_frame_time(skipMs);
-                    telem.cpuTimeMs = skipMs;
-                    write_telemetry_frame_header(telem, nowMs, frameTick, kParam, visualLayersCount, fxCount, width, height);
-                    sync_jit_telemetry(telem);
-                    telem.regimePlanHits   = quadStream.regime_plan_hits();
-                    ss.ufeDrawCalls        = 0u;
-                    ss.ufeStageFxCount     = plan.stageFxCount;
-                    ss.ufeBloomOps         = plan.bloomOpCount;
-                    ss.ufeCpuFolded        = telem.cpuFoldedFxCount;
-                    ss.ufeDirectPullFrames = telem.unifiedPullCount;
-                    ss.activeQuadCount     = cmdCount;
-                    ss.activeVisualCount   = visualLayersCount;
-                    telem.zobristBreakers++;
-                    telem.renderMode = TELEMETRY_MODE_NONE;
-                    telem.noneCount++;
-                    return lastCmdCount_ > 0 ? lastCmdCount_ : cmdCount;
-                }
-            }
             ensure_scene_fbo_color(sceneFbo_, sceneTex_, sceneDepthRbo_, sceneW_, sceneH_, width, height);
         }
 

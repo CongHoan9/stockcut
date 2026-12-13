@@ -94,26 +94,11 @@ struct alignas(sizeof(T) * 4) Rect {
 static_assert(sizeof(Rect<float>) == 16, "Rect<float> must be 16 bytes");
 static_assert(sizeof(Rect<double>) == 32, "Rect<double> must be 32 bytes");
 
-template <>
-struct MonoidTraits<Rect<float>> {
-    static constexpr usize GroupCapacity = 32;
-    static constexpr usize MaxNodes      = 32;
-    static constexpr usize MaxChildren   = 128;
-};
-
-template <>
-struct MonoidTraits<Rect<double>> {
-    static constexpr usize GroupCapacity = 32;
-    static constexpr usize MaxNodes      = 32;
-    static constexpr usize MaxChildren   = 128;
-};
+template <> struct MonoidTraits<Rect<float>>  { static constexpr usize GroupCapacity = 32; };
+template <> struct MonoidTraits<Rect<double>> { static constexpr usize GroupCapacity = 32; };
 
 using BoundsGroup       = Group<Rect<float>>;
 using DirtyRectGroup    = Group<Rect<double>>;
-using BoundsPipeline    = Pipelines<Rect<float>>;
-using DirtyRectPipeline = Pipelines<Rect<double>>;
-using BoundsSequence    = MonoidSeq<Rect<float>>;
-using DirtyRectSequence = MonoidSeq<Rect<double>>;
 
 Rect<double>* dirty_get_buf();
 double*       dirty_get_area_ptr();

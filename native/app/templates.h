@@ -50,24 +50,6 @@ public:
     prop::Bits resolvedImportantMask;
     alignas(16) MultiArray<u16, MAX_PROPS> definedEntryIdx;
     alignas(16) MultiArray<u16, MAX_PROPS> resolvedEntryIdx;
-    EffectPipeline ownFxPipeline;
-    EffectPipeline bakedFxPipeline;
-
-    template <AnyGroup GroupT>
-    inline void set_baked_fx_group(const GroupT& grp) noexcept {
-        if constexpr (std::is_same_v<typename GroupT::value_type, UberFx>) {
-            ownFxPipeline.group = grp;
-            bakedFxPipeline.group = grp;
-        }
-    }
-
-    [[nodiscard]] inline const EffectPipeline& get_baked_fx_pipeline() const noexcept {
-        return bakedFxPipeline;
-    }
-
-    [[nodiscard]] inline const EffectGroup& get_baked_fx_group() const noexcept {
-        return bakedFxPipeline.group;
-    }
 
     inline void clear(TemplateNode* rootSentinel = nullptr, TemplateArena* ownerArena = nullptr) noexcept {
         id[0] = '\0';
@@ -83,8 +65,6 @@ public:
         resolvedImportantMask.clear();
         std::memset(definedEntryIdx.data(), 0, sizeof(u16) * MAX_PROPS);
         std::memset(resolvedEntryIdx.data(), 0, sizeof(u16) * MAX_PROPS);
-        ownFxPipeline.reset();
-        bakedFxPipeline.reset();
     }
 
     template <bool IsNumeric>
@@ -120,10 +100,6 @@ public:
             resolvedEntryIdx[i] = static_cast<u16>((definedEntryIdx[i] & sel) | (p.resolvedEntryIdx[i] & ~sel));
         }
 #endif
-        bakedFxPipeline = ownFxPipeline;
-        if (!p.bakedFxPipeline.is_identity()) {
-            bakedFxPipeline << p.bakedFxPipeline;
-        }
     }
 
     template <prop::Id PropId>
