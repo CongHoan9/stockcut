@@ -314,7 +314,8 @@ async function main() {
         const grade0   = readPlane(18, 0); // Plane::Grade   [brightness, contrast, saturate, opacity]
         const filter0  = readPlane(19, 0); // Plane::Filter  [blur, hueRotateRad, grayscale, invert]
 
-        near(rect0[2] - rect0[0], 500.0, 'inline-size calc(var(--w) + 100px)');
+        // W3C CSS §10.4: inline-size=calc(400px+100px)=500px clamped by min-inline-size=min(50vw,600px)=600px -> 600px
+        near(rect0[2] - rect0[0], 600.0, 'inline-size 500px clamped by min-inline-size 600px (W3C §10.4)');
         near(rect0[3] - rect0[1], 216.0, 'block-size clamp(120px, 20vh, 300px)');
         near(clamp0[0], 600.0, 'min-inline-size min(50vw, 600px)');
         near(pad0[3], 48.0, 'padding-inline start (left)');
@@ -341,6 +342,39 @@ async function main() {
         near(typo1[3], 8.0, 'word-spacing -> Plane::Typo[3]');
         near(clip1[1], 20.0, 'text-indent -> Plane::Clip[1]');
         console.log('  [CSS LAW PASS] 188-Prop Unified Law: calc/clamp/min + 22 units + --var/var() + Logical + Grading + Skew + TextShadow');
+
+        // 5A.2 Axiom A5 live WASM check: unclamped inline-size calc(var(--w)+100px)==500 + div child right:"23%"
+        const a5Proj = {
+            config: { width: 1920, height: 1080, durationMs: 2000 },
+            timeline: [
+                {
+                    type: 'image', src: 'u.png', start: 0, end: 2000,
+                    '--w': '400px', 'inline-size': 'calc(var(--w) + 100px)', 'block-size': '200px',
+                    'min-inline-size': '300px'
+                },
+                {
+                    type: 'div', start: 0, end: '100%', width: '700px', height: '700px',
+                    left: '70%', top: '50%', 'z-index': 1,
+                    inlines: [
+                        { type: 'text', content: '@hoan.naoh', right: '23%', top: '2%', 'font-size': 50 },
+                        { type: 'image', src: 'rb.png', right: '10%', bottom: '10%', 'inline-size': '140px', 'block-size': '70px' }
+                    ]
+                }
+            ]
+        };
+        const a5Bytes = enc.encode(JSON.stringify(a5Proj));
+        mod.HEAPU8.set(a5Bytes, projPtr);
+        mod.HEAPU8[projPtr + a5Bytes.length] = 0;
+        mod._wasm_manager_load_project_json(a5Bytes.length, 1920.0, 1080.0);
+        assert.equal(mod._wasm_manager_get_project_compile_status() >>> 0, 0, 'Axiom A5 project compile ok');
+        const rUnclamped = readPlane(12, 0);
+        const rRightTxt  = readPlane(12, 1);
+        const rRightBot  = readPlane(12, 2);
+        near(rUnclamped[2] - rUnclamped[0], 500.0, 'A5 unclamped inline-size calc(var(--w) + 100px) == 500');
+        near(rRightTxt[2], 1533.0, 'A5 @hoan.naoh right:23% right-edge == 1533');
+        near(rRightBot[0], 1484.0, 'A5 child right:10% X == 1484');
+        near(rRightBot[1], 750.0, 'A5 child bottom:10% Y == 750');
+        console.log('  [AXIOM A5 PASS] Live WASM right/bottom/inline-size/block-size + min-inline-size W3C §10.4');
     }
 
     // ========================================================================

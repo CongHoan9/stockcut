@@ -35,7 +35,6 @@
 #include "../effect/arena.h"
 #include "../effect/monoid.h"
 #include "../render/spec.h"
-#include "effect.h"
 #include "group.h"
 #include <cstring>
 

@@ -178,6 +178,14 @@ struct alignas(64) Regime {
     SlotVec<Rect<float>>        scissor;
     Bank                        mask;
 
+    // 2b. Reusable Bake Scratch Arenas (Stockfish *out++ pointer-bump: 0 heap allocs per rebake!)
+    using OccPack  = MultiArray<u64, 3>; // { bit_cast<u64>(startMs), bit_cast<u64>(endMs), inner }
+    using EdgePack = MultiArray<u64, 2>; // { bit_cast<u64>(t), static_cast<u64>(slotFlag) }
+    MultiArray<u64[], 64>        sortScratch;
+    MultiArray<OccPack[], 0>     occScratch;
+    MultiArray<TimePoint[], 128> evScratch;
+    MultiArray<EdgePack[], 64>   edgeScratch;
+
     // 3. Summary Scalars
     u32     cap                = static_cast<u32>(CAPACITY);
     u32     zBucketCount       = 0u;

@@ -20,6 +20,7 @@
 #include "ds.h"
 #include "json.h"
 #include "parse.h"
+#include <bit>
 namespace stockcut::timeline::project
 {
     namespace
@@ -27,25 +28,25 @@ namespace stockcut::timeline::project
         constexpr usize ENDPOINT_COUNT   = 2;
         constexpr usize KEYFRAME_MODE_NB = 2;
 
-        struct DurationAcc
-        {
-            double maxItem = 0;
-            double maxAudio = 0;
-            u32 flags = 0;
-        };
+        // Anonymous duration accumulator stream: [0]=bit_cast<u64>(maxItem), [1]=bit_cast<u64>(maxAudio), [2]=flags.
+        using DurationAcc = MultiArray<u64, 3>;
+        [[nodiscard]] [[gnu::always_inline]] inline double da_max_item(const DurationAcc &d) noexcept { return std::bit_cast<double>(d[0]); }
+        [[nodiscard]] [[gnu::always_inline]] inline double da_max_audio(const DurationAcc &d) noexcept { return std::bit_cast<double>(d[1]); }
+        [[gnu::always_inline]] inline void da_set_max_item(DurationAcc &d, double v) noexcept { d[0] = std::bit_cast<u64>(v); }
+        [[gnu::always_inline]] inline void da_set_max_audio(DurationAcc &d, double v) noexcept { d[1] = std::bit_cast<u64>(v); }
                 // Accumulates valid non-audio endpoints into the project visual-duration maximum.
         template <MediaType Type>
         void accumulateEndpoint(double value, DurationAcc &duration)
         {
-            if (value > 0 && value < PROJECT_TIME_SENTINEL_MS && value > duration.maxItem)
-                duration.maxItem = value;
+            if (value > 0 && value < PROJECT_TIME_SENTINEL_MS && value > da_max_item(duration))
+                da_set_max_item(duration, value);
         }
         // Specializes audio endpoints into their independent duration maximum.
         template <>
         void accumulateEndpoint<MediaType::Audio>(double value, DurationAcc &duration)
         {
-            if (value > 0 && value < PROJECT_TIME_SENTINEL_MS && value > duration.maxAudio)
-                duration.maxAudio = value;
+            if (value > 0 && value < PROJECT_TIME_SENTINEL_MS && value > da_max_audio(duration))
+                da_set_max_audio(duration, value);
         }
         using TypedEndpointAccumulator = void (*)(double, DurationAcc &);
         constexpr MultiArray<TypedEndpointAccumulator, MEDIA_TYPE_NB> kEndpointByType = {{
@@ -145,7 +146,7 @@ namespace stockcut::timeline::project
                     continue;
                 if (json.valueIsPercent(valueStart, valueEnd))
                 {
-                    duration.flags |= PROJECT_DURATION_HAS_PERCENT_TIMES;
+                    duration[2] |= static_cast<u64>(PROJECT_DURATION_HAS_PERCENT_TIMES);
                     continue;
                 }
                 if (!json.timeValue(valueStart, valueEnd, value))
@@ -181,10 +182,10 @@ namespace stockcut::timeline::project
                             json.timeValue(atStart, atEnd, atMs))
                         {
                             const double candidate = itemStartMs + atMs;
-                            if (atMs > 0 && candidate > duration.maxItem &&
+                            if (atMs > 0 && candidate > da_max_item(duration) &&
                                 candidate < PROJECT_TIME_SENTINEL_MS)
                             {
-                                duration.maxItem = candidate;
+                                da_set_max_item(duration, candidate);
                             }
                         }
                     }
@@ -225,7 +226,7 @@ namespace stockcut::timeline::project
         u32 timelineStart = 0, timelineEnd = 0;
         if (!readTimelineBounds(json, timelineStart, timelineEnd))
             return result;
-        DurationAcc duration;
+        DurationAcc duration{};
         u32 cursor = timelineStart + 1;
         while (cursor < timelineEnd)
         {
@@ -246,10 +247,10 @@ namespace stockcut::timeline::project
             kByType[mediaType][hasTracks](
                 json, itemStart, tracksStart, tracksEnd, duration);
         }
-        result.durationMs = duration.maxItem > duration.maxAudio
-                                ? duration.maxItem
-                                : duration.maxAudio;
-        result.flags = duration.flags;
+        const double maxItem  = da_max_item(duration);
+        const double maxAudio = da_max_audio(duration);
+        result.durationMs = maxItem > maxAudio ? maxItem : maxAudio;
+        result.flags = static_cast<u32>(duration[2]);
         return result;
     }
 } // namespace stockcut::timeline::project

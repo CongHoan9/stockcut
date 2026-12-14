@@ -74,21 +74,13 @@ constexpr u32 GD_COLOR = unit::dyn_f::COLOR;
 constexpr u32 GD_XFORM = unit::dyn_f::XFORM;
 
 // ============================================================================
-// 1. PURE CONTENT-STEP OVERWRITE ARENA (LEAF TEXT KEYFRAMES)
+// 1. PURE CONTENT-STEP OVERWRITE ARENA (Anonymous MultiArray<u32,3> / <u16,3>)
+//    Step      = [0]=bit(i32 offsetMs), [1]=utf8Off, [2]=utf8Len (12B)
+//    StepTrack = [0]=stepBegin, [1]=stepCount, [2]=u16(i16 lastAppliedStep) (6B)
 // ============================================================================
-struct Step {
-    i32 offsetMs;
-    u32 utf8Off;
-    u32 utf8Len;
-};
-static_assert(sizeof(Step) == 12);
-
-struct StepTrack {
-    u16 stepBegin;
-    u16 stepCount;
-    i16 lastAppliedStep;
-};
-static_assert(sizeof(StepTrack) == 6);
+using Step      = MultiArray<u32, 3>;
+using StepTrack = MultiArray<u16, 3>;
+static_assert(sizeof(Step) == 12 && sizeof(StepTrack) == 6);
 
 class StepArena {
 public:
@@ -184,22 +176,34 @@ struct alignas(64) SpanMeta {
 };
 static_assert(sizeof(SpanMeta) == 64 && alignof(SpanMeta) == 64 && std::is_standard_layout_v<SpanMeta>);
 
-// Transient Stack Result of Evaluating One Span at nowMs (0 heap allocation)
-struct SpanEval {
-    float tx;
-    float ty;
-    float sx;
-    float sy;
-    float rotRad;
-    float opacity;
-    float flowWeight;
-    u32   color;
-    u32   bgColor;
-    u8    deco;
-    u8    hasColor;
-    u8    hasBg;
-    u8    blendMode;
-};
+// Anonymous 3xVec4f Span Evaluation Packet (48B alignas(16), 0 heap allocation):
+//   [0] = { tx, ty, sx, sy }
+//   [1] = { rotRad, opacity, flowWeight, 0.0f }
+//   [2] = { bit(color), bit(bgColor), bit(deco | (hasColor<<8) | (hasBg<<16) | (blendMode<<24)), 0.0f }
+using SpanEval = MultiArray<Vec4f, 3>;
+static_assert(sizeof(SpanEval) == 48 && alignof(SpanEval) == 16);
+
+[[nodiscard]] [[gnu::always_inline]] inline SpanEval span_eval_identity() noexcept {
+    return SpanEval{ {
+        Vec4f{ 0.0f, 0.0f, 1.0f, 1.0f },
+        Vec4f{ 0.0f, 1.0f, 1.0f, 0.0f },
+        Vec4f{ 0.0f, 0.0f, 0.0f, 0.0f }
+    } };
+}
+[[nodiscard]] [[gnu::always_inline]] inline u32 se_color(const SpanEval& e) noexcept    { return std::bit_cast<u32>(e[2].x); }
+[[nodiscard]] [[gnu::always_inline]] inline u32 se_bg(const SpanEval& e) noexcept       { return std::bit_cast<u32>(e[2].y); }
+[[nodiscard]] [[gnu::always_inline]] inline u32 se_meta(const SpanEval& e) noexcept     { return std::bit_cast<u32>(e[2].z); }
+[[nodiscard]] [[gnu::always_inline]] inline u8  se_deco(const SpanEval& e) noexcept     { return static_cast<u8>(se_meta(e) & 0xFFu); }
+[[nodiscard]] [[gnu::always_inline]] inline u8  se_has_color(const SpanEval& e) noexcept{ return static_cast<u8>((se_meta(e) >> 8u) & 0xFFu); }
+[[nodiscard]] [[gnu::always_inline]] inline u8  se_has_bg(const SpanEval& e) noexcept   { return static_cast<u8>((se_meta(e) >> 16u) & 0xFFu); }
+[[nodiscard]] [[gnu::always_inline]] inline u8  se_blend(const SpanEval& e) noexcept    { return static_cast<u8>((se_meta(e) >> 24u) & 0xFFu); }
+[[gnu::always_inline]] inline void se_set_color(SpanEval& e, u32 col) noexcept          { e[2].x = std::bit_cast<float>(col); }
+[[gnu::always_inline]] inline void se_set_bg(SpanEval& e, u32 col) noexcept             { e[2].y = std::bit_cast<float>(col); }
+[[gnu::always_inline]] inline void se_set_meta(SpanEval& e, u8 deco, u8 hasCol, u8 hasBg, u8 blend) noexcept {
+    const u32 p = static_cast<u32>(deco) | (static_cast<u32>(hasCol) << 8u) |
+                  (static_cast<u32>(hasBg) << 16u) | (static_cast<u32>(blend) << 24u);
+    e[2].z = std::bit_cast<float>(p);
+}
 
 // Cold-Path Authoring Descriptor passed to SpanBuilder::add(...)
 struct SpanDesc {
@@ -392,13 +396,9 @@ public:
     void invalidate_slot(u32 slot) noexcept;
 
 private:
-    struct HornerCache {
-        MultiArray<Horner<8>, FLOW_HORNER_CACHE> items{};
-        MultiArray<u64, FLOW_HORNER_CACHE>       keys{};
-    };
     void ensure_dyn_slice(u32 slot, u32 glyphCnt) noexcept;
 
-    // Hot/Cold split dynamic slabs (styles_/tracks_/dyn_/horner_ = 0B until actually used!)
+    // Hot/Cold split dynamic slabs (styles_/tracks_/dyn_/horner* = 0B until actually used!)
     MultiArray<FlowSlot[], 64>       slots_{};
     MultiArray<SpanMeta[], 64>       spans_{};   // 64B each (4x smaller than legacy 256B Run!)
     MultiArray<SpanStyle[], 32>      styles_{};    // Truly LAZY: 0B if Spans inherit parent!
@@ -407,7 +407,8 @@ private:
     MultiArray<FlowGlyph[], 512>     glyphs_{};
     MultiArray<GlyphDyn[], 128>      dyn_{};     // Truly LAZY: 0B unless units / HK_GLYPH active!
     MultiArray<char[], 4096>         strings_{};
-    mutable AlignedPtr<HornerCache>  horner_{};  // Truly LAZY: 0B unless keyframed spans evaluated!
+    mutable MultiArray<Horner<8>[], 0> hornerItems_{}; // Truly LAZY: 0B unless keyframed spans evaluated!
+    mutable MultiArray<u64[], 0>       hornerKeys_{};
     KfArena                          spanKfArena_{};
     u32 spanUsed_  = 0u;
     u32 styleUsed_ = 0u;

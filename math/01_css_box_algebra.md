@@ -73,6 +73,36 @@ $$\Pi[1] = (0,0,0,0), \quad \Pi[2] = (0,1,0,1), \quad \Pi[3] = (0,1,2,1), \quad 
 
 ---
 
+### Tiên Đề A5 — Đại Số Ràng Buộc Không Gian Hộp CSS Toàn Diện (Unified 1D Axis Box Constraint Solver)
+Mọi thực thể trên không gian 2D (tầng gốc sân khấu, con trong `div` mặc định, `position: absolute`, `position: fixed`, hay `position: relative`) đều tuân theo **duy nhất 1 hạt nhân tuyến tính không rẽ nhánh** `box::solve_axis_box` (trả về tensor vô danh `AxisBox = MultiArray<double, 4> = {pos, size, anchor, isExplicitSize}`) trên từng trục độc lập $(X, Y)$:
+
+Cho hộp chứa $[O, O + S]$, vị trí tĩnh $p_{\text{st}}$, cặp cạnh khai báo $(e_0, e_1)$ với mặt nạ bit $b_0, b_1 \in \{0, 1\}$ (`edgeMask` $= b_0 + 2 b_1 \in \{0, 1, 2, 3\}$), kích thước tường minh/nội tại $(w_{\text{exp}}, w_{\text{intr}})$ với $b_w \in \{0, 1\}$, biên ràng buộc $[w_{\min}, w_{\max}]$, lề cố định $(m_0, m_1)$ với bit auto $(a_0, a_1)$, cờ chế độ cạnh CSS $\varepsilon \in \{0, 1\}$, mỏ neo mặc định $\alpha_{\text{def}}$, ghi đè mỏ neo từ `translate`/`transform` $(\omega, \alpha_{\text{ovr}})$ và độ tịnh tiến pixel $\Delta_{\text{px}}$:
+
+1. **Giải kích thước 3 bit và kẹp $[w_{\min}, w_{\max}]$:**
+   $$\tilde{m}_k = (1 - a_k) m_k, \qquad w_{\text{stretch}} = \max(0,\; S - e_0 - e_1 - \tilde{m}_0 - \tilde{m}_1)$$
+   $$w^{\star} = \max\Big(0,\; \text{clamp}\big(b_w w_{\text{exp}} + (1 - b_w)\big[b_0 b_1 w_{\text{stretch}} + (1 - b_0 b_1) w_{\text{intr}}\big],\; w_{\min},\; w_{\max}\big)\Big)$$
+   $$b_{\text{exp}} = b_w \vee (b_0 \wedge b_1)$$
+
+2. **Bảng ánh xạ vị trí và mỏ neo theo 4 trạng thái `edgeMask` $\in \{0, 1, 2, 3\}$ (0 lệnh `if`):**
+   - `edgeMask = 0` (không đặt `left`/`right`): nếu có `margin: auto` trong `div`, giải bằng Tiên Đề A2 `autoCbPos`; ngược lại lấy `staticPos` (chế độ CSS cạnh) hoặc tâm hộp chứa $O + 0.5 S$ (chế độ Canvas).
+   - `edgeMask = 1` (chỉ đặt cạnh đầu `left`/`top`): theo W3C §10.3.7, mọi `margin: auto` quy về $0$,
+     $$p_1 = O + e_0 + \Delta m_1 - \alpha_{01} w^{\star} + \Delta_{\text{px}}, \qquad \alpha_1 = \alpha_{01}$$
+   - `edgeMask = 2` (chỉ đặt cạnh cuối `right`/`bottom`): cạnh cuối luôn neo vào mép cuối ($\alpha_2 = 1 + \omega \alpha_{\text{ovr}}$),
+     $$p_2 = O + S - e_1 - \tilde{m}_1 - \alpha_2 w^{\star} + \Delta_{\text{px}}$$
+     Suy ra $p_2 + w^{\star} = O + S - e_1 - \tilde{m}_1$ khi $\omega = 0, \Delta_{\text{px}} = 0$ — bảo toàn tuyệt đối vị trí cạnh phải/đáy ngay cả sau khi HarfBuzz tái đo độ rộng chữ thật!
+   - `edgeMask = 3` (đặt cả hai cạnh `left`+`right`, `top`+`bottom`, hoặc `inset`): giải `margin: auto` trên khe $[O + e_0,\; O + S - e_1]$ qua Tiên Đề A2 (`autoInsetPos`), đồng thời tự động co giãn khi $b_w = 0$.
+
+3. **Tiên Đề A5b — Độ lệch tương đối W3C §9.4.3 (`position: relative`):**
+   $$\delta_{\text{rel}} = \chi_{\text{rel}} \cdot \big(b_0 e_0 - (1 - b_0) b_1 e_1\big)$$
+   (`left` ưu tiên hơn `right`, `top` ưu tiên hơn `bottom`, **0 `if` runtime**, **0 `for`**).
+
+4. **Thuộc tính Logic & Kênh Animation:**
+   - Hỗ trợ đồng nhất `inline-size`/`block-size`/`min-inline-size`/`max-inline-size`/`min-block-size`/`max-block-size` qua bảng băm compile-time `props.h` (chứng minh bởi `consteval verify_factored_keys()`).
+   - Bảo toàn cặp mỏ neo độc lập theo từng trục $(\alpha_x, \alpha_y)$ trong từ 64-bit `CompiledSpan[7]` (0 byte phình thêm) và nạp trực tiếp sang `directGeomBuf[4..5]` để `update_slot_text_bounds` giữ chặt cạnh `right`/`bottom` đúng từng pixel.
+   - Đồng bộ đầy đủ `PROP_RIGHT` và `PROP_BOTTOM` trong hệ biên dịch track keyframe (`compileItemTracks`).
+
+---
+
 ## 2. Tự Đối Chiếu Điểm Nghẽn Cũ -> Tái Thiết Kế Triệt Tiêu
 
 | Điểm nghẽn / Sai sót trong mã cũ | Vi phạm Tiên đề | Tái thiết kế Triệt tiêu |
@@ -82,3 +112,4 @@ $$\Pi[1] = (0,0,0,0), \quad \Pi[2] = (0,1,0,1), \quad \Pi[3] = (0,1,2,1), \quad 
 | `Text` không có trường lưu padding riêng; `emit_text_glyphs`, `emit_text_flow`, `estimateTextDimensions`, và `update_slot_text_bounds` vẽ nền sát khít glyph. | Vi phạm A3 | Bổ sung `box::BoxPad` (16B) vào `Scene::textPads` (Lazy Sparse — 0B khi không có padding), `GlyphRun`, và `FlowSlot`; tách rạch ròi Border Box (nền/SDF) và Content Box (glyph/wrap). |
 | `resolveCssEdges` (`compiler.cpp:3636-3643`) tách token theo khoảng trắng mà không đếm ngoặc, làm vỡ `margin: calc(10px + 20px) auto`. | Vi phạm A4 | Thay bằng `box::split_css_shorthand_tokens` bảo toàn độ sâu ngoặc + ánh xạ bảng tĩnh $\Pi[k]$, đồng thời bổ sung đơn vị `ch`, `ex`, `cap`, `ic` trong `parse.h`. |
 | `css::Planes::sync_from_bag` chỉ quét longhand `PROP_PADDING_TOP..LEFT`, bỏ sót shorthand `PROP_PADDING` và `PROP_MARGIN`. | Vi phạm A4 | Đồng bộ trực tiếp qua `box::resolve_edges_into` để SoA `Planes::padding` / `Planes::margin` phản ánh 100% cả shorthand lẫn longhand. |
+| `compiler.cpp:8233` (con trong `div` mặc định) chỉ đọc `inset[3]` (`left`) và `inset[0]` (`top`), bỏ qua hoàn toàn `right`, `bottom`, `inset` và dual-edge stretch; `applyTimeline_T` hardcode mỏ neo `(0, 0)` làm mất chốt cạnh `right`/`bottom` khi HarfBuzz đo chữ thật. | Vi phạm A5 | Hợp nhất toàn bộ không gian 2D (tầng gốc, con trong `div`, `absolute`, `fixed`, `relative`) về duy nhất 1 hạt nhân không rẽ nhánh `box::solve_axis_box` + `box::solve_relative_axis` (`0 if, 0 for`), truyền cặp mỏ neo $(\alpha_x, \alpha_y)$ không cấp phát qua `CompiledSpan[7]`, và nối đầy đủ `PROP_RIGHT`/`PROP_BOTTOM` vào `sceneLayoutKey` + `compileItemTracks`. |

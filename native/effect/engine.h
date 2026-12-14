@@ -9,24 +9,21 @@
 #include "types.h"
 #include "calc.h"
 #include "ds.h"
+#include <bit>
 
 namespace stockcut {
 
-struct alignas(16) IntroState {
-    float m;
-    float flip;
-    float tau;
-    float progress;
-    MultiArray<float, 4> warpX;
-    MultiArray<float, 4> warpY;
-    MultiArray<float, 4> ring1;
-    MultiArray<float, 4> ring2;
-    MultiArray<float, 4> bar1;
-    MultiArray<float, 4> bar2;
-    MultiArray<float, 4> line1;
-    MultiArray<float, 4> line2;
-    u32   active;
-};
+// Pure anonymous 10xVec4f transition state (160B alignas(16), exact C/GPU tape ABI):
+//   [0] = { m, flip, tau, progress }
+//   [1] = warpX, [2] = warpY, [3] = ring1, [4] = ring2
+//   [5] = bar1,  [6] = bar2,  [7] = line1, [8] = line2
+//   [9].x = bit_cast<float>(u32(active)) (word[36] in {0u, 1u} — exact comp.cpp ABI!)
+using IntroState = MultiArray<Vec4f, 10>;
+static_assert(sizeof(IntroState) == 160 && alignof(IntroState) == 16);
+
+[[nodiscard]] [[gnu::always_inline]] inline u32 intro_state_active(const IntroState& st) noexcept {
+    return std::bit_cast<u32>(st[9].x);
+}
 
 void effect_engine_init();
 

@@ -43,7 +43,6 @@ SRCS = [
     'effect/fuse.cpp',
     # 6. Timeline, Position, Project & Runtime
     'timeline/transfer.cpp',
-    'timeline/effect.cpp',
     'timeline/position/pos.cpp',
     'timeline/position/wasm.cpp',
     'timeline/project/json.cpp',

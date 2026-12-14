@@ -57,11 +57,8 @@
 #include <bit>
 namespace stockcut
 {
-    struct TextureEntry
-    {
-        u32 resourceId;
-        u32 texId;
-    };
+    // Anonymous 8B resource->texture table entry: [0]=resourceId, [1]=texId.
+    using TextureEntry = MultiArray<u32, 2>;
     constexpr u32 CLUSTER_TT_BUCKET_COUNT     = 8u;
     constexpr usize SLOT_TEXT_UTF8_CAP        = 2048;
     constexpr usize SLOT_TEXT_CHAR_MAP_CAP    = 1024;
@@ -69,12 +66,19 @@ namespace stockcut
     constexpr u32 GLYPH_UPLOAD_STRIDE_F32     = 8u;
     constexpr i32 GL_UNPACK_FLIP_Y_WEBGL_ENUM = 0x9240;
     constexpr u32 CMD_DISPATCH_TABLE_SIZE     = 6u;
-    struct TexArrayTierState {
-        GLuint glHandle  = 0u;
-        u16    sliceUsed = 0u;
-        u16    sliceCap  = 0u;
-    };
+    // Anonymous 8B texture-array tier state: [0]=glHandle, [1]=(u32(sliceCap)<<16)|sliceUsed.
+    using TexArrayTierState = MultiArray<u32, 2>;
     static_assert(sizeof(TexArrayTierState) == 8u && std::is_standard_layout_v<TexArrayTierState>);
+    [[nodiscard]] [[gnu::always_inline]] inline u16 ta_slice_used(const TexArrayTierState &ts) noexcept { return static_cast<u16>(ts[1] & 0xFFFFu); }
+    [[nodiscard]] [[gnu::always_inline]] inline u16 ta_slice_cap(const TexArrayTierState &ts) noexcept { return static_cast<u16>(ts[1] >> 16); }
+    [[gnu::always_inline]] inline u16 ta_alloc_slice(TexArrayTierState &ts) noexcept {
+        const u16 s = static_cast<u16>(ts[1] & 0xFFFFu);
+        ts[1] = (ts[1] & 0xFFFF0000u) | static_cast<u32>(static_cast<u16>(s + 1u));
+        return s;
+    }
+    [[gnu::always_inline]] inline void ta_set_cap(TexArrayTierState &ts, u16 cap) noexcept {
+        ts[1] = (ts[1] & 0xFFFFu) | (static_cast<u32>(cap) << 16);
+    }
     static constexpr MultiArray<u16, 4> kTexArrayInitSlices = {{ 8u, 4u, 2u, 1u }};
     static constexpr MultiArray<GLsizei, 4> kTexArrayMipLevels = {{ 10, 11, 12, 13 }};
     static inline u32 hash_resource_id(u32 id) noexcept {
@@ -91,25 +95,43 @@ namespace stockcut
             GLenum internalFmt = 0;
         };
         using SurfacePool = ResourcePool<PassRenderTarget>;
-        struct alignas(64) RenderSurfaceFrame
-        {
-            Key    ttKey         = 0ULL;                         //  0.. 7 (8B)
-            GLuint fbo[2]        = { 0u, 0u };                   //  8..15 (8B: ping-pong pair [rtA, rtB])
-            GLuint tex[2]        = { 0u, 0u };                   // 16..23 (8B)
-            u32    rtIdx[2]      = { INVALID_U32, INVALID_U32 }; // 24..31 (8B: SurfacePool handles)
-            u32    width         = 0u;                           // 32..35 (4B)
-            u32    height        = 0u;                           // 36..39 (4B)
-            float  originX       = 0.0f;                         // 40..43 (4B)
-            float  originY       = 0.0f;                         // 44..47 (4B)
-            GLuint prevPrimary   = 0u;                           // 48..51 (4B)
-            u32    prevW         = 0u;                           // 52..55 (4B)
-            u32    prevH         = 0u;                           // 56..59 (4B)
-            u16    groupId       = INVALID_U16;                  // 60..61 (2B)
-            u8     prevLiveIdx   = 0u;                           // 62     (1B)
-            u8     shouldStoreTT = 0u;                           // 63     (1B)
-        };
-        static_assert(sizeof(RenderSurfaceFrame) == 64 && alignof(RenderSurfaceFrame) == 64,
-                      "RenderSurfaceFrame must be exactly 64 bytes (1 L1 cacheline)");
+        // Anonymous 64B (1 L1 cacheline) render surface frame stream:
+        // [0]=ttKey, [1]=(fbo[1]<<32)|fbo[0], [2]=(tex[1]<<32)|tex[0], [3]=(rtIdx[1]<<32)|rtIdx[0],
+        // [4]=(height<<32)|width, [5]=(originY_bits<<32)|originX_bits, [6]=(prevW<<32)|prevPrimary,
+        // [7]=prevH|(groupId<<32)|(prevLiveIdx<<48)|(shouldStoreTT<<56).
+        using RenderSurfaceFrame = MultiArray<u64, 8>;
+        static_assert(sizeof(RenderSurfaceFrame) == 64, "RenderSurfaceFrame must be exactly 64 bytes (1 L1 cacheline)");
+        [[nodiscard]] [[gnu::always_inline]] inline RenderSurfaceFrame make_surface_frame(
+            GLuint fbo0, GLuint fbo1, GLuint tex0, GLuint tex1,
+            u32 rt0, u32 rt1, u32 w, u32 h, float ox = 0.0f, float oy = 0.0f,
+            Key ttKey = 0ULL, GLuint prevPrimary = 0u, u32 prevW = 0u, u32 prevH = 0u,
+            u16 groupId = INVALID_U16, u8 prevLiveIdx = 0u, u8 shouldStoreTT = 0u
+        ) noexcept {
+            return {{
+                ttKey,
+                (static_cast<u64>(fbo1) << 32) | static_cast<u64>(fbo0),
+                (static_cast<u64>(tex1) << 32) | static_cast<u64>(tex0),
+                (static_cast<u64>(rt1)  << 32) | static_cast<u64>(rt0),
+                (static_cast<u64>(h)    << 32) | static_cast<u64>(w),
+                (static_cast<u64>(std::bit_cast<u32>(oy)) << 32) | static_cast<u64>(std::bit_cast<u32>(ox)),
+                (static_cast<u64>(prevW) << 32) | static_cast<u64>(prevPrimary),
+                static_cast<u64>(prevH) | (static_cast<u64>(groupId) << 32) |
+                    (static_cast<u64>(prevLiveIdx) << 48) | (static_cast<u64>(shouldStoreTT) << 56)
+            }};
+        }
+        [[nodiscard]] [[gnu::always_inline]] inline GLuint sf_fbo(const RenderSurfaceFrame &f, u32 i) noexcept { return static_cast<GLuint>(f[1] >> ((i & 1u) * 32u)); }
+        [[nodiscard]] [[gnu::always_inline]] inline GLuint sf_tex(const RenderSurfaceFrame &f, u32 i) noexcept { return static_cast<GLuint>(f[2] >> ((i & 1u) * 32u)); }
+        [[nodiscard]] [[gnu::always_inline]] inline u32    sf_rt(const RenderSurfaceFrame &f, u32 i) noexcept  { return static_cast<u32>(f[3] >> ((i & 1u) * 32u)); }
+        [[nodiscard]] [[gnu::always_inline]] inline u32    sf_w(const RenderSurfaceFrame &f) noexcept          { return static_cast<u32>(f[4]); }
+        [[nodiscard]] [[gnu::always_inline]] inline u32    sf_h(const RenderSurfaceFrame &f) noexcept          { return static_cast<u32>(f[4] >> 32); }
+        [[nodiscard]] [[gnu::always_inline]] inline float  sf_ox(const RenderSurfaceFrame &f) noexcept         { return std::bit_cast<float>(static_cast<u32>(f[5])); }
+        [[nodiscard]] [[gnu::always_inline]] inline float  sf_oy(const RenderSurfaceFrame &f) noexcept         { return std::bit_cast<float>(static_cast<u32>(f[5] >> 32)); }
+        [[nodiscard]] [[gnu::always_inline]] inline GLuint sf_prev_primary(const RenderSurfaceFrame &f) noexcept { return static_cast<GLuint>(f[6]); }
+        [[nodiscard]] [[gnu::always_inline]] inline u32    sf_prev_w(const RenderSurfaceFrame &f) noexcept     { return static_cast<u32>(f[6] >> 32); }
+        [[nodiscard]] [[gnu::always_inline]] inline u32    sf_prev_h(const RenderSurfaceFrame &f) noexcept     { return static_cast<u32>(f[7]); }
+        [[nodiscard]] [[gnu::always_inline]] inline u16    sf_group_id(const RenderSurfaceFrame &f) noexcept   { return static_cast<u16>(f[7] >> 32); }
+        [[nodiscard]] [[gnu::always_inline]] inline u8     sf_prev_live(const RenderSurfaceFrame &f) noexcept  { return static_cast<u8>(f[7] >> 48); }
+        [[nodiscard]] [[gnu::always_inline]] inline u8     sf_store_tt(const RenderSurfaceFrame &f) noexcept   { return static_cast<u8>(f[7] >> 56); }
 
         constexpr u64 kGpuSurfaceTTMaxFrameBytes = limits::Stage::GPU_TT_MAX_FRAME_BYTES;
         struct TextSource
@@ -1911,8 +1933,8 @@ void main() {
         {
             const u32 t = static_cast<u32>(__builtin_ctz(m));
             m &= (m - 1u);
-            const GLuint h = texArrayTiers_[t].glHandle;
-            if (h != 0u && texArrayTiers_[t].sliceCap > 0u)
+            const GLuint h = texArrayTiers_[t][0];
+            if (h != 0u && ta_slice_cap(texArrayTiers_[t]) > 0u)
             {
                 gpuState_.bind_texture_array_dynamic(t, h);
                 glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
@@ -1920,36 +1942,36 @@ void main() {
         }
     }
 #endif
-    // Unified Stockfish open-addressing u32-key table rehash (replaces duplicated rehash_* helpers)
-    template <typename EntryT, u32 EntryT::* KeyField, usize MinCap>
-    static inline void rehash_u32_table(MultiArray<EntryT[], MinCap>& table, u32 newCap) noexcept {
+    // Unified Stockfish open-addressing u32-key table rehash (works on both struct & anonymous MultiArray entries)
+    template <typename EntryT, usize MinCap, typename KeyFn>
+    static inline void rehash_u32_table(MultiArray<EntryT[], MinCap>& table, u32 newCap, KeyFn&& keyOf) noexcept {
         MultiArray<EntryT[], MinCap> nextTable{};
         nextTable.ensure_zeroed(newCap);
         const u32 mask = nextTable.capacity() - 1u;
         const u32 oldCap = table.capacity();
         for (u32 i = 0u; i < oldCap; ++i) {
             const EntryT& e = table[i];
-            const u32 k = e.*KeyField;
+            const u32 k = keyOf(e);
             if (k == 0u) continue;
             u32 idx = hash_resource_id(k) & mask;
-            while (nextTable[idx].*KeyField != 0u) idx = (idx + 1u) & mask;
+            while (keyOf(nextTable[idx]) != 0u) idx = (idx + 1u) & mask;
             nextTable[idx] = e;
         }
         table = std::move(nextTable);
     }
         [[nodiscard]] [[gnu::always_inline]] inline float active_origin_x() const noexcept {
-            return targetStack_.empty() ? 0.0f : targetStack_.top().originX;
+            return targetStack_.empty() ? 0.0f : sf_ox(targetStack_.top());
         }
         [[nodiscard]] [[gnu::always_inline]] inline float active_origin_y() const noexcept {
-            return targetStack_.empty() ? 0.0f : targetStack_.top().originY;
+            return targetStack_.empty() ? 0.0f : sf_oy(targetStack_.top());
         }
         [[nodiscard]] [[gnu::always_inline]] inline GLuint active_surface_fbo(u8 liveIdx, GLuint stagePrimaryFbo) const noexcept {
             if (targetStack_.empty()) return (liveIdx == 0u) ? stagePrimaryFbo : passTargets_[1].fbo;
-            return targetStack_.top().fbo[liveIdx & 1u];
+            return sf_fbo(targetStack_.top(), liveIdx & 1u);
         }
         [[nodiscard]] [[gnu::always_inline]] inline GLuint active_surface_tex(u8 liveIdx, GLuint stageSceneTex) const noexcept {
             if (targetStack_.empty()) return (liveIdx == 0u) ? stageSceneTex : passTargets_[1].tex;
-            return targetStack_.top().tex[liveIdx & 1u];
+            return sf_tex(targetStack_.top(), liveIdx & 1u);
         }
         inline void sync_jit_telemetry(Telemetry &telem) noexcept {
             telem.gpuTimeMs      = gpuTimer_.emaGpuMs;
@@ -2088,7 +2110,13 @@ void main() {
                           kBlendFactors[static_cast<usize>(Blend::Normal)].dstRGB == GL_ONE_MINUS_SRC_ALPHA &&
                           kBlendFactors[static_cast<usize>(Blend::Invert)].srcRGB == GL_ONE_MINUS_DST_COLOR &&
                           kBlendFactors[static_cast<usize>(Blend::Multiply)].srcRGB == GL_DST_COLOR &&
-                          kBlendFactors[static_cast<usize>(Blend::Erase)].srcRGB == GL_ZERO,
+                          kBlendFactors[static_cast<usize>(Blend::Erase)].srcRGB == GL_ZERO &&
+                          kBlendFactors[static_cast<usize>(Blend::Sweep)].srcRGB == GL_DST_ALPHA &&
+                          kBlendFactors[static_cast<usize>(Blend::SweepAdd)].dstRGB == GL_ONE &&
+                          kBlendFactors[static_cast<usize>(Blend::Intersect)].dstRGB == GL_ZERO &&
+                          kBlendFactors[static_cast<usize>(Blend::Clip)].dstRGB == GL_SRC_ALPHA &&
+                          kBlendFactors[static_cast<usize>(Blend::SubtractInv)].srcRGB == GL_ONE_MINUS_DST_ALPHA &&
+                          kBlendFactors[static_cast<usize>(Blend::Exclude)].dstRGB == GL_ONE_MINUS_SRC_ALPHA,
                           "kBlendFactors ABI must match <GLES3/gl3.h>");
             if (op == activeBlend_) [[likely]] return;
             const bool wasOpaque = item_fx_batcher().opaquePass;
@@ -2966,11 +2994,11 @@ void main() {
             const bool hasBg = (bgPacked >> 24) != 0u;
             if (hasBg && boxW > 0.05f && boxH > 0.05f)
             {
-                const ColorRGBA bgCol = ColorRGBA::from_packed(bgPacked);
+                const ColorRGBA bgCol = rgba::from_packed(bgPacked);
                 push_batch_quad(
                     boxX, boxY, boxW, boxH,
                     effPivotX, effPivotY, rotRad,
-                    bgCol.r, bgCol.g, bgCol.b, bgCol.a,
+                    bgCol.x, bgCol.y, bgCol.z, bgCol.w,
                     0, static_cast<float>(QUAD_MODE_COLOR), 0u,
                     0.0f, 0.0f, 1.0f, 1.0f,
                     whiteTex);
@@ -3084,11 +3112,11 @@ void main() {
             const bool hasBg = (bgPacked >> 24) != 0u;
             if (hasBg && boxW > 0.05f && boxH > 0.05f)
             {
-                const ColorRGBA bgCol = ColorRGBA::from_packed(bgPacked);
+                const ColorRGBA bgCol = rgba::from_packed(bgPacked);
                 push_batch_quad(
                     boxX, boxY, boxW, boxH,
                     effPivotX, effPivotY, rotRad,
-                    bgCol.r, bgCol.g, bgCol.b, bgCol.a,
+                    bgCol.x, bgCol.y, bgCol.z, bgCol.w,
                     0, static_cast<float>(QUAD_MODE_COLOR), 0u,
                     0.0f, 0.0f, 1.0f, 1.0f,
                     whiteTex);
@@ -3120,16 +3148,16 @@ void main() {
                 const GlyphQuad &q = run.glyphs[gi];
                 const float glyphMidX = q.x + q.gw * 0.5f;
                 const float glyphNormOff = q.y + q.gh * 0.5f;
-                const curve_path::GlyphPlacement pl = cv.place_glyph(
+                const curve_path::GlyphPose pl = cv.place_glyph(
                     glyphMidX, glyphNormOff, q.gw, q.gh,
                     run.lineWidths[q.line], static_cast<float>(q.line), run.lineHeight,
                     effAlign, liveStartOffPx,
                     contentX, contentY, scaleX, scaleY, invCurveScale,
                     effPivotX, effPivotY, parentCos, parentSin, rotRad);
                 push_batch_quad(
-                    pl.quadX, pl.quadY, q.gw, q.gh,
-                    pl.pivotX, pl.pivotY, pl.rotRad,
-                    r, g, b, a * pl.visMask,
+                    pl[0].x, pl[0].y, q.gw, q.gh,
+                    pl[0].z, pl[0].w, pl[1].x,
+                    r, g, b, a * pl[1].y,
                     glyphAtlasTex, static_cast<float>(QUAD_MODE_TEXT), 0u,
                     q.u0, q.v0, q.u1, q.v1,
                     whiteTex);
@@ -3141,7 +3169,8 @@ void main() {
             const QuadPlanes &qp,
             u32 idx,
             GLuint glyphAtlasTex,
-            GLuint whiteTex) noexcept
+            GLuint whiteTex,
+            bool forceNormalBlend = false) noexcept
         {
             const QuadMeta m = qp.meta[idx];
             const u8 cmdFlags = qp.flags[idx];
@@ -3176,7 +3205,7 @@ void main() {
                 );
             }
 
-            const Spec *slotSpec = ((cmdFlags & (QCMD_HAS_SPEC | QCMD_HW_BLEND)) != 0u)
+            const Spec *slotSpec = (!forceNormalBlend && (cmdFlags & (QCMD_HAS_SPEC | QCMD_HW_BLEND)) != 0u)
                 ? pos.specs().at(m.slot) : nullptr;
             const Blend slotBlend = (slotSpec && slotSpec->hw_blend()) ? slotSpec->blend() : Blend::Normal;
             if (slotBlend != Blend::Normal) [[unlikely]]
@@ -3196,25 +3225,25 @@ void main() {
             const float anchorX = parentTb.get_value<float, text_reg::ANCHOR_X>();
             const float anchorY = parentTb.get_value<float, text_reg::ANCHOR_Y>();
             const float safeSx = (fs->lastScaleX > 0.01f) ? fs->lastScaleX : 1.0f;
-            const box::BoxPad scaledPad = fs->pad.scaled(safeSx, safeSx);
-            const box::ResolvedTextBoxes rb = box::resolve_text_boxes(
+            const box::BoxPad scaledPad = box::pad_scaled(fs->pad, safeSx, safeSx);
+            const box::TextBoxes rb = box::resolve_text_boxes(
                 boundsX, boundsY, boundsW, boundsH,
                 fs->resolvedBoxW, fs->resolvedBoxH,
                 anchorX, anchorY,
                 hasExplicitW, hasExplicitH,
                 scaledPad);
 
-            const float boxW = rb.borderW;
-            const float boxH = rb.borderH;
-            const float boxX = rb.borderX;
-            const float boxY = rb.borderY;
-            const float contentX = rb.contentX;
-            float topMargin = rb.contentY;
+            const float boxW = rb[0].z;
+            const float boxH = rb[0].w;
+            const float boxX = rb[0].x;
+            const float boxY = rb[0].y;
+            const float contentX = rb[1].x;
+            float topMargin = rb[1].y;
             if (hasExplicitH)
             {
                 const float totalLinesH = (fs->resolvedBoxH > 0.0f) ? fs->resolvedBoxH
                                                                     : (static_cast<float>(fs->resolvedLineCount) * fs->lineHeightPx);
-                topMargin = rb.contentY + (rb.contentH - totalLinesH) * 0.5f;
+                topMargin = rb[1].y + (rb[1].w - totalLinesH) * 0.5f;
             }
 
             const float effPivotX = boxX + boxW * 0.5f;
@@ -3226,11 +3255,11 @@ void main() {
 
             if (hasParentBg && boxW > 0.05f && boxH > 0.05f)
             {
-                const ColorRGBA bgCol = ColorRGBA::from_packed(bgPacked);
+                const ColorRGBA bgCol = rgba::from_packed(bgPacked);
                 push_batch_quad(
                     boxX, boxY, boxW, boxH,
                     effPivotX, effPivotY, rotRad,
-                    bgCol.r, bgCol.g, bgCol.b, bgCol.a,
+                    bgCol.x, bgCol.y, bgCol.z, bgCol.w,
                     0, static_cast<float>(QUAD_MODE_COLOR), 0u,
                     0.0f, 0.0f, 1.0f, 1.0f,
                     whiteTex);
@@ -3265,39 +3294,43 @@ void main() {
                     fa.eval_span_block(globalSpanIdx, fs->parentStartMs, currentFrameNowMs_, parentTb, evBlk);
                     const u32 baseCol = evBlk.get_value<u32, text_reg::COLOR>();
                     pos.fire_hook(m.slot, HK_CHILD, currentFrameNowMs_, &evBlk, c);
-                    ev.tx      = evBlk.reg[text_reg::X0];
-                    ev.ty      = evBlk.reg[text_reg::Y0];
-                    ev.sx      = (evBlk.reg[text_reg::SCALE_X] > 0.001f) ? evBlk.reg[text_reg::SCALE_X] : 1.0f;
-                    ev.sy      = (evBlk.reg[text_reg::Y1] > 0.001f) ? evBlk.reg[text_reg::Y1] : ev.sx;
-                    ev.rotRad  = evBlk.reg[text_reg::ROTATE_DEG] * DEG_TO_RAD_F32;
-                    ev.opacity = clamp(evBlk.reg[text_reg::OPACITY], 0.0f, 1.0f);
+                    const float hsx = (evBlk.reg[text_reg::SCALE_X] > 0.001f) ? evBlk.reg[text_reg::SCALE_X] : 1.0f;
+                    const float hsy = (evBlk.reg[text_reg::Y1] > 0.001f) ? evBlk.reg[text_reg::Y1] : hsx;
+                    ev[0]   = Vec4f{ evBlk.reg[text_reg::X0], evBlk.reg[text_reg::Y0], hsx, hsy };
+                    ev[1].x = evBlk.reg[text_reg::ROTATE_DEG] * DEG_TO_RAD_F32;
+                    ev[1].y = clamp(evBlk.reg[text_reg::OPACITY], 0.0f, 1.0f);
                     const u32 hookCol = evBlk.get_value<u32, text_reg::COLOR>();
-                    if (hookCol != baseCol) { ev.color = hookCol; ev.hasColor = 1u; }
+                    if (hookCol != baseCol) {
+                        txt::se_set_color(ev, hookCol);
+                        txt::se_set_meta(ev, txt::se_deco(ev), 1u, txt::se_has_bg(ev), txt::se_blend(ev));
+                    }
                 }
 
                 float cr = parentR, cg = parentG, cb = parentB;
-                float ca = parentA * ev.opacity;
-                if (ev.hasColor != 0u)
+                float ca = parentA * ev[1].y;
+                if (txt::se_has_color(ev) != 0u)
                 {
-                    const ColorRGBA cc = ColorRGBA::from_packed(ev.color);
-                    cr = cc.r; cg = cc.g; cb = cc.b;
-                    ca = cc.a * parentA * ev.opacity;
+                    const ColorRGBA cc = rgba::from_packed(txt::se_color(ev));
+                    cr = cc.x; cg = cc.y; cb = cc.z;
+                    ca = cc.w * parentA * ev[1].y;
                 }
                 if (ca <= OPACITY_EPSILON) continue;
 
-                const float tx = ev.tx * safeSx;
-                const float ty = ev.ty * safeSx;
-                const float scX = (ev.sx > 0.001f) ? ev.sx : 1.0f;
-                const float scY = (ev.sy > 0.001f) ? ev.sy : 1.0f;
-                const float spanRot = rotRad + ev.rotRad;
-                const Blend spanBlend = (ev.blendMode != 0u)
-                    ? static_cast<Blend>(min<u8>(ev.blendMode, static_cast<u8>(Blend::Nb) - 1u))
+                const float tx = ev[0].x * safeSx;
+                const float ty = ev[0].y * safeSx;
+                const float scX = (ev[0].z > 0.001f) ? ev[0].z : 1.0f;
+                const float scY = (ev[0].w > 0.001f) ? ev[0].w : 1.0f;
+                const float spanRot = rotRad + ev[1].x;
+                const u8 evBlend = txt::se_blend(ev);
+                const Blend spanBlend = (evBlend != 0u)
+                    ? static_cast<Blend>(min<u8>(evBlend, static_cast<u8>(Blend::Nb) - 1u))
                     : slotBlend;
 
-                const u8 chDeco = ev.deco;
-                const bool hasSpanBg = (ev.hasBg != 0u) && ((ev.bgColor >> 24) != 0u);
+                const u8 chDeco = txt::se_deco(ev);
+                const u32 evBgCol = txt::se_bg(ev);
+                const bool hasSpanBg = (txt::se_has_bg(ev) != 0u) && ((evBgCol >> 24) != 0u);
                 const bool hasSpanFx = (sp->flags & txt::SF_HAS_FX) != 0u;
-                const bool needSpanBounds = hasSpanFx || hasSpanBg || (scX != 1.0f) || (scY != 1.0f) || (ev.rotRad != 0.0f) ||
+                const bool needSpanBounds = hasSpanFx || hasSpanBg || (scX != 1.0f) || (scY != 1.0f) || (ev[1].x != 0.0f) ||
                                             ((chDeco & (TextDecoration::Underline | TextDecoration::Strikethrough)) != 0u);
                 float cMinX = RENDER_OFFSCREEN_BOUND, cMaxX = -RENDER_OFFSCREEN_BOUND;
                 float cMinY = RENDER_OFFSCREEN_BOUND, cMaxY = -RENDER_OFFSCREEN_BOUND;
@@ -3318,20 +3351,20 @@ void main() {
                 }
                 const float ccx = (cMaxX > cMinX) ? ((cMinX + cMaxX) * 0.5f) : effPivotX;
                 const float ccy = (cMaxY > cMinY) ? ((cMinY + cMaxY) * 0.5f) : effPivotY;
-                const float usePivotX = (ev.rotRad != 0.0f && rotRad == 0.0f) ? ccx : effPivotX;
-                const float usePivotY = (ev.rotRad != 0.0f && rotRad == 0.0f) ? ccy : effPivotY;
+                const float usePivotX = (ev[1].x != 0.0f && rotRad == 0.0f) ? ccx : effPivotX;
+                const float usePivotY = (ev[1].x != 0.0f && rotRad == 0.0f) ? ccy : effPivotY;
 
                 auto emit_span_primitives = [&](Blend baseBlend, bool isolatedPass) noexcept {
                     if (hasSpanBg && cMaxX > cMinX && cMaxY > cMinY)
                     {
-                        const ColorRGBA cBg = ColorRGBA::from_packed(ev.bgColor);
+                        const ColorRGBA cBg = rgba::from_packed(evBgCol);
                         const float pad = 4.0f * safeSx;
                         if (baseBlend != activeBlend_) [[unlikely]] apply_blend(baseBlend, whiteTex);
                         push_batch_quad(
                             cMinX - pad, cMinY - pad,
                             (cMaxX - cMinX) + pad * 2.0f, (cMaxY - cMinY) + pad * 2.0f,
                             usePivotX, usePivotY, spanRot,
-                            cBg.r, cBg.g, cBg.b, cBg.a * parentA * ev.opacity,
+                            cBg.x, cBg.y, cBg.z, cBg.w * parentA * ev[1].y,
                             0, static_cast<float>(QUAD_MODE_COLOR), 0u,
                             0.0f, 0.0f, 1.0f, 1.0f,
                             whiteTex);
@@ -3371,8 +3404,8 @@ void main() {
                             ga *= gd.alpha;
                             if ((gd.flags & txt::GD_COLOR) != 0u || gd.color != 0u)
                             {
-                                const ColorRGBA gc = ColorRGBA::from_packed(gd.color);
-                                gr = gc.r; gg = gc.g; gb = gc.b; ga *= gc.a;
+                                const ColorRGBA gc = rgba::from_packed(gd.color);
+                                gr = gc.x; gg = gc.y; gb = gc.z; ga *= gc.w;
                             }
                             if (!isolatedPass && (gd.flags & unit::dyn_f::BLEND) != 0u)
                             {
@@ -3484,14 +3517,8 @@ void main() {
                     const GLuint fboA = groupRtPool_[rtIdxA].fbo;
                     const GLuint texA = groupRtPool_[rtIdxA].tex;
 
-                    RenderSurfaceFrame spanFrame{};
-                    spanFrame.fbo[0]   = fboA;
-                    spanFrame.tex[0]   = texA;
-                    spanFrame.rtIdx[0] = rtIdxA;
-                    spanFrame.width    = rtW;
-                    spanFrame.height   = rtH;
-                    spanFrame.originX  = rtOriginX;
-                    spanFrame.originY  = rtOriginY;
+                    const RenderSurfaceFrame spanFrame = make_surface_frame(
+                        fboA, 0u, texA, 0u, rtIdxA, INVALID_U32, rtW, rtH, rtOriginX, rtOriginY);
                     targetStack_.push(spanFrame);
 
                     gpuState_.bind_framebuffer(fboA, rtW, rtH);
@@ -3723,8 +3750,8 @@ void main() {
                 }
             }
 
-            const ColorRGBA bc = ColorRGBA::from_packed(sf.get_value<u32, surf::reg::BORDER_COLOR>()).premultiply_alpha(itemOpacity);
-            const ColorRGBA sc = ColorRGBA::from_packed(sf.get_value<u32, surf::reg::SHADOW_COLOR>()).premultiply_alpha(itemOpacity);
+            const ColorRGBA bc = rgba::premult(rgba::from_packed(sf.get_value<u32, surf::reg::BORDER_COLOR>()), itemOpacity);
+            const ColorRGBA sc = rgba::premult(rgba::from_packed(sf.get_value<u32, surf::reg::SHADOW_COLOR>()), itemOpacity);
             const float bwPx = sf.get_value<bool, surf::bit::HAS_BORDER, 1>() ? max(0.0f, sf.reg[surf::reg::BORDER_WIDTH]) : 0.0f;
             const u8 bStyle  = sf.get_value<u8, surf::bit::STROKE_LO, 2>();
             const bool isInset = sf.get_value<bool, surf::bit::SHADOW_IN, 1>();
@@ -3744,8 +3771,8 @@ void main() {
             glUniform4f(locCssPad_, padL, padT, padR, padB);
             glUniform4f(locCssRadii_, rTR, rBR, rTL, rBL);
             glUniform4f(locCssFillCol_, fillR, fillG, fillB, fillA);
-            glUniform4f(locCssBorderCol_, bc.r, bc.g, bc.b, bc.a);
-            glUniform4f(locCssShadCol_, sc.r, sc.g, sc.b, sc.a);
+            glUniform4f(locCssBorderCol_, bc.x, bc.y, bc.z, bc.w);
+            glUniform4f(locCssShadCol_, sc.x, sc.y, sc.z, sc.w);
             glUniform4f(locCssShadGeom_,
                         sf.reg[surf::reg::SHADOW_OFF_X], sf.reg[surf::reg::SHADOW_OFF_Y],
                         max(0.0f, sf.reg[surf::reg::SHADOW_BLUR]), sf.reg[surf::reg::SHADOW_SPREAD]);
@@ -3830,7 +3857,7 @@ void main() {
 
         // Stockfish-Style Compile-Time Quad Emitter Specialization (Nested RenderMode x Caps):
         // Emits directly from Pure SoA QuadPlanes into Batch (0 AoS QuadCommand, 0 RenderCommand).
-        template <u32 RenderMode, u8 Caps = RENDER_CAP_NONE>
+        template <u32 RenderMode, u8 Caps = RENDER_CAP_NONE, bool AllowAnnihilate = true>
         inline void emit_batch_quad(
                 Position<> &pos,
                 const QuadPlanes &qp,
@@ -3863,6 +3890,7 @@ void main() {
 
                 const u8 cmdFlags = qp.flags[idx];
                 const Spec *slotSpec = nullptr;
+                Spec scratchNormalSpec{};
                 Blend hwBlend = Blend::Normal;
                 if constexpr (kHasSpec)
                 {
@@ -3872,8 +3900,70 @@ void main() {
                         if (slotSpec)
                         {
                             if ((slotSpec->flags & spec_f::CANCEL) != 0u) [[unlikely]] return;
-                            if (slotSpec->hw_blend()) hwBlend = slotSpec->blend();
+                            if constexpr (AllowAnnihilate)
+                            {
+                                if (slotSpec->hw_blend()) hwBlend = slotSpec->blend();
+                            }
+                            else if (slotSpec->hw_blend())
+                            {
+                                scratchNormalSpec = *slotSpec;
+                                scratchNormalSpec.blendVal = static_cast<u8>(Blend::Normal);
+                                slotSpec = &scratchNormalSpec;
+                            }
                         }
+                    }
+                }
+
+                // Theorem E2.2 (Annihilating-at-Zero): Intersect / Clip / SubtractInv must zero dst
+                // everywhere outside B's coverage -> render B into pooled scratch RT (Normal), then
+                // fullscreen blit onto current group FBO using hardware kBlendFactors[hwBlend] (0 new shaders!).
+                if constexpr (kHasSpec && AllowAnnihilate)
+                {
+                    if (blend_annihilates_outside(hwBlend)) [[unlikely]]
+                    {
+#if defined(STOCKCUT_HAS_GLES3)
+                        if (item_fx_batcher().chainCount > 0u) item_fx_batcher().flush_and_reset(*this, whiteTex);
+                        flush_plain_batch_only(whiteTex);
+                        const GLuint prevFbo = gpuState_.currentFbo;
+                        const u32    prevW   = gpuState_.currentViewportW;
+                        const u32    prevH   = gpuState_.currentViewportH;
+                        if (prevW > 0u && prevH > 0u)
+                        {
+                            const bool prevSc = gpuState_.scissorEnabled;
+                            const bool prevDt = gpuState_.depthTestEnabled;
+                            const bool prevDw = gpuState_.depthWriteEnabled;
+                            const u32 scratchIdx = acquire_group_rt(prevW, prevH);
+                            const PassRenderTarget &srt = groupRtPool_[scratchIdx];
+                            gpuState_.bind_framebuffer(srt.fbo, prevW, prevH);
+                            gpuState_.set_scissor<false>();
+                            gpuState_.set_depth_test<false>();
+                            gpuState_.set_blend<false>();
+                            glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+                            glClear(GL_COLOR_BUFFER_BIT);
+                            gpuState_.set_blend<true>();
+                            apply_blend(Blend::Normal, whiteTex);
+                            emit_batch_quad<RenderMode, Caps, false>(pos, qp, idx, glyphAtlasTex, whiteTex);
+                            if (item_fx_batcher().chainCount > 0u) item_fx_batcher().flush_and_reset(*this, whiteTex);
+                            flush_plain_batch_only(whiteTex);
+                            gpuState_.bind_framebuffer(prevFbo, prevW, prevH);
+                            if (prevSc) gpuState_.set_scissor<true>();
+                            if (prevDt) gpuState_.set_depth_test<true>();
+                            if (prevDw) gpuState_.set_depth_write<true>(); else gpuState_.set_depth_write<false>();
+                            gpuState_.set_blend<true>();
+                            const BlendFactors &bf = kBlendFactors[static_cast<usize>(hwBlend)];
+                            gpuState_.set_blend_func_separate(bf.srcRGB, bf.dstRGB, bf.srcA, bf.dstA);
+                            gpuState_.use_program(copyProgram_);
+                            gpuState_.bind_texture<0>(srt.tex);
+                            gpuState_.bind_vao(get_quad_vao());
+                            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+                            gpuState_.bind_texture<0>(0);
+                            const BlendFactors &nbf = kBlendFactors[static_cast<usize>(Blend::Normal)];
+                            gpuState_.set_blend_func_separate(nbf.srcRGB, nbf.dstRGB, nbf.srcA, nbf.dstA);
+                            activeBlend_ = Blend::Normal;
+                            release_group_rt(scratchIdx);
+                            return;
+                        }
+#endif
                     }
                 }
 
@@ -3924,11 +4014,11 @@ void main() {
                                 const u32 bgPacked = m.textBgFlag ? pos.text_bg_rgba(m.slot) : 0u;
                                 const float itemOp = pos.eval_xform4(m.slot).y;
                                 const ColorRGBA bgCol = ((bgPacked >> 24) != 0u)
-                                    ? ColorRGBA::from_packed(bgPacked).premultiply_alpha(itemOp)
-                                    : ColorRGBA(0, 0, 0, 0);
+                                    ? rgba::premult(rgba::from_packed(bgPacked), itemOp)
+                                    : ColorRGBA{0, 0, 0, 0};
                                 if constexpr (kHasSpec) { if (hwBlend != Blend::Normal) apply_blend(hwBlend, whiteTex); }
                                 draw_css_surface_quad(*surfPtr, bx, by, bw, bh, px, py, rotRad,
-                                                      active_origin_x(), active_origin_y(), bgCol.r, bgCol.g, bgCol.b, bgCol.a,
+                                                      active_origin_x(), active_origin_y(), bgCol.x, bgCol.y, bgCol.z, bgCol.w,
                                                       itemOp, 0u, QUAD_MODE_COLOR, currentQuadZRank_, currentInvMaxZ_, whiteTex, maskSlab);
                                 if constexpr (kHasSpec) { if (hwBlend != Blend::Normal) apply_blend(Blend::Normal, whiteTex); }
                             }
@@ -3942,18 +4032,18 @@ void main() {
                         {
                             const TextBlock &pTb = pos.slot_block(m.slot);
                             const float sSx = (fsBg->lastScaleX > 0.01f) ? fsBg->lastScaleX : 1.0f;
-                            const box::ResolvedTextBoxes frb = box::resolve_text_boxes(
+                            const box::TextBoxes frb = box::resolve_text_boxes(
                                 boundsX, boundsY, boundsW, boundsH,
                                 fsBg->resolvedBoxW, fsBg->resolvedBoxH,
                                 pTb.get_value<float, text_reg::ANCHOR_X>(),
                                 pTb.get_value<float, text_reg::ANCHOR_Y>(),
                                 (fsBg->flowFlags & txt::FLOW_EXPLICIT_W) != 0u,
                                 (fsBg->flowFlags & txt::FLOW_EXPLICIT_H) != 0u,
-                                fsBg->pad.scaled(sSx, sSx));
-                            fBx = frb.borderX; fBy = frb.borderY; fBw = frb.borderW; fBh = frb.borderH;
+                                box::pad_scaled(fsBg->pad, sSx, sSx));
+                            fBx = frb[0].x; fBy = frb[0].y; fBw = frb[0].z; fBh = frb[0].w;
                         }
                         emit_text_sdf_bg(fBx, fBy, fBw, fBh, fBx + fBw * 0.5f, fBy + fBh * 0.5f);
-                        emit_text_flow(pos, qp, idx, glyphAtlasTex, whiteTex);
+                        emit_text_flow(pos, qp, idx, glyphAtlasTex, whiteTex, !AllowAnnihilate);
                         return;
                     }
                     // Contract: glyphCachePtr_ đã cấp phát tại init(); slot 0 là empty sentinel (glyphCount=0)
@@ -3967,23 +4057,23 @@ void main() {
                     const bool hasExplicitHeight = run.hasExplicitHeight != 0;
                     const float anchorX = run.anchorX;
                     const float anchorY = run.anchorY;
-                    const box::ResolvedTextBoxes rb = box::resolve_text_boxes(
+                    const box::TextBoxes rb = box::resolve_text_boxes(
                         boundsX, boundsY, boundsW, boundsH,
                         maxLineWidth, totalLinesH,
                         anchorX, anchorY,
                         hasExplicitWidth, hasExplicitHeight,
                         run.pad);
-                    const float boxX = rb.borderX;
-                    const float boxY = rb.borderY;
-                    const float boxW = rb.borderW;
-                    const float boxH = rb.borderH;
+                    const float boxX = rb[0].x;
+                    const float boxY = rb[0].y;
+                    const float boxW = rb[0].z;
+                    const float boxH = rb[0].w;
                     const float topMargin = hasExplicitHeight
-                        ? (rb.contentY + (rb.contentH - totalLinesH) * 0.5f)
-                        : rb.contentY;
+                        ? (rb[1].y + (rb[1].w - totalLinesH) * 0.5f)
+                        : rb[1].y;
                     const float effPivotX = boxX + boxW * 0.5f;
                     const float effPivotY = boxY + boxH * 0.5f;
                     const bool wantDecoLines = (run.decoFlags & (TextDecoration::Underline | TextDecoration::Strikethrough)) != 0;
-                    const float alignBaseX = rb.contentX + rb.contentW * run.alignFactor;
+                    const float alignBaseX = rb[1].x + rb[1].z * run.alignFactor;
                     const float baseTopY = topMargin + run.supShift;
 
                     emit_text_sdf_bg(boxX, boxY, boxW, boxH, effPivotX, effPivotY);
@@ -3993,7 +4083,7 @@ void main() {
                         emit_curved_text_glyphs(
                             pos, *cv, run, qp, idx,
                             boxX, boxY, boxW, boxH,
-                            rb.contentX, rb.contentY, rb.contentW, rb.contentH,
+                            rb[1].x, rb[1].y, rb[1].z, rb[1].w,
                             effPivotX, effPivotY, glyphAtlasTex, whiteTex);
                     }
                     else
@@ -4228,7 +4318,7 @@ void main() {
             if (!targetStack_.empty() && targetId <= 1u)
             {
                 const RenderSurfaceFrame &gf = targetStack_.top();
-                gpuState_.bind_framebuffer(gf.fbo[targetId], gf.width, gf.height);
+                gpuState_.bind_framebuffer(sf_fbo(gf, targetId), sf_w(gf), sf_h(gf));
                 if (targetId == 1u) gpuState_.discard_color_attachment(GL_FRAMEBUFFER);
                 return nullptr;
             }
@@ -4258,7 +4348,7 @@ void main() {
         {
             assert(targetId < timeline::runtime::RUNTIME_RENDER_TARGET_COUNT);
             if (!targetStack_.empty() && targetId <= 1u)
-                return targetStack_.top().tex[targetId];
+                return sf_tex(targetStack_.top(), targetId);
             return (targetId == 0) ? sceneTex : passTargets_[targetId].tex;
         }
         void resolve_target_size(u32 targetId, u32 defaultW, u32 defaultH, u32 &outW, u32 &outH) noexcept
@@ -4266,8 +4356,8 @@ void main() {
             assert(targetId < timeline::runtime::RUNTIME_RENDER_TARGET_COUNT);
             if (!targetStack_.empty() && targetId <= 1u)
             {
-                outW = targetStack_.top().width;
-                outH = targetStack_.top().height;
+                outW = sf_w(targetStack_.top());
+                outH = sf_h(targetStack_.top());
                 return;
             }
             if (targetId == 0)
@@ -4749,16 +4839,11 @@ void main() {
                 const float clipY0 = gd.localY * scaleY;
                 const float clipX1 = (gd.localX + gd.localW) * scaleX;
                 const float clipY1 = (gd.localY + gd.localH) * scaleY;
-                const effect::PullGroupClip grpClip{
-                    clipX0 - dstOriginX,
-                    clipY0 - dstOriginY,
-                    clipX1 - dstOriginX,
-                    clipY1 - dstOriginY,
-                    ge.worldOpacity,
-                    gd.borderRadiusPx * gSMin,
-                    hasClip ? static_cast<float>(static_cast<u8>(gd.clipShape)) : 0.0f,
-                    0.0f
-                };
+                const effect::PullGroupClip grpClip{{
+                    Vec4f{ clipX0 - dstOriginX, clipY0 - dstOriginY, clipX1 - dstOriginX, clipY1 - dstOriginY },
+                    Vec4f{ ge.worldOpacity, gd.borderRadiusPx * gSMin,
+                           hasClip ? static_cast<float>(static_cast<u8>(gd.clipShape)) : 0.0f, 0.0f }
+                }};
 
                 gpuState_.bind_framebuffer(dstFbo, dstW, dstH);
                 gpuState_.set_depth_test<false>();
@@ -5086,7 +5171,7 @@ void main() {
             glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, kWhitePixel.data());
             for (u32 ti = 0u; ti < kTexArrayTierCount; ++ti)
             {
-                if (texArrayTiers_[ti].glHandle == 0u) texArrayTiers_[ti].glHandle = dummyArr;
+                if (texArrayTiers_[ti][0] == 0u) texArrayTiers_[ti][0] = dummyArr;
             }
         }
         // 5. Native FreeType/HarfBuzz R8 Glyph Atlas Texture (4-byte aligned, 2048px wide)
@@ -5295,10 +5380,10 @@ void main() {
             gpuState_.use_program(bloomExtractColorProgram_);
             gpuState_.bind_texture<0>(baseTex);
             glUniform2f(locBloomExtColTexel_, invBw, invBh);
-            const float tol = max(0.05f, bop.tolerance);
+            const float tol = max(0.05f, bop[2].z);
             glUniform3f(locBloomExtColTol_, tol, tol * 0.15f, 1.0f - tol * 0.7f);
-            glUniform3f(locBloomExtColTarget_, bop.colorR, bop.colorG, bop.colorB);
-            const float nr = bop.colorR + 1e-4f, ng = bop.colorG + 1e-4f, nb = bop.colorB + 1e-4f;
+            glUniform3f(locBloomExtColTarget_, bop[3].x, bop[3].y, bop[3].z);
+            const float nr = bop[3].x + 1e-4f, ng = bop[3].y + 1e-4f, nb = bop[3].z + 1e-4f;
             const float invLen = 1.0f / std::sqrt(nr * nr + ng * ng + nb * nb);
             glUniform3f(locBloomExtColTargetNorm_, nr * invLen, ng * invLen, nb * invLen);
         }
@@ -5307,7 +5392,7 @@ void main() {
             gpuState_.use_program(bloomExtractProgram_);
             gpuState_.bind_texture<0>(baseTex);
             glUniform2f(locBloomExtTexel_, invBw, invBh);
-            const float thr = bop.threshold;
+            const float thr = bop[2].y;
             const float knee = max(0.05f, thr * 0.5f);
             glUniform4f(locBloomExtKnee_, thr, thr - knee, 2.0f * knee, 1.0f / (4.0f * knee + 1e-4f));
         }
@@ -5331,8 +5416,8 @@ void main() {
             {
                 const PassRenderTarget &srcRt = bloomMipTargets_[lvl];
                 const PassRenderTarget &dstRt = bloomMipTargets_[lvl - 1u];
-                const float wLow = (lvl == levelCount - 1u) ? bop.weights[levelCount - 1u] : 1.0f;
-                const float wHi  = bop.weights[lvl - 1u];
+                const float wLow = (lvl == levelCount - 1u) ? timeline::runtime::bloom_weight(bop, levelCount - 1u) : 1.0f;
+                const float wHi  = timeline::runtime::bloom_weight(bop, lvl - 1u);
                 gpuState_.bind_framebuffer(dstRt.fbo, dstRt.width, dstRt.height);
                 glBlendColor(wHi, wHi, wHi, 1.0f);
                 gpuState_.bind_texture<0>(srcRt.tex);
@@ -5347,22 +5432,22 @@ void main() {
         gpuState_.bind_framebuffer(dstFbo, passW, passH);
         gpuState_.bind_texture<0>(glowRt.tex);
         gpuState_.bind_texture<1>(baseTex);
-        if (bop.aa * bop.fadeEnv <= 0.001f)
+        if (bop[2].w * bop[3].w <= 0.001f)
         {
             gpuState_.use_program(bloomCompositeNoAaProgram_);
             glUniform2f(locBloomCompNoAaGlowTexel_, 1.0f / static_cast<float>(glowRt.width), 1.0f / static_cast<float>(glowRt.height));
-            glUniform1f(locBloomCompNoAaScale_, bop.intensity * bop.bloomFactor * 2.1f);
-            glUniform1f(locBloomCompNoAaEnv_, bop.fadeEnv);
+            glUniform1f(locBloomCompNoAaScale_, bop[1].w * bop[2].x * 2.1f);
+            glUniform1f(locBloomCompNoAaEnv_, bop[3].w);
         }
         else
         {
             gpuState_.use_program(bloomCompositeProgram_);
             glUniform2f(locBloomCompTexel_, invBw, invBh);
             glUniform2f(locBloomCompGlowTexel_, 1.0f / static_cast<float>(glowRt.width), 1.0f / static_cast<float>(glowRt.height));
-            glUniform1f(locBloomCompIntensity_, bop.intensity);
-            glUniform1f(locBloomCompFactor_, bop.bloomFactor);
-            glUniform1f(locBloomCompAa_, bop.aa);
-            glUniform1f(locBloomCompEnv_, bop.fadeEnv);
+            glUniform1f(locBloomCompIntensity_, bop[1].w);
+            glUniform1f(locBloomCompFactor_, bop[2].x);
+            glUniform1f(locBloomCompAa_, bop[2].w);
+            glUniform1f(locBloomCompEnv_, bop[3].w);
         }
         glDrawArrays(GL_TRIANGLES, 0, 3);
         gpuState_.bind_texture<1>(0);
@@ -5422,7 +5507,7 @@ void main() {
         if (texArrayTable_.capacity() == 0u || (texArrayCount_ + 1u) * 2u >= texArrayTable_.capacity()) [[unlikely]]
         {
             const u32 curCap = texArrayTable_.capacity();
-            rehash_u32_table<Render::TexArrayRef, &Render::TexArrayRef::texId>(texArrayTable_, curCap == 0u ? 64u : (curCap << 1u));
+            rehash_u32_table(texArrayTable_, curCap == 0u ? 64u : (curCap << 1u), [](const Render::TexArrayRef& e) noexcept { return e.texId; });
         }
         const u32 mask = texArrayTable_.capacity() - 1u;
         u32 idx = hash_resource_id(texId) & mask;
@@ -5470,14 +5555,14 @@ void main() {
                 }
                 else
                 {
-                    slice = texArrayTiers_[tier].sliceUsed++;
+                    slice = ta_alloc_slice(texArrayTiers_[tier]);
                 }
                 break;
             }
             if (e.texId == 0u)
             {
                 slotPtr = &e;
-                slice = texArrayTiers_[tier].sliceUsed++;
+                slice = ta_alloc_slice(texArrayTiers_[tier]);
                 ++texArrayCount_;
                 break;
             }
@@ -5491,10 +5576,11 @@ void main() {
         if (initialized_)
         {
             TexArrayTierState& ts = texArrayTiers_[tier];
-            if (ts.glHandle == 0u || slice >= ts.sliceCap)
+            const u16 curCap = ta_slice_cap(ts);
+            if (ts[0] == 0u || slice >= curCap)
             {
-                const u16 newCap = (ts.sliceCap == 0u) ? kTexArrayInitSlices[tier]
-                                                       : static_cast<u16>(ts.sliceCap * 2u);
+                const u16 newCap = (curCap == 0u) ? kTexArrayInitSlices[tier]
+                                                  : static_cast<u16>(curCap * 2u);
                 GLuint newTex = 0u;
                 glGenTextures(1, &newTex);
                 glBindTexture(GL_TEXTURE_2D_ARRAY, newTex);
@@ -5505,37 +5591,38 @@ void main() {
                 glTexStorage3D(GL_TEXTURE_2D_ARRAY, kTexArrayMipLevels[tier], GL_RGBA8,
                                static_cast<GLsizei>(tierDim), static_cast<GLsizei>(tierDim),
                                static_cast<GLsizei>(newCap));
-                if (ts.glHandle != 0u && ts.sliceCap > 0u)
+                if (ts[0] != 0u && curCap > 0u)
                 {
                     if (!texArrayReadFbo_) glGenFramebuffers(1, &texArrayReadFbo_);
                     glBindFramebuffer(GL_READ_FRAMEBUFFER, texArrayReadFbo_);
-                    const u16 copyCnt = min<u16>(ts.sliceCap, slice);
+                    const u16 copyCnt = min<u16>(curCap, slice);
                     for (u16 s = 0u; s < copyCnt; ++s)
                     {
-                        glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, ts.glHandle, 0, static_cast<GLint>(s));
+                        glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, ts[0], 0, static_cast<GLint>(s));
                         glCopyTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, static_cast<GLint>(s),
                                             0, 0, static_cast<GLsizei>(tierDim), static_cast<GLsizei>(tierDim));
                     }
-                    glDeleteTextures(1, &ts.glHandle);
+                    GLuint oldTex = ts[0];
+                    glDeleteTextures(1, &oldTex);
                 }
-                ts.glHandle = newTex;
-                ts.sliceCap = newCap;
+                ts[0] = newTex;
+                ta_set_cap(ts, newCap);
             }
             if (!texArrayReadFbo_) glGenFramebuffers(1, &texArrayReadFbo_);
             glBindFramebuffer(GL_READ_FRAMEBUFFER, texArrayReadFbo_);
             glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
                                    static_cast<GLuint>(texId), 0);
-            glBindTexture(GL_TEXTURE_2D_ARRAY, ts.glHandle);
+            glBindTexture(GL_TEXTURE_2D_ARRAY, ts[0]);
             glCopyTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, static_cast<GLint>(slice),
                                 0, 0, static_cast<GLsizei>(width), static_cast<GLsizei>(height));
             glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
             // Exact GL_CLAMP_TO_EDGE border replication for partial-tier slices BEFORE mipmap generation:
-            // READ = texId (GL_TEXTURE_2D), DRAW = ts.glHandle (GL_TEXTURE_2D_ARRAY slice) -> 0 feedback, 0 black bleed!
+            // READ = texId (GL_TEXTURE_2D), DRAW = ts[0] (GL_TEXTURE_2D_ARRAY slice) -> 0 feedback, 0 black bleed!
             if (width < tierDim || height < tierDim)
             {
                 if (!texArrayWriteFbo_) glGenFramebuffers(1, &texArrayWriteFbo_);
                 glBindFramebuffer(GL_DRAW_FRAMEBUFFER, texArrayWriteFbo_);
-                glFramebufferTextureLayer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, ts.glHandle, 0, static_cast<GLint>(slice));
+                glFramebufferTextureLayer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, ts[0], 0, static_cast<GLint>(slice));
                 const GLint iw = static_cast<GLint>(width);
                 const GLint ih = static_cast<GLint>(height);
                 const GLint td = static_cast<GLint>(tierDim);
@@ -5578,11 +5665,11 @@ void main() {
     }
     u32 get_tex_array_handle(u32 tier) const noexcept
     {
-        return (tier < kTexArrayTierCount) ? static_cast<u32>(texArrayTiers_[tier].glHandle) : 0u;
+        return (tier < kTexArrayTierCount) ? static_cast<u32>(texArrayTiers_[tier][0]) : 0u;
     }
     u32 get_tex_array_slice_count(u32 tier) const noexcept
     {
-        return (tier < kTexArrayTierCount) ? static_cast<u32>(texArrayTiers_[tier].sliceUsed) : 0u;
+        return (tier < kTexArrayTierCount) ? static_cast<u32>(ta_slice_used(texArrayTiers_[tier])) : 0u;
     }
     void set_texture_opaque(u32 texId, bool isOpaque) noexcept
     {
@@ -5748,7 +5835,7 @@ void main() {
         if (resourceTexTable_.capacity() == 0u || (resourceTexCount_ + 1u) * 2u >= resourceTexTable_.capacity()) [[unlikely]]
         {
             const u32 curCap = resourceTexTable_.capacity();
-            rehash_u32_table<TextureEntry, &TextureEntry::resourceId>(resourceTexTable_, curCap == 0u ? 64u : (curCap << 1u));
+            rehash_u32_table(resourceTexTable_, curCap == 0u ? 64u : (curCap << 1u), [](const TextureEntry& e) noexcept { return e[0]; });
         }
         const u32 mask = resourceTexTable_.capacity() - 1u;
         u32 idx = hash_resource_id(resourceId) & mask;
@@ -5756,15 +5843,15 @@ void main() {
         for (;;)
         {
             TextureEntry& e = resourceTexTable_[idx];
-            if (e.resourceId == resourceId)
+            if (e[0] == resourceId)
             {
-                changed = (e.texId != texId);
-                e.texId = texId;
+                changed = (e[1] != texId);
+                e[1] = texId;
                 break;
             }
-            if (e.resourceId == 0u)
+            if (e[0] == 0u)
             {
-                e = TextureEntry{ resourceId, texId };
+                e = {{ resourceId, texId }};
                 ++resourceTexCount_;
                 changed = (texId != 0u);
                 break;
@@ -5792,9 +5879,9 @@ void main() {
         for (;;)
         {
             const TextureEntry& e = resourceTexTable_[idx];
-            if (e.resourceId == resourceId)
-                return e.texId;
-            if (e.resourceId == 0u)
+            if (e[0] == resourceId)
+                return e[1];
+            if (e[0] == 0u)
                 return 0u;
             idx = (idx + 1u) & mask;
         }
@@ -5822,7 +5909,7 @@ void main() {
             run.supShift = -static_cast<float>((run.decoFlags >> 2) & 1u) * (run.ascender * 0.40f);
             const TextSource &ts = slot_text_sources_buf(slot + 1u)[slot];
             const float sx = (ts.lastShapedScaleX > OPACITY_EPSILON) ? ts.lastShapedScaleX : 1.0f;
-            run.pad = pos.text_pad(slot).scaled(sx, sx);
+            run.pad = box::pad_scaled(pos.text_pad(slot), sx, sx);
             if (run.glyphCount > 0 && run.lineCount > 0 && run.maxLineWidth > 0.0f && run.totalLinesH > 0.0f)
             {
                 pos.update_slot_text_bounds(slot, run.maxLineWidth / sx, run.totalLinesH / sx);
@@ -6631,14 +6718,8 @@ void main() {
 
                     const u32 rtIdx = acquire_group_rt(capW, capH);
                     const PassRenderTarget& prt = groupRtPool_[rtIdx];
-                    RenderSurfaceFrame capFrame{};
-                    capFrame.fbo[0]   = prt.fbo;
-                    capFrame.tex[0]   = prt.tex;
-                    capFrame.rtIdx[0] = rtIdx;
-                    capFrame.width    = capW;
-                    capFrame.height   = capH;
-                    capFrame.originX  = capX;
-                    capFrame.originY  = capY;
+                    const RenderSurfaceFrame capFrame = make_surface_frame(
+                        prt.fbo, 0u, prt.tex, 0u, rtIdx, INVALID_U32, capW, capH, capX, capY);
                     targetStack_.push(capFrame);
 
                     gpuState_.bind_texture<0>(0);
@@ -7473,7 +7554,7 @@ void main() {
                     hasOffscreenPasses ||
                     (activeJitArm_ == render::JIT_ARM_UFE_PULL) ||
                     (((streamCapsMask & QCMD_OPAQUE) != 0u) && rawLayerSpan >= 4u &&
-                     (areaStats.opaqueArea >= screenArea * 2.5f));
+                     (areaStats.x >= screenArea * 2.5f));
                 if (pullBeneficial && (rawLayerSpan > 0u || hasOffscreenPasses))
                 {
                     const effect::Plan *stagePlanPtr = nullptr;
@@ -7549,10 +7630,10 @@ void main() {
             }
 
             // Overdraw-Gated Hardware Front-to-Back Early-Z (reusing areaStats computed once above!)
-            const u32 opaqueNonRootCount = areaStats.opaqueCount;
-            const float opaqueAreaSum    = areaStats.opaqueArea;
-            const float totalAreaSum     = areaStats.totalArea;
-            const bool hasFullCoverOpaque = areaStats.hasFullCoverOpaque;
+            const u32 opaqueNonRootCount = std::bit_cast<u32>(areaStats.z);
+            const float opaqueAreaSum    = areaStats.x;
+            const float totalAreaSum     = areaStats.y;
+            const bool hasFullCoverOpaque = (areaStats.w > 0.5f);
             const bool hasSpec = (streamCapsMask & QCMD_HAS_SPEC) != 0u;
             const bool heuristicEarlyZ =
                 hasFullCoverOpaque ||
@@ -7787,24 +7868,11 @@ void main() {
                     const u32 rtIdxB = acquire_group_rt(rtW, rtH);
                     const auto &ra = groupRtPool_[rtIdxA];
                     const auto &rb = groupRtPool_[rtIdxB];
-                    RenderSurfaceFrame frame{};
-                    frame.ttKey         = grpTtKey;
-                    frame.fbo[0]        = ra.fbo;
-                    frame.fbo[1]        = rb.fbo;
-                    frame.tex[0]        = ra.tex;
-                    frame.tex[1]        = rb.tex;
-                    frame.rtIdx[0]      = rtIdxA;
-                    frame.rtIdx[1]      = rtIdxB;
-                    frame.width         = rtW;
-                    frame.height        = rtH;
-                    frame.originX       = ge.worldAabb.x0;
-                    frame.originY       = ge.worldAabb.y0;
-                    frame.prevPrimary   = execCtx.primaryFbo;
-                    frame.prevW         = execCtx.width;
-                    frame.prevH         = execCtx.height;
-                    frame.groupId       = gid;
-                    frame.prevLiveIdx   = liveSceneTarget;
-                    frame.shouldStoreTT = (canCacheGrpTT && grpTtKey != 0ULL) ? 1u : 0u;
+                    const RenderSurfaceFrame frame = make_surface_frame(
+                        ra.fbo, rb.fbo, ra.tex, rb.tex, rtIdxA, rtIdxB, rtW, rtH,
+                        ge.worldAabb.x0, ge.worldAabb.y0, grpTtKey,
+                        execCtx.primaryFbo, execCtx.width, execCtx.height,
+                        gid, liveSceneTarget, (canCacheGrpTT && grpTtKey != 0ULL) ? 1u : 0u);
                     targetStack_.push(frame);
 
                     execCtx.primaryFbo = ra.fbo;
@@ -7826,20 +7894,23 @@ void main() {
                 {
                     assert(!targetStack_.empty());
                     const RenderSurfaceFrame top = targetStack_.pop();
-                    const auto &gd = scopes.desc[top.groupId];
-                    const auto &ge = scopes.eval[top.groupId];
-                    const u32 rtW = top.width;
-                    const u32 rtH = top.height;
-                    GLuint groupTex = top.tex[liveSceneTarget & 1u];
-                    u32 rtBVar = top.rtIdx[1];
-                    groupTex = apply_group_own_fx(gd, groupTex, top.rtIdx[0], rtBVar, rtW, rtH, telem);
+                    const u16 topGid = sf_group_id(top);
+                    const auto &gd = scopes.desc[topGid];
+                    const auto &ge = scopes.eval[topGid];
+                    const u32 rtW = sf_w(top);
+                    const u32 rtH = sf_h(top);
+                    const float topOx = sf_ox(top);
+                    const float topOy = sf_oy(top);
+                    GLuint groupTex = sf_tex(top, liveSceneTarget & 1u);
+                    u32 rtBVar = sf_rt(top, 1u);
+                    groupTex = apply_group_own_fx(gd, groupTex, sf_rt(top, 0u), rtBVar, rtW, rtH, telem);
 
-                    if (top.shouldStoreTT != 0u && top.ttKey != 0ULL && groupTex != 0u)
+                    if (sf_store_tt(top) != 0u && top[0] != 0ULL && groupTex != 0u)
                     {
-                        const GLuint srcFbo = (groupTex == top.tex[0]) ? top.fbo[0] : groupRtPool_[rtBVar].fbo;
+                        const GLuint srcFbo = (groupTex == sf_tex(top, 0u)) ? sf_fbo(top, 0u) : groupRtPool_[rtBVar].fbo;
                         if (srcFbo != 0u)
                         {
-                            cache::Entry<cache::GpuSurface> *ttSlot = gpuSurfaceTT_.allocate(top.ttKey);
+                            cache::Entry<cache::GpuSurface> *ttSlot = gpuSurfaceTT_.allocate(top[0]);
                             ttSlot->payload.width = rtW;
                             ttSlot->payload.height = rtH;
                             ensure_fbo_target(ttSlot->payload.fbo, ttSlot->payload.tex,
@@ -7857,10 +7928,10 @@ void main() {
                         }
                     }
 
-                    execCtx.primaryFbo = top.prevPrimary;
-                    execCtx.width      = top.prevW;
-                    execCtx.height     = top.prevH;
-                    liveSceneTarget    = top.prevLiveIdx;
+                    execCtx.primaryFbo = sf_prev_primary(top);
+                    execCtx.width      = sf_prev_w(top);
+                    execCtx.height     = sf_prev_h(top);
+                    liveSceneTarget    = sf_prev_live(top);
 
                     const GLuint parentDstFbo = active_surface_fbo(liveSceneTarget, execCtx.primaryFbo);
                     const Spec* grpProjSpec = (gd.ownerSlot != INVALID_U16) ? execCtx.pos.specs().at(gd.ownerSlot) : nullptr;
@@ -7873,8 +7944,8 @@ void main() {
                         if (read_surface_proj(*grpProjSpec, static_cast<float>(execCtx.width), static_cast<float>(execCtx.height),
                                               execCtx.scaleX, execCtx.scaleY, grpProj))
                         {
-                            const float lcx = top.originX + static_cast<float>(rtW) * 0.5f;
-                            const float lcy = top.originY + static_cast<float>(rtH) * 0.5f;
+                            const float lcx = topOx + static_cast<float>(rtW) * 0.5f;
+                            const float lcy = topOy + static_cast<float>(rtH) * 0.5f;
                             const float wcx = ge.xform.a * lcx + ge.xform.c * lcy + ge.xform.tx;
                             const float wcy = ge.xform.b * lcx + ge.xform.d * lcy + ge.xform.ty;
                             const float gsx = std::hypot(ge.xform.a, ge.xform.b);
@@ -7895,7 +7966,7 @@ void main() {
                         execute_item_proj_spec(*grpProjSpec, gd.ownerSlot, groupTex, grpProj, grpProjRect, grpProjXf, ge.worldOpacity, whiteTex_);
                     }
                     composite_group_texture(
-                        groupTex, top.originX, top.originY, rtW, rtH,
+                        groupTex, topOx, topOy, rtW, rtH,
                         gd, ge, parentDstFbo, execCtx.width, execCtx.height,
                         active_origin_x(), active_origin_y(), execCtx.scaleX, execCtx.scaleY);
                     if (grpProjValid && grpProj.layerMode == 2u)
@@ -7905,7 +7976,7 @@ void main() {
                         gpuState_.set_depth_test<false>();
                         execute_item_proj_spec(*grpProjSpec, gd.ownerSlot, groupTex, grpProj, grpProjRect, grpProjXf, ge.worldOpacity, whiteTex_);
                     }
-                    release_group_rt(top.rtIdx[0]);
+                    release_group_rt(sf_rt(top, 0u));
                     if (rtBVar != INVALID_U32) release_group_rt(rtBVar);
                     ++p;
                     continue;
@@ -8414,15 +8485,8 @@ void main() {
             gpuState_.bind_texture<0>(0);
         }
 
-        RenderSurfaceFrame previewSurf{};
-        previewSurf.fbo[0] = ra.fbo;
-        previewSurf.fbo[1] = rb.fbo;
-        previewSurf.tex[0] = ra.tex;
-        previewSurf.tex[1] = rb.tex;
-        previewSurf.rtIdx[0] = rtIdxA;
-        previewSurf.rtIdx[1] = rtIdxB;
-        previewSurf.width = width;
-        previewSurf.height = height;
+        const RenderSurfaceFrame previewSurf = make_surface_frame(
+            ra.fbo, rb.fbo, ra.tex, rb.tex, rtIdxA, rtIdxB, width, height);
         targetStack_.push(previewSurf);
 
         auto &previewFxPlans = pv.previewFxPlans;
@@ -9040,9 +9104,9 @@ void main() {
         const float jitScreenArea = max(1.0f, static_cast<float>(width) * static_cast<float>(height));
         const bool jitRootFolded = ((streamCapsMask & QCMD_ROOT_FOLDED) != 0u) && (cmdCount > 0u);
         const auto jitArea = quadStream.stream_area_stats(jitScreenArea, jitRootFolded, streamCapsMask);
-        const u32 jitOpaqueCount = jitArea.opaqueCount;
-        const float jitOpaqueArea = jitArea.opaqueArea;
-        const float jitTotalArea  = jitArea.totalArea;
+        const u32 jitOpaqueCount = std::bit_cast<u32>(jitArea.z);
+        const float jitOpaqueArea = jitArea.x;
+        const float jitTotalArea  = jitArea.y;
         const bool hasProjective = (streamCapsMask & QCMD_HAS_PROJ) != 0u;
         const bool localized256GeomOk =
             (!isSeeked) && (sceneValid != 0u) && (!usesHistoryRing) && (!hasPostProcessingEffect) &&

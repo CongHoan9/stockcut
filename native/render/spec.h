@@ -15,14 +15,20 @@
 namespace stockcut {
 
 enum class Blend : u8 {
-    Normal   = 0u, // Premultiplied SrcOver: (ONE, ONE_MINUS_SRC_ALPHA)
-    Invert   = 1u, // 0-FBO: (ONE_MINUS_DST_COLOR, ONE_MINUS_SRC_ALPHA, ZERO, ONE)
-    Multiply = 2u, // 0-FBO: (DST_COLOR, ONE_MINUS_SRC_ALPHA, ZERO, ONE)
-    Screen   = 3u, // 0-FBO: (ONE_MINUS_DST_COLOR, ONE, ZERO, ONE)
-    Add      = 4u, // 0-FBO: (ONE, ONE, ZERO, ONE)
-    Erase    = 5u, // 0-FBO: (ZERO, ONE_MINUS_SRC_ALPHA, ZERO, ONE_MINUS_SRC_ALPHA)
-    Shader   = 6u, // Tight AABB backdrop snapshot + fused shader
-    Nb       = 7u
+    Normal      = 0u,  // Union / Premultiplied SrcOver: (ONE, ONE_MINUS_SRC_ALPHA)
+    Invert      = 1u,  // 0-FBO: (ONE_MINUS_DST_COLOR, ONE_MINUS_SRC_ALPHA, ZERO, ONE)
+    Multiply    = 2u,  // 0-FBO: (DST_COLOR, ONE_MINUS_SRC_ALPHA, ZERO, ONE)
+    Screen      = 3u,  // 0-FBO: (ONE_MINUS_DST_COLOR, ONE, ZERO, ONE)
+    Add         = 4u,  // 0-FBO: (ONE, ONE, ZERO, ONE)
+    Erase       = 5u,  // Subtract (A \ B, dst-out): (ZERO, ONE_MINUS_SRC_ALPHA, ZERO, ONE_MINUS_SRC_ALPHA)
+    Shader      = 6u,  // Tight AABB backdrop snapshot + fused shader
+    Sweep       = 7u,  // Light Sweep replace (source-atop): (DST_ALPHA, ONE_MINUS_SRC_ALPHA, ZERO, ONE)
+    SweepAdd    = 8u,  // Light Sweep glow (atop-add):       (DST_ALPHA, ONE, ZERO, ONE)
+    Intersect   = 9u,  // B inside A (source-in):            (DST_ALPHA, ZERO, DST_ALPHA, ZERO)
+    Clip        = 10u, // A inside B (dst-in):               (ZERO, SRC_ALPHA, ZERO, SRC_ALPHA)
+    SubtractInv = 11u, // B \ A (source-out):                (ONE_MINUS_DST_ALPHA, ZERO, ONE_MINUS_DST_ALPHA, ZERO)
+    Exclude     = 12u, // A xor B (xor):                     (ONE_MINUS_DST_ALPHA, ONE_MINUS_SRC_ALPHA, ONE_MINUS_DST_ALPHA, ONE_MINUS_SRC_ALPHA)
+    Nb          = 13u
 };
 
 // Single-source GLES3/WebGL2 hardware blend factor contract table (8B/entry, zero-branch lookup!)
@@ -36,31 +42,81 @@ static_assert(sizeof(BlendFactors) == 8);
 
 // Exact Khronos GLES3 enum values (verified via static_assert against <GLES3/gl3.h> in renderer.cpp)
 constexpr MultiArray<BlendFactors, static_cast<usize>(Blend::Nb)> kBlendFactors = {{
-    { 0x0001u, 0x0303u, 0x0001u, 0x0303u }, // Normal   (ONE, ONE_MINUS_SRC_ALPHA, ONE, ONE_MINUS_SRC_ALPHA)
-    { 0x0307u, 0x0303u, 0x0000u, 0x0001u }, // Invert   (ONE_MINUS_DST_COLOR, ONE_MINUS_SRC_ALPHA, ZERO, ONE)
-    { 0x0306u, 0x0303u, 0x0000u, 0x0001u }, // Multiply (DST_COLOR, ONE_MINUS_SRC_ALPHA, ZERO, ONE)
-    { 0x0307u, 0x0001u, 0x0000u, 0x0001u }, // Screen   (ONE_MINUS_DST_COLOR, ONE, ZERO, ONE)
-    { 0x0001u, 0x0001u, 0x0000u, 0x0001u }, // Add      (ONE, ONE, ZERO, ONE)
-    { 0x0000u, 0x0303u, 0x0000u, 0x0303u }, // Erase    (ZERO, ONE_MINUS_SRC_ALPHA, ZERO, ONE_MINUS_SRC_ALPHA)
-    { 0x0001u, 0x0303u, 0x0001u, 0x0303u }  // Shader   (falls back to Normal premult SrcOver)
+    { 0x0001u, 0x0303u, 0x0001u, 0x0303u }, //  0: Normal      (ONE, ONE_MINUS_SRC_ALPHA, ONE, ONE_MINUS_SRC_ALPHA)
+    { 0x0307u, 0x0303u, 0x0000u, 0x0001u }, //  1: Invert      (ONE_MINUS_DST_COLOR, ONE_MINUS_SRC_ALPHA, ZERO, ONE)
+    { 0x0306u, 0x0303u, 0x0000u, 0x0001u }, //  2: Multiply    (DST_COLOR, ONE_MINUS_SRC_ALPHA, ZERO, ONE)
+    { 0x0307u, 0x0001u, 0x0000u, 0x0001u }, //  3: Screen      (ONE_MINUS_DST_COLOR, ONE, ZERO, ONE)
+    { 0x0001u, 0x0001u, 0x0000u, 0x0001u }, //  4: Add         (ONE, ONE, ZERO, ONE)
+    { 0x0000u, 0x0303u, 0x0000u, 0x0303u }, //  5: Erase       (ZERO, ONE_MINUS_SRC_ALPHA, ZERO, ONE_MINUS_SRC_ALPHA)
+    { 0x0001u, 0x0303u, 0x0001u, 0x0303u }, //  6: Shader      (falls back to Normal premult SrcOver)
+    { 0x0304u, 0x0303u, 0x0000u, 0x0001u }, //  7: Sweep       (DST_ALPHA, ONE_MINUS_SRC_ALPHA, ZERO, ONE)
+    { 0x0304u, 0x0001u, 0x0000u, 0x0001u }, //  8: SweepAdd    (DST_ALPHA, ONE, ZERO, ONE)
+    { 0x0304u, 0x0000u, 0x0304u, 0x0000u }, //  9: Intersect   (DST_ALPHA, ZERO, DST_ALPHA, ZERO)
+    { 0x0000u, 0x0302u, 0x0000u, 0x0302u }, // 10: Clip        (ZERO, SRC_ALPHA, ZERO, SRC_ALPHA)
+    { 0x0305u, 0x0000u, 0x0305u, 0x0000u }, // 11: SubtractInv (ONE_MINUS_DST_ALPHA, ZERO, ONE_MINUS_DST_ALPHA, ZERO)
+    { 0x0305u, 0x0303u, 0x0305u, 0x0303u }  // 12: Exclude     (ONE_MINUS_DST_ALPHA, ONE_MINUS_SRC_ALPHA, ONE_MINUS_DST_ALPHA, ONE_MINUS_SRC_ALPHA)
 }};
 
-// Single-source O(1) FNV-1a Blend parser (shared by vm.cpp and compiler.cpp — zero duplicate tables)
+[[nodiscard]] constexpr bool blend_is_hw(u8 b) noexcept {
+    return b != 0u && b != static_cast<u8>(Blend::Shader) && b < static_cast<u8>(Blend::Nb);
+}
+[[nodiscard]] constexpr bool blend_is_porter_duff(u8 b) noexcept {
+    return b == static_cast<u8>(Blend::Erase) ||
+           (b >= static_cast<u8>(Blend::Sweep) && b < static_cast<u8>(Blend::Nb));
+}
+// Theorem E2.2 (Annihilating-at-Zero): Intersect, Clip, SubtractInv zero dst where src.a == 0 ->
+// require full-RT scratch blit so pixels outside B's tight quad are mathematically annihilated!
+[[nodiscard]] constexpr bool blend_annihilates_outside(u8 b) noexcept {
+    return b >= static_cast<u8>(Blend::Intersect) && b <= static_cast<u8>(Blend::SubtractInv);
+}
+[[nodiscard]] constexpr bool blend_annihilates_outside(Blend b) noexcept {
+    return blend_annihilates_outside(static_cast<u8>(b));
+}
+
+// Single-source O(1) FNV-1a Blend & Boolean Composite parser (shared by vm.cpp and compiler.cpp)
 [[nodiscard]] constexpr u8 parse_blend(const char* s, u32 n) noexcept {
     if (!s || n == 0u) return 0u;
     switch (fnv1a_32_norm_n(s, n)) {
+        case fnv1a_32_norm("normal"):
+        case fnv1a_32_norm("union"):
+        case fnv1a_32_norm("over"):
+        case fnv1a_32_norm("source_over"):     return static_cast<u8>(Blend::Normal);
         case fnv1a_32_norm("invert"):
         case fnv1a_32_norm("invert_backdrop"):
-        case fnv1a_32_norm("difference"):  return static_cast<u8>(Blend::Invert);
+        case fnv1a_32_norm("difference"):      return static_cast<u8>(Blend::Invert);
         case fnv1a_32_norm("multiply"):
-        case fnv1a_32_norm("multiply_bg"): return static_cast<u8>(Blend::Multiply);
+        case fnv1a_32_norm("multiply_bg"):     return static_cast<u8>(Blend::Multiply);
         case fnv1a_32_norm("screen"):
-        case fnv1a_32_norm("screen_bg"):   return static_cast<u8>(Blend::Screen);
+        case fnv1a_32_norm("screen_bg"):       return static_cast<u8>(Blend::Screen);
         case fnv1a_32_norm("add"):
-        case fnv1a_32_norm("additive"):    return static_cast<u8>(Blend::Add);
+        case fnv1a_32_norm("additive"):        return static_cast<u8>(Blend::Add);
         case fnv1a_32_norm("erase"):
-        case fnv1a_32_norm("knockout"):    return static_cast<u8>(Blend::Erase);
-        default:                           return 0u;
+        case fnv1a_32_norm("knockout"):
+        case fnv1a_32_norm("subtract"):
+        case fnv1a_32_norm("cut"):
+        case fnv1a_32_norm("dst_out"):
+        case fnv1a_32_norm("destination_out"): return static_cast<u8>(Blend::Erase);
+        case fnv1a_32_norm("sweep"):
+        case fnv1a_32_norm("atop"):
+        case fnv1a_32_norm("source_atop"):     return static_cast<u8>(Blend::Sweep);
+        case fnv1a_32_norm("sweep_add"):
+        case fnv1a_32_norm("atop_add"):
+        case fnv1a_32_norm("light_sweep"):
+        case fnv1a_32_norm("glow_sweep"):      return static_cast<u8>(Blend::SweepAdd);
+        case fnv1a_32_norm("intersect"):
+        case fnv1a_32_norm("in"):
+        case fnv1a_32_norm("source_in"):       return static_cast<u8>(Blend::Intersect);
+        case fnv1a_32_norm("clip"):
+        case fnv1a_32_norm("dst_in"):
+        case fnv1a_32_norm("destination_in"):
+        case fnv1a_32_norm("mask"):            return static_cast<u8>(Blend::Clip);
+        case fnv1a_32_norm("subtract_inv"):
+        case fnv1a_32_norm("inv_subtract"):
+        case fnv1a_32_norm("out"):
+        case fnv1a_32_norm("source_out"):      return static_cast<u8>(Blend::SubtractInv);
+        case fnv1a_32_norm("exclude"):
+        case fnv1a_32_norm("xor"):             return static_cast<u8>(Blend::Exclude);
+        default:                               return 0u;
     }
 }
 [[nodiscard]] constexpr u8 parse_blend(const char* s) noexcept {
@@ -144,7 +200,7 @@ struct alignas(64) Spec {
 
     [[nodiscard]] constexpr Blend blend() const noexcept { return static_cast<Blend>(blendVal); }
     [[nodiscard]] constexpr bool  hw_blend() const noexcept {
-        return blendVal >= static_cast<u8>(Blend::Invert) && blendVal <= static_cast<u8>(Blend::Erase);
+        return blend_is_hw(blendVal);
     }
     [[nodiscard]] constexpr bool  needs_backdrop() const noexcept {
         return (flags & spec_f::BACKDROP) != 0u || blendVal == static_cast<u8>(Blend::Shader);

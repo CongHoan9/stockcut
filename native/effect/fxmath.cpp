@@ -39,13 +39,13 @@ void zoom_evaluate_peaks(
     const ZoomPeak* prevPeak = nullptr;
     const ZoomPeak* nextPeak = nullptr;
     for (const ZoomPeak* p = peaks, *const end = peaks + peakCount; p < end; ++p) {
-        const float dt = static_cast<float>(tMs) - p->ms;
+        const float dt = static_cast<float>(tMs) - (*p)[0];
         const float d = abs_val(dt);
         if (dt >= 0.0f) prevPeak = p;
         else if (!nextPeak) nextPeak = p;
         if (d < half) {
             const float prof = peakProfile(d / half);
-            const float s = baseScale + (p->peakScale - baseScale) * prof;
+            const float s = baseScale + ((*p)[1] - baseScale) * prof;
             if (s > scale) scale = s;
             if (prof > maxProfile) maxProfile = prof;
         }
@@ -53,25 +53,25 @@ void zoom_evaluate_peaks(
     float tilt = 0.0f;
     if (maxProfile > 0.0f) {
         if (!prevPeak) {
-            tilt = nextPeak->tiltDeg;
+            tilt = (*nextPeak)[2];
         } else if (!nextPeak) {
-            tilt = prevPeak->tiltDeg;
+            tilt = (*prevPeak)[2];
         } else {
-            const float fromPrevious = static_cast<float>(tMs) - prevPeak->ms;
-            const float toNext = nextPeak->ms - static_cast<float>(tMs);
+            const float fromPrevious = static_cast<float>(tMs) - (*prevPeak)[0];
+            const float toNext = (*nextPeak)[0] - static_cast<float>(tMs);
             const float previousProfile = fromPrevious < half ? peakProfile(fromPrevious / half) : 0.0f;
             const float nextProfile = toNext < half ? peakProfile(toNext / half) : 0.0f;
             const float previousWeight = nextProfile * (1.0f - previousProfile);
             const float nextWeight = previousProfile * (1.0f - nextProfile);
             const float weightSum = previousWeight + nextWeight;
             const float mix = weightSum > 1.0e-9f ? (previousWeight / weightSum) : 0.5f;
-            tilt = prevPeak->tiltDeg * (1.0f - mix) + nextPeak->tiltDeg * mix;
+            tilt = (*prevPeak)[2] * (1.0f - mix) + (*nextPeak)[2] * mix;
         }
     }
-    outResult->scale = scale;
-    outResult->rotateDeg = tilt * maxProfile;
-    outResult->mirror = 0;
-    outResult->phaseNorm = maxProfile;
+    outResult->x = scale;
+    outResult->y = tilt * maxProfile;
+    outResult->z = 0.0f;
+    outResult->w = maxProfile;
 }
 
 float shake_scale_boost(float amplitude, float tiltDeg, float W, float H) {
@@ -109,50 +109,10 @@ template float flicker_evaluate_periodic<false>(float, float, float, double);
 template float flicker_evaluate_periodic<true>(float, float, float, double);
 
 // ============================================================================
-// 4. INTRO / OUTRO ALPHA FIELD SYNTHESIZER
+// 4. INTRO / OUTRO ALPHA FIELD SYNTHESIZER (Pure Anonymous Vec4f + u8 Mask LUT)
+//    fLut[x] = { arch, combTooth, combStripes, dashBright }
+//    mLut[x] = bit0:topNotch | bit1:botNotch | bit2:dashOn
 // ============================================================================
-struct IntroFieldLut {
-    MultiArray<float, DEFAULT_STAGE_WIDTH_U32> arch{};
-    MultiArray<float, DEFAULT_STAGE_WIDTH_U32> combTooth{};
-    MultiArray<float, DEFAULT_STAGE_WIDTH_U32> combStripes{};
-    MultiArray<u8,    DEFAULT_STAGE_WIDTH_U32> topNotch{};
-    MultiArray<u8,    DEFAULT_STAGE_WIDTH_U32> botNotch{};
-    MultiArray<u8,    DEFAULT_STAGE_WIDTH_U32> dashOn{};
-    MultiArray<float, DEFAULT_STAGE_WIDTH_U32> dashBright{};
-
-    void build(u32 lw, float baseW) noexcept {
-        if (lw > DEFAULT_STAGE_WIDTH_U32) lw = DEFAULT_STAGE_WIDTH_U32;
-        const float bw = baseW > 0.0f ? baseW : DEFAULT_STAGE_WIDTH_F32;
-        const float invLw = 1.0f / static_cast<float>(lw);
-        for (u32 x = 0; x < lw; ++x) {
-            const float fx = (static_cast<float>(x) + 0.5f) * invLw;
-            const float xRel = fx - 0.5f;
-            arch[x] = xRel * xRel * 0.048f;
-            const float X = fx * bw;
-            const float cTooth = fast_cos(TWO_PI_F32 * X / 10.53f);
-            const float tanhVal = clamp(cTooth * 1.8f, -1.0f, 1.0f);
-            const float fadeLeft = smoothstep01((X - 40.0f) / 200.0f);
-            const float fadeRight = 1.0f - smoothstep01((X - 1800.0f) / 120.0f);
-            const float d1 = (X - 1425.0f) / 5.0f;
-            const float s1 = (abs_val(d1) < 4.0f) ? (0.90f * (1.0f - d1 * d1 * 0.06f)) : 0.0f;
-            const float d2 = (X - 1458.0f) / 5.0f;
-            const float s2 = (abs_val(d2) < 4.0f) ? (0.90f * (1.0f - d2 * d2 * 0.06f)) : 0.0f;
-            combTooth[x] = tanhVal * fadeLeft * fadeRight;
-            combStripes[x] = s1 + s2;
-            topNotch[x] = ((X >= 504.0f && X <= 550.0f) || (X >= 620.0f && X <= 710.0f) || (X >= 1160.0f && X <= 1177.0f) ||
-                           (X >= 1183.0f && X <= 1194.0f) || (X >= 1201.0f && X <= 1211.0f) || (X >= 1316.0f && X <= 1355.0f) || (X >= 1363.0f && X <= 1400.0f)) ? 1u : 0u;
-            botNotch[x] = ((X >= 650.0f && X <= 710.0f) || (X >= 1200.0f && X <= 1220.0f)) ? 1u : 0u;
-            const float s1w = fast_sin(X * 0.035f);
-            const float s2w = fast_sin(X * 0.095f + 1.2f);
-            const float s3w = fast_sin(X * 0.25f + 0.5f);
-            const float regZone = 0.5f + 0.5f * fast_sin(X * 0.006f);
-            const float wave = (1.0f - regZone) * (s1w * 0.7f + s2w * 0.6f) + regZone * (s3w * 0.9f + 0.2f);
-            dashOn[x] = (wave > 0.18f) ? 1u : 0u;
-            dashBright[x] = 0.60f + 0.35f * (fast_cos(X * 0.005f) * 0.5f + 0.5f);
-        }
-    }
-};
-
 u32 effect_render_intro_field_cpp(
     float tau, float m, float flip,
     float ringR,
@@ -167,9 +127,44 @@ u32 effect_render_intro_field_cpp(
     if (!outPixelsRGBA || lw == 0 || lh == 0) return 0;
     if (lw > DEFAULT_STAGE_WIDTH_U32) lw = DEFAULT_STAGE_WIDTH_U32;
     assert(W > 0.0f && H > 0.0f);
-    auto lutPtr = make_unique_aligned<IntroFieldLut>();
-    IntroFieldLut& lut = *lutPtr;
-    lut.build(lw, baseW);
+    // Zero-allocation stack scratch + Stockfish *out++ pointer-bump (32 KB << 4 MB WASM stack)
+    alignas(64) Vec4f fLut[DEFAULT_STAGE_WIDTH_U32];
+    alignas(64) u8    mLut[DEFAULT_STAGE_WIDTH_U32];
+    {
+        Vec4f* __restrict fOut = fLut;
+        u8*    __restrict mOut = mLut;
+        const float bw = baseW > 0.0f ? baseW : DEFAULT_STAGE_WIDTH_F32;
+        const float invLw = 1.0f / static_cast<float>(lw);
+        for (u32 x = 0; x < lw; ++x) {
+            const float fx = (static_cast<float>(x) + 0.5f) * invLw;
+            const float xRel = fx - 0.5f;
+            const float X = fx * bw;
+            const float cTooth = fast_cos(TWO_PI_F32 * X / 10.53f);
+            const float tanhVal = clamp(cTooth * 1.8f, -1.0f, 1.0f);
+            const float fadeLeft = smoothstep01((X - 40.0f) / 200.0f);
+            const float fadeRight = 1.0f - smoothstep01((X - 1800.0f) / 120.0f);
+            const float d1 = (X - 1425.0f) / 5.0f;
+            const float s1 = (abs_val(d1) < 4.0f) ? (0.90f * (1.0f - d1 * d1 * 0.06f)) : 0.0f;
+            const float d2 = (X - 1458.0f) / 5.0f;
+            const float s2 = (abs_val(d2) < 4.0f) ? (0.90f * (1.0f - d2 * d2 * 0.06f)) : 0.0f;
+            const u8 topN = ((X >= 504.0f && X <= 550.0f) || (X >= 620.0f && X <= 710.0f) || (X >= 1160.0f && X <= 1177.0f) ||
+                             (X >= 1183.0f && X <= 1194.0f) || (X >= 1201.0f && X <= 1211.0f) || (X >= 1316.0f && X <= 1355.0f) || (X >= 1363.0f && X <= 1400.0f)) ? 1u : 0u;
+            const u8 botN = ((X >= 650.0f && X <= 710.0f) || (X >= 1200.0f && X <= 1220.0f)) ? 2u : 0u;
+            const float s1w = fast_sin(X * 0.035f);
+            const float s2w = fast_sin(X * 0.095f + 1.2f);
+            const float s3w = fast_sin(X * 0.25f + 0.5f);
+            const float regZone = 0.5f + 0.5f * fast_sin(X * 0.006f);
+            const float wave = (1.0f - regZone) * (s1w * 0.7f + s2w * 0.6f) + regZone * (s3w * 0.9f + 0.2f);
+            const u8 dashN = (wave > 0.18f) ? 4u : 0u;
+            *fOut++ = Vec4f{
+                xRel * xRel * 0.048f,
+                tanhVal * fadeLeft * fadeRight,
+                s1 + s2,
+                0.60f + 0.35f * (fast_cos(X * 0.005f) * 0.5f + 0.5f)
+            };
+            *mOut++ = static_cast<u8>(topN | botN | dashN);
+        }
+    }
     const float resolvedBaseW = baseW > 0.0f ? baseW : DEFAULT_STAGE_WIDTH_F32;
     const float resolvedBaseH = baseH > 0.0f ? baseH : DEFAULT_STAGE_HEIGHT_F32;
     const float diag = sqrt_f32(W * W + H * H);
@@ -212,19 +207,21 @@ u32 effect_render_intro_field_cpp(
         }
         const bool hasLn = (ln > OPACITY_EPSILON);
         for (u32 x = 0; x < lw; ++x) {
-            const float lineDashVal = lut.dashOn[x] ? (dashOnBase + dashOnScale * lut.dashBright[x]) : dashOffVal;
+            const Vec4f& fv = fLut[x];
+            const u8 mf = mLut[x];
+            const float lineDashVal = (mf & 4u) ? (dashOnBase + dashOnScale * fv.w) : dashOffVal;
             float add = hasLn ? (ln * lineDashVal) : 0.0f;
             if (inBar) {
-                const float yyEff = yyBase + (archOn ? lut.arch[x] : 0.0f);
+                const float yyEff = yyBase + (archOn ? fv.x : 0.0f);
                 const float sh = smoothstep01((yyEff - barY0) * invFe + 0.5f) * smoothstep01((barY1 - yyEff) * invFe + 0.5f);
                 if (sh > DELTA_EPSILON) {
                     const float yNorm = clamp((yyEff - barY0) * invDyBar, 0.0f, 1.0f);
                     const float vp = fast_sin(PI_VAL * yNorm);
-                    const float combPattern = lut.combTooth[x] * vp + lut.combStripes[x];
+                    const float combPattern = fv.y * vp + fv.z;
                     float v = barPIn + barTIn * combPattern;
                     const float edgeDarken = 1.0f
-                        - 0.38f * static_cast<float>((yNorm < 0.06f) & (lut.topNotch[x] != 0u))
-                        - 0.38f * static_cast<float>((yNorm > 0.94f) & (lut.botNotch[x] != 0u));
+                        - 0.38f * static_cast<float>((yNorm < 0.06f) & ((mf & 1u) != 0u))
+                        - 0.38f * static_cast<float>((yNorm > 0.94f) & ((mf & 2u) != 0u));
                     v *= max(0.60f, edgeDarken);
                     add = min(1.0f, clamp(v, 0.0f, 1.0f) * sh + add);
                 }

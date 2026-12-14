@@ -122,10 +122,7 @@ struct ParsedSampler {
     bool        isCube;
 };
 
-struct ParsedGlobalVar {
-    const char* line;
-    u32         lineLen;
-};
+using ParsedGlobalVar = Span<const char>;
 
 struct ParsedVarying {
     const char* name;
@@ -134,10 +131,7 @@ struct ParsedVarying {
     bool        isColor;
 };
 
-struct RawSlice {
-    const char* ptr;
-    u32         len;
-};
+using RawSlice = Span<const char>;
 
 struct ParsedMetaParam {
     const char* name;
@@ -667,8 +661,7 @@ EffectRegistry& EffectRegistry::instance() noexcept {
 void EffectRegistry::ensure_storage() noexcept {
     if (!dir_) [[unlikely]] {
         dir_ = make_unique_aligned<Dir>();
-        dir_->hashes.fill(0u);
-        dir_->schemaIds.fill(0u);
+        dir_->fill(0ULL);
         schemas_.ensure_zeroed(64u);
         namePool_.ensure_zeroed(4096u);
         namePool_[0] = '\0';
@@ -678,8 +671,7 @@ void EffectRegistry::ensure_storage() noexcept {
 
 void EffectRegistry::clear() noexcept {
     if (dir_) {
-        dir_->hashes.fill(0u);
-        dir_->schemaIds.fill(0u);
+        dir_->fill(0ULL);
     }
     schemaCount_  = 0u;
     paramUsed_    = 0u;
@@ -712,10 +704,9 @@ void EffectRegistry::dir_insert(u32 hash, u16 schemaId) noexcept {
     ensure_storage();
     u32 idx = hash & 1023u;
     for (u32 p = 0u; p < 1024u; ++p) {
-        const u32 cur = dir_->hashes[idx];
+        const u32 cur = static_cast<u32>((*dir_)[idx]);
         if (cur == 0u || cur == hash) {
-            dir_->hashes[idx] = hash;
-            dir_->schemaIds[idx] = schemaId;
+            (*dir_)[idx] = (static_cast<u64>(schemaId) << 32) | static_cast<u64>(hash);
             return;
         }
         idx = (idx + 1u) & 1023u;
@@ -734,9 +725,10 @@ u16 EffectRegistry::find_by_hash(u32 canonHash) const noexcept {
     if (!dir_ || canonHash == 0u) return 0u;
     u32 idx = canonHash & 1023u;
     for (u32 p = 0u; p < 1024u; ++p) {
-        const u32 cur = dir_->hashes[idx];
+        const u64 word = (*dir_)[idx];
+        const u32 cur = static_cast<u32>(word);
         if (cur == 0u) return 0u;
-        if (cur == canonHash) return dir_->schemaIds[idx];
+        if (cur == canonHash) return static_cast<u16>(word >> 32);
         idx = (idx + 1u) & 1023u;
     }
     return 0u;
@@ -1042,7 +1034,7 @@ u16 EffectRegistry::register_glsl(
                 if (paramAliasUsed_ + 1u > paramAliases_.capacity()) [[unlikely]] {
                     paramAliases_.ensure_zeroed(paramAliasUsed_ + 1u);
                 }
-                paramAliases_[paramAliasUsed_++] = ParamAlias{ metaParams[i].aliasHash, pSlotIdx, schemaId };
+                paramAliases_[paramAliasUsed_++] = {{ metaParams[i].aliasHash, (static_cast<u32>(schemaId) << 16) | pSlotIdx }};
             }
             if (gateRegIdx == 0xFFu && pu.compCount == 1u && pu.kind == ParamKind::Float &&
                 (str_ieq_contains(pu.name, pu.nameLen, "intensity") ||
@@ -1079,7 +1071,7 @@ u16 EffectRegistry::register_glsl(
                 if (passUsed_ + 1u > passes_.capacity()) [[unlikely]] {
                     passes_.ensure_zeroed(passUsed_ + 1u);
                 }
-                passes_[passUsed_++] = PassSlice{ curPassNameHash, dstOff, blen, schemaId, 0u };
+                passes_[passUsed_++] = {{ curPassNameHash, dstOff, blen, static_cast<u32>(schemaId) }};
                 ++storedPasses;
             };
 
@@ -1129,7 +1121,7 @@ u16 EffectRegistry::register_glsl(
         sc.effectHash     = effectHash;
         sc.aliasHash      = (aliasHash != 0u) ? aliasHash : headerAliasHash;
         sc.defaultRegOff  = defRegOff;
-        sc.glslFnOff      = passes_[passBegin].srcOff;
+        sc.glslFnOff      = passes_[passBegin][1];
         sc.glslFnLen      = 0u; // Multi-pass: passes live in passes_[passBegin .. passBegin+passCount)
         sc.nameOff        = schemaNameOff;
         sc.schemaId       = schemaId;
@@ -1161,50 +1153,50 @@ u16 EffectRegistry::register_glsl(
 
     // 2. Extract #ifdef FRAGMENT block
     const RawSlice frag = extract_fragment_section(glslSource, glslLen);
-    if (frag.len == 0u) return 0u;
+    if (frag.size() == 0u) return 0u;
 
     // 3. Locate `void main()` (or `vec2 fx_main` / `vec4 fx_main`)
-    u32 mainDeclPos = frag.len;
-    u32 mainOpenBrace = frag.len;
-    u32 mainCloseBrace = frag.len;
+    u32 mainDeclPos = static_cast<u32>(frag.size());
+    u32 mainOpenBrace = static_cast<u32>(frag.size());
+    u32 mainCloseBrace = static_cast<u32>(frag.size());
     bool isCustomFxMain = false;
     {
-        for (u32 i = 0u; i + 4u < frag.len; ++i) {
-            if (!is_ident_start(frag.ptr[i])) continue;
-            if (i > 0u && is_ident_char(frag.ptr[i - 1u])) continue;
+        for (u32 i = 0u; i + 4u < frag.size(); ++i) {
+            if (!is_ident_start(frag.data()[i])) continue;
+            if (i > 0u && is_ident_char(frag.data()[i - 1u])) continue;
             const u32 ts = i;
-            while (i < frag.len && is_ident_char(frag.ptr[i])) ++i;
+            while (i < frag.size() && is_ident_char(frag.data()[i])) ++i;
             const u32 tl = i - ts;
-            if (str_eq_n(frag.ptr + ts, tl, "main") || str_eq_n(frag.ptr + ts, tl, "fx_main")) {
+            if (str_eq_n(frag.data() + ts, tl, "main") || str_eq_n(frag.data() + ts, tl, "fx_main")) {
                 u32 p = i;
-                while (p < frag.len && is_space(frag.ptr[p])) ++p;
-                if (p < frag.len && frag.ptr[p] == '(') {
+                while (p < frag.size() && is_space(frag.data()[p])) ++p;
+                if (p < frag.size() && frag.data()[p] == '(') {
                     // Find matching ')'
                     i32 par = 1;
                     ++p;
-                    while (p < frag.len && par > 0) {
-                        if (frag.ptr[p] == '(') ++par;
-                        else if (frag.ptr[p] == ')') --par;
+                    while (p < frag.size() && par > 0) {
+                        if (frag.data()[p] == '(') ++par;
+                        else if (frag.data()[p] == ')') --par;
                         ++p;
                     }
-                    while (p < frag.len && is_space(frag.ptr[p])) ++p;
-                    if (p < frag.len && frag.ptr[p] == '{') {
+                    while (p < frag.size() && is_space(frag.data()[p])) ++p;
+                    if (p < frag.size() && frag.data()[p] == '{') {
                         // Walk back to start of line containing return type
                         u32 ls = ts;
-                        while (ls > 0u && frag.ptr[ls - 1u] != '\n') --ls;
+                        while (ls > 0u && frag.data()[ls - 1u] != '\n') --ls;
                         mainDeclPos = ls;
                         mainOpenBrace = p;
-                        isCustomFxMain = str_eq_n(frag.ptr + ts, tl, "fx_main");
+                        isCustomFxMain = str_eq_n(frag.data() + ts, tl, "fx_main");
                         // Find matching '}'
                         i32 depth = 1;
                         u32 q = p + 1u;
-                        while (q < frag.len && depth > 0) {
-                            if (frag.ptr[q] == '/' && q + 1u < frag.len && frag.ptr[q + 1u] == '/') {
-                                while (q < frag.len && frag.ptr[q] != '\n') ++q;
+                        while (q < frag.size() && depth > 0) {
+                            if (frag.data()[q] == '/' && q + 1u < frag.size() && frag.data()[q + 1u] == '/') {
+                                while (q < frag.size() && frag.data()[q] != '\n') ++q;
                                 continue;
                             }
-                            if (frag.ptr[q] == '{') ++depth;
-                            else if (frag.ptr[q] == '}') {
+                            if (frag.data()[q] == '{') ++depth;
+                            else if (frag.data()[q] == '}') {
                                 --depth;
                                 if (depth == 0) { mainCloseBrace = q; break; }
                             }
@@ -1216,7 +1208,7 @@ u16 EffectRegistry::register_glsl(
             }
         }
     }
-    if (mainOpenBrace >= mainCloseBrace || mainCloseBrace >= frag.len) return 0u;
+    if (mainOpenBrace >= mainCloseBrace || mainCloseBrace >= frag.size()) return 0u;
 
     // 4. Parse preamble (before mainDeclPos): uniforms, samplers, global scratch vars
     MultiArray<ParsedUniform, 96>   uniforms{};
@@ -1237,17 +1229,17 @@ u16 EffectRegistry::register_glsl(
         i32 skipFnBrace = 0;
         while (pos < mainDeclPos) {
             const u32 ls = pos;
-            while (pos < mainDeclPos && frag.ptr[pos] != '\n') ++pos;
+            while (pos < mainDeclPos && frag.data()[pos] != '\n') ++pos;
             const u32 le = pos;
-            if (pos < mainDeclPos && frag.ptr[pos] == '\n') ++pos;
+            if (pos < mainDeclPos && frag.data()[pos] == '\n') ++pos;
 
             u32 t = ls;
-            while (t < le && is_space(frag.ptr[t])) ++t;
+            while (t < le && is_space(frag.data()[t])) ++t;
             u32 e = le;
-            while (e > t && is_space(frag.ptr[e - 1u])) --e;
+            while (e > t && is_space(frag.data()[e - 1u])) --e;
             const u32 rem = e - t;
             if (rem == 0u) continue;
-            const char* line = frag.ptr + t;
+            const char* line = frag.data() + t;
 
             // Skip helper functions like `int op_not(...) { ... }` (already provided globally in kGlslHeader!)
             if (skipFnBrace > 0) {
@@ -1537,7 +1529,7 @@ u16 EffectRegistry::register_glsl(
                 if (paramAliasUsed_ + 1u > paramAliases_.capacity()) [[unlikely]] {
                     paramAliases_.ensure_zeroed(paramAliasUsed_ + 1u);
                 }
-                paramAliases_[paramAliasUsed_++] = ParamAlias{ matchedAlias, pSlotIdx, schemaId };
+                paramAliases_[paramAliasUsed_++] = {{ matchedAlias, (static_cast<u32>(schemaId) << 16) | pSlotIdx }};
             }
             // Apply caller-supplied catalog defaults if matched
             for (u32 d = 0u; d < defaultCount; ++d) {
@@ -1567,7 +1559,7 @@ u16 EffectRegistry::register_glsl(
     }
 
     // 7. Analyze body for Fusion Algebra (ABI_UV / ABI_SAMPLE / ABI_COLOR, Domain, Traits, Aux)
-    const char* bodyPtr = frag.ptr + mainOpenBrace + 1u;
+    const char* bodyPtr = frag.data() + mainOpenBrace + 1u;
     const u32   bodyLen = mainCloseBrace - mainOpenBrace - 1u;
     u32  srcSamples = 0u;
     bool allPlainUv = true;
@@ -1735,7 +1727,7 @@ u16 EffectRegistry::register_glsl(
     // Emit global scratch vars (u_xlat*) strictly inside local function scope -> 0 collision on fusion!
     for (u32 i = 0u; i < globalCount; ++i) {
         w.push("    ");
-        w.push_n(globals[i].line, globals[i].lineLen);
+        w.push_n(globals[i].data(), static_cast<u32>(globals[i].size()));
         w.push("\n");
     }
 
@@ -1856,8 +1848,10 @@ const EffectOption* EffectRegistry::find_option(u16 schemaId, u32 keyCanonHash, 
     if (paramAliases_.data()) {
         for (u32 i = 0u; i < paramAliasUsed_; ++i) {
             const ParamAlias& pa = paramAliases_[i];
-            if (pa.schemaId == schemaId && pa.aliasHash == keyCanonHash && pa.paramIdx < paramUsed_) {
-                const EffectOption& o = params_[pa.paramIdx];
+            const u16 paSid = static_cast<u16>(pa[1] >> 16);
+            const u16 paIdx = static_cast<u16>(pa[1] & 0xFFFFu);
+            if (paSid == schemaId && pa[0] == keyCanonHash && paIdx < paramUsed_) {
+                const EffectOption& o = params_[paIdx];
                 if (o.groupId == groupId && o.kind != static_cast<u8>(ParamKind::Group)) {
                     return &o;
                 }
@@ -1875,8 +1869,10 @@ const EffectOption* EffectRegistry::find_option(u16 schemaId, u32 keyCanonHash, 
         if (paramAliases_.data()) {
             for (u32 i = 0u; i < paramAliasUsed_; ++i) {
                 const ParamAlias& pa = paramAliases_[i];
-                if (pa.schemaId == schemaId && pa.aliasHash == keyCanonHash && pa.paramIdx < paramUsed_) {
-                    const EffectOption& o = params_[pa.paramIdx];
+                const u16 paSid = static_cast<u16>(pa[1] >> 16);
+                const u16 paIdx = static_cast<u16>(pa[1] & 0xFFFFu);
+                if (paSid == schemaId && pa[0] == keyCanonHash && paIdx < paramUsed_) {
+                    const EffectOption& o = params_[paIdx];
                     if (o.kind != static_cast<u8>(ParamKind::Group)) return &o;
                 }
             }
@@ -1901,8 +1897,10 @@ const EffectOption* EffectRegistry::find_group(u16 schemaId, u32 keyCanonHash) c
     if (paramAliases_.data()) {
         for (u32 i = 0u; i < paramAliasUsed_; ++i) {
             const ParamAlias& pa = paramAliases_[i];
-            if (pa.schemaId == schemaId && pa.aliasHash == keyCanonHash && pa.paramIdx < paramUsed_) {
-                const EffectOption& o = params_[pa.paramIdx];
+            const u16 paSid = static_cast<u16>(pa[1] >> 16);
+            const u16 paIdx = static_cast<u16>(pa[1] & 0xFFFFu);
+            if (paSid == schemaId && pa[0] == keyCanonHash && paIdx < paramUsed_) {
+                const EffectOption& o = params_[paIdx];
                 if (o.kind == static_cast<u8>(ParamKind::Group)) return &o;
             }
         }
@@ -1930,7 +1928,7 @@ const OptionEnumEntry* EffectRegistry::enum_entries(const EffectOption& opt) con
 Span<const char> EffectRegistry::pass_source_by_index(u16 passIdx) const noexcept {
     if (!passes_.data() || !glslPool_.data() || passIdx >= passUsed_) return {};
     const PassSlice& ps = passes_[passIdx];
-    return Span<const char>{ glslPool_.data() + ps.srcOff, ps.srcLen };
+    return Span<const char>{ glslPool_.data() + ps[1], ps[2] };
 }
 
 Span<const char> EffectRegistry::find_pass_source(u16 schemaId, u32 passNameHash) const noexcept {
@@ -1943,8 +1941,8 @@ Span<const char> EffectRegistry::find_pass_source(u16 schemaId, u32 passNameHash
     const u32 begin = sc.passBegin;
     const u32 end   = min<u32>(passUsed_, begin + static_cast<u32>(sc.passCount));
     for (u32 i = begin; i < end; ++i) {
-        if (passes_[i].schemaId == schemaId && passes_[i].nameHash == passNameHash) {
-            return Span<const char>{ glslPool_.data() + passes_[i].srcOff, passes_[i].srcLen };
+        if (static_cast<u16>(passes_[i][3] & 0xFFFFu) == schemaId && passes_[i][0] == passNameHash) {
+            return Span<const char>{ glslPool_.data() + passes_[i][1], passes_[i][2] };
         }
     }
     return {};
@@ -2028,7 +2026,7 @@ u16 EffectRegistry::store_pass_source(u16 schemaId, u32 nameHash, const char* sr
         passes_.ensure_zeroed(passUsed_ + 1u);
     }
     const u16 idx = static_cast<u16>(passUsed_++);
-    passes_[idx] = PassSlice{ nameHash, dstOff, len, schemaId, 0u };
+    passes_[idx] = {{ nameHash, dstOff, len, static_cast<u32>(schemaId) }};
     return idx;
 }
 
@@ -2087,14 +2085,14 @@ namespace {
 inline bool parse_hex_color(const char* s, float out[4], bool toLinear) noexcept {
     if (!s || !s[0]) return false;
     ColorRGBA c;
-    if (!ColorRGBA::parse_hex(StringSpan::from_cstr(s), c)) return false;
+    if (!rgba::parse_hex(StringSpan::from_cstr(s), c)) return false;
     auto srgb2lin = [](float v) noexcept -> float {
         return (v <= 0.04045f) ? (v / 12.92f) : std::pow((v + 0.055f) / 1.055f, 2.4f);
     };
-    out[0] = toLinear ? srgb2lin(c.r) : c.r;
-    out[1] = toLinear ? srgb2lin(c.g) : c.g;
-    out[2] = toLinear ? srgb2lin(c.b) : c.b;
-    out[3] = c.a;
+    out[0] = toLinear ? srgb2lin(c.x) : c.x;
+    out[1] = toLinear ? srgb2lin(c.y) : c.y;
+    out[2] = toLinear ? srgb2lin(c.z) : c.z;
+    out[3] = c.w;
     return true;
 }
 
@@ -2223,7 +2221,7 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
                     if (params_[pi].nameHash == uHash || params_[pi].nameHash == kHash) {
                         if (kHash != params_[pi].nameHash) {
                             if (paramAliasUsed_ + 1u > paramAliases_.capacity()) paramAliases_.ensure_zeroed(paramAliasUsed_ + 1u);
-                            paramAliases_[paramAliasUsed_++] = ParamAlias{ kHash, static_cast<u16>(pi), sid };
+                            paramAliases_[paramAliasUsed_++] = {{ kHash, (static_cast<u32>(sid) << 16) | static_cast<u16>(pi) }};
                         }
                         if (jr.field(os, "range", ks, ke) && jr.isArray(ks, ke)) {
                             u32 rp = ks + 1u, rs = 0u, re = 0u;
@@ -2241,7 +2239,7 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
                             while (jr.nextArrayValue(ap2, ke, as2, ae2)) {
                                 if (jr.readStringValue(as2, ae2, ab2.data(), 64u) && ab2[0]) {
                                     if (paramAliasUsed_ + 1u > paramAliases_.capacity()) paramAliases_.ensure_zeroed(paramAliasUsed_ + 1u);
-                                    paramAliases_[paramAliasUsed_++] = ParamAlias{ fnv1a_canon(ab2.data()), static_cast<u16>(pi), sid };
+                                    paramAliases_[paramAliasUsed_++] = {{ fnv1a_canon(ab2.data()), (static_cast<u32>(sid) << 16) | static_cast<u16>(pi) }};
                                 }
                             }
                         }
@@ -2524,7 +2522,7 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
             while (jr.nextArrayValue(ap2, fE, es, ee)) {
                 if (jr.readStringValue(es, ee, strB.data(), 64u) && strB[0]) {
                     if (paramAliasUsed_ + 1u > paramAliases_.capacity()) paramAliases_.ensure_zeroed(paramAliasUsed_ + 1u);
-                    paramAliases_[paramAliasUsed_++] = ParamAlias{ fnv1a_canon(strB.data()), pSlotIdx, schemaId };
+                    paramAliases_[paramAliasUsed_++] = {{ fnv1a_canon(strB.data()), (static_cast<u32>(schemaId) << 16) | pSlotIdx }};
                 }
             }
         }
@@ -2899,15 +2897,14 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
     // 6. Parse RenderGraph Passes + Extract referenced .glsl files from ZIP
     const u16 passSliceBegin = static_cast<u16>(passUsed_);
     u8 storedPassSlices = 0u;
-    struct FilePassCache { u32 pathHash; u16 passIdx; };
-    MultiArray<FilePassCache, 32> loadedShaders{};
+    MultiArray<MultiArray<u32, 2>, 32> loadedShaders{}; // [0]=pathHash, [1]=passIdx
     u32 loadedShaderCnt = 0u;
 
     auto load_zip_shader = [&](const char* relPath) noexcept -> u16 {
         if (!relPath || !relPath[0]) return 0xFFFFu;
         const u32 ph = fnv1a_lower(relPath);
         for (u32 i = 0u; i < loadedShaderCnt; ++i) {
-            if (loadedShaders[i].pathHash == ph) return loadedShaders[i].passIdx;
+            if (loadedShaders[i][0] == ph) return static_cast<u16>(loadedShaders[i][1]);
         }
         zip::ZipEntry se{};
         if (!zv.find(relPath, se) || se.uncompSize == 0u || se.uncompSize > SHADER_SCRATCH_CAP) return 0xFFFFu;
@@ -2919,7 +2916,7 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
         const u16 pidx = store_pass_source(schemaId, fnv1a_canon(relPath), buf.get(), static_cast<u32>(outL));
         if (pidx != 0xFFFFu) {
             ++storedPassSlices;
-            if (loadedShaderCnt < 32u) loadedShaders[loadedShaderCnt++] = FilePassCache{ ph, pidx };
+            if (loadedShaderCnt < 32u) loadedShaders[loadedShaderCnt++] = {{ ph, pidx }};
         }
         return pidx;
     };
@@ -3322,7 +3319,7 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
     sc.effectHash     = effectHash;
     sc.aliasHash      = (aliasCnt > 0u) ? aliasHashes[0] : 0u;
     sc.defaultRegOff  = defRegOff;
-    sc.glslFnOff      = (storedPassSlices > 0u) ? passes_[passSliceBegin].srcOff : 0u;
+    sc.glslFnOff      = (storedPassSlices > 0u) ? passes_[passSliceBegin][1] : 0u;
     sc.glslFnLen      = 0u;
     sc.nameOff        = schemaNameOff;
     sc.schemaId       = schemaId;
@@ -3361,7 +3358,7 @@ u16 EffectRegistry::ensure_builtin(u32 canonHash) noexcept {
         for (u32 pi = sc.paramBegin; pi < static_cast<u32>(sc.paramBegin) + sc.paramCount; ++pi) {
             if (params_[pi].nameHash == kh || params_[pi].uniformHash == kh) {
                 if (paramAliasUsed_ + 1u > paramAliases_.capacity()) paramAliases_.ensure_zeroed(paramAliasUsed_ + 1u);
-                paramAliases_[paramAliasUsed_++] = ParamAlias{ fnv1a_canon(aliasKey), static_cast<u16>(pi), sid };
+                paramAliases_[paramAliasUsed_++] = {{ fnv1a_canon(aliasKey), (static_cast<u32>(sid) << 16) | static_cast<u16>(pi) }};
                 break;
             }
         }

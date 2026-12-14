@@ -19,7 +19,9 @@
 #include "types.h"
 #include "ds.h"
 #include "calc.h"
+#include "core/tensor.h"
 #include "timeline/position.h"
+#include <bit>
 #include <cmath>
 #include <cstring>
 
@@ -38,10 +40,6 @@ enum QuadCmdFlag : u16 {
     QCMD_ROOT_FOLDED = 1u << 8, // Stream-level: quad[0] is fullscreen opaque ROOT_SLOT_SENTINEL solid color
     QCMD_MULTI_TEX   = 1u << 9, // Stream-level: >= 2 distinct non-zero textureIds in texIds_[]
     QCMD_HAS_PROJ    = 1u << 10 // Stream-level: >= 1 quad has a Projective-stage Spec (Central Projection)
-};
-
-struct AlwaysNonOpaqueTex {
-    [[nodiscard]] constexpr bool operator()(u32) const noexcept { return false; }
 };
 
 // Compact 8-byte Cold/Structural Quad Metadata (8 quads / 1 L1 cacheline, 0B dead padding!)
@@ -116,25 +114,13 @@ public:
         clear_soa_tail(0u);
     }
 
-    struct Area {
-        u32   opaqueCount        = 0u;
-        float opaqueArea         = 0.0f;
-        float totalArea          = 0.0f;
-        bool  hasFullCoverOpaque = false;
-    };
-
-    // Eager Monoid Summary updated ONLY at stream mutation points (0 lazy cache fields, 0 if-checks on read!)
-    struct Summary {
-        u64   auxMask            = 0ULL;
-        u32   opaqueNonRootCount = 0u;
-        float opaqueAreaNonRoot  = 0.0f;
-        float totalAreaNonRoot   = 0.0f;
-        float maxOpaqueFrom1     = 0.0f;
-        float maxOpaqueFrom2     = 0.0f;
-        float opaqueAreaRoot     = 0.0f;
-        float totalAreaRoot      = 0.0f;
-        u16   capsMask           = 0u;
-    };
+    // Anonymous Area Packet (16B Vec4f): { opaqueArea, totalArea, bit(opaqueCount), hasFullCover(0|1) }
+    using Area = Vec4f;
+    // Anonymous Eager Monoid Summary (48B Block<8, 1>):
+    //   bits.words[0]   = auxMask,   active.words[0] = capsMask
+    //   reg[0] = u32 opaqueNonRootCount, reg[1] = opaqueAreaNonRoot, reg[2] = totalAreaNonRoot,
+    //   reg[3] = maxOpaqueFrom1, reg[4] = maxOpaqueFrom2, reg[5] = opaqueAreaRoot, reg[6] = totalAreaRoot
+    using Summary = Block<8, 1>;
 
     [[nodiscard]] inline bool has_sentinel() const noexcept {
         return meta_.capacity() > count_ && meta_[count_].opCode == static_cast<u8>(CMD_SENTINEL_END);
@@ -146,46 +132,48 @@ public:
     [[nodiscard]] inline u32 topo_gen() const noexcept { return streamTopoGen_; }
     [[nodiscard]] inline const SlotMask& emitted_bb() const noexcept { return lastEmittedBB_; }
     [[nodiscard]] inline u16 cmd_index_of(u32 slot) const noexcept { return slotToCmd_[slot]; }
-    [[nodiscard]] inline const Vec4f*    rect4_data() const noexcept { return rect4_.data(); }
-    [[nodiscard]] inline const Vec4f*    xform4_data() const noexcept { return xform4_.data(); }
-    [[nodiscard]] inline const Vec4f*    color4_data() const noexcept { return color4_.data(); }
+    [[nodiscard]] inline const Vec4f*    rect4_data() const noexcept { return stream_.v4_data<0>(); }
+    [[nodiscard]] inline const Vec4f*    xform4_data() const noexcept { return stream_.v4_data<1>(); }
+    [[nodiscard]] inline const Vec4f*    color4_data() const noexcept { return stream_.v4_data<2>(); }
     [[nodiscard]] inline const QuadMeta* meta_data() const noexcept { return meta_.data(); }
-    [[nodiscard]] inline const u8*       flags_data() const noexcept { return flags_.data(); }
-    [[nodiscard]] inline const u32*      tex_ids_data() const noexcept { return texIds_.data(); }
-    [[nodiscard]] inline const Vec4f&    rect4_at(u32 idx) const noexcept { return rect4_[idx]; }
-    [[nodiscard]] inline const Vec4f&    xform4_at(u32 idx) const noexcept { return xform4_[idx]; }
-    [[nodiscard]] inline const Vec4f&    color4_at(u32 idx) const noexcept { return color4_[idx]; }
+    [[nodiscard]] inline const u8*       flags_data() const noexcept { return stream_.u8_data<0>(); }
+    [[nodiscard]] inline const u32*      tex_ids_data() const noexcept { return stream_.u32_data<0>(); }
+    [[nodiscard]] inline const Vec4f&    rect4_at(u32 idx) const noexcept { return stream_.v4<0>(idx); }
+    [[nodiscard]] inline const Vec4f&    xform4_at(u32 idx) const noexcept { return stream_.v4<1>(idx); }
+    [[nodiscard]] inline const Vec4f&    color4_at(u32 idx) const noexcept { return stream_.v4<2>(idx); }
     [[nodiscard]] inline const QuadMeta& meta_at(u32 idx) const noexcept { return meta_[idx]; }
-    [[nodiscard]] inline u32             tex_id_at(u32 idx) const noexcept { return texIds_[idx]; }
+    [[nodiscard]] inline u32             tex_id_at(u32 idx) const noexcept { return stream_.u32_at<0>(idx); }
     [[nodiscard]] inline QuadPlanes      planes() const noexcept {
-        return QuadPlanes{ rect4_.data(), xform4_.data(), color4_.data(), meta_.data(), flags_.data(), texIds_.data() };
+        return QuadPlanes{ stream_.v4_data<0>(), stream_.v4_data<1>(), stream_.v4_data<2>(), meta_.data(), stream_.u8_data<0>(), stream_.u32_data<0>() };
     }
     [[nodiscard]] inline Rect<float> viewport_aabb(u32 idx) const noexcept {
         return planes().viewport_aabb(idx);
     }
 
     // Pure Branchless O(1) Readers (Summary is maintained eagerly on rebuild/patch!)
-    [[nodiscard]] [[gnu::always_inline]] inline u16 stream_caps_mask() const noexcept { return summary_.capsMask; }
-    [[nodiscard]] [[gnu::always_inline]] inline u64 stream_aux_mask() const noexcept  { return summary_.auxMask; }
+    [[nodiscard]] [[gnu::always_inline]] inline u16 stream_caps_mask() const noexcept { return static_cast<u16>(summary_.active.words[0]); }
+    [[nodiscard]] [[gnu::always_inline]] inline u64 stream_aux_mask() const noexcept  { return summary_.bits.words[0]; }
 
     [[nodiscard]] [[gnu::always_inline]] inline Area stream_area_stats(
         float screenArea, bool rootFolded, u16 = 0u
     ) const noexcept {
-        if ((summary_.capsMask & QCMD_OPAQUE) == 0u) return Area{};
+        if ((stream_caps_mask() & QCMD_OPAQUE) == 0u) return Area{};
         const float thr = screenArea * 0.85f;
+        const u32 nonRootCnt = summary_.get_value<u32, 0>();
         if (rootFolded) {
             return Area{
-                summary_.opaqueNonRootCount,
-                summary_.opaqueAreaNonRoot,
-                summary_.totalAreaNonRoot,
-                summary_.maxOpaqueFrom2 >= thr
+                summary_.reg[1],
+                summary_.reg[2],
+                std::bit_cast<float>(nonRootCnt),
+                (summary_.reg[4] >= thr) ? 1.0f : 0.0f
             };
         }
+        const u32 totCnt = nonRootCnt + ((summary_.reg[5] > 0.0f) ? 1u : 0u);
         return Area{
-            summary_.opaqueNonRootCount + ((summary_.opaqueAreaRoot > 0.0f) ? 1u : 0u),
-            summary_.opaqueAreaNonRoot + summary_.opaqueAreaRoot,
-            summary_.totalAreaNonRoot  + summary_.totalAreaRoot,
-            summary_.maxOpaqueFrom1 >= thr
+            summary_.reg[1] + summary_.reg[5],
+            summary_.reg[2] + summary_.reg[6],
+            std::bit_cast<float>(totCnt),
+            (summary_.reg[3] >= thr) ? 1.0f : 0.0f
         };
     }
 
@@ -206,11 +194,11 @@ public:
             const float bounded = clamp(scaled, -2147483640.0f, 2147483640.0f);
             hash = (hash ^ static_cast<u32>(static_cast<i32>(bounded))) * FNV1A_32_PRIME;
         };
-        const Vec4f* const rects = rect4_.data();
-        const Vec4f* const xforms = xform4_.data();
-        const Vec4f* const colors = color4_.data();
+        const Vec4f* const rects = stream_.v4_data<0>();
+        const Vec4f* const xforms = stream_.v4_data<1>();
+        const Vec4f* const colors = stream_.v4_data<2>();
         const QuadMeta* const metas = meta_.data();
-        const u32* const texIds = texIds_.data();
+        const u32* const texIds = stream_.u32_data<0>();
         for (u32 idx = 0u; idx < safeCount && metas[idx].opCode != static_cast<u8>(CMD_SENTINEL_END); ++idx) {
             const Vec4f& r = rects[idx];
             const Vec4f& c = colors[idx];
@@ -242,7 +230,25 @@ public:
         );
     }
 
-    template <typename Mask, typename TextBinderFn, typename TexLookupFn, typename TexOpaqueFn = AlwaysNonOpaqueTex>
+    template <typename Mask, typename TextBinderFn, typename TexLookupFn>
+    inline u32 build_from_position(
+        Position<Mask>& pos,
+        const StateInfo<Mask>& st,
+        u32 width,
+        u32 height,
+        double nowMs,
+        TextBinderFn&& textBinder,
+        TexLookupFn&& texLookup
+    ) noexcept {
+        return build_from_position(
+            pos, st, width, height, nowMs,
+            static_cast<TextBinderFn&&>(textBinder),
+            static_cast<TexLookupFn&&>(texLookup),
+            [](u32) noexcept -> bool { return false; }
+        );
+    }
+
+    template <typename Mask, typename TextBinderFn, typename TexLookupFn, typename TexOpaqueFn>
     inline u32 build_from_position(
         Position<Mask>& pos,
         const StateInfo<Mask>& st,
@@ -251,7 +257,7 @@ public:
         double nowMs,
         TextBinderFn&& textBinder,
         TexLookupFn&& texLookup,
-        TexOpaqueFn&& isTexOpaque = {}
+        TexOpaqueFn&& isTexOpaque
     ) noexcept {
         assert(width > 0u && height > 0u);
 
@@ -305,35 +311,19 @@ public:
 
 private:
     inline void ensure_stream_capacity(u32 minCmds) noexcept {
-        if (rect4_.capacity() < minCmds + 2u) [[unlikely]] {
-            const u32 cap = minCmds + 2u;
-            rect4_.ensure_zeroed(cap);
-            xform4_.ensure_zeroed(cap);
-            color4_.ensure_zeroed(cap);
-            meta_.ensure_zeroed(cap);
-        }
-        if (flags_.capacity() < minCmds + 16u) [[unlikely]] {
-            flags_.ensure_zeroed((minCmds + 31u) & ~15u);
-        }
-        if (texIds_.capacity() < minCmds + 12u) [[unlikely]] {
-            texIds_.ensure_zeroed((minCmds + 15u) & ~3u);
+        stream_.ensure(minCmds);
+        if (meta_.capacity() < minCmds + 2u) [[unlikely]] {
+            meta_.ensure_zeroed(minCmds + 2u);
         }
     }
 
     [[gnu::always_inline]] inline void write_sentinel(u32 idx) noexcept {
         meta_[idx] = QuadMeta{ ROOT_SLOT_SENTINEL, 0u, static_cast<u8>(CMD_SENTINEL_END), 0u, 0u, 0u };
-        rect4_[idx] = Vec4f{ 0.0f, 0.0f, 0.0f, 0.0f };
+        stream_.v4<0>(idx) = Vec4f{ 0.0f, 0.0f, 0.0f, 0.0f };
     }
 
     [[gnu::always_inline]] inline void clear_soa_tail(u32 n) noexcept {
-#if defined(__wasm_simd128__)
-        const v128_t z = wasm_i32x4_splat(0);
-        wasm_v128_store(flags_.data() + n, z);
-        wasm_v128_store(texIds_.data() + n, z);
-#else
-        for (u32 k = 0u; k < 16u; ++k) flags_[n + k] = 0u;
-        for (u32 k = 0u; k < 4u; ++k)  texIds_[n + k] = 0u;
-#endif
+        stream_.clear_tail(n);
     }
 
     // Shared 128-bit SIMD Pure-Box Projection + 6-way Viewport Bounds Check (SSOT for REGIME_PLAN & PATCH_DIRECT!)
@@ -376,20 +366,15 @@ private:
     }
 
     inline void recompute_area_summary() noexcept {
-        summary_.opaqueNonRootCount = 0u;
-        summary_.opaqueAreaNonRoot  = 0.0f;
-        summary_.totalAreaNonRoot   = 0.0f;
-        summary_.maxOpaqueFrom1     = 0.0f;
-        summary_.maxOpaqueFrom2     = 0.0f;
-        summary_.opaqueAreaRoot     = 0.0f;
-        summary_.totalAreaRoot      = 0.0f;
+        summary_.set_value<0>(0u);
+        for (usize k = 1u; k < 7u; ++k) summary_.reg[k] = 0.0f;
         const u32 n = count_;
-        if (n == 0u || (summary_.capsMask & QCMD_OPAQUE) == 0u) return;
-        const Vec4f* const rects = rect4_.data();
-        const u8*    const fl    = flags_.data();
+        if (n == 0u || (stream_caps_mask() & QCMD_OPAQUE) == 0u) return;
+        const Vec4f* const rects = stream_.v4_data<0>();
+        const u8*    const fl    = stream_.u8_data<0>();
         const float a0 = rects[0].z * rects[0].w;
-        summary_.totalAreaRoot  = a0;
-        summary_.opaqueAreaRoot = ((fl[0] & QCMD_OPAQUE) != 0u) ? a0 : 0.0f;
+        summary_.reg[6] = a0;
+        summary_.reg[5] = ((fl[0] & QCMD_OPAQUE) != 0u) ? a0 : 0.0f;
         u32 opCnt = 0u;
         float opArea = 0.0f, totArea = 0.0f, max1 = 0.0f, max2 = 0.0f;
         for (u32 ci = 1u; ci < n; ++ci) {
@@ -402,58 +387,21 @@ private:
                 if (ci >= 2u && a > max2) max2 = a;
             }
         }
-        summary_.opaqueNonRootCount = opCnt;
-        summary_.opaqueAreaNonRoot  = opArea;
-        summary_.totalAreaNonRoot   = totArea;
-        summary_.maxOpaqueFrom1     = max1;
-        summary_.maxOpaqueFrom2     = max2;
+        summary_.set_value<0>(opCnt);
+        summary_.reg[1] = opArea;
+        summary_.reg[2] = totArea;
+        summary_.reg[3] = max1;
+        summary_.reg[4] = max2;
     }
 
-    // Eager Single-Pass Monoid Summary (called ONLY on rebuild / topology mutation — 0 lazy cache checks!)
+    // Eager Single-Pass Monoid Summary (delegates SIMD128 folds to Tensor<3,1,1>!)
     inline void recompute_summary(const Specs& specs) noexcept {
         const u32 n = count_;
         if (n == 0u) { summary_ = Summary{}; return; }
-        const u8*       const fl  = flags_.data();
-        const u32*      const tex = texIds_.data();
-        const QuadMeta* const mt  = meta_.data();
-#if defined(__wasm_simd128__)
-        v128_t accF = wasm_i32x4_splat(0);
-        for (u32 i = 0u; i < n; i += 16u) accF = wasm_v128_or(accF, wasm_v128_load(fl + i));
-        accF = wasm_v128_or(accF, wasm_i64x2_shuffle(accF, accF, 1, 0));
-        const u64 f64 = static_cast<u64>(wasm_i64x2_extract_lane(accF, 0));
-        const u32 f32 = static_cast<u32>(f64 | (f64 >> 32));
-        const u32 f16 = f32 | (f32 >> 16);
-        u16 caps = static_cast<u16>((f16 | (f16 >> 8)) & 0x7Fu);
-
-        const v128_t vZero = wasm_i32x4_splat(0);
-        const v128_t vAllF = wasm_i32x4_splat(-1);
-        v128_t vMin = vAllF, vMax = vZero;
-        for (u32 i = 0u; i < n; i += 4u) {
-            const v128_t vt = wasm_v128_load(tex + i);
-            vMin = wasm_u32x4_min(vMin, wasm_v128_bitselect(vt, vAllF, wasm_i32x4_ne(vt, vZero)));
-            vMax = wasm_u32x4_max(vMax, vt);
-        }
-        vMin = wasm_u32x4_min(vMin, wasm_i32x4_shuffle(vMin, vMin, 2, 3, 0, 1));
-        vMin = wasm_u32x4_min(vMin, wasm_i32x4_shuffle(vMin, vMin, 1, 0, 3, 2));
-        vMax = wasm_u32x4_max(vMax, wasm_i32x4_shuffle(vMax, vMax, 2, 3, 0, 1));
-        vMax = wasm_u32x4_max(vMax, wasm_i32x4_shuffle(vMax, vMax, 1, 0, 3, 2));
-        if (static_cast<u32>(wasm_i32x4_extract_lane(vMin, 0)) < static_cast<u32>(wasm_i32x4_extract_lane(vMax, 0))) {
-            caps |= static_cast<u16>(QCMD_MULTI_TEX);
-        }
-#else
-        u16 caps = 0u;
-        u32 minTex = 0xFFFFFFFFu, maxTex = 0u;
-        for (u32 i = 0u; i < n; ++i) {
-            caps |= static_cast<u16>(fl[i]);
-            const u32 t = tex[i];
-            if (t != 0u) {
-                if (t < minTex) minTex = t;
-                if (t > maxTex) maxTex = t;
-            }
-        }
-        caps &= 0x7Fu;
-        if (minTex < maxTex) caps |= static_cast<u16>(QCMD_MULTI_TEX);
-#endif
+        const u8*       const fl = stream_.u8_data<0>();
+        const QuadMeta* const mt = meta_.data();
+        u16 caps = static_cast<u16>(stream_.or_reduce_u8<0>(n) & 0x7Fu);
+        if (stream_.has_multi_nonzero_u32<0>(n)) caps |= static_cast<u16>(QCMD_MULTI_TEX);
         u64 aux = 0ULL;
         if ((caps & QCMD_HAS_SPEC) != 0u) [[unlikely]] {
             const bool checkProj = specs.any_project();
@@ -487,14 +435,14 @@ private:
             (fl[0] & (QCMD_OPAQUE | QCMD_HAS_SPEC | QCMD_HW_BLEND | QCMD_HAS_UNITS | QCMD_HAS_SURFACE)) == QCMD_OPAQUE &&
             (m0.slot == ROOT_SLOT_SENTINEL ||
              (lw > 0u && lh > 0u &&
-              xform4_[0].z == 0.0f &&
-              rect4_[0].x <= 0.0f && rect4_[0].y <= 0.0f &&
-              (rect4_[0].x + rect4_[0].z) >= static_cast<float>(lw) &&
-              (rect4_[0].y + rect4_[0].w) >= static_cast<float>(lh)))) {
+              stream_.v4<1>(0).z == 0.0f &&
+              stream_.v4<0>(0).x <= 0.0f && stream_.v4<0>(0).y <= 0.0f &&
+              (stream_.v4<0>(0).x + stream_.v4<0>(0).z) >= static_cast<float>(lw) &&
+              (stream_.v4<0>(0).y + stream_.v4<0>(0).w) >= static_cast<float>(lh)))) {
             caps |= static_cast<u16>(QCMD_ROOT_FOLDED);
         }
-        summary_.capsMask = caps;
-        summary_.auxMask  = aux;
+        summary_.active.words[0] = caps;
+        summary_.bits.words[0]   = aux;
         recompute_area_summary();
     }
 
@@ -590,19 +538,19 @@ private:
                     height == static_cast<u32>(plan.bakedH) &&
                     curRootColor == plan.bakedRootColor, 1)) {
                 const u32 outCount = plan.bakedCount;
-                assert(rect4_.capacity() >= outCount + 2u && slotToCmd_.capacity() >= pos.capacity_slots());
+                assert(stream_.capacity() >= outCount + 2u && slotToCmd_.capacity() >= pos.capacity_slots());
                 const u32 b0 = plan.bakedBegin;
-                Vec4f*    const dRect  = rect4_.data();
-                Vec4f*    const dXform = xform4_.data();
-                Vec4f*    const dColor = color4_.data();
+                Vec4f*    const dRect  = stream_.v4_data<0>();
+                Vec4f*    const dXform = stream_.v4_data<1>();
+                Vec4f*    const dColor = stream_.v4_data<2>();
                 QuadMeta* const dMeta  = meta_.data();
-                u8*       const dFlags = flags_.data();
-                u32*      const dTex   = texIds_.data();
-                const Vec4f*    const sRect  = bakedRectPool_.data()  + b0;
-                const Vec4f*    const sXform = bakedXformPool_.data() + b0;
-                const Vec4f*    const sColor = bakedColorPool_.data() + b0;
-                const QuadMeta* const sMeta  = bakedMetaPool_.data()  + b0;
-                const u32*      const sTex   = bakedTexPool_.data()   + b0;
+                u8*       const dFlags = stream_.u8_data<0>();
+                u32*      const dTex   = stream_.u32_data<0>();
+                const Vec4f*    const sRect  = baked_.v4_data<0>()  + b0;
+                const Vec4f*    const sXform = baked_.v4_data<1>()  + b0;
+                const Vec4f*    const sColor = baked_.v4_data<2>()  + b0;
+                const QuadMeta* const sMeta  = bakedMetaPool_.data() + b0;
+                const u32*      const sTex   = baked_.u32_data<0>()  + b0;
 #if defined(__wasm_simd128__)
                 const v128_t z = wasm_i32x4_splat(0);
                 wasm_v128_store(dFlags, z);
@@ -707,7 +655,7 @@ private:
                 if (const Spec* sp = pos.specs().at(slot)) {
                     if ((sp->flags & spec_f::CANCEL) != 0u || sp->has_any_gpu_fx() || sp->auxMask != 0ULL) f |= QCMD_HAS_SPEC;
                     if (sp->hw_blend()) f |= QCMD_HW_BLEND;
-                    if (sp->needs_backdrop() || sp->gridN > 1u || sp->has_project()) f |= QCMD_NO_PULL;
+                    if (sp->needs_backdrop() || sp->gridN > 1u || sp->has_project() || blend_is_porter_duff(sp->blendVal)) f |= QCMD_NO_PULL;
                     if ((sp->flags & spec_f::CANCEL) != 0u || sp->hw_blend() || sp->needs_backdrop() ||
                         sp->gridN > 1u || sp->padPx != 0u || sp->has_project() ||
                         (sp->auxMask & (effect_algebra::AUX_MIP_PYRAMID | effect_algebra::AUX_HISTORY_RING)) != 0ULL ||
@@ -786,17 +734,17 @@ private:
         const auto commit_quad_sink = [&](u32 cmdIdx, u32 slot) noexcept {
 #if defined(__wasm_simd128__)
             const v128_t z = wasm_i32x4_splat(0);
-            wasm_v128_store(rect4_[cmdIdx].data(), z);
-            wasm_v128_store(xform4_[cmdIdx].data(), z);
-            wasm_v128_store(color4_[cmdIdx].data(), z);
+            wasm_v128_store(stream_.v4<0>(cmdIdx).data(), z);
+            wasm_v128_store(stream_.v4<1>(cmdIdx).data(), z);
+            wasm_v128_store(stream_.v4<2>(cmdIdx).data(), z);
 #else
-            rect4_[cmdIdx]  = Vec4f{0.0f, 0.0f, 0.0f, 0.0f};
-            xform4_[cmdIdx] = Vec4f{0.0f, 0.0f, 0.0f, 0.0f};
-            color4_[cmdIdx] = Vec4f{0.0f, 0.0f, 0.0f, 0.0f};
+            stream_.v4<0>(cmdIdx) = Vec4f{0.0f, 0.0f, 0.0f, 0.0f};
+            stream_.v4<1>(cmdIdx) = Vec4f{0.0f, 0.0f, 0.0f, 0.0f};
+            stream_.v4<2>(cmdIdx) = Vec4f{0.0f, 0.0f, 0.0f, 0.0f};
 #endif
-            meta_[cmdIdx]   = QuadMeta{ static_cast<u16>(slot), 0u, CMD_DRAW_RECT, QUAD_MODE_COLOR, 0u, 0u };
-            flags_[cmdIdx]  = 0u;
-            texIds_[cmdIdx] = 0u;
+            meta_[cmdIdx]            = QuadMeta{ static_cast<u16>(slot), 0u, CMD_DRAW_RECT, QUAD_MODE_COLOR, 0u, 0u };
+            stream_.u8_at<0>(cmdIdx) = 0u;
+            stream_.u32_at<0>(cmdIdx)= 0u;
         };
 
         const auto commit_quad_step2 = [&](
@@ -809,11 +757,11 @@ private:
             const EvalMeta& mt = evalMeta[slot];
             const float op = evalXform4[slot].y;
 #if defined(__wasm_simd128__)
-            wasm_v128_store(rect4_[cmdIdx].data(),  wasm_f32x4_make(quadX, quadY, quadW, quadH));
-            wasm_v128_store(xform4_[cmdIdx].data(), wasm_f32x4_make(pivotX, pivotY, rotRad, 0.0f));
+            wasm_v128_store(stream_.v4<0>(cmdIdx).data(), wasm_f32x4_make(quadX, quadY, quadW, quadH));
+            wasm_v128_store(stream_.v4<1>(cmdIdx).data(), wasm_f32x4_make(pivotX, pivotY, rotRad, 0.0f));
 #else
-            rect4_[cmdIdx]  = Vec4f{quadX, quadY, quadW, quadH};
-            xform4_[cmdIdx] = Vec4f{pivotX, pivotY, rotRad, 0.0f};
+            stream_.v4<0>(cmdIdx) = Vec4f{quadX, quadY, quadW, quadH};
+            stream_.v4<1>(cmdIdx) = Vec4f{pivotX, pivotY, rotRad, 0.0f};
 #endif
             // Stockfish unsigned ordinal range check: CMD_DRAW_IMAGE(4)..CMD_DRAW_VIDEO(5) in 1 sub + 1 cmp!
             static_assert(CMD_DRAW_VIDEO == CMD_DRAW_IMAGE + 1u, "CMD_DRAW_IMAGE..CMD_DRAW_VIDEO contiguous invariant");
@@ -821,18 +769,18 @@ private:
                 const u32 texId = texLookup(slot, mt.resourceId);
                 meta_[cmdIdx] = QuadMeta{ static_cast<u16>(slot), 0u, static_cast<u8>(mt.opCode), QUAD_MODE_TEXTURE, 1u, 0u };
 #if defined(__wasm_simd128__)
-                wasm_v128_store(color4_[cmdIdx].data(), wasm_f32x4_make(1.0f, 1.0f, 1.0f, op));
+                wasm_v128_store(stream_.v4<2>(cmdIdx).data(), wasm_f32x4_make(1.0f, 1.0f, 1.0f, op));
 #else
-                color4_[cmdIdx] = Vec4f{1.0f, 1.0f, 1.0f, op};
+                stream_.v4<2>(cmdIdx) = Vec4f{1.0f, 1.0f, 1.0f, op};
 #endif
-                texIds_[cmdIdx] = texId;
+                stream_.u32_at<0>(cmdIdx) = texId;
                 u8 fl = compute_slot_caps_flags(slot, 0u, QUAD_MODE_TEXTURE, texId, quadW, quadH, op);
                 if ((fl & (QCMD_HAS_SURFACE | QCMD_HAS_SPEC | QCMD_HAS_UNITS)) == 0u &&
                     texId != 0u && quadW > 0.0f && quadH > 0.0f &&
                     pos.pure_box_slots_bb().test_bit(slot)) {
                     fl |= QFLAG_PURE_BOX;
                 }
-                flags_[cmdIdx] = fl;
+                stream_.u8_at<0>(cmdIdx) = fl;
                 return;
             }
 
@@ -849,8 +797,8 @@ private:
                     texId = atlasTex;
                     rMode = QUAD_MODE_TEXT;
                     baseFlags = pos.flows().is_flow(slot) ? QCMD_FLOW_TEXT : 0u;
-                    const ColorRGBA pm = pos.resolve_slot_color(slot, nowTp).premultiply_alpha(op);
-                    cr = pm.r; cg = pm.g; cb = pm.b; ca = pm.a;
+                    const ColorRGBA pm = rgba::premult(pos.resolve_slot_color(slot, nowTp), op);
+                    cr = pm.x; cg = pm.y; cb = pm.z; ca = pm.w;
                     hasTextBg = ((pos.resolve_text_bg_color(slot) >> 24) != 0u) ? 1u : 0u;
                     handledText = true;
                 }
@@ -863,22 +811,22 @@ private:
                     rMode = (texId != 0u) ? QUAD_MODE_TEXTURE : QUAD_MODE_COLOR;
                     const bool hasStroke = pos.slot_block(slot).template get_value<bool, path_bit::HAS_STROKE, 1>();
                     if (!(hasStroke && texId != 0u)) {
-                        const ColorRGBA pm = pos.resolve_slot_color(slot, nowTp).premultiply_alpha(op);
-                        cr = pm.r; cg = pm.g; cb = pm.b; ca = pm.a;
+                        const ColorRGBA pm = rgba::premult(pos.resolve_slot_color(slot, nowTp), op);
+                        cr = pm.x; cg = pm.y; cb = pm.z; ca = pm.w;
                     }
                 } else {
-                    const ColorRGBA pm = pos.resolve_slot_color(slot, nowTp).premultiply_alpha(op);
-                    cr = pm.r; cg = pm.g; cb = pm.b; ca = pm.a;
+                    const ColorRGBA pm = rgba::premult(pos.resolve_slot_color(slot, nowTp), op);
+                    cr = pm.x; cg = pm.y; cb = pm.z; ca = pm.w;
                 }
             }
 #if defined(__wasm_simd128__)
-            wasm_v128_store(color4_[cmdIdx].data(), wasm_f32x4_make(cr, cg, cb, ca));
+            wasm_v128_store(stream_.v4<2>(cmdIdx).data(), wasm_f32x4_make(cr, cg, cb, ca));
 #else
-            color4_[cmdIdx] = Vec4f{cr, cg, cb, ca};
+            stream_.v4<2>(cmdIdx) = Vec4f{cr, cg, cb, ca};
 #endif
-            meta_[cmdIdx]   = QuadMeta{ static_cast<u16>(slot), gSlot, static_cast<u8>(mt.opCode), rMode, 1u, hasTextBg };
-            texIds_[cmdIdx] = (rMode != QUAD_MODE_COLOR) ? texId : 0u;
-            flags_[cmdIdx]  = compute_slot_caps_flags(slot, baseFlags, rMode, texId, quadW, quadH, ca);
+            meta_[cmdIdx]             = QuadMeta{ static_cast<u16>(slot), gSlot, static_cast<u8>(mt.opCode), rMode, 1u, hasTextBg };
+            stream_.u32_at<0>(cmdIdx) = (rMode != QUAD_MODE_COLOR) ? texId : 0u;
+            stream_.u8_at<0>(cmdIdx)  = compute_slot_caps_flags(slot, baseFlags, rMode, texId, quadW, quadH, ca);
         };
 
         constexpr u32 kDrawableOpMask =
@@ -892,11 +840,11 @@ private:
         const auto patchSlotInPlace = [&](u32 slot) noexcept {
             const u16 cmdIdx = slotToCmd_[slot];
             assert(cmdIdx < count_);
-            if (__builtin_expect((flags_[cmdIdx] & QFLAG_PURE_BOX) != 0u, 1)) {
-                if (patch_pure_box_rect(evalBox4[slot], rect4_[cmdIdx], sx, sy, widthF, heightF, patchSizeChanged)) {
+            if (__builtin_expect((stream_.u8_at<0>(cmdIdx) & QFLAG_PURE_BOX) != 0u, 1)) {
+                if (patch_pure_box_rect(evalBox4[slot], stream_.v4<0>(cmdIdx), sx, sy, widthF, heightF, patchSizeChanged)) {
                     return;
                 }
-                flags_[cmdIdx] &= static_cast<u8>(~QFLAG_PURE_BOX);
+                stream_.u8_at<0>(cmdIdx) &= static_cast<u8>(~QFLAG_PURE_BOX);
                 patchTopoChanged = true;
             }
             if (__builtin_expect(cmdIdx == 0u, 0)) patchTopoChanged = true;
@@ -908,18 +856,14 @@ private:
                     qm.visible != 0u &&
                     nonTextOp, 0)) {
                 const float newAlpha = evalXform4[slot].y;
-                const float oldAlpha = color4_[cmdIdx].w;
+                const float oldAlpha = stream_.v4<2>(cmdIdx).w;
                 if (newAlpha > OPACITY_EPSILON &&
                     ((newAlpha >= 0.999f) == (oldAlpha >= 0.999f))) {
                     if (qm.renderMode == QUAD_MODE_COLOR) {
-                        const ColorRGBA pm = pos.resolve_slot_color(slot, nowTp).premultiply_alpha(newAlpha);
-#if defined(__wasm_simd128__)
-                        wasm_v128_store(color4_[cmdIdx].data(), wasm_f32x4_make(pm.r, pm.g, pm.b, pm.a));
-#else
-                        color4_[cmdIdx] = Vec4f{pm.r, pm.g, pm.b, pm.a};
-#endif
+                        const ColorRGBA pm = rgba::premult(pos.resolve_slot_color(slot, nowTp), newAlpha);
+                        stream_.v4<2>(cmdIdx) = pm;
                     } else {
-                        color4_[cmdIdx].w = newAlpha;
+                        stream_.v4<2>(cmdIdx).w = newAlpha;
                     }
                     return;
                 }
@@ -938,7 +882,7 @@ private:
                 const float qW = stockcut::max(0.0f, (bx.z - bx.x) * sx);
                 const float qH = stockcut::max(0.0f, (bx.w - bx.y) * sy);
                 if (__builtin_expect(((qX + qW) > 0.0f) & (qX < widthF) & ((qY + qH) > 0.0f) & (qY < heightF), 1)) {
-                    Vec4f& dstRect = rect4_[cmdIdx];
+                    Vec4f& dstRect = stream_.v4<0>(cmdIdx);
                     const bool oldZeroArea = (dstRect.z <= 0.0f) | (dstRect.w <= 0.0f);
                     if (__builtin_expect((dstRect.z != qW) | (dstRect.w != qH), 0)) patchSizeChanged = true;
 #if defined(__wasm_simd128__)
@@ -948,22 +892,22 @@ private:
 #endif
                     const u32 newTex = texLookup(slot, mt.resourceId);
                     const float newAlpha = evalXform4[slot].y;
-                    const float oldAlpha = color4_[cmdIdx].w;
+                    const float oldAlpha = stream_.v4<2>(cmdIdx).w;
                     if (__builtin_expect(newAlpha != oldAlpha, 0)) {
-                        color4_[cmdIdx].w = newAlpha;
+                        stream_.v4<2>(cmdIdx).w = newAlpha;
                     }
                     if (__builtin_expect(
-                            (newTex != texIds_[cmdIdx]) |
+                            (newTex != stream_.u32_at<0>(cmdIdx)) |
                             ((newAlpha >= 0.999f) != (oldAlpha >= 0.999f)) |
                             oldZeroArea | (qW <= 0.0f) | (qH <= 0.0f), 0)) {
-                        texIds_[cmdIdx] = newTex;
+                        stream_.u32_at<0>(cmdIdx) = newTex;
                         u8 fl = compute_slot_caps_flags(
                             slot, 0u, QUAD_MODE_TEXTURE, newTex, qW, qH, newAlpha);
                         if ((fl & (QCMD_HAS_SURFACE | QCMD_HAS_SPEC | QCMD_HAS_UNITS)) == 0u &&
                             newTex != 0u && qW > 0.0f && qH > 0.0f && pos.pure_box_slots_bb().test_bit(slot)) {
                             fl |= QFLAG_PURE_BOX;
                         }
-                        flags_[cmdIdx] = fl;
+                        stream_.u8_at<0>(cmdIdx) = fl;
                         patchTopoChanged = true;
                     }
                     return;
@@ -1009,19 +953,19 @@ private:
             u32 culled = 0u;
             lastEmittedBB_.clear();
             const auto emitBgFast = [&]() noexcept {
-                const ColorRGBA bgCol = pos.active_root_color().premultiply_alpha(1.0f);
+                const ColorRGBA bgCol = rgba::premult(pos.active_root_color(), 1.0f);
 #if defined(__wasm_simd128__)
-                wasm_v128_store(rect4_[outCount].data(),  wasm_f32x4_make(0.0f, 0.0f, widthF, heightF));
-                wasm_v128_store(xform4_[outCount].data(), wasm_f32x4_make(widthF * 0.5f, heightF * 0.5f, 0.0f, 0.0f));
-                wasm_v128_store(color4_[outCount].data(), wasm_f32x4_make(bgCol.r, bgCol.g, bgCol.b, bgCol.a));
+                wasm_v128_store(stream_.v4<0>(outCount).data(), wasm_f32x4_make(0.0f, 0.0f, widthF, heightF));
+                wasm_v128_store(stream_.v4<1>(outCount).data(), wasm_f32x4_make(widthF * 0.5f, heightF * 0.5f, 0.0f, 0.0f));
+                wasm_v128_store(stream_.v4<2>(outCount).data(), wasm_v128_load(bgCol.data()));
 #else
-                rect4_[outCount]  = Vec4f{0.0f, 0.0f, widthF, heightF};
-                xform4_[outCount] = Vec4f{widthF * 0.5f, heightF * 0.5f, 0.0f, 0.0f};
-                color4_[outCount] = Vec4f{bgCol.r, bgCol.g, bgCol.b, bgCol.a};
+                stream_.v4<0>(outCount) = Vec4f{0.0f, 0.0f, widthF, heightF};
+                stream_.v4<1>(outCount) = Vec4f{widthF * 0.5f, heightF * 0.5f, 0.0f, 0.0f};
+                stream_.v4<2>(outCount) = bgCol;
 #endif
-                meta_[outCount]   = QuadMeta{ ROOT_SLOT_SENTINEL, 0u, CMD_DRAW_RECT, QUAD_MODE_COLOR, 1u, 0u };
-                flags_[outCount]  = (bgCol.a >= 0.999f) ? QCMD_OPAQUE : 0u;
-                texIds_[outCount] = 0u;
+                meta_[outCount]             = QuadMeta{ ROOT_SLOT_SENTINEL, 0u, CMD_DRAW_RECT, QUAD_MODE_COLOR, 1u, 0u };
+                stream_.u8_at<0>(outCount)  = (bgCol.w >= 0.999f) ? QCMD_OPAQUE : 0u;
+                stream_.u32_at<0>(outCount) = 0u;
                 ++outCount;
             };
             const u32 n = plan.slotCount;
@@ -1239,19 +1183,19 @@ private:
         lastEmittedBB_.clear();
 
         const auto emitRootBg = [&]() noexcept {
-            const ColorRGBA bgCol = pos.active_root_color().premultiply_alpha(1.0f);
+            const ColorRGBA bgCol = rgba::premult(pos.active_root_color(), 1.0f);
 #if defined(__wasm_simd128__)
-            wasm_v128_store(rect4_[outCount].data(),  wasm_f32x4_make(0.0f, 0.0f, widthF, heightF));
-            wasm_v128_store(xform4_[outCount].data(), wasm_f32x4_make(widthF * 0.5f, heightF * 0.5f, 0.0f, 0.0f));
-            wasm_v128_store(color4_[outCount].data(), wasm_f32x4_make(bgCol.r, bgCol.g, bgCol.b, bgCol.a));
+            wasm_v128_store(stream_.v4<0>(outCount).data(), wasm_f32x4_make(0.0f, 0.0f, widthF, heightF));
+            wasm_v128_store(stream_.v4<1>(outCount).data(), wasm_f32x4_make(widthF * 0.5f, heightF * 0.5f, 0.0f, 0.0f));
+            wasm_v128_store(stream_.v4<2>(outCount).data(), wasm_v128_load(bgCol.data()));
 #else
-            rect4_[outCount]  = Vec4f{0.0f, 0.0f, widthF, heightF};
-            xform4_[outCount] = Vec4f{widthF * 0.5f, heightF * 0.5f, 0.0f, 0.0f};
-            color4_[outCount] = Vec4f{bgCol.r, bgCol.g, bgCol.b, bgCol.a};
+            stream_.v4<0>(outCount) = Vec4f{0.0f, 0.0f, widthF, heightF};
+            stream_.v4<1>(outCount) = Vec4f{widthF * 0.5f, heightF * 0.5f, 0.0f, 0.0f};
+            stream_.v4<2>(outCount) = bgCol;
 #endif
-            meta_[outCount]   = QuadMeta{ ROOT_SLOT_SENTINEL, 0u, CMD_DRAW_RECT, QUAD_MODE_COLOR, 1u, 0u };
-            flags_[outCount]  = (bgCol.a >= 0.999f) ? QCMD_OPAQUE : 0u;
-            texIds_[outCount] = 0u;
+            meta_[outCount]             = QuadMeta{ ROOT_SLOT_SENTINEL, 0u, CMD_DRAW_RECT, QUAD_MODE_COLOR, 1u, 0u };
+            stream_.u8_at<0>(outCount)  = (bgCol.w >= 0.999f) ? QCMD_OPAQUE : 0u;
+            stream_.u32_at<0>(outCount) = 0u;
             ++outCount;
         };
 
@@ -1405,26 +1349,20 @@ private:
                         width <= 0xFFFFu && height <= 0xFFFFu &&
                         (reuseBakedSlot || (bakedCmdUsed_ + outCount <= BAKED_CMD_POOL_MAX))) {
                         const u32 needed = bakeOffset + outCount;
-                        if (needed > bakedRectPool_.capacity()) [[unlikely]] {
-                            bakedRectPool_.ensure_zeroed(needed);
-                            bakedXformPool_.ensure_zeroed(needed);
-                            bakedColorPool_.ensure_zeroed(needed);
+                        baked_.ensure(needed);
+                        if (needed > bakedMetaPool_.capacity()) [[unlikely]] {
                             bakedMetaPool_.ensure_zeroed(needed);
-                            bakedTexPool_.ensure_zeroed(needed);
                         }
-                        if (bakedRectPool_.data() && bakedTexPool_.data()) {
+                        if (baked_.v4_data<0>() && baked_.u32_data<0>()) {
                             plan.bakedBegin = static_cast<u16>(bakeOffset);
                             plan.bakedCount = static_cast<u8>(outCount);
                             plan.bakedW = static_cast<u16>(width);
                             plan.bakedH = static_cast<u16>(height);
                             plan.bakedRootColor = curRootColor;
-                            std::memcpy(bakedRectPool_.data()  + bakeOffset, rect4_.data(),  static_cast<usize>(outCount) * sizeof(Vec4f));
-                            std::memcpy(bakedXformPool_.data() + bakeOffset, xform4_.data(), static_cast<usize>(outCount) * sizeof(Vec4f));
-                            std::memcpy(bakedColorPool_.data() + bakeOffset, color4_.data(), static_cast<usize>(outCount) * sizeof(Vec4f));
-                            std::memcpy(bakedMetaPool_.data()  + bakeOffset, meta_.data(),   static_cast<usize>(outCount) * sizeof(QuadMeta));
-                            std::memcpy(bakedTexPool_.data()   + bakeOffset, texIds_.data(), static_cast<usize>(outCount) * sizeof(u32));
+                            baked_.copy_rows_from(bakeOffset, stream_, 0u, outCount);
+                            std::memcpy(bakedMetaPool_.data() + bakeOffset, meta_.data(), static_cast<usize>(outCount) * sizeof(QuadMeta));
                             plan.bakedFlags.fill(0u);
-                            std::memcpy(plan.bakedFlags.data(), flags_.data(), static_cast<usize>(outCount) * sizeof(u8));
+                            std::memcpy(plan.bakedFlags.data(), stream_.u8_data<0>(), static_cast<usize>(outCount) * sizeof(u8));
                             regimeSummaries_[planIdx] = summary_;
                             if (!reuseBakedSlot) bakedCmdUsed_ += outCount;
                         }
@@ -1508,8 +1446,8 @@ public:
             const float sx = std::sqrt(xf2.a * xf2.a + xf2.b * xf2.b);
             const float sy = std::sqrt(xf2.c * xf2.c + xf2.d * xf2.d);
             const float dRot = std::atan2(xf2.b, xf2.a);
-            Vec4f& r4 = rect4_[ci];
-            Vec4f& xf = xform4_[ci];
+            Vec4f& r4 = stream_.v4<0>(ci);
+            Vec4f& xf = stream_.v4<1>(ci);
             float ncx = 0.0f, ncy = 0.0f;
             xf2.apply(r4.x + r4.z * 0.5f, r4.y + r4.w * 0.5f, ncx, ncy);
             const float nw = r4.z * sx;
@@ -1577,30 +1515,23 @@ private:
     u32 bakedCmdUsed_ = 0u;
     u32 planSlotsUsed_ = 0u;
     u32 streamTopoGen_ = 1u;
-    Summary summary_{};
     bool lastHasActiveText_ = false;
     bool lastHasBgCandidate_ = false;
     bool lastFullMasksValid_ = false;
     u64 lastRawUpperOpaqueTiles_ = 0ULL;
+    Summary summary_{};
     SlotMask lastEmittedBB_;
     SlotMask lastActiveBB_;
     SlotMask lastRawOccludedBB_;
     SlotMask lastResolvedOccludedBB_;
     MultiArray<u16[], MAX_TIMELINE_SLOTS> slotToCmd_;
     MultiArray<u16[], 256> planSlotsPool_;
-    MultiArray<Vec4f[], 256> bakedRectPool_;
-    MultiArray<Vec4f[], 256> bakedXformPool_;
-    MultiArray<Vec4f[], 256> bakedColorPool_;
+    Tensor<3, 1, 0, 256> baked_;
     MultiArray<QuadMeta[], 256> bakedMetaPool_;
-    MultiArray<u32[], 256> bakedTexPool_;
     MultiArray<RegimeQuadPlan, REGIME_PLAN_CAP> regimePlans_;
     MultiArray<Summary, REGIME_PLAN_CAP> regimeSummaries_;
-    MultiArray<Vec4f[], 64> rect4_;
-    MultiArray<Vec4f[], 64> xform4_;
-    MultiArray<Vec4f[], 64> color4_;
+    Tensor<3, 1, 1, 64> stream_;
     MultiArray<QuadMeta[], 64> meta_;
-    MultiArray<u8[], 64> flags_;
-    MultiArray<u32[], 64> texIds_;
 };
 
 } // namespace stockcut

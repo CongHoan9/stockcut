@@ -70,23 +70,6 @@ struct TransferQueue : public DynamicBatch<TransferCmd, 256u> {
     void flush(bool hasContext) noexcept;
 };
 
-// ----------------------------------------------------------------------------
-// Stockfish Zero-Loop Differential VBO Quad Updating Subsystem
-// ----------------------------------------------------------------------------
-struct DirtyMutation {
-    u32 raw;
-    // [31]: isRemoved | [30]: isAdded | [29..20]: slotIndex (10 bits -> up to 1024 slots) | [19..0]: paramMask (20 bits)
-    template <bool Add, bool Remove>
-    static constexpr DirtyMutation make(u16 slot, u32 params) noexcept {
-        return DirtyMutation{
-            (static_cast<u32>(Remove) << 31) |
-            (static_cast<u32>(Add) << 30) |
-            ((static_cast<u32>(slot) & 0x3FFu) << 20) |
-            (params & 0x000FFFFFu)
-        };
-    }
-};
-
 // ============================================================================
 // SceneBuf: QUẢN LÝ VÙNG NHỚ SSBO THƯỜNG TRỰC TRÊN GPU (Mở rộng theo MAX_TIMELINE_SLOTS)
 // ============================================================================

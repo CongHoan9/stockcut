@@ -1001,16 +1001,17 @@ function rasterizeWorkerPathNative(it, slot) {
     let x0 = 0, y0 = 0, w = 0, h = 0;
     let targetW = 0, targetH = 0;
     if (wasmModule._wasm_pos_get_path_params_ptr && slot !== undefined) {
-        const ptr = wasmModule._wasm_pos_get_path_params_ptr();
+        const ptr = wasmModule._wasm_pos_get_path_params_ptr() >>> 0;
         const slotOffset = ptr + (slot >>> 0) * 112;
         if (ptr && slotOffset + 112 <= wasmModule.HEAPU8.buffer.byteLength) {
-            const regF32 = new Float32Array(wasmModule.HEAPU8.buffer, slotOffset + 16, 24);
-            targetW = Math.max(0, regF32[2] - regF32[0]);
-            targetH = Math.max(0, regF32[3] - regF32[1]);
-            if (regF32[21] > regF32[19] && regF32[22] > regF32[20]) {
-                x0 = regF32[19]; y0 = regF32[20];
-                w = regF32[21] - regF32[19];
-                h = regF32[22] - regF32[20];
+            const f32 = wasmModule.HEAPF32;
+            const fb = (slotOffset + 16) >>> 2;
+            targetW = Math.max(0, f32[fb + 2] - f32[fb + 0]);
+            targetH = Math.max(0, f32[fb + 3] - f32[fb + 1]);
+            if (f32[fb + 21] > f32[fb + 19] && f32[fb + 22] > f32[fb + 20]) {
+                x0 = f32[fb + 19]; y0 = f32[fb + 20];
+                w = f32[fb + 21] - f32[fb + 19];
+                h = f32[fb + 22] - f32[fb + 20];
             }
         }
     }

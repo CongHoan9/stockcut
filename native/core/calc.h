@@ -80,7 +80,6 @@ u64   mul_hi64(u64 a, u64 b);
 [[nodiscard]] [[gnu::always_inline]] inline float lerp_f32(float a, float b, float t) noexcept {
     return a + (b - a) * t;
 }
-u32   lerp_color_rgba(u32 c0, u32 c1, float t);
 
 #if defined(__wasm_simd128__)
 #include <wasm_simd128.h>

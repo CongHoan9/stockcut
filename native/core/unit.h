@@ -14,7 +14,9 @@
 #include "ds.h"
 #include "mask.h"
 #include "ctrl.h"
+#include "tensor.h"
 #include "../property/block.h"
+#include <bit>
 
 namespace stockcut {
 
@@ -138,15 +140,24 @@ namespace dyn_f {
     constexpr u32 SCH_SH   = 20u;     // 12b [20..31]
 }
 
-struct alignas(16) Meta {
-    u16   idx;
-    u16   count;
-    u16   line;
-    u16   sub;
-    float cx;
-    float cy;
-};
+// Anonymous 16B unit authoring metadata:
+//   [0] = pack_u16(idx, count), [1] = pack_u16(line, sub), [2] = bit(cx), [3] = bit(cy)
+using Meta = MultiArray<u32, 4>;
 static_assert(sizeof(Meta) == 16 && std::is_standard_layout_v<Meta>);
+
+[[nodiscard]] [[gnu::always_inline]] inline Meta make_meta(
+    u16 idx, u16 count, u16 line, u16 sub, float cx, float cy
+) noexcept {
+    return Meta{ {
+        pack_u16(idx, count),
+        pack_u16(line, sub),
+        std::bit_cast<u32>(cx),
+        std::bit_cast<u32>(cy)
+    } };
+}
+[[nodiscard]] [[gnu::always_inline]] inline u16   meta_line(const Meta& m) noexcept { return lo_u16(m[1]); }
+[[nodiscard]] [[gnu::always_inline]] inline float meta_cx(const Meta& m) noexcept   { return std::bit_cast<float>(m[2]); }
+[[nodiscard]] [[gnu::always_inline]] inline float meta_cy(const Meta& m) noexcept   { return std::bit_cast<float>(m[3]); }
 
 struct alignas(32) Dyn {
     float dx;
@@ -345,8 +356,7 @@ public:
             const u32 gi = sd.begin + i;
             const Unit& u = units_[gi];
             Meta& m = metas_[gi];
-            m.idx = static_cast<u16>(i);
-            m.count = static_cast<u16>(cnt);
+            m[0] = pack_u16(static_cast<u16>(i), static_cast<u16>(cnt));
 
             Dyn& dy = dyn_[gi];
             if (un::has_blend(u)) { dy.set_blend(un::blend(u)); hasBlend = true; }
@@ -376,12 +386,7 @@ public:
             if (bucketUsed_ >= buckets_.capacity()) [[unlikely]] buckets_.ensure_zeroed(bucketUsed_ + 1u);
             if (orderUsed_ + sCnt[b] > order_.capacity()) [[unlikely]] order_.ensure_zeroed(orderUsed_ + sCnt[b]);
             const u32 needPack = packUsed_ + padded;
-            if (needPack > idx_.capacity()) [[unlikely]] {
-                idx_.ensure_zeroed(needPack);    norm_.ensure_zeroed(needPack);
-                startS_.ensure_zeroed(needPack); durS_.ensure_zeroed(needPack);
-                cx_.ensure_zeroed(needPack);     cy_.ensure_zeroed(needPack);
-                line_.ensure_zeroed(needPack);   seed_.ensure_zeroed(needPack);
-            }
+            soa_.ensure(needPack);
             const u32 pBase = packUsed_;
             Bucket& bk = buckets_[bucketUsed_++];
             bk = Bucket{ sTape[b], sFx[b], orderUsed_, pBase, 0u, 0u };
@@ -395,32 +400,21 @@ public:
                 order_[orderUsed_++] = static_cast<u16>(i);
                 const Meta& m = metas_[gi];
                 const u32 pi = pBase + k;
-                idx_[pi]    = static_cast<float>(i);
-                norm_[pi]   = static_cast<float>(i) * invMax;
-                startS_[pi] = un::start_ms(u) * 0.001f;
+                soa_.at<0>(pi) = static_cast<float>(i);
+                soa_.at<1>(pi) = static_cast<float>(i) * invMax;
+                soa_.at<2>(pi) = un::start_ms(u) * 0.001f;
                 const float dMs = un::end_ms(u) - un::start_ms(u);
-                durS_[pi]   = (dMs > 0.0f) ? (dMs * 0.001f) : 0.0f;
-                cx_[pi]     = m.cx;
-                cy_[pi]     = m.cy;
-                line_[pi]   = static_cast<float>(m.line);
+                soa_.at<3>(pi) = (dMs > 0.0f) ? (dMs * 0.001f) : 0.0f;
+                soa_.at<4>(pi) = meta_cx(m);
+                soa_.at<5>(pi) = meta_cy(m);
+                soa_.at<6>(pi) = static_cast<float>(meta_line(m));
                 const u32 h = murmur3_fmix32((slot + 1u) * 73856093u ^ (i + 1u) * 19349663u);
-                seed_[pi]   = static_cast<float>(h & 0x00FFFFFFu) * (1.0f / 16777216.0f);
+                soa_.at<7>(pi) = static_cast<float>(h & 0x00FFFFFFu) * (1.0f / 16777216.0f);
                 ++k;
             }
             // Pad tail lanes to 8-wide SIMD128 boundary by repeating last valid lane (0 NaN, 0 OOB)
             if (k > 0u) {
-                const u32 last = pBase + k - 1u;
-                for (u32 t = k; t < padded; ++t) {
-                    const u32 pi = pBase + t;
-                    idx_[pi]    = idx_[last];
-                    norm_[pi]   = norm_[last];
-                    startS_[pi] = startS_[last];
-                    durS_[pi]   = durS_[last];
-                    cx_[pi]     = cx_[last];
-                    cy_[pi]     = cy_[last];
-                    line_[pi]   = line_[last];
-                    seed_[pi]   = seed_[last];
-                }
+                soa_.splat_tail(pBase + k, pBase + padded, pBase + k - 1u);
             }
             bk.count = static_cast<u16>(k);
             bk.flags = contiguous ? BK_CONTIGUOUS : 0u;
@@ -470,14 +464,14 @@ public:
     [[nodiscard]] inline const Bucket* buckets(u32 b=0u) const noexcept { return buckets_.data() ? (buckets_.data() + b) : nullptr; }
     [[nodiscard]] inline const u16*    order(u32 b = 0u) const noexcept { return order_.data() ? (order_.data() + b) : nullptr; }
 
-    [[nodiscard]] inline const float*  soa_idx(u32 b)    const noexcept { return idx_.data() + b; }
-    [[nodiscard]] inline const float*  soa_norm(u32 b)   const noexcept { return norm_.data() + b; }
-    [[nodiscard]] inline const float*  soa_start(u32 b)  const noexcept { return startS_.data() + b; }
-    [[nodiscard]] inline const float*  soa_dur(u32 b)    const noexcept { return durS_.data() + b; }
-    [[nodiscard]] inline const float*  soa_cx(u32 b)     const noexcept { return cx_.data() + b; }
-    [[nodiscard]] inline const float*  soa_cy(u32 b)     const noexcept { return cy_.data() + b; }
-    [[nodiscard]] inline const float*  soa_line(u32 b)   const noexcept { return line_.data() + b; }
-    [[nodiscard]] inline const float*  soa_seed(u32 b)   const noexcept { return seed_.data() + b; }
+    [[nodiscard]] inline const float*  soa_idx(u32 b)    const noexcept { return soa_.data<0>() + b; }
+    [[nodiscard]] inline const float*  soa_norm(u32 b)   const noexcept { return soa_.data<1>() + b; }
+    [[nodiscard]] inline const float*  soa_start(u32 b)  const noexcept { return soa_.data<2>() + b; }
+    [[nodiscard]] inline const float*  soa_dur(u32 b)    const noexcept { return soa_.data<3>() + b; }
+    [[nodiscard]] inline const float*  soa_cx(u32 b)     const noexcept { return soa_.data<4>() + b; }
+    [[nodiscard]] inline const float*  soa_cy(u32 b)     const noexcept { return soa_.data<5>() + b; }
+    [[nodiscard]] inline const float*  soa_line(u32 b)   const noexcept { return soa_.data<6>() + b; }
+    [[nodiscard]] inline const float*  soa_seed(u32 b)   const noexcept { return soa_.data<7>() + b; }
 
 private:
     // --- CACHELINE 0: HOT EPOCH & QUANTUM-ENTANGLED SLOT BITBOARDS ---
@@ -485,12 +479,12 @@ private:
     DefaultSlotMask                      unitsBB_;
     DefaultSlotMask                      rulesBB_;
 
-    // --- HOT RUNTIME SLABS (64B-aligned dynamic MultiArray: ~28 KB init vs 2.49 MB legacy!) ---
+    // --- HOT RUNTIME SLABS (64B-aligned dynamic MultiArray + FloatTensor<8>!) ---
     MultiArray<Slot[], 64>               slots_;
     MultiArray<Dyn[], INIT_UNITS>        dyn_;
     MultiArray<Bucket[], INIT_BUCKETS>   buckets_;
     MultiArray<u16[], INIT_UNITS>        order_;
-    MultiArray<float[], INIT_SOA_LANES>  idx_, norm_, startS_, durS_, cx_, cy_, line_, seed_;
+    FloatTensor<8, INIT_SOA_LANES>       soa_;
     // --- COLD AUTHORING SLABS (isolated from 60 FPS hot working set) ---
     MultiArray<Rule[], INIT_RULES>       rules_;
     MultiArray<Unit[], INIT_UNITS>       units_;

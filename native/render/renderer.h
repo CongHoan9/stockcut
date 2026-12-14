@@ -17,7 +17,6 @@
 #pragma once
 #include "types.h"
 #include "transfer.h"
-#include "effect.h"
 #include "shared.h"
 #include "ds.h"
 #include "geom/dirty.h"

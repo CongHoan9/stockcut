@@ -33,14 +33,10 @@ constexpr u32 kLutPow2    = 8u;
 constexpr u32 kLutSamples = 1u << kLutPow2; // 256 uniform arc-length intervals (257 knots = 4,112B in L1!)
 constexpr u32 kLutMask    = kLutSamples - 1u;
 
-struct GlyphPlacement {
-    float quadX;
-    float quadY;
-    float pivotX;
-    float pivotY;
-    float rotRad;
-    float visMask; // 1.0f visible, 0.0f clipped off open path
-};
+// Anonymous 2xVec4f glyph pose:
+//   [0] = { quadX, quadY, pivotX, pivotY }
+//   [1] = { rotRad, visMask, 0.0f, 0.0f }
+using GlyphPose = MultiArray<Vec4f, 2>;
 
 // ============================================================================
 // 1. ArcCurve: Self-Contained Arc-Length Parameterized SVG Curve (Cold-Baked)
@@ -136,7 +132,7 @@ struct alignas(64) ArcCurve {
     // AXIOM B3: O(1) Frenet-Serret Glyph Placement + SE(2) Rigid Composition
     // Strictly 0 runtime `if`, strictly 0 `for`/`while` loops!
     // ------------------------------------------------------------------------
-    [[nodiscard]] [[gnu::always_inline]] inline GlyphPlacement place_glyph(
+    [[nodiscard]] [[gnu::always_inline]] inline GlyphPose place_glyph(
         float glyphMidX,         // Glyph center X along line (stage px)
         float glyphNormalOff,    // Glyph center Y relative to baseline (stage px, +down)
         float glyphW, float glyphH,
@@ -187,14 +183,10 @@ struct alignas(64) ArcCurve {
         const float worldCy = parentPivotY + dx * parentSin + dy * parentCos;
         const float worldRot = parentRotRad + std::atan2(uty, utx);
 
-        return GlyphPlacement{
-            worldCx - glyphW * 0.5f,
-            worldCy - glyphH * 0.5f,
-            worldCx,
-            worldCy,
-            worldRot,
-            vis
-        };
+        return GlyphPose{ {
+            Vec4f{ worldCx - glyphW * 0.5f, worldCy - glyphH * 0.5f, worldCx, worldCy },
+            Vec4f{ worldRot, vis, 0.0f, 0.0f }
+        } };
     }
 
     // ------------------------------------------------------------------------

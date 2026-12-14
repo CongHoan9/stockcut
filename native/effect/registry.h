@@ -168,20 +168,12 @@ struct alignas(16) OptionEnumEntry {
 };
 static_assert(sizeof(OptionEnumEntry) == 16 && std::is_standard_layout_v<OptionEnumEntry>);
 
-struct alignas(16) PassSlice {
-    u32 nameHash;   // 0..3  : fnv1a_canon(passName)
-    u32 srcOff;     // 4..7  : Offset to null-terminated pass GLSL source in glslPool_
-    u32 srcLen;     // 8..11 : Byte length of pass GLSL source
-    u16 schemaId;   // 12..13
-    u16 flags;      // 14..15
-};
+// Anonymous 16B pass slice tuple: [0]=nameHash, [1]=srcOff, [2]=srcLen, [3]=(u32(flags)<<16)|schemaId.
+using PassSlice = MultiArray<u32, 4>;
 static_assert(sizeof(PassSlice) == 16 && std::is_standard_layout_v<PassSlice>);
 
-struct alignas(8) ParamAlias {
-    u32 aliasHash;  // 0..3  : fnv1a_canon(alias)
-    u16 paramIdx;   // 4..5  : Index into Registry::params_
-    u16 schemaId;   // 6..7  : Owning schemaId
-};
+// Anonymous 8B param alias tuple: [0]=aliasHash, [1]=(u32(schemaId)<<16)|paramIdx.
+using ParamAlias = MultiArray<u32, 2>;
 static_assert(sizeof(ParamAlias) == 8 && std::is_standard_layout_v<ParamAlias>);
 
 struct alignas(8) DefaultOverride {
@@ -685,10 +677,8 @@ public:
     }
 
 private:
-    struct Dir {
-        MultiArray<u32, 1024> hashes{};
-        MultiArray<u16, 1024> schemaIds{};
-    };
+    // Anonymous 1024-entry open-addressing directory: word = (u64(schemaId) << 32) | canonHash.
+    using Dir = MultiArray<u64, 1024>;
     struct AssetPixelBuf {
         AlignedPtr<u8[]> png;
         u32              pngLen = 0u;

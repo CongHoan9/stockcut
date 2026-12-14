@@ -409,7 +409,7 @@ public:
         return cache_.rootBlock.template get_value<u32, reg::COLOR>();
     }
     [[nodiscard]] inline ColorRGBA active_root_color() const noexcept {
-        return ColorRGBA::from_packed(active_root_color_packed());
+        return rgba::from_packed(active_root_color_packed());
     }
 
     [[nodiscard]] [[gnu::always_inline]] inline bool has_surface(u32 slot) const noexcept {
@@ -783,8 +783,8 @@ public:
 
     inline void set_slot_text_pad(u32 slot, const box::BoxPad& pad) noexcept {
         const u32 s = clamp_slot(slot);
-        if (pad.any()) scene_->textPads.ensure_slot(s, box::BoxPad{}) = pad;
-        else           scene_->textPads.erase(s);
+        if (box::pad_any(pad)) scene_->textPads.ensure_slot(s, box::BoxPad{}) = pad;
+        else                   scene_->textPads.erase(s);
     }
     [[nodiscard]] [[gnu::always_inline]] inline bool has_text_pad(u32 slot) const noexcept {
         return scene_->textPads.has(clamp_slot(slot));
@@ -931,10 +931,10 @@ public:
                     }
                 }
 
-                const unit::Meta meta{
+                const unit::Meta meta = unit::make_meta(
                     static_cast<u16>(idx), static_cast<u16>(total),
                     static_cast<u16>(ry),  static_cast<u16>(rx), cx, cy
-                };
+                );
                 u32 localIdx = 0u;
                 Unit* pushed = ua.push(s, u, meta, localIdx);
                 if (pushed && cn::has_hook(n, HK_ADD)) {
@@ -1153,10 +1153,10 @@ public:
                 const u32 packed = (scene_->items[s].type == MediaType::Background)
                     ? bp.colorsBg[resolve_bass_hit_index(s, nowMs)]
                     : bp.colorsText[resolve_bass_hit_index(s, nowMs)];
-                return ColorRGBA::from_packed(packed);
+                return rgba::from_packed(packed);
             }
         }
-        return ColorRGBA::from_packed(cache_.blocks[s].template get_value<u32, text_reg::COLOR>());
+        return rgba::from_packed(cache_.blocks[s].template get_value<u32, text_reg::COLOR>());
     }
     [[nodiscard]] inline u32 resolve_text_color(u32 slot, TimePoint nowMs) const noexcept {
         const u32 s = clamp_slot(slot);
@@ -1181,9 +1181,9 @@ public:
         const u32 s     = clamp_slot(slot);
         const u32 rawBg = resolve_text_bg_color(s);
         if ((rawBg >> 24) == 0u) return 0u;
-        ColorRGBA bg = ColorRGBA::from_packed(rawBg);
-        bg.a *= pose_.xform[s].y;
-        return bg.to_packed();
+        ColorRGBA bg = rgba::from_packed(rawBg);
+        bg.w *= pose_.xform[s].y;
+        return rgba::to_packed(bg);
     }
     [[nodiscard]] [[gnu::always_inline]] inline u32 resolve_path_fill_color(u32 slot, TimePoint) const noexcept {
         return cache_.blocks[clamp_slot(slot)].template get_value<u32, path_reg::EFFECTIVE_FILL_COL>();
@@ -1497,8 +1497,8 @@ public:
         const bool hasExplicitWidth   = (it.flags & ITEM_FLAG_EXPLICIT_WIDTH) != 0u;
         const bool hasExplicitHeight  = (it.flags & ITEM_FLAG_EXPLICIT_HEIGHT) != 0u;
         const box::BoxPad pad         = text_pad(s);
-        const float effW              = hasExplicitWidth ? it.baseW : (realW + pad.horiz());
-        const float effH              = hasExplicitHeight ? it.baseH : (realH + pad.vert());
+        const float effW              = hasExplicitWidth ? it.baseW : (realW + box::pad_horiz(pad));
+        const float effH              = hasExplicitHeight ? it.baseH : (realH + box::pad_vert(pad));
         const float newX0             = originX - anchorX * effW;
         const float newY0             = originY - anchorY * effH;
         constexpr float TEXT_BOUNDS_EPSILON_F32 = 0.05f;
@@ -1525,22 +1525,52 @@ public:
         cache_.blocks[s].reg[3] = newY0 + effH;
         cache_.blocks[s].reg[text_reg::ROTATE_DEG] = it.rotateDeg;
 
+        const float deltaW = effW - oldBaseW;
+        const float deltaH = effH - oldBaseH;
+        const bool kfWidth  = scene_->kfProps[s].test_bit(prop::PROP_WIDTH);
+        const bool kfHeight = scene_->kfProps[s].test_bit(prop::PROP_HEIGHT);
         if (srow(SceneT::Decomp).test_bit(s)) {
             if (SpatialFrame* bsf = scene_->spatials.find(s)) {
-                if (!hasExplicitWidth && !scene_->kfProps[s].test_bit(prop::PROP_WIDTH)) {
+                if (!hasExplicitWidth && !kfWidth) {
                     bsf->reg[2] = effW;
-                    if (!scene_->kfProps[s].test_bit(prop::PROP_LEFT)) bsf->reg[0] = newX0;
+                    if (!scene_->kfProps[s].test_bit(prop::PROP_LEFT) && !scene_->kfProps[s].test_bit(prop::PROP_RIGHT))
+                        bsf->reg[0] = newX0;
                 }
-                if (!hasExplicitHeight && !scene_->kfProps[s].test_bit(prop::PROP_HEIGHT)) {
+                if (!hasExplicitHeight && !kfHeight) {
                     bsf->reg[3] = effH;
-                    if (!scene_->kfProps[s].test_bit(prop::PROP_TOP)) bsf->reg[1] = newY0;
+                    if (!scene_->kfProps[s].test_bit(prop::PROP_TOP) && !scene_->kfProps[s].test_bit(prop::PROP_BOTTOM))
+                        bsf->reg[1] = newY0;
                 }
             }
         }
 
         scene_->for_each_slot_track_mut(s, [&](Track& tr) noexcept {
-            if (tr.is_spatial_decomp() || tr.lerpOff == INVALID_U32 || !scene_->kf.buffer) return;
+            if (tr.lerpOff == INVALID_U32 || !scene_->kf.buffer) return;
             const u8* addrs = tr.lerp_addrs_ptr(scene_->kf);
+            if (tr.is_spatial_decomp()) {
+                i32 cX0 = -1, cY0 = -1;
+                for (u32 c = 0u; c < tr.lerpCh; ++c) {
+                    if (addrs[c] == 0u)      cX0 = static_cast<i32>(c);
+                    else if (addrs[c] == 1u) cY0 = static_cast<i32>(c);
+                }
+                const bool shiftX = !hasExplicitWidth  && !kfWidth  && cX0 >= 0 && anchorX != 0.0f;
+                const bool shiftY = !hasExplicitHeight && !kfHeight && cY0 >= 0 && anchorY != 0.0f;
+                if (shiftX || shiftY) {
+                    const u32 stride = tr.lerp_stride();
+                    float* vals      = tr.lerp_vals_ptr_mut(scene_->kf);
+                    const u32 n2     = static_cast<u32>(tr.count) + 2u;
+                    for (u32 rowIdx = 0u; rowIdx < n2; ++rowIdx) {
+                        float* row = vals + static_cast<usize>(rowIdx) * stride;
+                        if (shiftX) row[cX0] -= anchorX * deltaW;
+                        if (shiftY) row[cY0] -= anchorY * deltaH;
+                    }
+                    prow(PoseT::Init).clear_bit(s);
+                    if (st_ == &root_ || !st_->activeBB.test_bit(s)) {
+                        prow(PoseT::Visible).clear_bit(s);
+                    }
+                }
+                return;
+            }
             i32 cX0 = -1, cY0 = -1, cX1 = -1, cY1 = -1;
             for (u32 c = 0u; c < tr.lerpCh; ++c) {
                 if (addrs[c] == 0u)      cX0 = static_cast<i32>(c);
@@ -1553,18 +1583,24 @@ public:
                 float* vals      = tr.lerp_vals_ptr_mut(scene_->kf);
                 const u32 n2     = static_cast<u32>(tr.count) + 2u;
                 for (u32 rowIdx = 0u; rowIdx < n2; ++rowIdx) {
-                    float* row      = vals + static_cast<usize>(rowIdx) * stride;
-                    const float rx0 = (cX0 >= 0) ? row[cX0] : newX0;
-                    const float ry0 = (cY0 >= 0) ? row[cY0] : newY0;
-                    if (cX1 >= 0) {
+                    float* row = vals + static_cast<usize>(rowIdx) * stride;
+                    if (cX1 >= 0 && !hasExplicitWidth && !kfWidth) {
+                        const float rx0  = (cX0 >= 0) ? row[cX0] : newX0;
                         const float curW = row[cX1] - rx0;
-                        if (curW <= 0.0f || abs_val(curW - oldBaseW) < TEXT_BOUNDS_EPSILON_F32)
-                            row[cX1] = rx0 + effW;
+                        if (curW <= 0.0f || abs_val(curW - oldBaseW) < TEXT_BOUNDS_EPSILON_F32) {
+                            const float adjX0 = (cX0 >= 0) ? (rx0 - anchorX * deltaW) : newX0;
+                            if (cX0 >= 0) row[cX0] = adjX0;
+                            row[cX1] = adjX0 + effW;
+                        }
                     }
-                    if (cY1 >= 0) {
+                    if (cY1 >= 0 && !hasExplicitHeight && !kfHeight) {
+                        const float ry0  = (cY0 >= 0) ? row[cY0] : newY0;
                         const float curH = row[cY1] - ry0;
-                        if (curH <= 0.0f || abs_val(curH - oldBaseH) < TEXT_BOUNDS_EPSILON_F32)
-                            row[cY1] = ry0 + effH;
+                        if (curH <= 0.0f || abs_val(curH - oldBaseH) < TEXT_BOUNDS_EPSILON_F32) {
+                            const float adjY0 = (cY0 >= 0) ? (ry0 - anchorY * deltaH) : newY0;
+                            if (cY0 >= 0) row[cY0] = adjY0;
+                            row[cY1] = adjY0 + effH;
+                        }
                     }
                 }
                 prow(PoseT::Init).clear_bit(s);
@@ -1926,25 +1962,6 @@ public:
     [[nodiscard]] inline const EvalPlanesAbi* eval_planes_abi() const noexcept {
         ensure_z_shadows();
         return pose_.fill_abi(capacity_slots(), regime_->slotToRank.data());
-    }
-
-    [[nodiscard]] inline MathOp slot_math_op(u32 slot) const noexcept {
-        const u32 s        = clamp_slot(slot);
-        const Vec4f& bx    = pose_.box[s];
-        const Vec4f& xf    = pose_.xform[s];
-        const EvalMeta& mt = pose_.meta[s];
-        const float alpha  = prow(PoseT::Visible).test_bit(s) ? xf.y : 0.0f;
-        float r = 1.0f, g = 1.0f, b = 1.0f;
-        if (mt.opCode == CMD_DRAW_RECT && (mt.resourceId >> 24) != 0u) {
-            r = static_cast<float>((mt.resourceId >> 16) & INVALID_U8) * INV_255_F32;
-            g = static_cast<float>((mt.resourceId >> 8)  & INVALID_U8) * INV_255_F32;
-            b = static_cast<float>(mt.resourceId & INVALID_U8) * INV_255_F32;
-        }
-        return MathOp::make_layer(
-            bx.x, bx.y, bx.z, bx.w,
-            r, g, b, alpha,
-            1.0f, 1.0f, 1.0f,
-            1.0f, xf.x * DEG_TO_RAD_F32, 0.0f, 0.0f);
     }
 
     // ------------------------------------------------------------------------

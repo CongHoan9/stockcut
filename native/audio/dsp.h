@@ -23,13 +23,8 @@ float* audio_get_mag_buf();
 void   audio_fft_transform_frame(u32 validCount);
 void   audio_compute_superflux(const float* currBands, const float* prevBands, u32 numBands, float* outDiff);
 
-struct SuperFluxParams {
-    float  cutoff;      // e.g. 150 Hz
-    float  sensitivity; // e.g. 1.0
-    float  threshold;   // e.g. 0.2
-    float  release;     // e.g. 180 ms
-    double durationMs;
-};
+// Anonymous 5-double SuperFlux parameters: [0]=cutoff, [1]=sensitivity, [2]=threshold, [3]=release, [4]=durationMs
+using SuperFluxParams = MultiArray<double, 5>;
 
 class AudioMap;
 struct KfArena;

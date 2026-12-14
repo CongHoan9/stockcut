@@ -24,21 +24,6 @@ u64 mul_hi64(u64 a, u64 b) {
     return p11 + mid2 + (mid_total >> 32);
 }
 #endif
-u32 lerp_color_rgba(u32 c0, u32 c1, float t) {
-    const float r0 = static_cast<float>(c0 & 0xFFu);
-    const float g0 = static_cast<float>((c0 >> 8) & 0xFFu);
-    const float b0 = static_cast<float>((c0 >> 16) & 0xFFu);
-    const float a0 = static_cast<float>((c0 >> 24) & 0xFFu);
-    const float r1 = static_cast<float>(c1 & 0xFFu);
-    const float g1 = static_cast<float>((c1 >> 8) & 0xFFu);
-    const float b1 = static_cast<float>((c1 >> 16) & 0xFFu);
-    const float a1 = static_cast<float>((c1 >> 24) & 0xFFu);
-    const u32 r = static_cast<u32>(r0 + (r1 - r0) * t) & 0xFFu;
-    const u32 g = static_cast<u32>(g0 + (g1 - g0) * t) & 0xFFu;
-    const u32 b = static_cast<u32>(b0 + (b1 - b0) * t) & 0xFFu;
-    const u32 a = static_cast<u32>(a0 + (a1 - a0) * t) & 0xFFu;
-    return r | (g << 8) | (b << 16) | (a << 24);
-}
 void matrix3x3_mul(const float* A, const float* B, float* outR) {
     MultiArray<float, 9> temp;
     for (usize r = 0; r < 3; ++r) {

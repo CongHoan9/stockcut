@@ -259,16 +259,16 @@ static_assert(sizeof(TileSum) == 56, "TileSum must be exactly 56 bytes (zero fak
             IntroState st;
             const float u = clamp(tSec / ((p1 > 0.001f) ? p1 : 1.0f), 0.0f, 1.0f);
             effect_compute_intro_outro_state<false>(u, st);
-            return (st.bar2[3] > 0.5f && st.ring1[0] < 50.0f && abs_val(st.warpX[0] - 1.0f) < 0.01f)
-                ? uv_to_tiles(0.0f, st.bar1[0] - 0.15f, 1.0f, st.bar1[1] + 0.15f)
+            return (st[6].w > 0.5f && st[3].x < 50.0f && abs_val(st[1].x - 1.0f) < 0.01f)
+                ? uv_to_tiles(0.0f, st[5].x - 0.15f, 1.0f, st[5].y + 0.15f)
                 : ~0ULL;
         };
         static constexpr ShapeMaskFn kShapeOutro = [](float, float p1, float, float, float, float tSec) noexcept -> u64 {
             IntroState st;
             const float u = clamp(tSec / ((p1 > 0.001f) ? p1 : 1.0f), 0.0f, 1.0f);
             effect_compute_intro_outro_state<true>(u, st);
-            return (st.bar2[3] > 0.5f && st.ring1[0] < 50.0f && abs_val(st.warpX[0] - 1.0f) < 0.01f)
-                ? uv_to_tiles(0.0f, st.bar1[0] - 0.15f, 1.0f, st.bar1[1] + 0.15f)
+            return (st[6].w > 0.5f && st[3].x < 50.0f && abs_val(st[1].x - 1.0f) < 0.01f)
+                ? uv_to_tiles(0.0f, st[5].x - 0.15f, 1.0f, st[5].y + 0.15f)
                 : ~0ULL;
         };
         static constexpr MultiArray<ShapeMaskFn, 6> kShapeLut = {{
@@ -341,9 +341,9 @@ inline void fx_roi(
         } else {
             effect_compute_intro_outro_state<false>(u, st);
         }
-        if (st.bar2[3] > 0.5f && st.ring1[0] < 50.0f && abs_val(st.warpX[0] - 1.0f) < 0.01f) {
-            const float y0 = max(0.0f, (st.bar1[0] - 0.15f) * H);
-            const float y1 = min(H, (st.bar1[1] + 0.15f) * H);
+        if (st[6].w > 0.5f && st[3].x < 50.0f && abs_val(st[1].x - 1.0f) < 0.01f) {
+            const float y0 = max(0.0f, (st[5].x - 0.15f) * H);
+            const float y1 = min(H, (st[5].y + 0.15f) * H);
             outRoI = {0.0f, y0, W, y1};
             return;
         }

@@ -1009,7 +1009,6 @@ GraphProgEntry* get_or_link_pass_prog(
     }
 
     const char* fsSrc = fsSpan.data();
-    AlignedPtr<char[]> specBuf;
     const Span<const SpecRule> rules = reg.pass_specs(pn);
     if (!rules.empty()) {
         // Strip leading `#version 300 es\n` if present, then prepend `#version 300 es` + `#define` list!
@@ -1022,17 +1021,25 @@ GraphProgEntry* get_or_link_pass_prog(
                 body += skip; bodyLen -= skip;
             }
         }
-        specBuf = make_unique_aligned_uninit<char[]>(bodyLen + 1024u);
-        if (!specBuf) return nullptr;
-        u32 off = static_cast<u32>(std::snprintf(specBuf.get(), 1024u, "#version 300 es\n"));
-        for (u32 i = 0u; i < rules.size(); ++i) {
+        constexpr u32 kSpecHdrCap = 1024u;
+        gpu.specScratch.ensure_capacity(bodyLen + kSpecHdrCap + 1u);
+        char* const specPtr = gpu.specScratch.data();
+        if (!specPtr) return nullptr;
+        u32 off = 0u;
+        {
+            const int nw = std::snprintf(specPtr, kSpecHdrCap, "#version 300 es\n");
+            if (nw > 0) off = std::min<u32>(static_cast<u32>(nw), kSpecHdrCap - 1u);
+        }
+        for (u32 i = 0u; i < rules.size() && off + 1u < kSpecHdrCap; ++i) {
             const char* macro = reg.name_at(rules[i].defineNameOff);
             const u32 val = ((specMask >> rules[i].bitPos) & 1u);
-            off += static_cast<u32>(std::snprintf(specBuf.get() + off, 1024u - off, "#define %s %u\n", macro, val));
+            const u32 rem = kSpecHdrCap - off;
+            const int nw = std::snprintf(specPtr + off, rem, "#define %s %u\n", macro, val);
+            if (nw > 0) off += std::min<u32>(static_cast<u32>(nw), rem - 1u);
         }
-        std::memcpy(specBuf.get() + off, body, bodyLen);
-        specBuf[off + bodyLen] = '\0';
-        fsSrc = specBuf.get();
+        std::memcpy(specPtr + off, body, bodyLen);
+        specPtr[off + bodyLen] = '\0';
+        fsSrc = specPtr;
     }
 
     const GLuint prog = link_effect_program(vsSrc, fsSrc);

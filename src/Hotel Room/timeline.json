@@ -8,8 +8,6 @@
   "left": "70%",
   "top": "50%",
   "z-index": 1,
-  "transform-style": "preserve-3d",
-  "rotateY": "-30deg",
   "inlines": [
    {
     "type": "image",
@@ -17,9 +15,9 @@
     "border-radius": "100%",
     "left": "51.8%",
     "top": "50%",
-    "width": "79%",
-    "height": "79%",
-    "mask-image": "radial-gradient(circle, transparent 27%)",
+    "width": "80%",
+    "height": "80%",
+    "mask-image": "radial-gradient(circle, transparent 25%)",
     "tracks": {
      "rotate": [
       {
@@ -64,7 +62,7 @@
  {
   "type": "effect",
   "effect": "camera",
-  "speed": 12,
+  "speed": 14.5,
   "intensity": 12,
   "z-index": 1
  },
@@ -76,7 +74,7 @@
  },
  {
   "type": "text",
-  "start": 500,
+  "start": 400,
   "end": 3399,
   "class": "lyric",
   "spans": [
@@ -146,7 +144,7 @@
    },
    {
     "content": "\nhotel",
-    "start": "55%"
+    "start": "50%"
    },
    {
     "content": " room",
@@ -163,6 +161,18 @@
   "z-index": 0
  },
  {
+  "type": "effect",
+  "effect": "water",
+  "amplitude": 0.1,
+  "speed": 0.5,
+  "frequency": 1.5,
+  "amp_mult": 0.5,
+  "octaves": 6,
+  "direction": -125,
+  "keep_edge": 1,
+  "z-index": 1
+ },
+ {
   "type": "text",
   "start": 6700,
   "end": 9299,
@@ -174,7 +184,7 @@
    },
    {
     "content": " a",
-    "start": "12%"
+    "start": "10%"
    },
    {
     "content": "\ntus",
@@ -182,7 +192,7 @@
    },
    {
     "content": "\na",
-    "start": "42%"
+    "start": "40%"
    },
    {
     "content": "mi",
@@ -214,19 +224,19 @@
    },
    {
     "content": ", ven",
-    "start": "10%"
+    "start": "15%"
    },
    {
     "content": "te",
-    "start": 600
+    "start": "30%"
    },
    {
     "content": "\npa",
-    "start": 1100
+    "start": "45%"
    },
    {
     "content": "ra—",
-    "start": 1400
+    "start": "60%"
    }
   ]
  },
@@ -250,23 +260,23 @@
    },
    {
     "content": " los",
-    "start": 250
+    "start": "10%"
    },
    {
     "content": "\nvamo'",
-    "start": 500
+    "start": "15%"
    },
    {
     "content": "\na",
-    "start": 750
+    "start": "30%"
    },
    {
     "content": " ma",
-    "start": 1000
+    "start": "40%"
    },
    {
     "content": "tar",
-    "start": 1300
+    "start": "50%"
    }
   ]
  },

@@ -41,7 +41,6 @@
 #include "effect/algebra.h"
 #include "render/renderer.h"
 #include "timeline/transfer.h"
-#include "timeline/effect.h"
 #include "position.h"
 #include "hash.h"
 #include "ds.h"
@@ -218,7 +217,7 @@ WASM_EXPORT(wasm_compute_intro_outro_state) u32 wasm_compute_intro_outro_state(u
             }
         }
     );
-    return introOutro.active ? 1u : 0u;
+    return intro_state_active(introOutro) ? 1u : 0u;
 }
 WASM_EXPORT(wasm_effect_resolve_algebra_word) u64 wasm_effect_resolve_algebra_word(u32 effectHash) {
     return effect_algebra::fx_word_by_hash(effectHash);
@@ -309,9 +308,9 @@ WASM_EXPORT(wasm_zoom_evaluate_periodic) void wasm_zoom_evaluate_periodic(
             } else {
                 zoom_evaluate_periodic<false>(speed, amplitude, phase, tilt, tMs, res);
             }
-            result[0] = res.scale;
-            result[1] = res.rotateDeg;
-            result[2] = static_cast<float>(res.mirror);
+            result[0] = res.x;
+            result[1] = res.y;
+            result[2] = res.z;
         }
     );
     if (outScaleRotMirror3) {
@@ -327,8 +326,8 @@ WASM_EXPORT(wasm_zoom_evaluate_peaks) void wasm_zoom_evaluate_peaks(
     ZoomVal res;
     zoom_evaluate_peaks(peaks, peakCount, speed, baseScale, tMs, &res);
     if (outScaleRot2) {
-        outScaleRot2[0] = res.scale;
-        outScaleRot2[1] = res.rotateDeg;
+        outScaleRot2[0] = res.x;
+        outScaleRot2[1] = res.y;
     }
 }
 // Evaluates all shake harmonics from its full deterministic parameter signature.
@@ -352,10 +351,10 @@ WASM_EXPORT(wasm_shake_evaluate) void wasm_shake_evaluate(
             } else {
                 shake_evaluate<false>(speed, amplitude, tilt, fadeMs, tMs, durMs, W, H, res);
             }
-            result[0] = res.dx;
-            result[1] = res.dy;
-            result[2] = res.rotDeg;
-            result[3] = res.scaleBoost;
+            result[0] = res.x;
+            result[1] = res.y;
+            result[2] = res.z;
+            result[3] = res.w;
         }
     );
     if (outDxDyRotScale4) {

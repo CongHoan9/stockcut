@@ -137,7 +137,7 @@ void StepArena::clear() noexcept {
 
 void StepArena::clear_slot(u32 slot) noexcept {
     if (slot < tracks_.capacity()) {
-        tracks_[slot] = StepTrack{ 0u, 0u, -1 };
+        tracks_[slot] = StepTrack{ { 0u, 0u, static_cast<u16>(static_cast<i16>(-1)) } };
     }
 }
 
@@ -145,7 +145,7 @@ void StepArena::begin_slot(u32 slot) noexcept {
     if (slot >= tracks_.capacity()) {
         tracks_.ensure_zeroed(slot + 1u);
     }
-    tracks_[slot] = StepTrack{ static_cast<u16>(stepUsed_), 0u, -1 };
+    tracks_[slot] = StepTrack{ { static_cast<u16>(stepUsed_), 0u, static_cast<u16>(static_cast<i16>(-1)) } };
 }
 
 bool StepArena::add_step(u32 slot, i32 offsetMs, const char* utf8, u32 utf8Len) noexcept {
@@ -160,53 +160,53 @@ bool StepArena::add_step(u32 slot, i32 offsetMs, const char* utf8, u32 utf8Len) 
     strings_[sOff + utf8Len] = '\0';
     strUsed_ += utf8Len + 1u;
 
-    steps_[stepUsed_++] = Step{ offsetMs, sOff, utf8Len };
-    tracks_[slot].stepCount++;
+    steps_[stepUsed_++] = Step{ { static_cast<u32>(offsetMs), sOff, utf8Len } };
+    tracks_[slot][1]++;
     return true;
 }
 
 void StepArena::finalize_slot(u32 slot) noexcept {
     if (!steps_.data() || slot >= tracks_.capacity()) return;
     StepTrack& tr = tracks_[slot];
-    if (tr.stepCount <= 1u) return;
-    Step* base = steps_.data() + tr.stepBegin;
-    for (u32 i = 1u; i < tr.stepCount; ++i) {
+    if (tr[1] <= 1u) return;
+    Step* base = steps_.data() + tr[0];
+    for (u32 i = 1u; i < tr[1]; ++i) {
         const Step key = base[i];
         u32 j = i;
-        while (j > 0u && base[j - 1u].offsetMs > key.offsetMs) {
+        while (j > 0u && static_cast<i32>(base[j - 1u][0]) > static_cast<i32>(key[0])) {
             base[j] = base[j - 1u];
             --j;
         }
         base[j] = key;
     }
     u32 out = 0u;
-    for (u32 i = 0u; i < tr.stepCount; ++i) {
-        if (out > 0u && base[out - 1u].offsetMs == base[i].offsetMs) {
+    for (u32 i = 0u; i < tr[1]; ++i) {
+        if (out > 0u && static_cast<i32>(base[out - 1u][0]) == static_cast<i32>(base[i][0])) {
             base[out - 1u] = base[i];
         } else {
             base[out++] = base[i];
         }
     }
-    tr.stepCount = static_cast<u16>(out);
-    tr.lastAppliedStep = -1;
+    tr[1] = static_cast<u16>(out);
+    tr[2] = static_cast<u16>(static_cast<i16>(-1));
 }
 
 bool StepArena::has_steps(u32 slot) const noexcept {
-    return (slot < tracks_.capacity()) && (tracks_[slot].stepCount > 0u);
+    return (slot < tracks_.capacity()) && (tracks_[slot][1] > 0u);
 }
 
 u32 StepArena::step_count(u32 slot) const noexcept {
-    return (slot < tracks_.capacity()) ? static_cast<u32>(tracks_[slot].stepCount) : 0u;
+    return (slot < tracks_.capacity()) ? static_cast<u32>(tracks_[slot][1]) : 0u;
 }
 
 i32 StepArena::resolve_active_step(u32 slot, i32 relMs) const noexcept {
     if (!steps_.data() || slot >= tracks_.capacity()) return -1;
     const StepTrack& tr = tracks_[slot];
-    if (tr.stepCount == 0u) return -1;
-    const Step* base = steps_.data() + tr.stepBegin;
+    if (tr[1] == 0u) return -1;
+    const Step* base = steps_.data() + tr[0];
     i32 active = 0;
-    for (u32 i = 0u; i < tr.stepCount; ++i) {
-        if (relMs >= base[i].offsetMs) active = static_cast<i32>(i);
+    for (u32 i = 0u; i < tr[1]; ++i) {
+        if (relMs >= static_cast<i32>(base[i][0])) active = static_cast<i32>(i);
         else break;
     }
     return active;
@@ -216,18 +216,18 @@ const char* StepArena::get_step_utf8(u32 slot, u32 stepIdx, u32& outLen) const n
     outLen = 0u;
     if (!steps_.data() || slot >= tracks_.capacity()) return "";
     const StepTrack& tr = tracks_[slot];
-    if (stepIdx >= tr.stepCount) return "";
-    const Step& st = steps_[tr.stepBegin + stepIdx];
-    outLen = st.utf8Len;
-    return strings_.data() + st.utf8Off;
+    if (stepIdx >= tr[1]) return "";
+    const Step& st = steps_[tr[0] + stepIdx];
+    outLen = st[2];
+    return strings_.data() + st[1];
 }
 
 i16 StepArena::last_applied_step(u32 slot) const noexcept {
-    return (slot < tracks_.capacity()) ? tracks_[slot].lastAppliedStep : -1;
+    return (slot < tracks_.capacity()) ? static_cast<i16>(tracks_[slot][2]) : -1;
 }
 
 void StepArena::set_last_applied_step(u32 slot, i16 stepIdx) noexcept {
-    if (slot < tracks_.capacity()) tracks_[slot].lastAppliedStep = stepIdx;
+    if (slot < tracks_.capacity()) tracks_[slot][2] = static_cast<u16>(stepIdx);
 }
 
 // ============================================================================
@@ -243,7 +243,7 @@ void FlowArena::clear() noexcept {
     dynUsed_   = 0u;
     strUsed_   = 0u;
     ++epoch_;
-    if (horner_) horner_->keys.fill(0ULL);
+    if (hornerKeys_.data()) std::memset(hornerKeys_.data(), 0, FLOW_HORNER_CACHE * sizeof(u64));
 }
 
 void FlowArena::clear_slot(u32 slot) noexcept {
@@ -562,9 +562,9 @@ bool FlowArena::eval_span_block(
     if (sp.trackIdx == INVALID_U32 || !tracks_.data() || !spanKfArena_.buffer) {
         return false;
     }
-    if (!horner_) [[unlikely]] {
-        horner_ = make_unique_aligned<HornerCache>();
-        horner_->keys.fill(0ULL);
+    if (!hornerItems_.data()) [[unlikely]] {
+        hornerItems_.ensure_zeroed(FLOW_HORNER_CACHE);
+        hornerKeys_.ensure_zeroed(FLOW_HORNER_CACHE);
     }
     const i32 spanLocalMs = static_cast<i32>(std::llround((nowMs - parentStartMs) - static_cast<double>(sp.startRelMs)));
     const float nowSec    = static_cast<float>(nowMs * 0.001);
@@ -576,7 +576,7 @@ bool FlowArena::eval_span_block(
         bool isRamping = false;
         if (tr.eval_into(
                 spanKfArena_, spanLocalMs, outBlock,
-                horner_->items[hSlot], horner_->keys[hSlot],
+                hornerItems_[hSlot], hornerKeys_[hSlot],
                 epoch_, static_cast<u16>(ti & 0xFFFFu), isRamping, nullptr, bass, nowSec)) {
             anyEvaluated = true;
         }
@@ -655,41 +655,41 @@ void FlowArena::eval_span_state(
     float bass,
     SpanEval& outEval
 ) const noexcept {
-    outEval = SpanEval{ 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f, 1.0f, 0u, 0u, 0u, 0u, 0u, 0u };
+    outEval = span_eval_identity();
     if (!spans_.data() || slot >= slots_.capacity()) return;
     const FlowSlot& fs = slots_[slot];
     if (!fs.active || localIdx >= fs.spanCount) return;
 
     const u32 gIdx = fs.spanBegin + localIdx;
     const SpanMeta& sp = spans_[gIdx];
-    outEval.blendMode = sp.blendMode;
-    outEval.flowWeight = sp.flowDefault;
+    u8 deco = 0u, hasColor = 0u, hasBg = 0u;
+    const u8 blendMode = sp.blendMode;
+    outEval[1].z = sp.flowDefault;
 
     if (sp.styleIdx != INVALID_U32 || sp.trackIdx != INVALID_U32) {
         TextBlock ev;
         eval_span_block(gIdx, fs.parentStartMs, nowMs, parentBlock, ev, bass);
-        outEval.tx         = ev.reg[text_reg::X0];
-        outEval.ty         = ev.reg[text_reg::Y0];
-        outEval.sx         = (ev.reg[text_reg::SCALE_X] > 0.001f) ? ev.reg[text_reg::SCALE_X] : 1.0f;
-        outEval.sy         = (ev.reg[text_reg::Y1] > 0.001f) ? ev.reg[text_reg::Y1] : outEval.sx;
-        outEval.rotRad     = ev.reg[text_reg::ROTATE_DEG] * DEG_TO_RAD_F32;
-        outEval.opacity    = clamp(ev.reg[text_reg::OPACITY], 0.0f, 1.0f);
-        outEval.deco       = ev.get_value<u8, text_bit::DECORATION_UNDERLINE, 3>();
-        outEval.color      = ev.get_value<u32, text_reg::COLOR>();
-        outEval.bgColor    = ev.get_value<u32, text_reg::BG_COLOR>();
+        const float sx = (ev.reg[text_reg::SCALE_X] > 0.001f) ? ev.reg[text_reg::SCALE_X] : 1.0f;
+        const float sy = (ev.reg[text_reg::Y1] > 0.001f) ? ev.reg[text_reg::Y1] : sx;
+        outEval[0] = Vec4f{ ev.reg[text_reg::X0], ev.reg[text_reg::Y0], sx, sy };
+        outEval[1].x = ev.reg[text_reg::ROTATE_DEG] * DEG_TO_RAD_F32;
+        outEval[1].y = clamp(ev.reg[text_reg::OPACITY], 0.0f, 1.0f);
+        deco = ev.get_value<u8, text_bit::DECORATION_UNDERLINE, 3>();
+        se_set_color(outEval, ev.get_value<u32, text_reg::COLOR>());
+        se_set_bg(outEval, ev.get_value<u32, text_reg::BG_COLOR>());
         bool trackHasColor = false;
         bool trackHasFlow  = false;
         for (u32 ti = sp.trackIdx; ti != INVALID_U32 && ti < trackUsed_; ti = next_span_track(ti)) {
             if (tracks_[ti].colorCh != 0u) trackHasColor = true;
             if ((tracks_[ti].animRegMaskLo & (1u << text_reg::FLOW_WEIGHT)) != 0u) trackHasFlow = true;
         }
-        outEval.hasColor   = static_cast<u8>(((sp.flags & SF_COLOR) != 0u) || trackHasColor);
-        outEval.hasBg      = static_cast<u8>((sp.flags & SF_BG) != 0u);
+        hasColor = static_cast<u8>(((sp.flags & SF_COLOR) != 0u) || trackHasColor);
+        hasBg    = static_cast<u8>((sp.flags & SF_BG) != 0u);
         if ((sp.flags & SF_HAS_TRACK) != 0u && trackHasFlow) {
-            outEval.flowWeight = clamp(ev.reg[text_reg::FLOW_WEIGHT], 0.0f, 1.0f);
+            outEval[1].z = clamp(ev.reg[text_reg::FLOW_WEIGHT], 0.0f, 1.0f);
         }
     } else {
-        outEval.deco = parentBlock.get_value<u8, text_bit::DECORATION_UNDERLINE, 3>();
+        deco = parentBlock.get_value<u8, text_bit::DECORATION_UNDERLINE, 3>();
     }
 
     if (sp.spanTape != 0u) {
@@ -719,27 +719,28 @@ void FlowArena::eval_span_state(
             env.in[vm::IN_SEED]  = static_cast<float>(sh & 0x00FFFFFFu) * (1.0f / 16777216.0f);
             if (engine.exec(sp.spanTape, env)) {
                 const u32 om = tp->outMask;
-                if (om & (1u << vm::OUT_DX))    outEval.tx += env.out[vm::OUT_DX];
-                if (om & (1u << vm::OUT_DY))    outEval.ty += env.out[vm::OUT_DY];
-                if (om & (1u << vm::OUT_SX))    outEval.sx *= env.out[vm::OUT_SX];
-                if (om & (1u << vm::OUT_SY))    outEval.sy *= env.out[vm::OUT_SY];
-                if (om & (1u << vm::OUT_ROT))   outEval.rotRad += env.out[vm::OUT_ROT];
-                if (om & (1u << vm::OUT_ALPHA)) outEval.opacity *= clamp(env.out[vm::OUT_ALPHA], 0.0f, 1.0f);
-                if (om & (1u << vm::OUT_FLOW))  outEval.flowWeight = clamp(env.out[vm::OUT_FLOW], 0.0f, 1.0f);
+                if (om & (1u << vm::OUT_DX))    outEval[0].x += env.out[vm::OUT_DX];
+                if (om & (1u << vm::OUT_DY))    outEval[0].y += env.out[vm::OUT_DY];
+                if (om & (1u << vm::OUT_SX))    outEval[0].z *= env.out[vm::OUT_SX];
+                if (om & (1u << vm::OUT_SY))    outEval[0].w *= env.out[vm::OUT_SY];
+                if (om & (1u << vm::OUT_ROT))   outEval[1].x += env.out[vm::OUT_ROT];
+                if (om & (1u << vm::OUT_ALPHA)) outEval[1].y *= clamp(env.out[vm::OUT_ALPHA], 0.0f, 1.0f);
+                if (om & (1u << vm::OUT_FLOW))  outEval[1].z = clamp(env.out[vm::OUT_FLOW], 0.0f, 1.0f);
                 if (tp->flags & vm::tf::COLOR) {
                     const auto q8 = [](float v) noexcept -> u32 {
                         return static_cast<u32>(clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f);
                     };
-                    outEval.color = pack_rgba8(
+                    se_set_color(outEval, pack_rgba8(
                         q8((om & (1u << vm::OUT_R)) ? env.out[vm::OUT_R] : 1.0f),
                         q8((om & (1u << vm::OUT_G)) ? env.out[vm::OUT_G] : 1.0f),
                         q8((om & (1u << vm::OUT_B)) ? env.out[vm::OUT_B] : 1.0f),
-                        q8((om & (1u << vm::OUT_A)) ? env.out[vm::OUT_A] : 1.0f));
-                    outEval.hasColor = 1u;
+                        q8((om & (1u << vm::OUT_A)) ? env.out[vm::OUT_A] : 1.0f)));
+                    hasColor = 1u;
                 }
             }
         }
     }
+    se_set_meta(outEval, deco, hasColor, hasBg, blendMode);
 }
 
 u64 FlowArena::compute_state_hash(u32 slot, double nowMs, const TextBlock& parentBlock, float bass) const noexcept {
@@ -761,13 +762,13 @@ u64 FlowArena::compute_state_hash(u32 slot, double nowMs, const TextBlock& paren
         if ((paintBB & (1ULL << i)) != 0ULL && ((sp.flags & SF_HAS_TRACK) != 0u || sp.spanTape != 0u)) {
             SpanEval ev;
             eval_span_state(slot, i, nowMs, parentBlock, bass, ev);
-            const u64 q0 = static_cast<u64>(static_cast<i32>(ev.opacity * 1024.0f)) |
-                           (static_cast<u64>(static_cast<i32>(ev.sx * 1024.0f)) << 16) |
-                           (static_cast<u64>(static_cast<i32>(ev.rotRad * 512.0f)) << 32) |
-                           (static_cast<u64>(ev.color) << 48);
-            const u64 q1 = static_cast<u64>(static_cast<i32>(ev.tx * 16.0f)) ^
-                           (static_cast<u64>(static_cast<i32>(ev.ty * 16.0f)) << 24) ^
-                           (static_cast<u64>(static_cast<i32>(ev.sy * 1024.0f)) << 48);
+            const u64 q0 = static_cast<u64>(static_cast<i32>(ev[1].y * 1024.0f)) |
+                           (static_cast<u64>(static_cast<i32>(ev[0].z * 1024.0f)) << 16) |
+                           (static_cast<u64>(static_cast<i32>(ev[1].x * 512.0f)) << 32) |
+                           (static_cast<u64>(se_color(ev)) << 48);
+            const u64 q1 = static_cast<u64>(static_cast<i32>(ev[0].x * 16.0f)) ^
+                           (static_cast<u64>(static_cast<i32>(ev[0].y * 16.0f)) << 24) ^
+                           (static_cast<u64>(static_cast<i32>(ev[0].w * 1024.0f)) << 48);
             h ^= mix64(q0 ^ (q1 * 0x9E3779B97F4A7C15ULL) ^ static_cast<u64>(i));
         }
     }
@@ -1205,8 +1206,8 @@ bool FlowArena::solve_flow(
     const bool noWrap       = (fs.flowFlags & FLOW_NOWRAP) != 0u;
     const bool wantEllipsis = (fs.flowFlags & FLOW_ELLIPSIS) != 0u;
 
-    const float contentExplicitW = std::max(1.0f, fs.explicitW - fs.pad.horiz());
-    const float contentExplicitH = std::max(1.0f, fs.explicitH - fs.pad.vert());
+    const float contentExplicitW = std::max(1.0f, fs.explicitW - box::pad_horiz(fs.pad));
+    const float contentExplicitH = std::max(1.0f, fs.explicitH - box::pad_vert(fs.pad));
     const float maxW = hasExplicitW ? (contentExplicitW * safeSx) : 1.0e9f;
     u32 maxLines = MAX_FLOW_LINES;
     if (noWrap) {
@@ -1682,10 +1683,10 @@ u32 FlowArena::emit_units(
             }
         }
 
-        const unit::Meta meta{
+        const unit::Meta meta = unit::make_meta(
             static_cast<u16>(idx), static_cast<u16>(sliceCnt),
             sp.line, sp.sub, cx, cy
-        };
+        );
         u32 localIdx = 0u;
         Unit* pushed = ua.push(slot, u, meta, localIdx);
 

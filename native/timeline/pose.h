@@ -21,41 +21,42 @@
 
 namespace stockcut {
 
-namespace detail {
-struct PoseTypes {
-    struct alignas(16) Meta {
-        u32   resourceId; // 0..3:   RGBA color or texture handle at time T
-        u32   filter;     // 4..7:   Packed mask / reveal filter
-        u16   opCode;     // 8..9:   CMD_DRAW_*
-        u16   flags;      // 10..11: Rotate packed / progress permille
-        float shadowBlur; // 12..15: Live animated text shadow blur
-    };
-    static_assert(law::Packet<Meta> && sizeof(Meta) == 16,
-                  "Pose::Meta must be a 16-byte SIMD packet (4 slots / L1 cacheline)");
-
-    struct View {
-        const Vec4f* box;
-        const Vec4f* xform;
-        const Meta*  meta;
-        u32          capacity;
-    };
-
-    struct alignas(8) Abi {
-        u32 box4Ptr;      // 0..3:   Vec4f*      (16B/slot: x0, y0, x1, y1)
-        u32 xform4Ptr;    // 4..7:   Vec4f*      (16B/slot: rotDeg, opacity, pivotOx, pivotOy)
-        u32 metaPtr;      // 8..11:  Pose::Meta* (16B/slot: resourceId, filter, opCode, flags, shadowBlur)
-        u32 slotCap;      // 12..15: live slot capacity
-        u32 visWordsPtr;  // 16..19: u64* Pose::Visible row words
-        u32 dynWordsPtr;  // 20..23: u64* Pose::Dyn row words
-        u32 zRankPtr;     // 24..27: SlotIdx* slotToRank
-        u32 visDepth;     // 28..31: word count per bit row
-    };
-    static_assert(sizeof(Abi) == 32 && std::is_standard_layout_v<Abi>);
+namespace pose {
+struct alignas(16) Meta {
+    u32   resourceId; // 0..3:   RGBA color or texture handle at time T
+    u32   filter;     // 4..7:   Packed mask / reveal filter
+    u16   opCode;     // 8..9:   CMD_DRAW_*
+    u16   flags;      // 10..11: Rotate packed / progress permille
+    float shadowBlur; // 12..15: Live animated text shadow blur
 };
-} // namespace detail
+static_assert(law::Packet<Meta> && sizeof(Meta) == 16,
+              "Pose::Meta must be a 16-byte SIMD packet (4 slots / L1 cacheline)");
+
+struct View {
+    const Vec4f* box;
+    const Vec4f* xform;
+    const Meta*  meta;
+    u32          capacity;
+};
+
+struct alignas(8) Abi {
+    u32 box4Ptr;      // 0..3:   Vec4f*      (16B/slot: x0, y0, x1, y1)
+    u32 xform4Ptr;    // 4..7:   Vec4f*      (16B/slot: rotDeg, opacity, pivotOx, pivotOy)
+    u32 metaPtr;      // 8..11:  Pose::Meta* (16B/slot: resourceId, filter, opCode, flags, shadowBlur)
+    u32 slotCap;      // 12..15: live slot capacity
+    u32 visWordsPtr;  // 16..19: u64* Pose::Visible row words
+    u32 dynWordsPtr;  // 20..23: u64* Pose::Dyn row words
+    u32 zRankPtr;     // 24..27: SlotIdx* slotToRank
+    u32 visDepth;     // 28..31: word count per bit row
+};
+static_assert(sizeof(Abi) == 32 && std::is_standard_layout_v<Abi>);
+} // namespace pose
 
 template <law::Bitset Mask = DefaultSlotMask>
-struct alignas(64) Pose : detail::PoseTypes {
+struct alignas(64) Pose {
+    using Meta = pose::Meta;
+    using View = pose::View;
+    using Abi  = pose::Abi;
     static constexpr usize CAPACITY    = Mask::BITS;
     static constexpr usize BLOCK_COUNT = Mask::BLOCK_COUNT;
     static constexpr u32   kFixedWords = static_cast<u32>(BLOCK_COUNT);

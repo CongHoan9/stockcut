@@ -13,25 +13,14 @@ constexpr float ZOOM_DEFAULT_HALF_MS     = 500.0f;
 constexpr float SHAKE_BOOST_MARGIN       = 0.002f;
 constexpr u32   INTRO_OUTRO_BASE_PIXEL   = 0x00FFFFFFu;
 
-struct alignas(16) ZoomVal {
-    float scale;
-    float rotateDeg;
-    u32   mirror;
-    float phaseNorm;
-};
-
-struct ZoomPeak {
-    float ms;
-    float peakScale;
-    float tiltDeg;
-};
-
-struct alignas(16) ShakeVal {
-    float dx;
-    float dy;
-    float rotDeg;
-    float scaleBoost;
-};
+// Pure anonymous SIMD vectors (0 bespoke value structs):
+//   ZoomVal  = Vec4f { x=scale, y=rotateDeg, z=mirror(0|1), w=phaseNorm }
+//   ZoomPeak = MultiArray<float, 3> { [0]=ms, [1]=peakScale, [2]=tiltDeg } (12B C ABI)
+//   ShakeVal = Vec4f { x=dx, y=dy, z=rotDeg, w=scaleBoost }
+using ZoomVal  = Vec4f;
+using ZoomPeak = MultiArray<float, 3>;
+using ShakeVal = Vec4f;
+static_assert(sizeof(ZoomVal) == 16 && sizeof(ShakeVal) == 16 && sizeof(ZoomPeak) == 12);
 
 // 1. ZOOM TRAJECTORY EVALUATION (Header-Inlined Hot Kernel — 0 call_indirect, constexpr PRNG LUT!)
 [[nodiscard]] [[gnu::always_inline]] inline float zoom_prng_inline(float seed) noexcept {
@@ -56,15 +45,12 @@ namespace detail {
     const float x = fast_sin_ce(seed + 1234.5678f) * 10000.0f;
     return x - static_cast<float>(static_cast<i32>(x));
 }
-struct ZoomPrngLut {
-    MultiArray<float, 11> ampMod;
-    MultiArray<float, 11> jitter;
-};
-constexpr ZoomPrngLut kZoomPrngLut = []() constexpr noexcept {
-    ZoomPrngLut lut{};
+// [0][c] = ampMod, [1][c] = jitter
+inline constexpr MultiArray<float, 2, 11> kZoomPrngLut = []() constexpr noexcept {
+    MultiArray<float, 2, 11> lut{};
     for (i32 c = 0; c < 11; ++c) {
-        lut.ampMod[static_cast<usize>(c)] = 1.0f + (zoom_prng_ce(static_cast<float>(c * 10)) - 0.5f) * 0.1f;
-        lut.jitter[static_cast<usize>(c)] = (zoom_prng_ce(static_cast<float>(c * 10 + 2)) - 0.5f) * 0.1f;
+        lut[0][static_cast<usize>(c)] = 1.0f + (zoom_prng_ce(static_cast<float>(c * 10)) - 0.5f) * 0.1f;
+        lut[1][static_cast<usize>(c)] = (zoom_prng_ce(static_cast<float>(c * 10 + 2)) - 0.5f) * 0.1f;
     }
     return lut;
 }();
@@ -90,10 +76,10 @@ template<bool HasMirror>
     float tx = g - cf;
     const u32 cIdx = static_cast<u32>(c);
     const float ampMod = __builtin_expect(cIdx < 11u, 1)
-        ? detail::kZoomPrngLut.ampMod[cIdx]
+        ? detail::kZoomPrngLut[0][cIdx]
         : (1.0f + (zoom_prng_inline(static_cast<float>(c * 10)) - 0.5f) * 0.1f);
     const float jitter = __builtin_expect(cIdx < 11u, 1)
-        ? detail::kZoomPrngLut.jitter[cIdx]
+        ? detail::kZoomPrngLut[1][cIdx]
         : ((zoom_prng_inline(static_cast<float>(c * 10 + 2)) - 0.5f) * 0.1f);
     // PI_VAL * tx in [0, PI) -> range reduction is identically 0!
     {
@@ -107,10 +93,10 @@ template<bool HasMirror>
     const float wRaw = -fast_cos(TWO_PI_F32 * tx);
     const float w = __builtin_copysignf(sqrt_f32(abs_val(wRaw)), wRaw);
     const float k = (w + 1.0f) * 0.5f;
-    outResult.scale = 1.0f + amplitude * w * (1.0f + (ampMod - 1.0f) * k);
-    outResult.rotateDeg = (static_cast<float>(((c & 1) << 1) - 1) * tilt) * k;
-    outResult.mirror = static_cast<u32>(HasMirror);
-    outResult.phaseNorm = p;
+    outResult.x = 1.0f + amplitude * w * (1.0f + (ampMod - 1.0f) * k);
+    outResult.y = (static_cast<float>(((c & 1) << 1) - 1) * tilt) * k;
+    outResult.z = static_cast<float>(HasMirror);
+    outResult.w = p;
 }
 
 template<bool HasMirror>
@@ -170,18 +156,15 @@ template<bool HasFade>
     const float ampEnv = amplitude * env;
     const v128_t vOut = wasm_f32x4_mul(
         wasm_f32x4_make(ampEnv, ampEnv, tilt * env, 0.0f), vNoise);
-    outResult.dx         = wasm_f32x4_extract_lane(vOut, 0);
-    outResult.dy         = wasm_f32x4_extract_lane(vOut, 1);
-    outResult.rotDeg     = wasm_f32x4_extract_lane(vOut, 2);
-    outResult.scaleBoost = precomputedScaleBoost;
+    wasm_v128_store(outResult.data(), wasm_f32x4_replace_lane(vOut, 3, precomputedScaleBoost));
 #else
     auto n = [w](float a, float p, float c) noexcept -> float {
         return 0.6f * fast_sin(w * a + p) + 0.4f * fast_sin(w * c + p * 2.3f + 1.0f);
     };
-    outResult.dx = amplitude * env * n(1.0f, 0.7f, 2.31f);
-    outResult.dy = amplitude * env * n(1.13f, 2.1f, 2.77f);
-    outResult.rotDeg = tilt * env * n(0.87f, 4.2f, 2.13f);
-    outResult.scaleBoost = precomputedScaleBoost;
+    outResult.x = amplitude * env * n(1.0f, 0.7f, 2.31f);
+    outResult.y = amplitude * env * n(1.13f, 2.1f, 2.77f);
+    outResult.z = tilt * env * n(0.87f, 4.2f, 2.13f);
+    outResult.w = precomputedScaleBoost;
 #endif
 }
 

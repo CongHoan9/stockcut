@@ -316,31 +316,17 @@ struct alignas(64) ChunkGrid {
 constexpr float MIN_RENDER_SCALE = 0.05f;
 constexpr float MAX_RENDER_SCALE = 4.0f;
 
-struct RenderScale {
-    float x;
-    float y;
-    constexpr RenderScale() : x(1.0f), y(1.0f) {}
-    constexpr RenderScale(float sx, float sy) : x(sx), y(sy) {}
-    static constexpr RenderScale fromMipmapLevel(u32 level) {
-        const float factor = 1.0f / static_cast<float>(1u << level);
-        return RenderScale(factor, factor);
-    }
-    constexpr bool isIdentity() const {
-        return (x >= 1.0f - IDENTITY_EPSILON && x <= 1.0f + IDENTITY_EPSILON) &&
-               (y >= 1.0f - IDENTITY_EPSILON && y <= 1.0f + IDENTITY_EPSILON);
-    }
-    inline void canonicalToRender(float inX, float inY, float& outX, float& outY) const {
-        outX = inX * x;
-        outY = inY * y;
-    }
-    inline void renderToCanonical(float inX, float inY, float& outX, float& outY) const {
-        outX = inX / x;
-        outY = inY / y;
-    }
-    inline Rect<double> scaleRect(const Rect<double>& r) const {
-        return Rect<double>{ r.x0 * x, r.y0 * y, r.x1 * x, r.y1 * y };
-    }
-};
+// Pure anonymous Vec4f render scale: { sx, sy, 1/sx, 1/sy }
+using RenderScale = Vec4f;
+[[nodiscard]] [[gnu::always_inline]] inline constexpr RenderScale render_scale_from_level(u32 level) noexcept {
+    const float factor = 1.0f / static_cast<float>(1u << level);
+    const float inv    = static_cast<float>(1u << level);
+    return RenderScale{ factor, factor, inv, inv };
+}
+[[nodiscard]] [[gnu::always_inline]] inline constexpr bool render_scale_is_id(const RenderScale& s) noexcept {
+    return (s.x >= 1.0f - IDENTITY_EPSILON && s.x <= 1.0f + IDENTITY_EPSILON) &&
+           (s.y >= 1.0f - IDENTITY_EPSILON && s.y <= 1.0f + IDENTITY_EPSILON);
+}
 
 // ============================================================================
 // Pixel-Space 2D Affine Monoid (24 bytes, compatible with MonoidComposer<Affine2D>)

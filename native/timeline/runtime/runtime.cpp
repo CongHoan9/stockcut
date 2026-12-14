@@ -19,6 +19,7 @@
 #include "audio/script.h"
 #include "timeline/position.h"
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -79,57 +80,52 @@ enum class FxRoute : u8 {
     Zoom = 4u, Shake = 5u, Bloom = 6u, Shader = 7u
 };
 
-struct FxContract {
-    FxRoute route;
-    u8      flags;
-    u8      nonBassMask;
-    u8      bassMask;
-    u8      nonBassDyn;
-};
+// Anonymous 5-byte effect contract tuple: [0]=route, [1]=flags, [2]=nonBassMask, [3]=bassMask, [4]=nonBassDyn.
+using FxContract = MultiArray<u8, 5>;
 static_assert(sizeof(FxContract) == 5, "FxContract must be 5 bytes with zero dead padding");
 
 constexpr usize FX_CONTRACT_NB = static_cast<usize>(EffectKind::EffectNb);
 constexpr MultiArray<FxContract, FX_CONTRACT_NB> kFxContract = {{
     // 0: None
-    { FxRoute::None, 0u,
-      static_cast<u8>(FX_HASH_MASK_NONE), static_cast<u8>(FX_HASH_MASK_NONE),
-      static_cast<u8>(DynFxKind::General) },
+    {{ static_cast<u8>(FxRoute::None), 0u,
+       static_cast<u8>(FX_HASH_MASK_NONE), static_cast<u8>(FX_HASH_MASK_NONE),
+       static_cast<u8>(DynFxKind::General) }},
     // 1: GaussianBlur
-    { FxRoute::Blur, fxc::HAS_FX,
-      static_cast<u8>(FX_HASH_MASK_NONE), static_cast<u8>(FX_HASH_MASK_NONE),
-      static_cast<u8>(DynFxKind::General) },
+    {{ static_cast<u8>(FxRoute::Blur), fxc::HAS_FX,
+       static_cast<u8>(FX_HASH_MASK_NONE), static_cast<u8>(FX_HASH_MASK_NONE),
+       static_cast<u8>(DynFxKind::General) }},
     // 2: Glow
-    { FxRoute::Glow, fxc::HAS_FX,
-      static_cast<u8>(FX_HASH_MASK_NONE), static_cast<u8>(FX_HASH_MASK_NONE),
-      static_cast<u8>(DynFxKind::General) },
+    {{ static_cast<u8>(FxRoute::Glow), fxc::HAS_FX,
+       static_cast<u8>(FX_HASH_MASK_NONE), static_cast<u8>(FX_HASH_MASK_NONE),
+       static_cast<u8>(DynFxKind::General) }},
     // 3: Flicker
-    { FxRoute::Flicker, fxc::HAS_FX | fxc::DYN_HASH | fxc::FUSIBLE | fxc::BASS_AUDIO | fxc::BASE_INTENSITY,
-      static_cast<u8>(FX_HASH_MASK_FLICKER), static_cast<u8>(FX_HASH_MASK_FLICKER),
-      static_cast<u8>(DynFxKind::FlickerPeriodic) },
+    {{ static_cast<u8>(FxRoute::Flicker), fxc::HAS_FX | fxc::DYN_HASH | fxc::FUSIBLE | fxc::BASS_AUDIO | fxc::BASE_INTENSITY,
+       static_cast<u8>(FX_HASH_MASK_FLICKER), static_cast<u8>(FX_HASH_MASK_FLICKER),
+       static_cast<u8>(DynFxKind::FlickerPeriodic) }},
     // 4: Zoom
-    { FxRoute::Zoom, fxc::HAS_FX | fxc::DYN_HASH | fxc::ZOOM_TILT | fxc::FUSIBLE | fxc::BASS_AUDIO,
-      static_cast<u8>(FX_HASH_MASK_ZOOM), static_cast<u8>(FX_HASH_MASK_ZOOM),
-      static_cast<u8>(DynFxKind::ZoomPeriodic) },
+    {{ static_cast<u8>(FxRoute::Zoom), fxc::HAS_FX | fxc::DYN_HASH | fxc::ZOOM_TILT | fxc::FUSIBLE | fxc::BASS_AUDIO,
+       static_cast<u8>(FX_HASH_MASK_ZOOM), static_cast<u8>(FX_HASH_MASK_ZOOM),
+       static_cast<u8>(DynFxKind::ZoomPeriodic) }},
     // 5: Shake
-    { FxRoute::Shake, fxc::HAS_FX | fxc::TIME_DRIVEN | fxc::DYN_HASH | fxc::FUSIBLE,
-      static_cast<u8>(FX_HASH_MASK_TIME_ONLY), static_cast<u8>(FX_HASH_MASK_FULL_4D),
-      static_cast<u8>(DynFxKind::TimeOnly) },
+    {{ static_cast<u8>(FxRoute::Shake), fxc::HAS_FX | fxc::TIME_DRIVEN | fxc::DYN_HASH | fxc::FUSIBLE,
+       static_cast<u8>(FX_HASH_MASK_TIME_ONLY), static_cast<u8>(FX_HASH_MASK_FULL_4D),
+       static_cast<u8>(DynFxKind::TimeOnly) }},
     // 6: Bloom
-    { FxRoute::Bloom, fxc::HAS_FX | fxc::DYN_HASH,
-      static_cast<u8>(FX_HASH_MASK_STATIC_BLOOM), static_cast<u8>(FX_HASH_MASK_FULL_4D),
-      static_cast<u8>(DynFxKind::General) },
+    {{ static_cast<u8>(FxRoute::Bloom), fxc::HAS_FX | fxc::DYN_HASH,
+       static_cast<u8>(FX_HASH_MASK_STATIC_BLOOM), static_cast<u8>(FX_HASH_MASK_FULL_4D),
+       static_cast<u8>(DynFxKind::General) }},
     // 7: Intro
-    { FxRoute::Shader, fxc::HAS_FX | fxc::LINEAR_TR | fxc::TIME_DRIVEN | fxc::DYN_HASH,
-      static_cast<u8>(FX_HASH_MASK_TIME_ONLY), static_cast<u8>(FX_HASH_MASK_FULL_4D),
-      static_cast<u8>(DynFxKind::TimeOnly) },
+    {{ static_cast<u8>(FxRoute::Shader), fxc::HAS_FX | fxc::LINEAR_TR | fxc::TIME_DRIVEN | fxc::DYN_HASH,
+       static_cast<u8>(FX_HASH_MASK_TIME_ONLY), static_cast<u8>(FX_HASH_MASK_FULL_4D),
+       static_cast<u8>(DynFxKind::TimeOnly) }},
     // 8: Outro
-    { FxRoute::Shader, fxc::HAS_FX | fxc::LINEAR_TR | fxc::TIME_DRIVEN | fxc::DYN_HASH,
-      static_cast<u8>(FX_HASH_MASK_TIME_ONLY), static_cast<u8>(FX_HASH_MASK_FULL_4D),
-      static_cast<u8>(DynFxKind::TimeOnly) },
+    {{ static_cast<u8>(FxRoute::Shader), fxc::HAS_FX | fxc::LINEAR_TR | fxc::TIME_DRIVEN | fxc::DYN_HASH,
+       static_cast<u8>(FX_HASH_MASK_TIME_ONLY), static_cast<u8>(FX_HASH_MASK_FULL_4D),
+       static_cast<u8>(DynFxKind::TimeOnly) }},
     // 9: External (.zip / .glsl / .shader.glsl — Anonymous EffectCenter!)
-    { FxRoute::Shader, fxc::HAS_FX | fxc::TIME_DRIVEN | fxc::DYN_HASH,
-      static_cast<u8>(FX_HASH_MASK_TIME_ONLY), static_cast<u8>(FX_HASH_MASK_FULL_4D),
-      static_cast<u8>(DynFxKind::TimeOnly) }
+    {{ static_cast<u8>(FxRoute::Shader), fxc::HAS_FX | fxc::TIME_DRIVEN | fxc::DYN_HASH,
+       static_cast<u8>(FX_HASH_MASK_TIME_ONLY), static_cast<u8>(FX_HASH_MASK_FULL_4D),
+       static_cast<u8>(DynFxKind::TimeOnly) }}
 }};
 static_assert(kFxContract.size() == FX_CONTRACT_NB);
 
@@ -917,7 +913,7 @@ void bakeSlotPostFxMetadata(
     const effect_catalog::FxArena* fxArena
 ) noexcept {
     const FxContract& fc = fx_contract(it.effect);
-    const u8 fl = fc.flags;
+    const u8 fl = fc[1];
     const bool bass = it.effectBassSource();
     const bool hasFx = (fl & fxc::HAS_FX) != 0u;
     const bool isLinearTrans = (fl & fxc::LINEAR_TR) != 0u;
@@ -974,7 +970,7 @@ void bakeSlotPostFxMetadata(
     const u64 qScaleConst = static_cast<u64>(static_cast<u16>(hzobrist_quantize_midtread(1.0f, FX_QUANT_SCALE)));
     const u64 qRotConst   = static_cast<u64>(hzobrist_pack_rot16(0.0f));
     const u64 qTimeConst  = static_cast<u64>(static_cast<u16>(hzobrist_quantize_midtread(0.0f, FX_QUANT_TIME)));
-    const u8 hMask = bass ? fc.bassMask : fc.nonBassMask;
+    const u8 hMask = bass ? fc[3] : fc[2];
     it.bakedEffectHashMask = static_cast<u64>(hMask);
     const u64 fxPackFull = qIntConst | (qScaleConst << 16) | (qRotConst << 32) | (qTimeConst << 48);
     const MultiArray<u64, 6> seedTable = {{
@@ -1042,7 +1038,7 @@ bool appendBlurPasses(
         if (nextWidth == currentWidth && nextHeight == currentHeight)
             break;
         const u32 target = 2 + levels;
-        frame.targets[target] = {nextWidth, nextHeight};
+        frame.targets[target] = RenderTarget{{nextWidth, nextHeight}};
         if (!appendPass<RuntimePassKind::Downsample>(
                 frame, item.slot, currentTarget, target, nextWidth, nextHeight,
                 static_cast<float>(effectiveRadius)))
@@ -1063,8 +1059,8 @@ bool appendBlurPasses(
     if (!buildGaussianKernel(frame, item.slot, effectiveRadius, kernelIndex))
         return false;
     frame.kernels[kernelIndex].levelCount = static_cast<u8>(levels);
-    frame.targets[horizontalTarget] = {currentWidth, currentHeight};
-    frame.targets[verticalTarget] = {currentWidth, currentHeight};
+    frame.targets[horizontalTarget] = RenderTarget{{currentWidth, currentHeight}};
+    frame.targets[verticalTarget] = RenderTarget{{currentWidth, currentHeight}};
     if (!appendPass<RuntimePassKind::GaussianHorizontal>(
             frame, item.slot, currentTarget, horizontalTarget,
             currentWidth, currentHeight,
@@ -1091,16 +1087,13 @@ bool appendBloomOp(
     BloomOp& op = frame.bloomOps[opIdx];
     op = {};
     const u32 levelCount = init_bloom_op_weights(op, width, height, meta.effectRadius, stageHeight);
-    op.intensity   = item.effectIntensity;
-    op.bloomFactor = meta.effectBloomFactor;
-    op.threshold   = meta.effectThreshold;
-    op.tolerance   = meta.effectTolerance;
-    op.aa          = meta.effectAa;
-    op.colorR      = meta.effectColor[0];
-    op.colorG      = meta.effectColor[1];
-    op.colorB      = meta.effectColor[2];
-    op.fadeEnv     = meta.bakedFadeEnvelope.evaluate_f64(
-        frame.timeMs - meta.startMs, meta.endMs - frame.timeMs, meta.effectFade);
+    op[1].w = item.effectIntensity;
+    op[2]   = Vec4f{ meta.effectBloomFactor, meta.effectThreshold, meta.effectTolerance, meta.effectAa };
+    op[3]   = Vec4f{
+        meta.effectColor[0], meta.effectColor[1], meta.effectColor[2],
+        meta.bakedFadeEnvelope.evaluate_f64(
+            frame.timeMs - meta.startMs, meta.endMs - frame.timeMs, meta.effectFade)
+    };
     frame.bloomOpCount = static_cast<u16>(opIdx + 1u);
     return appendPass<RuntimePassKind::BloomPyramid>(
         frame, item.slot, sourceTarget, 0u, width, height, 0.0f, 1.0f,
@@ -1119,7 +1112,7 @@ bool append_standalone_fx_passes_impl(
     AppendStageFxFn&& appendStageFx,
     MakeShaderFxCallFn&& makeShaderFxCall
 ) noexcept {
-    const FxRoute route = fx_contract(meta.effect).route;
+    const FxRoute route = static_cast<FxRoute>(fx_contract(meta.effect)[0]);
     switch (route) {
         case FxRoute::None:
             return false;
@@ -1134,8 +1127,8 @@ bool append_standalone_fx_passes_impl(
         case FxRoute::Zoom: {
             ZoomVal result;
             if (meta.effectBassSource()) {
-                result.scale = item.effectScale;
-                result.rotateDeg = item.effectRotation;
+                result.x = item.effectScale;
+                result.y = item.effectRotation;
             } else if (meta.effectMirror()) {
                 zoom_evaluate_periodic_inline<true>(
                     meta.effectSpeed, meta.effectAmplitude,
@@ -1149,8 +1142,8 @@ bool append_standalone_fx_passes_impl(
             inv.algebraWord = effect_algebra::kKernelAlgebraWords[effect_algebra::KERNEL_ORD_AFFINE_2D];
             inv.effectHash  = effect_catalog::fnv1a_lower("zoom");
             inv.slot        = item.slot;
-            inv.p0          = result.scale;
-            inv.p1          = result.rotateDeg;
+            inv.p0          = result.x;
+            inv.p1          = result.y;
             inv.p2          = meta.effectMirror() ? 1.0f : 0.0f;
             inv.flags       = static_cast<u16>(1u | (meta.effectMirror() ? 2u : 0u));
             return appendStageFx(inv);
@@ -1176,10 +1169,10 @@ bool append_standalone_fx_passes_impl(
             inv.algebraWord = effect_algebra::kKernelAlgebraWords[effect_algebra::KERNEL_ORD_AFFINE_2D];
             inv.effectHash  = effect_catalog::fnv1a_lower("shake");
             inv.slot        = item.slot;
-            inv.p0          = result.scaleBoost;
-            inv.p1          = result.rotDeg;
-            inv.extra0      = result.dx;
-            inv.extra1      = result.dy;
+            inv.p0          = result.w;
+            inv.p1          = result.z;
+            inv.extra0      = result.x;
+            inv.extra1      = result.y;
             return appendStageFx(inv);
         }
         case FxRoute::Bloom:
@@ -1209,10 +1202,10 @@ bool buildRenderPlan(
     u32 width, u32 height
 ) {
     assert(width > 0u && height > 0u && stageWidth > 0.0 && stageHeight > 0.0);
-    frame.targets[0] = {width, height};
-    frame.targets[1] = {width, height};
+    frame.targets[0] = RenderTarget{{width, height}};
+    frame.targets[1] = RenderTarget{{width, height}};
     for (RenderTarget* t = frame.targets.data() + 2, *const tEnd = frame.targets.data() + RUNTIME_RENDER_TARGET_COUNT; t < tEnd; ++t)
-        *t = {0, 0};
+        *t = RenderTarget{{0u, 0u}};
     if (!appendPass<RuntimePassKind::ClearScene>(
             frame, 0, PASS_NO_TARGET, 0, width, height))
         return false;
@@ -1338,7 +1331,7 @@ bool buildRenderPlan(
             }
         }
 
-        const FxRoute route = fx_contract(meta.effect).route;
+        const FxRoute route = static_cast<FxRoute>(fx_contract(meta.effect)[0]);
         if (meta.is_standalone_effect()) {
             if (!append_standalone_fx_passes_impl(
                     frame, meta, item, stageWidth, stageHeight, width, height,
@@ -1450,8 +1443,8 @@ inline void copyPlanBuffers(
         std::memcpy(dstTargets, srcTargets, RUNTIME_RENDER_TARGET_COUNT * sizeof(RenderTarget));
         lastTargetsFull = 1u;
     } else {
-        dstTargets[0] = {width, height};
-        dstTargets[1] = {width, height};
+        dstTargets[0] = RenderTarget{{width, height}};
+        dstTargets[1] = RenderTarget{{width, height}};
         if (__builtin_expect(lastTargetsFull != 0u || !sameOutputObj, 0)) {
             std::memset(dstTargets + 2, 0, (RUNTIME_RENDER_TARGET_COUNT - 2u) * sizeof(RenderTarget));
             lastTargetsFull = 0u;
@@ -1530,10 +1523,10 @@ inline void dispatchUniformJobs(
             const UniformJob* const rEnd = job + job->sameRunLen;
             do {
                 effect::FxCall& c = fxCalls[job->passIdx];
-                c.p0     = cachedShake.scaleBoost;
-                c.p1     = cachedShake.rotDeg;
-                c.extra0 = cachedShake.dx;
-                c.extra1 = cachedShake.dy;
+                c.p0     = cachedShake.w;
+                c.p1     = cachedShake.z;
+                c.extra0 = cachedShake.x;
+                c.extra1 = cachedShake.y;
             } while (++job < rEnd);
         } while (job < end);
     }
@@ -1568,23 +1561,24 @@ inline void dispatchUniformJobs(
                 timeMs - meta.startMs, meta.endMs - timeMs, meta.effectFade);
             const UniformJob* const rEnd = job + job->sameRunLen;
             do {
-                bloomOps[job->passIdx].fadeEnv = cachedOut;
+                bloomOps[job->passIdx][3].w = cachedOut;
             } while (++job < rEnd);
         } while (job < end);
     }
 }
 
-struct DynFxFrameMemo {
-    const FxComp* lastFlicker = nullptr;
-    const FxComp* lastZoom = nullptr;
-    float flickerIntensity = 0.0f;
-    u64 flickerQInt = 0ULL;
-    float zoomScale = 1.0f;
-    float zoomRot = 0.0f;
-    u64 zoomQPack = 0ULL;
-    float lastTimeOnlyElapsedF = -1.0f;
-    u64 lastQTimeShifted = 0ULL;
-};
+// Anonymous dynamic FX frame memo stream (56B):
+// [0]=lastFlicker ptr, [1]=lastZoom ptr, [2]=flickerQInt, [3]=zoomQPack, [4]=lastQTimeShifted,
+// [5]=(u64(bit_cast<u32>(zoomScale))<<32)|bit_cast<u32>(flickerIntensity),
+// [6]=(u64(bit_cast<u32>(lastTimeOnlyElapsedF))<<32)|bit_cast<u32>(zoomRot).
+using DynFxFrameMemo = MultiArray<u64, 7>;
+[[nodiscard]] [[gnu::always_inline]] inline DynFxFrameMemo make_dyn_fx_memo() noexcept {
+    return {{
+        0ULL, 0ULL, 0ULL, 0ULL, 0ULL,
+        static_cast<u64>(std::bit_cast<u32>(1.0f)) << 32,
+        static_cast<u64>(std::bit_cast<u32>(-1.0f)) << 32
+    }};
+}
 
 inline u64 evaluate_dynamic_fx_item(
     const FxComp &item,
@@ -1602,42 +1596,44 @@ inline u64 evaluate_dynamic_fx_item(
 
     if (!item.effectBassSource()) {
         if (item.effect == EffectKind::Flicker) {
-            if (memo.lastFlicker &&
-                memo.lastFlicker->startMs == item.startMs &&
-                memo.lastFlicker->effectSpeed == item.effectSpeed &&
-                memo.lastFlicker->effectBrightness == item.effectBrightness &&
-                memo.lastFlicker->effectBase == item.effectBase &&
-                memo.lastFlicker->effectSquare() == item.effectSquare())
+            const auto* lastF = reinterpret_cast<const FxComp*>(static_cast<uintptr_t>(memo[0]));
+            if (lastF &&
+                lastF->startMs == item.startMs &&
+                lastF->effectSpeed == item.effectSpeed &&
+                lastF->effectBrightness == item.effectBrightness &&
+                lastF->effectBase == item.effectBase &&
+                lastF->effectSquare() == item.effectSquare())
             {
-                active.effectIntensity = memo.flickerIntensity;
+                active.effectIntensity = std::bit_cast<float>(static_cast<u32>(memo[5]));
                 if (item.bakedEffectHashMask == FX_HASH_MASK_FLICKER) {
-                    return hzobrist_mix64(memo.flickerQInt ^ item.bakedEffectHashSeed);
+                    return hzobrist_mix64(memo[2] ^ item.bakedEffectHashSeed);
                 }
             } else {
                 active.effectIntensity = item.effectSquare()
                     ? flicker_evaluate_periodic_inline<true>(item.effectSpeed, item.effectBrightness, item.effectBase, timeMs - item.startMs)
                     : flicker_evaluate_periodic_inline<false>(item.effectSpeed, item.effectBrightness, item.effectBase, timeMs - item.startMs);
-                memo.lastFlicker = &item;
-                memo.flickerIntensity = active.effectIntensity;
+                memo[0] = static_cast<u64>(reinterpret_cast<uintptr_t>(&item));
+                memo[5] = (memo[5] & 0xFFFFFFFF00000000ULL) | static_cast<u64>(std::bit_cast<u32>(active.effectIntensity));
                 if (item.bakedEffectHashMask == FX_HASH_MASK_FLICKER) {
                     const u64 qInt = static_cast<u64>(static_cast<u16>(hzobrist_quantize_midtread(active.effectIntensity, FX_QUANT_INTENSITY)));
-                    memo.flickerQInt = qInt;
+                    memo[2] = qInt;
                     return hzobrist_mix64(qInt ^ item.bakedEffectHashSeed);
                 }
             }
         } else if (item.effect == EffectKind::Zoom) {
-            if (memo.lastZoom &&
-                memo.lastZoom->startMs == item.startMs &&
-                memo.lastZoom->effectSpeed == item.effectSpeed &&
-                memo.lastZoom->effectAmplitude == item.effectAmplitude &&
-                memo.lastZoom->effectPhase == item.effectPhase &&
-                memo.lastZoom->effectTilt == item.effectTilt &&
-                memo.lastZoom->effectMirror() == item.effectMirror())
+            const auto* lastZ = reinterpret_cast<const FxComp*>(static_cast<uintptr_t>(memo[1]));
+            if (lastZ &&
+                lastZ->startMs == item.startMs &&
+                lastZ->effectSpeed == item.effectSpeed &&
+                lastZ->effectAmplitude == item.effectAmplitude &&
+                lastZ->effectPhase == item.effectPhase &&
+                lastZ->effectTilt == item.effectTilt &&
+                lastZ->effectMirror() == item.effectMirror())
             {
-                active.effectScale = memo.zoomScale;
-                active.effectRotation = memo.zoomRot;
+                active.effectScale = std::bit_cast<float>(static_cast<u32>(memo[5] >> 32));
+                active.effectRotation = std::bit_cast<float>(static_cast<u32>(memo[6]));
                 if (item.bakedEffectHashMask == FX_HASH_MASK_ZOOM) {
-                    return hzobrist_mix64(memo.zoomQPack ^ item.bakedEffectHashSeed);
+                    return hzobrist_mix64(memo[3] ^ item.bakedEffectHashSeed);
                 }
             } else {
                 ZoomVal zRes; // KHONG CO {}
@@ -1648,16 +1644,16 @@ inline u64 evaluate_dynamic_fx_item(
                     zoom_evaluate_periodic_inline<false>(
                         item.effectSpeed, item.effectAmplitude, item.effectPhase, item.effectTilt, elapsedF, zRes);
                 }
-                active.effectScale = zRes.scale;
-                active.effectRotation = zRes.rotateDeg;
-                memo.lastZoom = &item;
-                memo.zoomScale = zRes.scale;
-                memo.zoomRot = zRes.rotateDeg;
+                active.effectScale = zRes.x;
+                active.effectRotation = zRes.y;
+                memo[1] = static_cast<u64>(reinterpret_cast<uintptr_t>(&item));
+                memo[5] = (memo[5] & 0xFFFFFFFFULL) | (static_cast<u64>(std::bit_cast<u32>(zRes.x)) << 32);
+                memo[6] = (memo[6] & 0xFFFFFFFF00000000ULL) | static_cast<u64>(std::bit_cast<u32>(zRes.y));
                 if (item.bakedEffectHashMask == FX_HASH_MASK_ZOOM) {
                     const u64 qScale = static_cast<u64>(static_cast<u16>(hzobrist_quantize_midtread(active.effectScale, FX_QUANT_SCALE)));
                     const u64 qRot   = static_cast<u64>(hzobrist_pack_rot16(active.effectRotation));
                     const u64 qPack  = (qScale << 16) | (qRot << 32);
-                    memo.zoomQPack = qPack;
+                    memo[3] = qPack;
                     return hzobrist_mix64(qPack ^ item.bakedEffectHashSeed);
                 }
             }
@@ -1668,20 +1664,21 @@ inline u64 evaluate_dynamic_fx_item(
         if (hasScript) {
             level = script.sample_level(timeMs);
             hit = script.sample_hit_index(timeMs);
-        } else if (bm.count && bassLevels && bassHits) {
-            const double hopMs = SEC_TO_MS_F64 * bm.hop;
-            const double maxBassMs = static_cast<double>(bm.count) * hopMs;
+        } else if (const u32 bCnt = bm_count(bm); bCnt != 0u && bassLevels && bassHits) {
+            const u32 bOff = bm_offset(bm);
+            const double hopMs = SEC_TO_MS_F64 * bm_hop(bm);
+            const double maxBassMs = static_cast<double>(bCnt) * hopMs;
             const double effTimeMs = (maxBassMs > 0.0 && timeMs >= maxBassMs) ? std::fmod(timeMs, maxBassMs) : timeMs;
             const double samplePosition = effTimeMs / hopMs;
             const u32 posInt = static_cast<u32>(samplePosition);
-            const u32 bounded = posInt % bm.count;
-            const u32 nextSample = (bounded + 1) - bm.count * static_cast<u32>(bounded + 1 >= bm.count);
+            const u32 bounded = posInt % bCnt;
+            const u32 nextSample = (bounded + 1) - bCnt * static_cast<u32>(bounded + 1 >= bCnt);
             const float fraction = static_cast<float>(samplePosition - static_cast<double>(posInt));
-            const float first = bassLevels[bm.offset + bounded];
-            const float second = bassLevels[bm.offset + nextSample];
+            const float first = bassLevels[bOff + bounded];
+            const float second = bassLevels[bOff + nextSample];
             level = first + (second - first) * fraction;
             const u32 loopCount = (maxBassMs > 0.0) ? static_cast<u32>(timeMs / maxBassMs) : 0;
-            hit = loopCount * bassHits[bm.offset + bm.count - 1] + bassHits[bm.offset + bounded];
+            hit = loopCount * bassHits[bOff + bCnt - 1] + bassHits[bOff + bounded];
         }
         if (item.effect == EffectKind::Flicker) {
             active.effectIntensity = std::max(0.0f, item.effectBase + item.effectBrightness * level);
@@ -1697,14 +1694,14 @@ inline u64 evaluate_dynamic_fx_item(
         case FX_HASH_MASK_STATIC_BLOOM:
             return item.bakedEffectHashSeed;
         case FX_HASH_MASK_TIME_ONLY: {
-            if (elapsedF != memo.lastTimeOnlyElapsedF) {
-                memo.lastTimeOnlyElapsedF = elapsedF;
+            if (elapsedF != std::bit_cast<float>(static_cast<u32>(memo[6] >> 32))) {
+                memo[6] = (memo[6] & 0xFFFFFFFFULL) | (static_cast<u64>(std::bit_cast<u32>(elapsedF)) << 32);
                 const u32 qTime32 = static_cast<u32>(hzobrist_quantize_midtread(elapsedF, FX_QUANT_TIME));
-                memo.lastQTimeShifted =
+                memo[4] =
                     (static_cast<u64>(qTime32 & INVALID_U16) << 48) ^
                     (static_cast<u64>(qTime32 >> 16) * ZOBRIST_MUL_D);
             }
-            return hzobrist_mix64(memo.lastQTimeShifted ^ item.bakedEffectHashSeed);
+            return hzobrist_mix64(memo[4] ^ item.bakedEffectHashSeed);
         }
         case FX_HASH_MASK_FLICKER: {
             const u64 qInt = static_cast<u64>(static_cast<u16>(hzobrist_quantize_midtread(active.effectIntensity, FX_QUANT_INTENSITY)));
@@ -1821,16 +1818,14 @@ RuntimeLoadStatus Timeline<Mask>::commit_staged_slots(
             extFxMeta_[slot] = stagedExtFxMeta_[slot];
             extFxSlotsBB_.set_bit(slot);
         }
-        bassMeta_[slot].count = 0u;
-        bassMeta_[slot].offset = 0u;
-        bassMeta_[slot].hop = 0.0;
+        bassMeta_[slot] = BassMeta{};
         zOrderedSlots_[slot] = static_cast<SlotIdx>(slot);
         const FxComp& it = items_[slot];
         if (!it.is_standalone_effect()) {
             const MediaType mType = make_media_type(it.type);
             byTypeBB_[static_cast<usize>(mType)].set_bit(slot);
         }
-        const u8 fcFlags = fx_contract(it.effect).flags;
+        const u8 fcFlags = fx_contract(it.effect)[1];
         if (fcFlags & fxc::HAS_FX) {
             postFxSlotsBB_.set_bit(slot);
         }
@@ -1850,7 +1845,7 @@ RuntimeLoadStatus Timeline<Mask>::commit_staged_slots(
         items_[slot].effect = EffectKind::None;
         items_[slot].bakedEffectFlags = 0u;
         items_[slot].bakedEffectHashMask = FX_HASH_MASK_NONE;
-        bassMeta_[slot].count = 0u;
+        bassMeta_[slot] = BassMeta{};
     }
 
     // Sắp xếp zOrderedSlots theo slotOrderKeys_ tăng dần (hòa giữ slot nhỏ trước) & nướng nghịch đảo slotToZRank_ tại Cold Path
@@ -2062,9 +2057,9 @@ bool Timeline<Mask>::setBassEnvelopeChunk(
         return false;
     const FxComp& item = items_[slot];
     BassMeta& meta = bassMeta_[slot];
-    if (!item.effectBassSource() || !(fx_contract(item.effect).flags & fxc::BASS_AUDIO))
+    if (!item.effectBassSource() || !(fx_contract(item.effect)[1] & fxc::BASS_AUDIO))
         return false;
-    if (meta.count == 0) {
+    if (bm_count(meta) == 0u) {
         const u32 needed = bassUsed_ + totalCount;
         if (needed > bassCap_) {
             u32 newCap = (bassCap_ == 0u) ? 4096u : bassCap_;
@@ -2080,18 +2075,17 @@ bool Timeline<Mask>::setBassEnvelopeChunk(
             bassHits_ = std::move(nextHit);
             bassCap_ = newCap;
         }
-        meta.offset = bassUsed_;
-        meta.count = totalCount;
-        meta.hop = hop;
+        bm_set(meta, hop, bassUsed_, totalCount);
         bassUsed_ += totalCount;
-    } else if (meta.count != totalCount || meta.hop != hop) {
+    } else if (bm_count(meta) != totalCount || bm_hop(meta) != hop) {
         return false;
     }
+    const u32 metaOff = bm_offset(meta);
     for (u32 index = 0; index < count; ++index) {
         const float level = interleaved[index * 2];
         const float hit = interleaved[index * 2 + 1];
         if (!std::isfinite(level) || !std::isfinite(hit)) return false;
-        const u32 sample = meta.offset + offset + index;
+        const u32 sample = metaOff + offset + index;
         bassLevels_[sample] = std::clamp(level, 0.0f, 1.0f);
         bassHits_[sample] = static_cast<u16>(std::clamp(hit, 0.0f, U16_MAX_F32));
     }
@@ -2124,7 +2118,7 @@ bool Timeline<Mask>::evaluate_source(
         else return active_music_script();
     }();
     const bool hasScript = (script.totalSamples > 0u);
-    DynFxFrameMemo fxMemo;
+    DynFxFrameMemo fxMemo = make_dyn_fx_memo();
 
     const auto emitSlot = [&](u32 slot) noexcept {
         const FxComp &item = items_[slot];
@@ -2272,8 +2266,8 @@ u64 Timeline<Mask>::execute_dyn_fx_jobs(
                     item.effectSpeed, item.effectAmplitude, item.effectPhase, item.effectTilt,
                     zElapsed, zRes);
             }
-            const float cachedScale = zRes.scale;
-            const float cachedRot = zRes.rotateDeg;
+            const float cachedScale = zRes.x;
+            const float cachedRot = zRes.y;
             const u64 qScale = static_cast<u64>(static_cast<u16>(
                 hzobrist_quantize_midtread(cachedScale, FX_QUANT_SCALE)));
             const u64 qRot = static_cast<u64>(hzobrist_pack_rot16(cachedRot));
@@ -2335,7 +2329,7 @@ u64 Timeline<Mask>::execute_dyn_fx_jobs(
     // 3. General (Bass-reactive / multi-field)
     if (const u32 n = counts[3]; n > 0u) {
         const bool hasScript = (script.totalSamples > 0u);
-        DynFxFrameMemo fxMemo;
+        DynFxFrameMemo fxMemo = make_dyn_fx_memo();
         for (const DynFxJob* const end = job + n; job < end; ++job) {
             const FxComp& item = items[job->slot];
             FrameItem& active = outItems[job->itemIdx];
@@ -2510,11 +2504,12 @@ bool Timeline<Mask>::finalize_plan_miss(
             outFlags = 0u;
             if (!it.effectBassSource()) {
                 const FxContract& fc = fx_contract(it.effect);
-                if (it.bakedEffectHashMask == fc.nonBassMask &&
-                    fc.nonBassDyn != static_cast<u8>(DynFxKind::General)) {
-                    if (fc.route == FxRoute::Flicker)    outFlags = it.effectSquare() ? DYN_FX_FLAG_VARIANT : 0u;
-                    else if (fc.route == FxRoute::Zoom)  outFlags = it.effectMirror() ? DYN_FX_FLAG_VARIANT : 0u;
-                    return static_cast<DynFxKind>(fc.nonBassDyn);
+                if (it.bakedEffectHashMask == fc[2] &&
+                    fc[4] != static_cast<u8>(DynFxKind::General)) {
+                    const FxRoute rt = static_cast<FxRoute>(fc[0]);
+                    if (rt == FxRoute::Flicker)    outFlags = it.effectSquare() ? DYN_FX_FLAG_VARIANT : 0u;
+                    else if (rt == FxRoute::Zoom)  outFlags = it.effectMirror() ? DYN_FX_FLAG_VARIANT : 0u;
+                    return static_cast<DynFxKind>(fc[4]);
                 }
             }
             return DynFxKind::General;
@@ -2740,7 +2735,7 @@ bool Timeline<Mask>::finalize_plan_miss(
     if (output.stageFxCount > 0u || output.bloomOpCount > 0u) {
         static constexpr MultiArray<u8, 8> kRouteBucketLut = {{ 5u, 5u, 5u, 0u, 1u, 2u, 5u, 3u }};
         const auto fxRouteBucket = [&](EffectKind k) noexcept -> u32 {
-            const u8 r = static_cast<u8>(fx_contract(k).route);
+            const u8 r = fx_contract(k)[0];
             return (r < 8u) ? kRouteBucketLut[r] : 5u;
         };
         const u32 maxUniformJobs = slot_capacity();
@@ -3365,10 +3360,10 @@ bool build_standalone_effect_frame(
         : static_cast<u32>(safeNowMs / 500.0);
 
     outFrame.resetHeader(safeNowMs);
-    outFrame.targets[0] = { width, height };
-    outFrame.targets[1] = { width, height };
+    outFrame.targets[0] = RenderTarget{{ width, height }};
+    outFrame.targets[1] = RenderTarget{{ width, height }};
     for (RenderTarget* t = outFrame.targets.data() + 2, *const tEnd = outFrame.targets.data() + RUNTIME_RENDER_TARGET_COUNT; t < tEnd; ++t) {
-        *t = { 0u, 0u };
+        *t = RenderTarget{{ 0u, 0u }};
     }
 
     u32 defsLen = 0u;
@@ -3479,7 +3474,7 @@ bool build_standalone_effect_frame(
             active.effectRotation = meta.effectTilt * bass * AudioMap::rotation_sign(hitIdx);
         }
     } else if (meta.bakedEffectFlags != 0u) {
-        DynFxFrameMemo memo{};
+        DynFxFrameMemo memo = make_dyn_fx_memo();
         static const AudioMap kEmptyAudioMap{};
         (void)evaluate_dynamic_fx_item(
             meta, active, safeNowMs, active.elapsedMsF,

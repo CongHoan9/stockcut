@@ -80,21 +80,20 @@ using EffectKindBitmask = Mask<EffectKind, 32>;
 [[nodiscard]] constexpr u32 bloom_pass_level_count(u8 meta) noexcept { return static_cast<u32>((meta >> 4u) & 0x07u); }
 [[nodiscard]] constexpr bool bloom_pass_use_color(u8 meta) noexcept { return (meta & 0x80u) != 0u; }
 
-// Semantic 64-byte Bloom Pyramid descriptor (replaces 15 synthetic Bloom/CopyScene passes + lookahead peephole!)
-struct alignas(16) BloomOp {
-    MultiArray<float, 7> weights; // 0..27  (28B: normalized dual-Gaussian mip weights)
-    float intensity;              // 28..31 (4B)
-    float bloomFactor;            // 32..35 (4B)
-    float threshold;              // 36..39 (4B)
-    float tolerance;              // 40..43 (4B)
-    float aa;                     // 44..47 (4B)
-    float colorR;                 // 48..51 (4B)
-    float colorG;                 // 52..55 (4B)
-    float colorB;                 // 56..59 (4B)
-    float fadeEnv;                // 60..63 (4B: live uniform patched directly by UniformJob!)
-};
+// Semantic 64-byte Anonymous Bloom Pyramid descriptor (4xVec4f = 16 floats, 0 bespoke struct):
+//   [0] = { w0, w1, w2, w3 }, [1] = { w4, w5, w6, intensity }
+//   [2] = { bloomFactor, threshold, tolerance, aa }
+//   [3] = { colorR, colorG, colorB, fadeEnv }
+using BloomOp = MultiArray<Vec4f, 4>;
 static_assert(sizeof(BloomOp) == 64 && alignof(BloomOp) == 16,
               "BloomOp must be exactly 64 bytes with zero padding");
+
+[[nodiscard]] [[gnu::always_inline]] inline float& bloom_weight(BloomOp& op, u32 lvl) noexcept {
+    return op[lvl >> 2u].data()[lvl & 3u];
+}
+[[nodiscard]] [[gnu::always_inline]] inline float bloom_weight(const BloomOp& op, u32 lvl) noexcept {
+    return op[lvl >> 2u].data()[lvl & 3u];
+}
 
 constexpr u8 UNIFORM_JOB_FLAG_HAS_FADE     = 1u << 0;
 constexpr u8 UNIFORM_JOB_FLAG_SAME_AS_PREV = 1u << 1;
@@ -182,7 +181,7 @@ inline u32 init_bloom_op_weights(
     }
     const double invTotal = (totalWeight > 1e-9) ? (1.0 / totalWeight) : 1.0;
     for (u32 level = 0u; level < levelCount; ++level) {
-        op.weights[level] = static_cast<float>(weights[level] * invTotal);
+        bloom_weight(op, level) = static_cast<float>(weights[level] * invTotal);
     }
     return levelCount;
 }
@@ -224,10 +223,8 @@ struct BlurKernel {
 static_assert(sizeof(BlurKernel) == 136,
               "BlurKernel must be 136 bytes with zero padding");
 
-struct RenderTarget {
-    u32 width;            // 0..3  (4B)
-    u32 height;           // 4..7  (4B)
-};
+// Anonymous 8B render target dimension pair: [0]=width, [1]=height
+using RenderTarget = MultiArray<u32, 2>;
 static_assert(sizeof(RenderTarget) == 8,
               "RenderTarget must be 8 bytes with zero padding");
 
@@ -292,12 +289,17 @@ static_assert(sizeof(FxComp) == 128 &&
               "FxComp must be 128 bytes: CL0 Hot Runtime (0..63), CL1 Cold Meta (64..127)");
 
 
-struct BassMeta {
-    double hop = 0.0;
-    u32 offset = 0;
-    u32 count = 0;
-};
+// Anonymous 16B bass envelope descriptor: [0]=bit_cast<u64>(double hop), [1]=(u64(count)<<32)|offset
+using BassMeta = MultiArray<u64, 2>;
 static_assert(sizeof(BassMeta) == 16);
+
+[[nodiscard]] [[gnu::always_inline]] inline double bm_hop(const BassMeta& bm) noexcept    { return std::bit_cast<double>(bm[0]); }
+[[nodiscard]] [[gnu::always_inline]] inline u32    bm_offset(const BassMeta& bm) noexcept { return static_cast<u32>(bm[1] & 0xFFFFFFFFULL); }
+[[nodiscard]] [[gnu::always_inline]] inline u32    bm_count(const BassMeta& bm) noexcept  { return static_cast<u32>(bm[1] >> 32); }
+[[gnu::always_inline]] inline void bm_set(BassMeta& bm, double hop, u32 offset, u32 count) noexcept {
+    bm[0] = std::bit_cast<u64>(hop);
+    bm[1] = static_cast<u64>(offset) | (static_cast<u64>(count) << 32);
+}
 
 // ============================================================================
 // TẦNG FRAME FX LIVE STATE (32 bytes — Bỏ 56B RuntimeProperties + 8B Hash)
@@ -703,8 +705,8 @@ public:
         u32 count, RuntimeLoadStatus pendingError = RUNTIME_LOAD_OK
     ) noexcept;
 
-    // Zero-size compile-time tag for time-only evaluation (eliminates nullable const Position*!)
-    struct NoPosition {};
+    // Zero-size compile-time tag for time-only evaluation (0 bespoke tag struct!)
+    using NoPosition = std::nullptr_t;
 
     // Hot Path Evaluation đọc trực tiếp Position<> theo tham chiếu bắt buộc (0 con trỏ null!)
     template <typename Source>
@@ -732,7 +734,7 @@ public:
             items_[s].bakedEffectHashMask = 0ULL;
             items_[s].fxFlags = 0u;
             items_[s].active = 0u;
-            bassMeta_[s].count = 0u;
+            bassMeta_[s] = BassMeta{};
         }
         byTypeBB_.clear();
         fusibleSlotsBB_.clear();
@@ -783,7 +785,7 @@ public:
     [[nodiscard]] double currentTimeMs() const noexcept { return currentTimeMs_; }
     [[nodiscard]] u32 itemCount() const noexcept { return itemCount_; }
     [[nodiscard]] u32 bass_sample_count(u32 slot) const noexcept {
-        return (slot < itemCount_) ? bassMeta_[slot].count : 0u;
+        return (slot < itemCount_) ? bm_count(bassMeta_[slot]) : 0u;
     }
     [[nodiscard]] const FxComp* item(u32 slot) const noexcept {
         return (slot < itemCount_) ? &items_[slot] : nullptr;

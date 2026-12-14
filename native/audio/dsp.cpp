@@ -379,15 +379,10 @@ u32 audio_track_sync(u32 slot, double timelineNowMs, double mediaCurrentSec, dou
 // ============================================================================
 // NATIVE MADMOM SUPERFLUX DSP PIPELINE (100% C++ INTERNAL ENGINE)
 // ============================================================================
-struct LogFilter {
-    u16 startBin;
-    u16 numBins;
-    MultiArray<float, MAX_FILTER_WEIGHTS> weights{};
-};
-
 struct LogFilterbank {
     u32 count = 0;
-    MultiArray<LogFilter, MAX_LOG_BANDS> filters{};
+    MultiArray<u16, MAX_LOG_BANDS, 2> bounds{}; // [b][0]=startBin, [b][1]=numBins
+    MultiArray<float, MAX_LOG_BANDS, MAX_FILTER_WEIGHTS> weights{};
 
     void build(float sr, u32 fftSize, float fmin, float fmax, u32 bandsPerOct) {
         count = 0;
@@ -426,24 +421,24 @@ struct LogFilterbank {
             const u32 stop   = uniqueBins[i + 2u];
             if (stop <= start || center <= start || stop <= center) continue;
             const u32 len = min(stop - start, MAX_FILTER_WEIGHTS);
-            LogFilter& filt = filters[count];
-            filt.startBin = static_cast<u16>(start);
-            filt.numBins  = static_cast<u16>(len);
+            bounds[count][0] = static_cast<u16>(start);
+            bounds[count][1] = static_cast<u16>(len);
+            float* fw = weights[count].data();
             float total = 0.0f;
             for (u32 k = start; k < center && (k - start) < len; ++k) {
                 const float w = static_cast<float>(k - start) / static_cast<float>(center - start);
-                filt.weights[k - start] = w;
+                fw[k - start] = w;
                 total += w;
             }
             for (u32 k = center; k < stop && (k - start) < len; ++k) {
                 const float w = static_cast<float>(stop - k) / static_cast<float>(stop - center);
-                filt.weights[k - start] = w;
+                fw[k - start] = w;
                 total += w;
             }
             if (total > 0.0f) {
                 const float invTotal = 1.0f / total;
                 for (u32 j = 0; j < len; ++j) {
-                    filt.weights[j] *= invTotal;
+                    fw[j] *= invTotal;
                 }
                 ++count;
             }
@@ -468,7 +463,8 @@ u32 audio_analyze_pcm_into(
     if (numFrames == 0u) return 0u;
 
     const float fmin = 30.0f;
-    const float fmax = min(static_cast<float>(sampleRate) * 0.45f, max(120.0f, params.cutoff > 0.0f ? params.cutoff : 180.0f));
+    const float pCutoff = static_cast<float>(params[0]);
+    const float fmax = min(static_cast<float>(sampleRate) * 0.45f, max(120.0f, pCutoff > 0.0f ? pCutoff : 180.0f));
     LogFilterbank bassFilterbank;
     bassFilterbank.build(static_cast<float>(sampleRate), static_cast<u32>(FFT_FRAME_SIZE), fmin, fmax, 12u);
     const u32 numBands = bassFilterbank.count;
@@ -500,19 +496,23 @@ u32 audio_analyze_pcm_into(
         localFft->transform(pcmSamples + sampleOffset, valid, localMagBuf.data());
 
         for (u32 b = 0; b < numBands; ++b) {
-            const LogFilter& filt = bassFilterbank.filters[b];
+            const u32 sb = bassFilterbank.bounds[b][0];
+            const u32 nb = bassFilterbank.bounds[b][1];
+            const float* fw = bassFilterbank.weights[b].data();
             float sum = 0.0f;
-            for (u32 k = 0; k < filt.numBins; ++k) {
-                sum += localMagBuf[filt.startBin + k] * filt.weights[k];
+            for (u32 k = 0; k < nb; ++k) {
+                sum += localMagBuf[sb + k] * fw[k];
             }
             currBands[b] = std::log10(1.0f + sum * 10.0f);
         }
 
         float midSum = 0.0f;
         for (u32 b = 0; b < numMidBands; ++b) {
-            const LogFilter& filt = midFilterbank.filters[b];
-            for (u32 k = 0; k < filt.numBins; ++k) {
-                midSum += localMagBuf[filt.startBin + k] * filt.weights[k];
+            const u32 sb = midFilterbank.bounds[b][0];
+            const u32 nb = midFilterbank.bounds[b][1];
+            const float* fw = midFilterbank.weights[b].data();
+            for (u32 k = 0; k < nb; ++k) {
+                midSum += localMagBuf[sb + k] * fw[k];
             }
         }
         midLog[t] = std::log10(1.0f + midSum * 5.0f);
@@ -527,8 +527,8 @@ u32 audio_analyze_pcm_into(
         std::memcpy(prevBands.data(), currBands.data(), sizeof(float) * numBands);
     }
 
-    const float sens      = clamp(params.sensitivity, 0.1f, 10.0f);
-    const float userTh    = clamp(params.threshold, 0.01f, 0.95f);
+    const float sens      = clamp(static_cast<float>(params[1]), 0.1f, 10.0f);
+    const float userTh    = clamp(static_cast<float>(params[2]), 0.01f, 0.95f);
     const float threshold = (0.22f / sqrt_f32(sens)) * (1.0f + (userTh - 0.2f) * 1.5f);
     const i32 preAvg      = static_cast<i32>(std::round(0.12f * static_cast<float>(SUPERFLUX_ANALYSIS_FPS)));
     const i32 postAvg     = static_cast<i32>(std::round(0.04f * static_cast<float>(SUPERFLUX_ANALYSIS_FPS)));
@@ -570,7 +570,8 @@ u32 audio_analyze_pcm_into(
         hitDst[t] = static_cast<u16>(count & INVALID_U16);
     }
 
-    const float release    = params.release > 0.0f ? params.release : 180.0f;
+    const float pRelease   = static_cast<float>(params[3]);
+    const float release    = pRelease > 0.0f ? pRelease : 180.0f;
     const float decayMs    = clamp(release * 0.45f, 35.0f, 250.0f);
     const float hopSec     = static_cast<float>(hopSize) / static_cast<float>(sampleRate);
     const float decayCoeff = std::exp(-hopSec * 1000.0f / decayMs);
@@ -581,7 +582,7 @@ u32 audio_analyze_pcm_into(
         lvlDst[t] = min(1.0f, pulse * 0.85f + continuous * 0.15f);
     }
 
-    const double finalDurationMs = params.durationMs > 0.0 ? params.durationMs : (numFrames * hopSec * 1000.0);
+    const double finalDurationMs = params[4] > 0.0 ? params[4] : (numFrames * hopSec * 1000.0);
     script.bake(lvlDst, hitDst, numFrames, hopSec, finalDurationMs);
     return numFrames;
 }
@@ -681,7 +682,7 @@ stockcut::u32 wasm_audio_analyze_and_bake(
     float release,
     double durationMs
 ) {
-    stockcut::SuperFluxParams params{cutoff, sensitivity, threshold, release, durationMs};
+    stockcut::SuperFluxParams params{{static_cast<double>(cutoff), static_cast<double>(sensitivity), static_cast<double>(threshold), static_cast<double>(release), durationMs}};
     return stockcut::audio_analyze_pcm_and_bake(pcmSamples, numSamples, sampleRate, params);
 }
 

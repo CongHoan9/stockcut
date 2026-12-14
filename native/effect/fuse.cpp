@@ -555,15 +555,8 @@ inline u16 pack_invocation_to_tape(
             : effect_compute_intro_outro_state<false>(u, st);
         const float baseDiag = std::hypot(DEFAULT_STAGE_WIDTH_F32, DEFAULT_STAGE_HEIGHT_F32);
         const float uScale = std::hypot(static_cast<float>(width), static_cast<float>(height)) / baseDiag;
-        dstTape[0] = active ? st.m : 1.0f; dstTape[1] = st.flip; dstTape[2] = st.tau; dstTape[3] = uScale;
-        std::memcpy(dstTape + 4,  st.warpX.data(), 16);
-        std::memcpy(dstTape + 8,  st.warpY.data(), 16);
-        std::memcpy(dstTape + 12, st.ring1.data(), 16);
-        std::memcpy(dstTape + 16, st.ring2.data(), 16);
-        std::memcpy(dstTape + 20, st.bar1.data(),  16);
-        std::memcpy(dstTape + 24, st.bar2.data(),  16);
-        std::memcpy(dstTape + 28, st.line1.data(), 16);
-        std::memcpy(dstTape + 32, st.line2.data(), 16);
+        dstTape[0] = active ? st[0].x : 1.0f; dstTape[1] = st[0].y; dstTape[2] = st[0].z; dstTape[3] = uScale;
+        std::memcpy(dstTape + 4, &st[1], 8u * sizeof(Vec4f));
         return 9u;
     }
 
@@ -2048,16 +2041,13 @@ mediump vec4 fx_blend_apply(int mode, mediump vec4 src, mediump vec4 dst) {
     if (mode == 2) return vec4(src.rgb * dst.rgb + dst.rgb * (1.0 - src.a), dst.a);         // Multiply
     if (mode == 3) return vec4(src.rgb * (1.0 - dst.rgb) + dst.rgb, dst.a);                 // Screen
     if (mode == 4) return vec4(src.rgb + dst.rgb, dst.a);                                   // Add
-    if (mode == 5) return dst * (1.0 - src.a);                                              // Erase
-    if (mode == 7) { // Overlay (premultiplied)
-        mediump vec3 ov = mix(2.0 * src.rgb * dst.rgb,
-                              vec3(1.0) - 2.0 * (1.0 - src.rgb) * (1.0 - dst.rgb),
-                              step(vec3(0.5), dst.rgb));
-        return vec4(ov * src.a + dst.rgb * (1.0 - src.a), dst.a);
-    }
-    if (mode == 8) return vec4(abs(dst.rgb - src.rgb) * src.a + dst.rgb * (1.0 - src.a), dst.a); // Difference
-    if (mode == 9) return vec4(min(src.rgb, dst.rgb) + dst.rgb * (1.0 - src.a), dst.a);          // Darken
-    if (mode == 10) return vec4(max(src.rgb, dst.rgb), max(src.a, dst.a));                       // Lighten
+    if (mode == 5) return dst * (1.0 - src.a);                                              // Erase / Subtract (A \ B)
+    if (mode == 7) return vec4(src.rgb * dst.a + dst.rgb * (1.0 - src.a), dst.a);           // Sweep (source-atop)
+    if (mode == 8) return vec4(src.rgb * dst.a + dst.rgb, dst.a);                           // SweepAdd (atop-add)
+    if (mode == 9) return src * dst.a;                                                      // Intersect (source-in)
+    if (mode == 10) return dst * src.a;                                                     // Clip (dst-in)
+    if (mode == 11) return src * (1.0 - dst.a);                                             // SubtractInv (source-out)
+    if (mode == 12) return src * (1.0 - dst.a) + dst * (1.0 - src.a);                       // Exclude (xor)
     return src + dst * (1.0 - src.a);
 }
 )";
@@ -2600,29 +2590,10 @@ struct PendingAsyncCompile {
     bool            active   = false;
 };
 
-struct StdChunkLocs {
-    GLint locSrcChunk      = -1;
-    GLint locSrcChunkClamp = -1;
-};
-
-struct PullProgramLocs {
-    GLint locBg          = -1;
-    GLint locCount       = -1;
-    GLint locSplit       = -1;
-    GLint locGrpClipRect = -1;
-    GLint locGrpMod      = -1;
-};
-
-struct ItemQuadProgramLocs {
-    GLint locQuadRect  = -1;
-    GLint locQuadXform = -1;
-    GLint locInvResZ   = -1;
-    GLint locGridN     = -1;
-};
-
-struct ItemBatchProgramLocs {
-    GLint locInvRes = -1;
-};
+using StdChunkLocs       = MultiArray<GLint, 2>; // [0]=locSrcChunk, [1]=locSrcChunkClamp
+using PullProgramLocs    = MultiArray<GLint, 5>; // [0]=bg, [1]=count, [2]=split, [3]=grpClipRect, [4]=grpMod
+using ItemQuadProgramLocs = MultiArray<GLint, 4>; // [0]=quadRect, [1]=quadXform, [2]=invResZ, [3]=gridN
+using ItemBatchProgramLocs = GLint;               // locInvRes
 
 [[nodiscard]] inline bool epoch_all_external_full_wet(const Plan& plan, const Epoch& epoch) noexcept {
     bool hasExt = false;
@@ -2843,7 +2814,7 @@ struct alignas(64) FuseGpu::Impl {
             const u32 slot = (stdChunkLocCount_ < MAX_CACHED_STD_CHUNK_PROGRAMS)
                 ? (stdChunkLocCount_++)
                 : (MAX_CACHED_STD_CHUNK_PROGRAMS - 1u);
-            stdChunkLocs_[slot] = StdChunkLocs{ locSrcChunk, locSrcClamp };
+            stdChunkLocs_[slot] = StdChunkLocs{ { locSrcChunk, locSrcClamp } };
             auxSlot = static_cast<u16>(slot);
             flags  |= 32u; // bit5=hasStdChunkLocs
         }
@@ -2881,13 +2852,13 @@ struct alignas(64) FuseGpu::Impl {
         if (locChunk >= 0) glUniform4f(locChunk, 0.0f, 0.0f, 1.0f, 1.0f);
 
         const u32 slot = (pullLocCount_ < MAX_CACHED_PULL_PROGRAMS) ? (pullLocCount_++) : (MAX_CACHED_PULL_PROGRAMS - 1u);
-        pullLocs_[slot] = PullProgramLocs{
+        pullLocs_[slot] = PullProgramLocs{ {
             glGetUniformLocation(prog, "u_bgColor"),
             glGetUniformLocation(prog, "u_layerCount"),
             glGetUniformLocation(prog, "u_splitIdx"),
             glGetUniformLocation(prog, "u_grpClipRect"),
             glGetUniformLocation(prog, "u_grpMod")
-        };
+        } };
         return PipeData{
             prog,
             static_cast<i16>(locRes),
@@ -2903,12 +2874,12 @@ struct alignas(64) FuseGpu::Impl {
         const u32 slot = (itemQuadLocCount_ < MAX_CACHED_ITEM_QUAD_PROGRAMS)
             ? (itemQuadLocCount_++)
             : (MAX_CACHED_ITEM_QUAD_PROGRAMS - 1u);
-        itemQuadLocs_[slot] = ItemQuadProgramLocs{
+        itemQuadLocs_[slot] = ItemQuadProgramLocs{ {
             glGetUniformLocation(prog, "u_quadRect"),
             glGetUniformLocation(prog, "u_quadXform"),
             glGetUniformLocation(prog, "u_invResZ"),
             glGetUniformLocation(prog, "u_gridN")
-        };
+        } };
         pd.auxSlot = static_cast<u16>(slot);
         pd.flags   = static_cast<u16>(1u | 4u | 8u);
         return pd;
@@ -2936,9 +2907,7 @@ struct alignas(64) FuseGpu::Impl {
         const u32 slot = (itemBatchLocCount_ < MAX_CACHED_ITEM_BATCH_PROGRAMS)
             ? (itemBatchLocCount_++)
             : (MAX_CACHED_ITEM_BATCH_PROGRAMS - 1u);
-        itemBatchLocs_[slot] = ItemBatchProgramLocs{
-            glGetUniformLocation(prog, "u_invRes")
-        };
+        itemBatchLocs_[slot] = glGetUniformLocation(prog, "u_invRes");
         return PipeData{
             prog,
             static_cast<i16>(locRes),
@@ -3229,19 +3198,19 @@ struct alignas(64) FuseGpu::Impl {
         assert(fusionInited_);
         if (tbl.regimeCount == 0u) return 0u;
         auto& tt = pipe_tt();
-        AlignedPtr<Plan> warmPlan = make_unique_aligned<Plan>();
+        if (!lookPlan_) [[unlikely]] lookPlan_ = make_unique_aligned<Plan>();
         char* scratch = ensure_glsl_scratch();
-        if (!warmPlan || !scratch) return 0u;
+        if (!lookPlan_ || !scratch) return 0u;
         u32 compiled = 0u;
         for (u32 r = 0u; r < tbl.regimeCount; ++r) {
-            tbl.materialize_static_plan(tbl.regimes[r], *warmPlan);
-            for (u32 e = 0u; e < warmPlan->epochCount; ++e) {
-                const Epoch& ep = warmPlan->epochs[e];
+            tbl.materialize_static_plan(tbl.regimes[r], *lookPlan_);
+            for (u32 e = 0u; e < lookPlan_->epochCount; ++e) {
+                const Epoch& ep = lookPlan_->epochs[e];
                 if (ep.isGeomBarrier != 0u) continue;
                 const Key key = ep.pipelineKey | 1ULL;
                 PipeEntry* existing = tt.probe_direct(key);
                 if (existing && existing->payload.glProgram != 0u) continue;
-                const u32 glslLen = synth_glsl(*warmPlan, ep, scratch, FUSION_GLSL_SCRATCH_BYTES, false);
+                const u32 glslLen = synth_glsl(*lookPlan_, ep, scratch, FUSION_GLSL_SCRATCH_BYTES, false);
                 if (glslLen == 0u) continue;
                 const GLuint prog = link_effect_program(kQuadVS, scratch);
                 if (!prog) continue;
@@ -3347,15 +3316,15 @@ struct alignas(64) FuseGpu::Impl {
             }
             if ((pd.flags & 32u) != 0u && pd.auxSlot < MAX_CACHED_STD_CHUNK_PROGRAMS) {
                 const StdChunkLocs& cl = stdChunkLocs_[pd.auxSlot];
-                if (cl.locSrcChunk >= 0) {
+                if (cl[0] >= 0) {
                     const float* sc = srcChunkXform4 ? srcChunkXform4 : chunkXform4;
-                    glUniform4f(cl.locSrcChunk, sc[0], sc[1], sc[2], sc[3]);
+                    glUniform4f(cl[0], sc[0], sc[1], sc[2], sc[3]);
                 }
-                if (cl.locSrcChunkClamp >= 0) {
+                if (cl[1] >= 0) {
                     if (srcChunkClamp4) {
-                        glUniform4f(cl.locSrcChunkClamp, srcChunkClamp4[0], srcChunkClamp4[1], srcChunkClamp4[2], srcChunkClamp4[3]);
+                        glUniform4f(cl[1], srcChunkClamp4[0], srcChunkClamp4[1], srcChunkClamp4[2], srcChunkClamp4[3]);
                     } else {
-                        glUniform4f(cl.locSrcChunkClamp, 0.0f, 0.0f, 1.0f, 1.0f);
+                        glUniform4f(cl[1], 0.0f, 0.0f, 1.0f, 1.0f);
                     }
                 }
             }
@@ -3471,10 +3440,10 @@ struct alignas(64) FuseGpu::Impl {
 
         assert(pd.auxSlot < MAX_CACHED_ITEM_QUAD_PROGRAMS);
         const ItemQuadProgramLocs& locs = itemQuadLocs_[pd.auxSlot];
-        if (locs.locQuadRect >= 0)  glUniform4f(locs.locQuadRect,  quadX, quadY, quadW, quadH);
-        if (locs.locQuadXform >= 0) glUniform4f(locs.locQuadXform, pivotX, pivotY, rotRad, padPx);
-        if (locs.locInvResZ >= 0)   glUniform3f(locs.locInvResZ,   invTargetW2, negInvTargetH2, ndcZ);
-        if (locs.locGridN >= 0)     glUniform1i(locs.locGridN,     static_cast<GLint>(gridN));
+        if (locs[0] >= 0) glUniform4f(locs[0], quadX, quadY, quadW, quadH);
+        if (locs[1] >= 0) glUniform4f(locs[1], pivotX, pivotY, rotRad, padPx);
+        if (locs[2] >= 0) glUniform3f(locs[2], invTargetW2, negInvTargetH2, ndcZ);
+        if (locs[3] >= 0) glUniform1i(locs[3], static_cast<GLint>(gridN));
 
         if (noiseAtlasTex_ != 0u) {
             gpuState.bind_texture<4>(noiseAtlasTex_);
@@ -3528,12 +3497,12 @@ struct alignas(64) FuseGpu::Impl {
 
         if (pd.lastResW != static_cast<u16>(viewportW) || pd.lastResH != static_cast<u16>(viewportH)) {
             assert(pd.auxSlot < MAX_CACHED_ITEM_BATCH_PROGRAMS);
-            const ItemBatchProgramLocs& locs = itemBatchLocs_[pd.auxSlot];
+            const ItemBatchProgramLocs locInvRes = itemBatchLocs_[pd.auxSlot];
             if (pd.locRes >= 0) {
                 glUniform2f(pd.locRes, static_cast<float>(viewportW), static_cast<float>(viewportH));
             }
-            if (locs.locInvRes >= 0) {
-                glUniform2f(locs.locInvRes, 2.0f / static_cast<float>(viewportW), -2.0f / static_cast<float>(viewportH));
+            if (locInvRes >= 0) {
+                glUniform2f(locInvRes, 2.0f / static_cast<float>(viewportW), -2.0f / static_cast<float>(viewportH));
             }
             pd.lastResW = static_cast<u16>(viewportW);
             pd.lastResH = static_cast<u16>(viewportH);
@@ -3727,17 +3696,19 @@ struct alignas(64) FuseGpu::Impl {
         }
         assert(pd.auxSlot < MAX_CACHED_PULL_PROGRAMS);
         const PullProgramLocs& locs = pullLocs_[pd.auxSlot];
-        if (locs.locBg >= 0) glUniform4f(locs.locBg, bgR, bgG, bgB, bgA);
-        if (locs.locCount >= 0) glUniform1i(locs.locCount, static_cast<GLint>(n));
-        if (hasNonOver && locs.locSplit >= 0) {
-            glUniform1i(locs.locSplit, static_cast<GLint>(splitIdx));
+        if (locs[0] >= 0) glUniform4f(locs[0], bgR, bgG, bgB, bgA);
+        if (locs[1] >= 0) glUniform1i(locs[1], static_cast<GLint>(n));
+        if (hasNonOver && locs[2] >= 0) {
+            glUniform1i(locs[2], static_cast<GLint>(splitIdx));
         }
         if (isGroupPull) {
-            if (locs.locGrpClipRect >= 0) {
-                glUniform4f(locs.locGrpClipRect, groupClip->clipX0, groupClip->clipY0, groupClip->clipX1, groupClip->clipY1);
+            if (locs[3] >= 0) {
+                const Vec4f& cr = (*groupClip)[0];
+                glUniform4f(locs[3], cr.x, cr.y, cr.z, cr.w);
             }
-            if (locs.locGrpMod >= 0) {
-                glUniform4f(locs.locGrpMod, groupClip->opacity, groupClip->radiusPx, groupClip->clipMode, 1.0f);
+            if (locs[4] >= 0) {
+                const Vec4f& cm = (*groupClip)[1];
+                glUniform4f(locs[4], cm.x, cm.y, cm.z, 1.0f);
             }
         }
 

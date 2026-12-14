@@ -11,7 +11,7 @@ namespace stockcut {
 struct DirtyRectState {
     alignas(32) MultiArray<Rect<double>, MAX_DIRTY_RECTS_CAP> rects{};
     alignas(32) double area = 0.0;
-    RenderScale renderScale{1.0f, 1.0f};
+    RenderScale renderScale{1.0f, 1.0f, 1.0f, 1.0f};
 
     usize coalesce(usize count, double W, double H) noexcept {
         if (count == 0) {
@@ -131,9 +131,11 @@ void render_scale_set(float sx, float sy) {
     auto& s = default_dirty_rects().renderScale;
     s.x = clamp(sx, MIN_RENDER_SCALE, MAX_RENDER_SCALE);
     s.y = clamp(sy, MIN_RENDER_SCALE, MAX_RENDER_SCALE);
+    s.z = 1.0f / s.x;
+    s.w = 1.0f / s.y;
 }
-void render_scale_set_level(u32 level) { default_dirty_rects().renderScale = RenderScale::fromMipmapLevel(level); }
+void render_scale_set_level(u32 level) { default_dirty_rects().renderScale = render_scale_from_level(level); }
 RenderScale render_scale_get()         { return default_dirty_rects().renderScale; }
-bool render_scale_is_identity()        { return default_dirty_rects().renderScale.isIdentity(); }
+bool render_scale_is_identity()        { return render_scale_is_id(default_dirty_rects().renderScale); }
 
 } // namespace stockcut

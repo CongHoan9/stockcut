@@ -83,6 +83,7 @@ struct alignas(64) GraphGpu {
     GLuint emVbo           = 0u;
     GLuint progPassthrough = 0u;
     AlignedPtr<float[]> emVerts{};
+    MultiArray<char[], 0> specScratch{};
     MultiArray<GraphPoolRt, GRAPH_MAX_POOL_RTS>   rtPool{};
     MultiArray<GraphProgEntry, GRAPH_MAX_PROGS>   progs{};
 };

@@ -108,6 +108,10 @@
         // Cached TypedArray views keyed by linear-memory ArrayBuffer identity (0 alloc in 60 FPS hot path)
         let _cachedBuf = null;
         let _views = null;
+        let _segBuf = null;
+        let _segPtr = 0;
+        let _segLen = 0;
+        let _segView = null;
 
         // Cached telemetry base offsets keyed by (module, abi, buffer)
         let _telemPtr = 0;
@@ -180,13 +184,13 @@
             if (_telemViewsBuf !== v.buf || !_telemSubViews) {
                 _telemViewsBuf = v.buf;
                 _telemSubViews = {
-                    base32: _telemPtr >> 2,
-                    base64: _telemPtr >> 3,
-                    f64: new Float64Array(v.buf, _telemPtr, size >> 3),
-                    f32: new Float32Array(v.buf, _telemPtr, size >> 2),
-                    u32: new Uint32Array(v.buf, _telemPtr, size >> 2),
+                    base32: _telemPtr >>> 2,
+                    base64: _telemPtr >>> 3,
+                    f64: new Float64Array(v.buf, _telemPtr, size >>> 3),
+                    f32: new Float32Array(v.buf, _telemPtr, size >>> 2),
+                    u32: new Uint32Array(v.buf, _telemPtr, size >>> 2),
                     u64: (typeof BigUint64Array !== 'undefined')
-                        ? new BigUint64Array(v.buf, _telemPtr, size >> 3)
+                        ? new BigUint64Array(v.buf, _telemPtr, size >>> 3)
                         : null,
                     index: abi.layouts.Telemetry.index
                 };
@@ -235,7 +239,7 @@
                 const inPtr = getInPtr() >>> 0;
                 if (!inPtr) return 0;
                 const count = Math.min(list.length, 64);
-                const base = inPtr >> 2;
+                const base = inPtr >>> 2;
                 for (let i = 0; i < count; i++) {
                     v.u32[base + i] = list[i] >>> 0;
                 }
@@ -248,8 +252,15 @@
                 const buf = getBuffer();
                 if (!getSegPtr || !buf) return null;
                 const segPtr = getSegPtr() >>> 0;
+                const elemLen = n * 4;
                 if (!segPtr || segPtr + n * 16 > buf.byteLength) return null;
-                return new Float32Array(buf, segPtr, n * 4);
+                if (_segBuf !== buf || _segPtr !== segPtr || _segLen !== elemLen || !_segView) {
+                    _segBuf = buf;
+                    _segPtr = segPtr;
+                    _segLen = elemLen;
+                    _segView = new Float32Array(buf, segPtr, elemLen);
+                }
+                return _segView;
             },
             hitTestRaw(stageX, stageY) {
                 const fn = getFn('wasm_selection_hit_test');
@@ -271,7 +282,7 @@
                 const v = getViews();
                 if (!hitPtr || !v) return [];
                 const capped = Math.min(count, 256);
-                const base = hitPtr >> 2;
+                const base = hitPtr >>> 2;
                 const out = new Array(capped);
                 for (let i = 0; i < capped; i++) {
                     out[i] = v.u32[base + i] >>> 0;
@@ -350,18 +361,18 @@
         // --------------------------------------------------------------------
         const debug = {
             extractActiveLayers(compiledItems = null, fallbackStageW = 1920, fallbackStageH = 1080) {
-                const buf = getBuffer();
-                if (!buf) return [];
+                const v = getViews();
+                if (!v) return [];
                 const getAbiPtr = getFn('wasm_pos_get_eval_planes_ptr');
                 if (!getAbiPtr) return [];
                 const abiPtr = getAbiPtr() >>> 0;
-                if (!abiPtr || abiPtr + 32 > buf.byteLength) return [];
+                if (!abiPtr || abiPtr + 32 > v.buf.byteLength) return [];
 
-                const dv = new DataView(buf, abiPtr, 32);
-                const box4Ptr = dv.getUint32(0, true);
-                const metaPtr = dv.getUint32(8, true);
-                const slotCap = dv.getUint32(12, true);
-                const zRankPtr = dv.getUint32(24, true);
+                const abiBase = abiPtr >>> 2;
+                const box4Ptr = v.u32[abiBase + 0] >>> 0;
+                const metaPtr = v.u32[abiBase + 2] >>> 0;
+                const slotCap = v.u32[abiBase + 3] >>> 0;
+                const zRankPtr = v.u32[abiBase + 6] >>> 0;
                 if (!box4Ptr || !metaPtr || !zRankPtr || slotCap === 0) return [];
 
                 const blocksFn = getFn('wasm_pos_get_mask_blocks');
@@ -370,10 +381,16 @@
                 const dynWordFn = getFn('wasm_pos_get_eval_dynamic_word');
                 const maskBlocks = blocksFn ? (blocksFn() >>> 0) : Math.ceil(slotCap / 64);
                 const maxSlots = Math.min(slotCap, maskBlocks * 64);
+                const byteLen = v.buf.byteLength;
+                if (box4Ptr + maxSlots * 16 > byteLen ||
+                    metaPtr + maxSlots * 16 > byteLen ||
+                    zRankPtr + maxSlots * 2 > byteLen) return [];
 
-                const box4F32 = new Float32Array(buf, box4Ptr, maxSlots * 4);
-                const metaU16 = new Uint16Array(buf, metaPtr, maxSlots * 8);
-                const zRankU16 = new Uint16Array(buf, zRankPtr, maxSlots);
+                const f32 = v.f32;
+                const u16 = v.u16;
+                const box4Base = box4Ptr >>> 2;
+                const metaBase = metaPtr >>> 1;
+                const zRankBase = zRankPtr >>> 1;
 
                 const items = Array.isArray(compiledItems) ? compiledItems : null;
                 const typeCounters = { bg: 0, img: 0, text: 0, vid: 0, path: 0, layer: 0 };
@@ -392,15 +409,15 @@
                         if (slot >= maxSlots) break;
                         const maskBit = 1n << BigInt(bit);
                         if ((visWord & maskBit) === 0n) continue;
-                        const b4 = slot * 4;
-                        const x0 = box4F32[b4];
-                        const y0 = box4F32[b4 + 1];
-                        const x1 = box4F32[b4 + 2];
-                        const y1 = box4F32[b4 + 3];
+                        const b4 = box4Base + slot * 4;
+                        const x0 = f32[b4];
+                        const y0 = f32[b4 + 1];
+                        const x1 = f32[b4 + 2];
+                        const y1 = f32[b4 + 3];
                         const w = Math.max(0, x1 - x0);
                         const h = Math.max(0, y1 - y0);
-                        const opCode = metaU16[slot * 8 + 4];
-                        const zRank = zRankU16[slot];
+                        const opCode = u16[metaBase + slot * 8 + 4];
+                        const zRank = u16[zRankBase + slot];
                         const tlItem = items ? (items[slot] || null) : null;
                         const rawType = LAYER_TYPE_NAMES[opCode] || 'layer';
                         const isPath = (opCode === 10) || (tlItem && tlItem.type === 'path');
@@ -449,18 +466,19 @@
                 return layers;
             },
             extractActiveEffects(compiledItems = null) {
-                const buf = getBuffer();
-                if (!buf) return [];
+                const v = getViews();
+                if (!v) return [];
                 const getPasses = getFn('wasm_timeline_runtime_get_passes');
                 const getPassCount = getFn('wasm_timeline_runtime_get_pass_count');
                 if (!getPasses || !getPassCount) return [];
                 const count = getPassCount() | 0;
                 if (count <= 0 || count > 2048) return [];
                 const ptr = getPasses() >>> 0;
-                if (!ptr || (ptr + count * 40) > buf.byteLength) return [];
+                if (!ptr || (ptr + count * 40) > v.buf.byteLength) return [];
 
-                const u8 = new Uint8Array(buf, ptr, count * 40);
-                const u32 = new Uint32Array(buf, ptr, count * 10);
+                const u8 = v.u8;
+                const u32 = v.u32;
+                const u32Base = ptr >>> 2;
                 const getStart = getFn('wasm_pos_get_item_start_ms');
                 const getEnd = getFn('wasm_pos_get_item_end_ms');
                 const getStageFxSlot = getFn('wasm_timeline_runtime_get_stage_fx_slot');
@@ -507,11 +525,11 @@
                 };
 
                 for (let i = 0; i < count; i++) {
-                    const kind = u8[i * 40];
+                    const kind = u8[ptr + i * 40];
                     if (kind <= 1 || kind === 8) continue; // skip ClearScene, DrawLayer, CopyScene
                     if (kind === 9) {
-                        const fxBegin = u32[i * 10 + 1];
-                        const fxLen = u8[i * 40 + 3];
+                        const fxBegin = u32[u32Base + i * 10 + 1];
+                        const fxLen = u8[ptr + i * 40 + 3];
                         if (getStageFxSlot && fxLen > 0) {
                             for (let k = 0; k < fxLen; k++) {
                                 pushEffectSlot(getStageFxSlot((fxBegin + k) >>> 0) >>> 0, 'fuse-fx-chain', 'UFE-Fused');
@@ -521,7 +539,7 @@
                         }
                         continue;
                     }
-                    const slot = u32[i * 10 + 1];
+                    const slot = u32[u32Base + i * 10 + 1];
                     const fallbackName = RUNTIME_PASS_NAMES[kind] || `effect-${kind}`;
                     const pipelineName = (kind === 10)
                         ? 'MIP-Pyramid'

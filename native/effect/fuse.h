@@ -928,12 +928,9 @@ struct alignas(64) Regime {
     u16       maxHaloPx      = 0u; // Exact neighborhood halo radius (px) for Adaptive L2 Chunking
 };
 
-// Empty-Base CRTP Block view for effect parameter keyframes (0 data members -> 100% standard_layout!)
-struct alignas(16) FxTrackBlock : public Block<16, 1> {
-    static constexpr Mask<u64[1]> kLerpMask  = Mask<u64[1]>(0x0000FFF8ULL); // reg[3..15] continuous floats
-    static constexpr Mask<u64[1]> kColorMask = Mask<u64[1]>(0ULL);
-    static constexpr Mask<u64[1]> kStepMask  = Mask<u64[1]>(0x00000007ULL); // reg[0..2] metadata step
-};
+// Pure Codec alias for effect parameter keyframes (0 bespoke struct, 100% standard_layout!)
+//   reg[3..15] = continuous floats (0x0000FFF8), reg[0..2] = metadata step
+using FxTrackBlock = Codec<Block<16, 1>, MediaType::None, 0x0000FFF8ULL, 0ULL, 0x00000007ULL>;
 static_assert(sizeof(FxTrackBlock) == 80 && std::is_standard_layout_v<FxTrackBlock> && std::is_trivially_copyable_v<FxTrackBlock>);
 
 template <typename Mask = DefaultSlotMask>
@@ -1070,16 +1067,10 @@ struct alignas(64) RegimeTable {
         if (spans.empty()) return;
 
         // 1. Thu thập mọi điểm biên thời gian (+zRank tại startMs, -zRank tại endMs)
-        struct SweepEv {
-            TimePoint t;
-            u16 zRank;
-            u8 op; // 1 = add (+fx), 0 = remove (-fx)
-            constexpr bool operator<(const SweepEv& rhs) const noexcept {
-                if (t != rhs.t) return t < rhs.t;
-                if (op != rhs.op) return op < rhs.op; // remove (-fx) before add (+fx) at identical boundary
-                return zRank < rhs.zRank;
-            }
-            constexpr bool operator>(const SweepEv& rhs) const noexcept { return rhs < *this; }
+        // Anonymous 2xi64 sweep event: [0]=TimePoint t, [1]=(op<<16)|zRank (0=remove before 1=add)
+        using SweepEv = MultiArray<i64, 2>;
+        auto evLt = [](const SweepEv& a, const SweepEv& b) noexcept -> bool {
+            return (a[0] != b[0]) ? (a[0] < b[0]) : (a[1] < b[1]);
         };
 
         MultiArray<SweepEv, CAPACITY * 2u> events;
@@ -1087,8 +1078,8 @@ struct alignas(64) RegimeTable {
         spans.for_each_active([&](const FxSpan& sp, u32 z) {
             if (sp.endMs <= sp.startMs) return;
             if (evCount + 2u <= CAPACITY * 2u) {
-                events[evCount++] = SweepEv{ sp.startMs, static_cast<u16>(z), 1u };
-                events[evCount++] = SweepEv{ sp.endMs,   static_cast<u16>(z), 0u };
+                events[evCount++] = SweepEv{ { static_cast<i64>(sp.startMs), static_cast<i64>((1u << 16u) | (z & 0xFFFFu)) } };
+                events[evCount++] = SweepEv{ { static_cast<i64>(sp.endMs),   static_cast<i64>(z & 0xFFFFu) } };
             }
         });
         if (evCount < 2u) return;
@@ -1097,7 +1088,7 @@ struct alignas(64) RegimeTable {
         for (u32 i = 1u; i < evCount; ++i) {
             const SweepEv key = events[i];
             u32 j = i;
-            while (j > 0u && key < events[j - 1u]) {
+            while (j > 0u && evLt(key, events[j - 1u])) {
                 events[j] = events[j - 1u];
                 --j;
             }
@@ -1111,14 +1102,16 @@ struct alignas(64) RegimeTable {
 
         u32 idx = 0u;
         while (idx < evCount && regimeCount < FUSION_MAX_REGIMES) {
-            const TimePoint curT = events[idx].t;
-            while (idx < evCount && events[idx].t == curT) {
-                if (events[idx].op == 1u) activeZ.set(events[idx].zRank, 1u);
-                else                      activeZ.erase(events[idx].zRank);
+            const TimePoint curT = static_cast<TimePoint>(events[idx][0]);
+            while (idx < evCount && static_cast<TimePoint>(events[idx][0]) == curT) {
+                const u32 packed = static_cast<u32>(events[idx][1]);
+                const u16 zRank  = static_cast<u16>(packed & 0xFFFFu);
+                if ((packed >> 16u) == 1u) activeZ.set(zRank, 1u);
+                else                       activeZ.erase(zRank);
                 ++idx;
             }
             if (idx >= evCount) break;
-            const TimePoint nextT = events[idx].t;
+            const TimePoint nextT = static_cast<TimePoint>(events[idx][0]);
             if (nextT <= curT || activeZ.empty()) continue;
 
             // Trích xuất chuỗi FxCall đang hoạt động theo đúng thứ tự Z tăng dần
@@ -1324,25 +1317,28 @@ struct alignas(64) RegimeTable {
         return false;
     }
 
-    // Pha 3: Pre-Warm PipeTT across ALL Regimes at Edit Time (synthesizes & caches GLSL ES 3.00 keys before playback!)
+    // Pha 3: Pre-Warm PipeTT across ALL Regimes at Edit Time (reuses scratch Plan & GLSL buffer — 0 per-call heap allocs!)
+    mutable AlignedPtr<Plan>   warmPlan_{};
+    mutable AlignedPtr<char[]> warmGlsl_{};
+
     inline void prewarm_pipe_tt(PipeTT& tt, u32& outSynthesized, u32& outAlreadyWarm) const noexcept {
         outSynthesized = 0u;
         outAlreadyWarm = 0u;
-        AlignedPtr<Plan> tmpPlan = make_unique_aligned<Plan>();
-        AlignedPtr<MultiArray<char, FUSION_GLSL_SCRATCH_BYTES>> warmScratch =
-            make_unique_aligned<MultiArray<char, FUSION_GLSL_SCRATCH_BYTES>>();
+        if (!warmPlan_) [[unlikely]] warmPlan_ = make_unique_aligned<Plan>();
+        if (!warmGlsl_) [[unlikely]] warmGlsl_ = make_unique_aligned_uninit<char[]>(FUSION_GLSL_SCRATCH_BYTES);
+        if (!warmPlan_ || !warmGlsl_) return;
         for (u32 r = 0u; r < regimeCount; ++r) {
             const Regime<Mask>& reg = regimes[r];
-            materialize_static_plan(reg, *tmpPlan);
-            for (u32 e = 0u; e < tmpPlan->epochCount; ++e) {
-                const Epoch& ep = tmpPlan->epochs[e];
+            materialize_static_plan(reg, *warmPlan_);
+            for (u32 e = 0u; e < warmPlan_->epochCount; ++e) {
+                const Epoch& ep = warmPlan_->epochs[e];
                 if (ep.isGeomBarrier != 0u) continue;
                 const Key key = ep.pipelineKey | 1ULL;
                 if (tt.probe_direct(key) != nullptr) {
                     ++outAlreadyWarm;
                     continue;
                 }
-                const u32 glslLen = synth_glsl(*tmpPlan, ep, warmScratch->data(), FUSION_GLSL_SCRATCH_BYTES);
+                const u32 glslLen = synth_glsl(*warmPlan_, ep, warmGlsl_.get(), FUSION_GLSL_SCRATCH_BYTES);
                 if (glslLen > 0u) {
                     tt.write(key, PipeData{ 0u, -1, -1, 0u, 0u, 0xFFFFu, 1u });
                     ++outSynthesized;
@@ -1390,17 +1386,8 @@ u32 pack_spec_chain_tape_fast(
 // ============================================================================
 // 5. SELF-CONTAINED PER-RENDER FUSION GPU ENGINE (ZERO MUTABLE GLOBALS!)
 // ============================================================================
-// Optional Tier-1 PullGroup descriptor (atomic group opacity + AA SDF clip, 0 FBO!)
-struct PullGroupClip {
-    float clipX0;   // Target-local clip rect left
-    float clipY0;   // Target-local clip rect top
-    float clipX1;   // Target-local clip rect right
-    float clipY1;   // Target-local clip rect bottom
-    float opacity;  // Atomic group opacity [0..1]
-    float radiusPx; // Border-radius px for RoundedRect/Circle
-    float clipMode; // 0=None, 1=Rect, 2=RoundedRect, 3=Circle
-    float pad;
-};
+// Optional Tier-1 PullGroup descriptor (anonymous 2xVec4f: [0]={clipX0,clipY0,clipX1,clipY1}, [1]={opacity,radiusPx,clipMode,0})
+using PullGroupClip = MultiArray<Vec4f, 2>;
 
 class FuseGpu {
 public:

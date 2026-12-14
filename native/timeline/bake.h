@@ -482,23 +482,24 @@ inline void bake_z_buckets(const Scene<Mask>& scene, Regime<Mask>& regime) noexc
         regime.shadowDirty = true;
         return;
     }
-    struct Pair { i32 key; u32 slot; };
-    AlignedPtr<Pair[]> tmp = make_unique_aligned_uninit<Pair[]>(visCount);
-    u32 n = 0u;
+    // Stockfish *cur++ pointer-bump into reusable Regime::sortScratch (0 heap allocs, 0 Pair struct!)
+    regime.sortScratch.ensure_capacity(visCount);
+    u64* __restrict sortBegin = regime.sortScratch.data();
+    u64* __restrict sortCur   = sortBegin;
     visView.for_each_active([&](u32 s) noexcept {
-        tmp[n++] = Pair{ scene.effective_order_key(s), s };
+        const u32 ordKey = static_cast<u32>(scene.effective_order_key(s)) ^ 0x80000000u;
+        *sortCur++ = (static_cast<u64>(ordKey) << 32u) | static_cast<u64>(s);
     });
-    std::sort(tmp.get(), tmp.get() + n, [](const Pair& a, const Pair& b) noexcept {
-        return (a.key != b.key) ? (a.key < b.key) : (a.slot < b.slot);
-    });
+    std::sort(sortBegin, sortCur);
+    const u32 n = static_cast<u32>(sortCur - sortBegin);
     u32 b = 0u;
     const u32 cap = scene.capacity_slots();
     for (u32 i = 0u; i < n && b < cap; ) {
-        const i32 k = tmp[i].key;
-        regime.zLevels[b] = k;
+        const u32 kOrd = static_cast<u32>(sortBegin[i] >> 32u);
+        regime.zLevels[b] = static_cast<i32>(kOrd ^ 0x80000000u);
         regime.zBuckets[b].clear();
-        while (i < n && tmp[i].key == k) {
-            regime.zBuckets[b].set_bit(tmp[i].slot);
+        while (i < n && static_cast<u32>(sortBegin[i] >> 32u) == kOrd) {
+            regime.zBuckets[b].set_bit(static_cast<u32>(sortBegin[i]));
             ++i;
         }
         ++b;
@@ -552,16 +553,13 @@ template <law::Bitset Mask>
     regime.row(R::StaticOcc).clear();
     if (regime.zBucketCount == 0u) return;
 
-    struct Occ {
-        TimePoint startMs;
-        TimePoint endMs;
-        u64       inner;
-    };
+    // Stockfish *occEnd++ pointer-bump into reusable Regime::occScratch (0 heap allocs, 0 Occ struct!)
+    using OccPack = typename R::OccPack;
     u64 fullSpanUpper   = 0ULL;
     u64 anyPartialUpper = 0ULL;
     TimePoint occMaxDur = 0;
-    AlignedPtr<Occ[]> occBuf;
-    u32 occCount = 0u;
+    OccPack* occBegin   = nullptr;
+    OccPack* occEnd     = nullptr;
     const auto nonOccView = scene.row(S::NonOcc);
 
     for (i32 level = static_cast<i32>(regime.zBucketCount) - 1; level >= 0; --level) {
@@ -576,14 +574,14 @@ template <law::Bitset Mask>
             }
             const u64 covBits = myCoverage.value;
             u64 accumUpper    = fullSpanUpper;
-            if (occCount > 0u && ((covBits & anyPartialUpper & ~accumUpper) != 0ULL)) {
+            if (occEnd > occBegin && ((covBits & anyPartialUpper & ~accumUpper) != 0ULL)) {
                 const TimePoint myStart = scene.items[slot].startMs;
                 const TimePoint myEnd   = scene.items[slot].endMs;
                 if ((myEnd - myStart) <= occMaxDur) {
-                    const Occ* oc = occBuf.get();
-                    for (u32 i = 0u; i < occCount; ++i) {
-                        if (oc[i].startMs <= myStart && oc[i].endMs >= myEnd) {
-                            accumUpper |= oc[i].inner;
+                    for (const OccPack* oc = occBegin; oc < occEnd; ++oc) {
+                        if (std::bit_cast<TimePoint>((*oc)[0]) <= myStart &&
+                            std::bit_cast<TimePoint>((*oc)[1]) >= myEnd) {
+                            accumUpper |= (*oc)[2];
                             if ((covBits & ~accumUpper) == 0ULL) break;
                         }
                     }
@@ -622,13 +620,17 @@ template <law::Bitset Mask>
                 if (it.startMs <= minVisStart && it.endMs >= maxVisEnd) {
                     fullSpanUpper |= inner;
                 } else {
-                    if (!occBuf) occBuf = make_unique_aligned_uninit<Occ[]>(rank > 0u ? rank : 1u);
-                    if (occCount > 0u &&
-                        occBuf[occCount - 1u].startMs == it.startMs &&
-                        occBuf[occCount - 1u].endMs   == it.endMs) {
-                        occBuf[occCount - 1u].inner |= inner;
+                    if (!occBegin) {
+                        regime.occScratch.ensure_capacity(rank > 0u ? rank : 1u);
+                        occBegin = regime.occScratch.data();
+                        occEnd   = occBegin;
+                    }
+                    if (occEnd > occBegin &&
+                        std::bit_cast<TimePoint>(occEnd[-1][0]) == it.startMs &&
+                        std::bit_cast<TimePoint>(occEnd[-1][1]) == it.endMs) {
+                        occEnd[-1][2] |= inner;
                     } else {
-                        occBuf[occCount++] = Occ{ it.startMs, it.endMs, inner };
+                        *occEnd++ = OccPack{{ std::bit_cast<u64>(it.startMs), std::bit_cast<u64>(it.endMs), inner }};
                     }
                     anyPartialUpper |= inner;
                     const TimePoint dur = it.endMs - it.startMs;
@@ -1012,18 +1014,19 @@ inline void bake_rail(const Scene<Mask>& scene, Regime<Mask>& regime) noexcept {
     const u32 popCount  = popMask.popcount();
     const u32 maskDepth = (popMask.depth() > 0u) ? popMask.depth() : 1u;
 
-    struct Edge {
-        TimePoint t;
-        u32       slotFlag; // (slot << 1) | isEnter
-    };
+    // Stockfish *evCur++ / *edgeCur++ pointer-bump into reusable Regime scratch (0 heap allocs, 0 Edge struct!)
+    using EdgePack = typename R::EdgePack;
     const u32 fxEvCap   = scene.fx.has_kf() ? (scene.fx.kfCount * 2u) : 0u;
     const u32 maxEvents = (popCount + scene.trackUsed) * 7u + fxEvCap + scene.styleCount * 2u + 8u;
-    AlignedPtr<TimePoint[]> events = make_unique_aligned_uninit<TimePoint[]>(maxEvents);
-    AlignedPtr<Edge[]>      edges  = make_unique_aligned_uninit<Edge[]>(popCount * 2u + 1u);
-    u32 evCount   = 0u;
-    u32 edgeCount = 0u;
-    events[evCount++] = 0;
-    TimePoint maxEnd  = scene.durationMs;
+    regime.evScratch.ensure_capacity(maxEvents);
+    regime.edgeScratch.ensure_capacity(popCount * 2u + 1u);
+    TimePoint* __restrict events    = regime.evScratch.data();
+    TimePoint* __restrict evCur     = events;
+    TimePoint* __restrict evCapEnd  = events + maxEvents;
+    EdgePack*  __restrict edges     = regime.edgeScratch.data();
+    EdgePack*  __restrict edgeCur   = edges;
+    *evCur++ = 0;
+    TimePoint maxEnd = scene.durationMs;
 
     Mask tmpActive;
     const auto fullBlockerView  = regime.row(R::FullBlocker);
@@ -1052,8 +1055,8 @@ inline void bake_rail(const Scene<Mask>& scene, Regime<Mask>& regime) noexcept {
         const Item& it = scene.items[s];
         if (it.endMs <= it.startMs) return;
         if (it.endMs > maxEnd) maxEnd = it.endMs;
-        if (it.startMs > 0 && evCount < maxEvents) events[evCount++] = it.startMs;
-        if (it.endMs   > 0 && evCount < maxEvents) events[evCount++] = it.endMs;
+        if (it.startMs > 0 && evCur < evCapEnd) *evCur++ = it.startMs;
+        if (it.endMs   > 0 && evCur < evCapEnd) *evCur++ = it.endMs;
 
         const bool isVis = visualView.test_bit(s);
         if (it.endMs > 0) {
@@ -1064,10 +1067,10 @@ inline void bake_rail(const Scene<Mask>& scene, Regime<Mask>& regime) noexcept {
                     ++runningVisualCount;
                     runningBaseZobrist ^= regime.slots[s].staticKey;
                 }
-                edges[edgeCount++] = Edge{ it.endMs, s << 1u };
+                *edgeCur++ = EdgePack{{ std::bit_cast<u64>(it.endMs), static_cast<u64>(s << 1u) }};
             } else {
-                edges[edgeCount++] = Edge{ it.startMs, (s << 1u) | 1u };
-                edges[edgeCount++] = Edge{ it.endMs,   s << 1u };
+                *edgeCur++ = EdgePack{{ std::bit_cast<u64>(it.startMs), static_cast<u64>((s << 1u) | 1u) }};
+                *edgeCur++ = EdgePack{{ std::bit_cast<u64>(it.endMs),   static_cast<u64>(s << 1u) }};
             }
         }
 
@@ -1105,8 +1108,8 @@ inline void bake_rail(const Scene<Mask>& scene, Regime<Mask>& regime) noexcept {
                 const i32* times = tk.times_ptr(scene.kf);
                 const TimePoint kfStart = it.startMs + static_cast<TimePoint>(times[1u]);
                 const TimePoint kfEnd   = it.startMs + static_cast<TimePoint>(times[tk.count]);
-                if (kfStart > it.startMs && kfStart < it.endMs && kfStart > 0 && evCount < maxEvents) events[evCount++] = kfStart;
-                if (kfEnd   > it.startMs && kfEnd   < it.endMs && kfEnd   > 0 && evCount < maxEvents) events[evCount++] = kfEnd;
+                if (kfStart > it.startMs && kfStart < it.endMs && kfStart > 0 && evCur < evCapEnd) *evCur++ = kfStart;
+                if (kfEnd   > it.startMs && kfEnd   < it.endMs && kfEnd   > 0 && evCur < evCapEnd) *evCur++ = kfEnd;
             }
         };
         scene.for_each_slot_track(s, pushTrackKfBounds);
@@ -1121,8 +1124,8 @@ inline void bake_rail(const Scene<Mask>& scene, Regime<Mask>& regime) noexcept {
         if (__builtin_expect(scene.units.has(s), 0)) {
             if (const unit::Slot* sd = scene.units.slot(s); sd && (sd->flags & unit::sf::CAN_SETTLE) && sd->maxSettleMs > 0.0f) {
                 const TimePoint settleT = it.startMs + static_cast<TimePoint>(std::ceil(sd->maxSettleMs));
-                if (settleT > it.startMs && settleT < it.endMs && settleT > 0 && evCount < maxEvents) {
-                    events[evCount++] = settleT;
+                if (settleT > it.startMs && settleT < it.endMs && settleT > 0 && evCur < evCapEnd) {
+                    *evCur++ = settleT;
                 }
             }
         }
@@ -1133,22 +1136,27 @@ inline void bake_rail(const Scene<Mask>& scene, Regime<Mask>& regime) noexcept {
         const Style& seg = scene.styles[i];
         if (seg.endMs <= seg.startMs) continue;
         if (seg.endMs > maxEnd) maxEnd = seg.endMs;
-        if (seg.startMs > 0 && evCount < maxEvents) events[evCount++] = seg.startMs;
-        if (seg.endMs   > 0 && evCount < maxEvents) events[evCount++] = seg.endMs;
+        if (seg.startMs > 0 && evCur < evCapEnd) *evCur++ = seg.startMs;
+        if (seg.endMs   > 0 && evCur < evCapEnd) *evCur++ = seg.endMs;
     }
-    if (maxEnd > 0 && evCount < maxEvents) events[evCount++] = maxEnd;
+    if (maxEnd > 0 && evCur < evCapEnd) *evCur++ = maxEnd;
 
-    std::sort(events.get(), events.get() + evCount);
+    std::sort(events, evCur);
+    const u32 evCount   = static_cast<u32>(evCur - events);
+    const u32 edgeCount = static_cast<u32>(edgeCur - edges);
     if (edgeCount > 1u) {
-        std::sort(edges.get(), edges.get() + edgeCount,
-                  [](const Edge& a, const Edge& b) noexcept { return a.t < b.t; });
+        std::sort(edges, edgeCur,
+                  [](const EdgePack& a, const EdgePack& b) noexcept {
+                      return std::bit_cast<TimePoint>(a[0]) < std::bit_cast<TimePoint>(b[0]);
+                  });
     }
-    u32 uniqCount = 0u;
+    TimePoint* uniqCur = events;
     for (u32 i = 0u; i < evCount; ++i) {
-        if (uniqCount == 0u || events[i] != events[uniqCount - 1u]) {
-            events[uniqCount++] = events[i];
+        if (uniqCur == events || events[i] != uniqCur[-1]) {
+            *uniqCur++ = events[i];
         }
     }
+    const u32 uniqCount = static_cast<u32>(uniqCur - events);
 
     const u32 spanCount    = (uniqCount >= 2u) ? (uniqCount - 1u) : 0u;
     const u32 totalRegimes = spanCount + 2u;
@@ -1198,8 +1206,8 @@ inline void bake_rail(const Scene<Mask>& scene, Regime<Mask>& regime) noexcept {
         e.styleSegIdx  = scene.find_style(tStart);
 
         bool activeChanged = (r == 1u);
-        while (edgeIdx < edgeCount && edges[edgeIdx].t <= tStart) {
-            const u32 sf    = edges[edgeIdx++].slotFlag;
+        while (edgeIdx < edgeCount && std::bit_cast<TimePoint>(edges[edgeIdx][0]) <= tStart) {
+            const u32 sf    = static_cast<u32>(edges[edgeIdx++][1]);
             const u32 s     = sf >> 1u;
             const bool isVis = visualView.test_bit(s);
             if ((sf & 1u) != 0u) {

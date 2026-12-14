@@ -2,13 +2,14 @@
 // native/property/props.h
 // Unified CSS Schema, Logical Shorthand Law & Custom-Property Cascade Bag
 // ----------------------------------------------------------------------------
-// 1. kSchemas is the SINGLE declarative registry for all 182 CSS properties:
-//    - Auto-generates O(1) FNV-1a compile-time lookup table kTable (incl. 22
-//      CSS Logical single-axis aliases with 0 runtime code).
+// 1. kSchemas is the SINGLE declarative registry for all canonical CSS properties:
+//    - Auto-generates O(1) FNV-1a compile-time lookup table kTable.
 //    - Auto-projects Masks -> Block / Surface registers & bits (0 manual if chains).
 //    - Auto-drives generic scalar/color keyframe compilation.
-// 2. Declarative PairRule table auto-expands 2-axis logical shorthands
-//    (padding/margin/inset-inline & -block) directly inside Bag::set().
+// 2. Factored Root x Axis/LaneMask Algebra (Axiom E1, kAxisFamilies[]) decouples
+//    directional/axis keys (padding-x/y/t/r/b/l/inline/block, px/py, margin-*,
+//    inset-*, border-*, radius-tl/tr/br/bl/t/b/l/r, gap-x/y, scale-x/y, etc.)
+//    at parse time with ZERO Cartesian enum bloat (replaces PairRule!).
 // 3. CSS Custom Properties (--var & nested var(--name, fallback)) live in
 //    prop::Bag with exact CSS Cascade precedence (!important / origin / order).
 // ============================================================================
@@ -18,6 +19,7 @@
 #include "core/hash.h"
 #include "core/mask.h"
 #include "core/parse.h"
+#include "box.h"
 #include "text.h"
 #include "surface.h"
 #include <array>
@@ -196,61 +198,56 @@ enum Key : Id {
     PROP_MASK_POSITION       = 138,
     PROP_MASK_REPEAT         = 139,
 
-    // Band 9 (140..181): Logical Pair Shorthands, Color Grading, Border Sides, Outline, Text & 3D
-    PROP_PADDING_INLINE      = 140,
-    PROP_PADDING_BLOCK       = 141,
-    PROP_MARGIN_INLINE       = 142,
-    PROP_MARGIN_BLOCK        = 143,
-    PROP_INSET_INLINE        = 144,
-    PROP_INSET_BLOCK         = 145,
-    PROP_BRIGHTNESS          = 146,
-    PROP_CONTRAST            = 147,
-    PROP_SATURATE            = 148,
-    PROP_GRAYSCALE           = 149,
-    PROP_SEPIA               = 150,
-    PROP_INVERT              = 151,
-    PROP_HUE_ROTATE          = 152,
-    PROP_BACKDROP_FILTER     = 153,
-    PROP_BORDER_TOP          = 154,
-    PROP_BORDER_RIGHT        = 155,
-    PROP_BORDER_BOTTOM       = 156,
-    PROP_BORDER_LEFT         = 157,
-    PROP_BORDER_TOP_WIDTH    = 158,
-    PROP_BORDER_RIGHT_WIDTH  = 159,
-    PROP_BORDER_BOTTOM_WIDTH = 160,
-    PROP_BORDER_LEFT_WIDTH   = 161,
-    PROP_OUTLINE             = 162,
-    PROP_OUTLINE_WIDTH       = 163,
-    PROP_OUTLINE_STYLE       = 164,
-    PROP_OUTLINE_COLOR       = 165,
-    PROP_OUTLINE_OFFSET      = 166,
-    PROP_TEXT_STROKE         = 167,
-    PROP_TEXT_INDENT         = 168,
-    PROP_TEXT_DECORATION_COLOR = 169,
-    PROP_WRITING_MODE        = 170,
-    PROP_DIRECTION           = 171,
-    PROP_SKEW_X              = 172,
-    PROP_SKEW_Y              = 173,
-    PROP_PERSPECTIVE         = 174,
-    PROP_ISOLATION           = 175,
-    PROP_OVERFLOW_X          = 176,
-    PROP_OVERFLOW_Y          = 177,
-    PROP_BACKGROUND_IMAGE    = 178,
-    PROP_BACKGROUND_REPEAT   = 179,
-    PROP_BACKGROUND_CLIP     = 180,
-    PROP_POINTER_EVENTS      = 181,
-    PROP_GRID_COLUMN_START   = 182,
-    PROP_GRID_COLUMN_END     = 183,
-    PROP_GRID_ROW_START      = 184,
-    PROP_GRID_ROW_END        = 185,
-    PROP_GRID_TEMPLATE       = 186,
-    PROP_GRID_TEMPLATE_AREAS = 187,
-    PROP_TEXT_PATH           = 188,
-    PROP_START_OFFSET        = 189,
-    PROP_TEXT_ANCHOR         = 190,
-    PROP_PATH_SIDE           = 191,
+    // Band 9 (140..186): Color Grading, Border Sides, Outline, Text, 3D, Grid, Path & Boolean Composite
+    PROP_BRIGHTNESS          = 140,
+    PROP_CONTRAST            = 141,
+    PROP_SATURATE            = 142,
+    PROP_GRAYSCALE           = 143,
+    PROP_SEPIA               = 144,
+    PROP_INVERT              = 145,
+    PROP_HUE_ROTATE          = 146,
+    PROP_BACKDROP_FILTER     = 147,
+    PROP_BORDER_TOP          = 148,
+    PROP_BORDER_RIGHT        = 149,
+    PROP_BORDER_BOTTOM       = 150,
+    PROP_BORDER_LEFT         = 151,
+    PROP_BORDER_TOP_WIDTH    = 152,
+    PROP_BORDER_RIGHT_WIDTH  = 153,
+    PROP_BORDER_BOTTOM_WIDTH = 154,
+    PROP_BORDER_LEFT_WIDTH   = 155,
+    PROP_OUTLINE             = 156,
+    PROP_OUTLINE_WIDTH       = 157,
+    PROP_OUTLINE_STYLE       = 158,
+    PROP_OUTLINE_COLOR       = 159,
+    PROP_OUTLINE_OFFSET      = 160,
+    PROP_TEXT_STROKE         = 161,
+    PROP_TEXT_INDENT         = 162,
+    PROP_TEXT_DECORATION_COLOR = 163,
+    PROP_WRITING_MODE        = 164,
+    PROP_DIRECTION           = 165,
+    PROP_SKEW_X              = 166,
+    PROP_SKEW_Y              = 167,
+    PROP_PERSPECTIVE         = 168,
+    PROP_ISOLATION           = 169,
+    PROP_OVERFLOW_X          = 170,
+    PROP_OVERFLOW_Y          = 171,
+    PROP_BACKGROUND_IMAGE    = 172,
+    PROP_BACKGROUND_REPEAT   = 173,
+    PROP_BACKGROUND_CLIP     = 174,
+    PROP_POINTER_EVENTS      = 175,
+    PROP_GRID_COLUMN_START   = 176,
+    PROP_GRID_COLUMN_END     = 177,
+    PROP_GRID_ROW_START      = 178,
+    PROP_GRID_ROW_END        = 179,
+    PROP_GRID_TEMPLATE       = 180,
+    PROP_GRID_TEMPLATE_AREAS = 181,
+    PROP_TEXT_PATH           = 182,
+    PROP_START_OFFSET        = 183,
+    PROP_TEXT_ANCHOR         = 184,
+    PROP_PATH_SIDE           = 185,
+    PROP_COMPOSITE           = 186,
 
-    STANDARD_PROP_COUNT      = 192
+    STANDARD_PROP_COUNT      = 187
 };
 
 [[nodiscard]] constexpr u32 block_reg_addr(Key id) noexcept { return static_cast<u32>(id); }
@@ -488,13 +485,7 @@ inline constexpr MultiArray<Schema, STANDARD_PROP_COUNT> kSchemas = {{
     {PROP_MASK_POSITION,       PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE,                             Channel::Meta,      0u, 0u, 0ULL, "mask-position", "maskPosition", "-webkit-mask-position", "webkitMaskPosition"},
     {PROP_MASK_REPEAT,         PROP_FLAG_STYLE_RULE | PROP_FLAG_SURFACE,                             Channel::Meta,      0u, 0u, 0ULL, "mask-repeat",   "maskRepeat",   "-webkit-mask-repeat",   "webkitMaskRepeat"},
 
-    // Band 9 (140..181): Logical Pair Shorthands, Color Grading, Border Sides, Outline, Text & 3D
-    {PROP_PADDING_INLINE,       PROP_FLAG_STYLE_RULE,                                                 Channel::Geom,      0u, 0u, 0ULL, "padding-inline",       "paddingInline",       nullptr, nullptr},
-    {PROP_PADDING_BLOCK,        PROP_FLAG_STYLE_RULE,                                                 Channel::Geom,      0u, 0u, 0ULL, "padding-block",        "paddingBlock",        nullptr, nullptr},
-    {PROP_MARGIN_INLINE,        PROP_FLAG_STYLE_RULE,                                                 Channel::Geom,      0u, 0u, 0ULL, "margin-inline",        "marginInline",        nullptr, nullptr},
-    {PROP_MARGIN_BLOCK,         PROP_FLAG_STYLE_RULE,                                                 Channel::Geom,      0u, 0u, 0ULL, "margin-block",         "marginBlock",         nullptr, nullptr},
-    {PROP_INSET_INLINE,         PROP_FLAG_STYLE_RULE,                                                 Channel::Geom,      0u, 0u, 0ULL, "inset-inline",         "insetInline",         nullptr, nullptr},
-    {PROP_INSET_BLOCK,          PROP_FLAG_STYLE_RULE,                                                 Channel::Geom,      0u, 0u, 0ULL, "inset-block",          "insetBlock",          nullptr, nullptr},
+    // Band 9 (140..186): Color Grading, Border Sides, Outline, Text, 3D, Grid, Path & Boolean Composite
     {PROP_BRIGHTNESS,           PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE | PROP_FLAG_NON_NEG,     Channel::Meta,      0u, 0u, 0ULL, "brightness",           nullptr,               nullptr, nullptr},
     {PROP_CONTRAST,             PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE | PROP_FLAG_NON_NEG,     Channel::Meta,      0u, 0u, 0ULL, "contrast",             nullptr,               nullptr, nullptr},
     {PROP_SATURATE,             PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE | PROP_FLAG_NON_NEG,     Channel::Meta,      0u, 0u, 0ULL, "saturate",             "saturation",          nullptr, nullptr},
@@ -540,23 +531,132 @@ inline constexpr MultiArray<Schema, STANDARD_PROP_COUNT> kSchemas = {{
     {PROP_TEXT_PATH,            PROP_FLAG_STYLE_RULE,                                                 Channel::Meta,      0u, 0u, 0ULL, "text-path",            "textPath",            nullptr, nullptr},
     {PROP_START_OFFSET,         PROP_FLAG_KEYFRAMABLE | PROP_FLAG_STYLE_RULE,                         Channel::Meta,      0u, 0u, 0ULL, "start-offset",         "startOffset",         "path-offset", "pathOffset"},
     {PROP_TEXT_ANCHOR,          PROP_FLAG_STYLE_RULE,                                                 Channel::Meta,      0u, 0u, 0ULL, "text-anchor",          "textAnchor",          nullptr, nullptr},
-    {PROP_PATH_SIDE,            PROP_FLAG_STYLE_RULE,                                                 Channel::Meta,      0u, 0u, 0ULL, "path-side",            "pathSide",            "side", nullptr}
+    {PROP_PATH_SIDE,            PROP_FLAG_STYLE_RULE,                                                 Channel::Meta,      0u, 0u, 0ULL, "path-side",            "pathSide",            "side", nullptr},
+    {PROP_COMPOSITE,            PROP_FLAG_STYLE_RULE,                                                 Channel::Meta,      0u, 0u, 0ULL, "composite",            "boolean",             "compose", nullptr}
 }};
 
-// Declarative 2-Axis Logical Shorthand Law (auto-expanded inside Bag::set, 0 hardcode in compiler)
-struct PairRule {
-    Key shorthand;
-    Key first;
-    Key second;
-};
-inline constexpr MultiArray<PairRule, 6> kPairRules = {{
-    {PROP_PADDING_INLINE, PROP_PADDING_LEFT, PROP_PADDING_RIGHT},
-    {PROP_PADDING_BLOCK,  PROP_PADDING_TOP,  PROP_PADDING_BOTTOM},
-    {PROP_MARGIN_INLINE,  PROP_MARGIN_LEFT,  PROP_MARGIN_RIGHT},
-    {PROP_MARGIN_BLOCK,   PROP_MARGIN_TOP,   PROP_MARGIN_BOTTOM},
-    {PROP_INSET_INLINE,   PROP_LEFT,         PROP_RIGHT},
-    {PROP_INSET_BLOCK,    PROP_TOP,          PROP_BOTTOM}
-}};
+// ============================================================================
+// AXIOM E1: Anonymous Bit-Packed Factored Property-Axis Algebra (0 structs, 0 enums!)
+//   - KeyPack = u32: low 16b = lane0, high 16b = lane1 (0xFFFFu = empty)
+//   - LaneWord = u64: 4 x 16-bit canonical prop::Key packed in 1 register
+//   - O(1) FNV-1a root dispatch replaces both legacy PairRule & linear loops!
+// ============================================================================
+using KeyPack = u32;
+inline constexpr KeyPack kEmptyPack = 0xFFFFFFFFu;
+
+[[nodiscard]] constexpr KeyPack pack_key(Id a) noexcept {
+    return (a & 0xFFFFu) | 0xFFFF0000u;
+}
+[[nodiscard]] constexpr KeyPack pack_pair(Id a, Id b) noexcept {
+    return (a & 0xFFFFu) | ((b & 0xFFFFu) << 16u);
+}
+[[nodiscard]] constexpr Id key_lane0(KeyPack p) noexcept { return static_cast<Id>(p & 0xFFFFu); }
+[[nodiscard]] constexpr Id key_lane1(KeyPack p) noexcept { return static_cast<Id>(p >> 16u); }
+[[nodiscard]] constexpr bool key_is_single(KeyPack p) noexcept {
+    return key_lane0(p) < STANDARD_PROP_COUNT && key_lane1(p) >= STANDARD_PROP_COUNT;
+}
+[[nodiscard]] constexpr u64 pack_lanes4(Key a, Key b, Key c, Key d) noexcept {
+    return static_cast<u64>(a) |
+           (static_cast<u64>(b) << 16u) |
+           (static_cast<u64>(c) << 32u) |
+           (static_cast<u64>(d) << 48u);
+}
+[[nodiscard]] constexpr Id lane4_at(u64 word, u32 i) noexcept {
+    return static_cast<Id>((word >> (i * 16u)) & 0xFFFFu);
+}
+
+// Anonymous 4-lane family words (u64) + kind tag (0=Box4, 1=Corner4, 2=Axis2, 3=Span2)
+inline constexpr u64 kLanesPadding     = pack_lanes4(PROP_PADDING_TOP, PROP_PADDING_RIGHT, PROP_PADDING_BOTTOM, PROP_PADDING_LEFT);
+inline constexpr u64 kLanesMargin      = pack_lanes4(PROP_MARGIN_TOP,  PROP_MARGIN_RIGHT,  PROP_MARGIN_BOTTOM,  PROP_MARGIN_LEFT);
+inline constexpr u64 kLanesInset       = pack_lanes4(PROP_TOP,         PROP_RIGHT,         PROP_BOTTOM,         PROP_LEFT);
+inline constexpr u64 kLanesBorderWidth = pack_lanes4(PROP_BORDER_TOP_WIDTH, PROP_BORDER_RIGHT_WIDTH, PROP_BORDER_BOTTOM_WIDTH, PROP_BORDER_LEFT_WIDTH);
+inline constexpr u64 kLanesRadius      = pack_lanes4(PROP_BORDER_TOP_LEFT_RADIUS, PROP_BORDER_TOP_RIGHT_RADIUS, PROP_BORDER_BOTTOM_RIGHT_RADIUS, PROP_BORDER_BOTTOM_LEFT_RADIUS);
+inline constexpr u64 kLanesBorder      = pack_lanes4(PROP_BORDER_TOP,  PROP_BORDER_RIGHT,  PROP_BORDER_BOTTOM,  PROP_BORDER_LEFT);
+inline constexpr u64 kLanesGap         = pack_lanes4(PROP_COLUMN_GAP,  PROP_ROW_GAP,       STANDARD_PROP_COUNT, STANDARD_PROP_COUNT);
+inline constexpr u64 kLanesOverflow    = pack_lanes4(PROP_OVERFLOW_X,  PROP_OVERFLOW_Y,    STANDARD_PROP_COUNT, STANDARD_PROP_COUNT);
+inline constexpr u64 kLanesScale       = pack_lanes4(PROP_SCALE_X,     PROP_SCALE_Y,       STANDARD_PROP_COUNT, STANDARD_PROP_COUNT);
+inline constexpr u64 kLanesTranslate   = pack_lanes4(PROP_TRANSLATE_X, PROP_TRANSLATE_Y,   STANDARD_PROP_COUNT, STANDARD_PROP_COUNT);
+inline constexpr u64 kLanesSkew        = pack_lanes4(PROP_SKEW_X,      PROP_SKEW_Y,        STANDARD_PROP_COUNT, STANDARD_PROP_COUNT);
+inline constexpr u64 kLanesGridCol     = pack_lanes4(PROP_GRID_COLUMN_START, PROP_GRID_COLUMN_END, STANDARD_PROP_COUNT, STANDARD_PROP_COUNT);
+inline constexpr u64 kLanesGridRow     = pack_lanes4(PROP_GRID_ROW_START,    PROP_GRID_ROW_END,    STANDARD_PROP_COUNT, STANDARD_PROP_COUNT);
+
+[[nodiscard]] constexpr KeyPack decode_axis_pack(u8 kind, u64 lanes, StringSpan suf) noexcept {
+    if (!suf.data || suf.length == 0u) return kEmptyPack;
+    const u32 h = fnv1a_32_norm_n(suf.data, suf.length);
+    if (kind == 0u) { // Box4: {T, R, B, L}
+        switch (h) {
+            case fnv1a_32_norm("top"):
+            case fnv1a_32_norm("t"):
+            case fnv1a_32_norm("block_start"):
+            case fnv1a_32_norm("bs"):          return pack_key(lane4_at(lanes, 0u));
+            case fnv1a_32_norm("right"):
+            case fnv1a_32_norm("r"):
+            case fnv1a_32_norm("inline_end"):
+            case fnv1a_32_norm("ie"):          return pack_key(lane4_at(lanes, 1u));
+            case fnv1a_32_norm("bottom"):
+            case fnv1a_32_norm("b"):
+            case fnv1a_32_norm("block_end"):
+            case fnv1a_32_norm("be"):          return pack_key(lane4_at(lanes, 2u));
+            case fnv1a_32_norm("left"):
+            case fnv1a_32_norm("l"):
+            case fnv1a_32_norm("inline_start"):
+            case fnv1a_32_norm("is"):          return pack_key(lane4_at(lanes, 3u));
+            case fnv1a_32_norm("x"):
+            case fnv1a_32_norm("inline"):
+            case fnv1a_32_norm("horiz"):
+            case fnv1a_32_norm("horizontal"):  return pack_pair(lane4_at(lanes, 3u), lane4_at(lanes, 1u));
+            case fnv1a_32_norm("y"):
+            case fnv1a_32_norm("block"):
+            case fnv1a_32_norm("vert"):
+            case fnv1a_32_norm("vertical"):    return pack_pair(lane4_at(lanes, 0u), lane4_at(lanes, 2u));
+            default:                           return kEmptyPack;
+        }
+    }
+    if (kind == 1u) { // Corner4: {TL, TR, BR, BL}
+        switch (h) {
+            case fnv1a_32_norm("tl"):
+            case fnv1a_32_norm("top_left"):
+            case fnv1a_32_norm("start_start"): return pack_key(lane4_at(lanes, 0u));
+            case fnv1a_32_norm("tr"):
+            case fnv1a_32_norm("top_right"):
+            case fnv1a_32_norm("start_end"):   return pack_key(lane4_at(lanes, 1u));
+            case fnv1a_32_norm("br"):
+            case fnv1a_32_norm("bottom_right"):
+            case fnv1a_32_norm("end_end"):     return pack_key(lane4_at(lanes, 2u));
+            case fnv1a_32_norm("bl"):
+            case fnv1a_32_norm("bottom_left"):
+            case fnv1a_32_norm("end_start"):   return pack_key(lane4_at(lanes, 3u));
+            case fnv1a_32_norm("t"):
+            case fnv1a_32_norm("top"):         return pack_pair(lane4_at(lanes, 0u), lane4_at(lanes, 1u));
+            case fnv1a_32_norm("b"):
+            case fnv1a_32_norm("bottom"):      return pack_pair(lane4_at(lanes, 3u), lane4_at(lanes, 2u));
+            case fnv1a_32_norm("l"):
+            case fnv1a_32_norm("left"):        return pack_pair(lane4_at(lanes, 0u), lane4_at(lanes, 3u));
+            case fnv1a_32_norm("r"):
+            case fnv1a_32_norm("right"):       return pack_pair(lane4_at(lanes, 1u), lane4_at(lanes, 2u));
+            default:                           return kEmptyPack;
+        }
+    }
+    if (kind == 2u) { // Axis2: {X, Y}
+        switch (h) {
+            case fnv1a_32_norm("x"):
+            case fnv1a_32_norm("col"):
+            case fnv1a_32_norm("column"):
+            case fnv1a_32_norm("inline"):      return pack_key(lane4_at(lanes, 0u));
+            case fnv1a_32_norm("y"):
+            case fnv1a_32_norm("row"):
+            case fnv1a_32_norm("block"):       return pack_key(lane4_at(lanes, 1u));
+            default:                           return kEmptyPack;
+        }
+    }
+    switch (h) { // Span2: {Start, End}
+        case fnv1a_32_norm("start"):
+        case fnv1a_32_norm("s"):               return pack_key(lane4_at(lanes, 0u));
+        case fnv1a_32_norm("end"):
+        case fnv1a_32_norm("e"):               return pack_key(lane4_at(lanes, 1u));
+        default:                               return kEmptyPack;
+    }
+}
 
 constexpr bool verify_schemas() noexcept {
     for (u32 i = 0u; i < STANDARD_PROP_COUNT; ++i) {
@@ -710,6 +810,135 @@ constexpr bool verify_table() noexcept {
     return true;
 }
 static_assert(verify_table(), "Compile-time LUT kTable must resolve 100% of kSchemas names/aliases");
+
+// Unified O(1) Direct LUT + O(1) FNV-1a Factored Root x Axis Resolver (Axiom E1, 0 structs!)
+[[nodiscard]] constexpr KeyPack resolve_key(StringSpan rawKey) noexcept {
+    if (!rawKey.data || rawKey.length == 0u) return kEmptyPack;
+    const Id direct = lookup(rawKey);
+    if (direct < STANDARD_PROP_COUNT) return pack_key(direct);
+
+    char norm[PROPERTY_NAME_MAX_LEN]{};
+    u32 nlen = 0u;
+    u32 d0 = 0u, d1 = 0u; // First & second '-' indices for O(1) root/suffix slicing
+    for (u32 i = 0u; i < rawKey.length; ++i) {
+        const char ch = rawKey.data[i];
+        if (ch >= 'A' && ch <= 'Z') {
+            const bool prevUpper = (i > 0u && rawKey.data[i - 1u] >= 'A' && rawKey.data[i - 1u] <= 'Z');
+            const bool prevDash  = (nlen == 0u || norm[nlen - 1u] == '-');
+            if (!prevDash && !prevUpper) {
+                if (nlen + 2u >= PROPERTY_NAME_MAX_LEN) return kEmptyPack;
+                if (d0 == 0u) d0 = nlen; else if (d1 == 0u) d1 = nlen;
+                norm[nlen++] = '-';
+            } else if (nlen + 1u >= PROPERTY_NAME_MAX_LEN) {
+                return kEmptyPack;
+            }
+            norm[nlen++] = static_cast<char>(ch + ('a' - 'A'));
+        } else {
+            if (nlen + 1u >= PROPERTY_NAME_MAX_LEN) return kEmptyPack;
+            const char outCh = (ch == '_') ? '-' : ch;
+            if (outCh == '-') {
+                if (d0 == 0u) d0 = nlen; else if (d1 == 0u) d1 = nlen;
+            }
+            norm[nlen++] = outCh;
+        }
+    }
+    const Id normDirect = lookup(StringSpan{ norm, nlen });
+    if (normDirect < STANDARD_PROP_COUNT) return pack_key(normDirect);
+
+    // Compact 2-char Box4 shorthands: px/py/pt/pr/pb/pl -> padding-*, mx/my/mt/mr/mb/ml -> margin-*
+    if (nlen == 2u && (norm[0] == 'p' || norm[0] == 'm')) {
+        return decode_axis_pack(0u, (norm[0] == 'p') ? kLanesPadding : kLanesMargin, StringSpan{ norm + 1u, 1u });
+    }
+    if (d0 == 0u || d0 + 1u >= nlen) return kEmptyPack;
+
+    // O(1) 2-segment compound root split (border-width-*, border-radius-*, grid-column-*, grid-row-*, logical min/max-*-size)
+    if (d1 > d0 && d1 + 1u < nlen) {
+        const StringSpan suf2{ norm + d1 + 1u, nlen - d1 - 1u };
+        switch (fnv1a_32_norm_n(norm, d1)) {
+            case fnv1a_32_norm("border_width"):  return decode_axis_pack(0u, kLanesBorderWidth, suf2);
+            case fnv1a_32_norm("border_radius"): return decode_axis_pack(1u, kLanesRadius,      suf2);
+            case fnv1a_32_norm("grid_column"):   return decode_axis_pack(3u, kLanesGridCol,     suf2);
+            case fnv1a_32_norm("grid_row"):      return decode_axis_pack(3u, kLanesGridRow,     suf2);
+            case fnv1a_32_norm("min_inline"):    return (fnv1a_32_norm_n(suf2.data, suf2.length) == fnv1a_32_norm("size")) ? pack_key(PROP_MIN_WIDTH)  : kEmptyPack;
+            case fnv1a_32_norm("max_inline"):    return (fnv1a_32_norm_n(suf2.data, suf2.length) == fnv1a_32_norm("size")) ? pack_key(PROP_MAX_WIDTH)  : kEmptyPack;
+            case fnv1a_32_norm("min_block"):     return (fnv1a_32_norm_n(suf2.data, suf2.length) == fnv1a_32_norm("size")) ? pack_key(PROP_MIN_HEIGHT) : kEmptyPack;
+            case fnv1a_32_norm("max_block"):     return (fnv1a_32_norm_n(suf2.data, suf2.length) == fnv1a_32_norm("size")) ? pack_key(PROP_MAX_HEIGHT) : kEmptyPack;
+            default: break;
+        }
+    }
+    // O(1) 1-segment root split (+ infix border-<axis>-width, logical inline-size / block-size)
+    const StringSpan suf1{ norm + d0 + 1u, nlen - d0 - 1u };
+    switch (fnv1a_32_norm_n(norm, d0)) {
+        case fnv1a_32_norm("padding"):   return decode_axis_pack(0u, kLanesPadding,   suf1);
+        case fnv1a_32_norm("margin"):    return decode_axis_pack(0u, kLanesMargin,    suf1);
+        case fnv1a_32_norm("inset"):     return decode_axis_pack(0u, kLanesInset,     suf1);
+        case fnv1a_32_norm("radius"):    return decode_axis_pack(1u, kLanesRadius,    suf1);
+        case fnv1a_32_norm("inline"):    return (fnv1a_32_norm_n(suf1.data, suf1.length) == fnv1a_32_norm("size")) ? pack_key(PROP_WIDTH)  : kEmptyPack;
+        case fnv1a_32_norm("block"):     return (fnv1a_32_norm_n(suf1.data, suf1.length) == fnv1a_32_norm("size")) ? pack_key(PROP_HEIGHT) : kEmptyPack;
+        case fnv1a_32_norm("border"):
+            if (suf1.length > 6u && fnv1a_32_norm_n(norm + nlen - 6u, 6u) == fnv1a_32_norm("_width")) {
+                const KeyPack bw = decode_axis_pack(0u, kLanesBorderWidth, StringSpan{ suf1.data, suf1.length - 6u });
+                if (bw != kEmptyPack) return bw;
+            }
+            return decode_axis_pack(0u, kLanesBorder, suf1);
+        case fnv1a_32_norm("gap"):       return decode_axis_pack(2u, kLanesGap,       suf1);
+        case fnv1a_32_norm("overflow"):  return decode_axis_pack(2u, kLanesOverflow,  suf1);
+        case fnv1a_32_norm("scale"):     return decode_axis_pack(2u, kLanesScale,     suf1);
+        case fnv1a_32_norm("translate"): return decode_axis_pack(2u, kLanesTranslate, suf1);
+        case fnv1a_32_norm("skew"):      return decode_axis_pack(2u, kLanesSkew,      suf1);
+        default:                         return kEmptyPack;
+    }
+}
+
+[[nodiscard]] constexpr KeyPack resolve_key(const char* str) noexcept {
+    return (str && *str) ? resolve_key(StringSpan::from_cstr(str)) : kEmptyPack;
+}
+
+consteval bool verify_factored_keys() noexcept {
+    auto eq1 = [](const char* k, Key a) { return resolve_key(k) == pack_key(a); };
+    auto eq2 = [](const char* k, Key a, Key b) { return resolve_key(k) == pack_pair(a, b); };
+    return eq2("padding-x",       PROP_PADDING_LEFT, PROP_PADDING_RIGHT) &&
+           eq2("paddingX",        PROP_PADDING_LEFT, PROP_PADDING_RIGHT) &&
+           eq2("padding-inline",  PROP_PADDING_LEFT, PROP_PADDING_RIGHT) &&
+           eq2("paddingInline",   PROP_PADDING_LEFT, PROP_PADDING_RIGHT) &&
+           eq2("padding-y",       PROP_PADDING_TOP,  PROP_PADDING_BOTTOM) &&
+           eq2("padding-block",   PROP_PADDING_TOP,  PROP_PADDING_BOTTOM) &&
+           eq2("px",              PROP_PADDING_LEFT, PROP_PADDING_RIGHT) &&
+           eq2("py",              PROP_PADDING_TOP,  PROP_PADDING_BOTTOM) &&
+           eq1("pl",              PROP_PADDING_LEFT) &&
+           eq1("padding-l",       PROP_PADDING_LEFT) &&
+           eq2("margin-x",        PROP_MARGIN_LEFT,  PROP_MARGIN_RIGHT) &&
+           eq2("margin-block",    PROP_MARGIN_TOP,   PROP_MARGIN_BOTTOM) &&
+           eq2("mx",              PROP_MARGIN_LEFT,  PROP_MARGIN_RIGHT) &&
+           eq2("inset-x",         PROP_LEFT,         PROP_RIGHT) &&
+           eq2("inset-block",     PROP_TOP,          PROP_BOTTOM) &&
+           eq1("inset-inline-start", PROP_LEFT) &&
+           eq1("inset-inline-end",   PROP_RIGHT) &&
+           eq1("inset-block-start",  PROP_TOP) &&
+           eq1("inset-block-end",    PROP_BOTTOM) &&
+           eq1("inline-size",     PROP_WIDTH) &&
+           eq1("block-size",      PROP_HEIGHT) &&
+           eq1("min-inline-size", PROP_MIN_WIDTH) &&
+           eq1("max-inline-size", PROP_MAX_WIDTH) &&
+           eq1("min-block-size",  PROP_MIN_HEIGHT) &&
+           eq1("max-block-size",  PROP_MAX_HEIGHT) &&
+           eq2("border-x",        PROP_BORDER_LEFT,  PROP_BORDER_RIGHT) &&
+           eq2("border-x-width",  PROP_BORDER_LEFT_WIDTH, PROP_BORDER_RIGHT_WIDTH) &&
+           eq2("border-width-y",  PROP_BORDER_TOP_WIDTH,  PROP_BORDER_BOTTOM_WIDTH) &&
+           eq1("radius-tl",       PROP_BORDER_TOP_LEFT_RADIUS) &&
+           eq1("radiusTL",        PROP_BORDER_TOP_LEFT_RADIUS) &&
+           eq2("border-radius-t", PROP_BORDER_TOP_LEFT_RADIUS, PROP_BORDER_TOP_RIGHT_RADIUS) &&
+           eq1("gap-x",           PROP_COLUMN_GAP) &&
+           eq1("gap-y",           PROP_ROW_GAP) &&
+           eq1("overflow-x",      PROP_OVERFLOW_X) &&
+           eq1("scale-y",         PROP_SCALE_Y) &&
+           eq1("translate-x",     PROP_TRANSLATE_X) &&
+           eq1("skew-y",          PROP_SKEW_Y) &&
+           eq1("grid-column-s",   PROP_GRID_COLUMN_START) &&
+           eq1("composite",       PROP_COMPOSITE) &&
+           resolve_key("nonexistent-prop") == kEmptyPack;
+}
+static_assert(verify_factored_keys(), "Axiom E1 Factored Root x Axis resolver compile-time verification failed");
 
 inline void project_masks(const Bits& mask, bool isBg, u32& outRegMask, u64& outBitMask) noexcept {
     outRegMask = 0u;
@@ -938,28 +1167,39 @@ struct Bag {
         bool isImp = false;
         const StringSpan clean = strip_important_suffix(rawVal, isImp);
         if (clean.length == 0u) return;
+        set_raw(id, clean, isImp, origin);
+    }
 
-        // Declarative 2-Axis Logical Shorthand Law (padding/margin/inset-inline & -block)
-        if (id >= PROP_PADDING_INLINE && id <= PROP_INSET_BLOCK) {
-            const PairRule& pr = kPairRules[id - PROP_PADDING_INLINE];
-            // Split top-level 1 or 2 whitespace tokens (preserving parens like calc(...))
-            u32 split = clean.length;
-            i32 depth = 0;
-            for (u32 k = 0u; k < clean.length; ++k) {
-                const char ch = clean.data[k];
-                if (ch == '(') ++depth;
-                else if (ch == ')' && depth > 0) --depth;
-                else if (depth == 0 && is_ascii_space(ch)) { split = k; break; }
-            }
-            const StringSpan tok0 = trim_span(StringSpan{clean.data, split});
-            const StringSpan tok1 = (split < clean.length)
-                ? trim_span(StringSpan{clean.data + split + 1u, clean.length - split - 1u})
-                : tok0;
-            if (!tok0.empty()) set_raw(pr.first,  tok0, isImp, origin);
-            if (!tok1.empty()) set_raw(pr.second, tok1, isImp, origin);
+    inline void set_factored(KeyPack kp, StringSpan rawVal, u8 origin = ORIGIN_ITEM) noexcept {
+        if (kp == kEmptyPack || !rawVal.data) return;
+        bool isImp = false;
+        const StringSpan clean = strip_important_suffix(rawVal, isImp);
+        if (clean.length == 0u) return;
+        const Id l0 = key_lane0(kp);
+        const Id l1 = key_lane1(kp);
+        if (l1 >= STANDARD_PROP_COUNT) {
+            if (l0 < STANDARD_PROP_COUNT) set_raw(l0, clean, isImp, origin);
             return;
         }
-        set_raw(id, clean, isImp, origin);
+        StringSpan toks[4]{};
+        const u32 tc = box::split_css_shorthand_tokens(clean, toks);
+        if (tc == 0u) return;
+        const StringSpan tok0 = toks[0];
+        const StringSpan tok1 = (tc >= 2u) ? toks[1] : toks[0];
+        if (l0 < STANDARD_PROP_COUNT && !tok0.empty()) set_raw(l0, tok0, isImp, origin);
+        if (l1 < STANDARD_PROP_COUNT && !tok1.empty()) set_raw(l1, tok1, isImp, origin);
+    }
+
+    inline bool set_by_key(StringSpan key, StringSpan rawVal, u8 origin = ORIGIN_ITEM) noexcept {
+        const KeyPack kp = resolve_key(key);
+        if (kp == kEmptyPack) return false;
+        set_factored(kp, rawVal, origin);
+        return true;
+    }
+
+    inline bool set_by_key(const char* key, const char* rawVal, u8 origin = ORIGIN_ITEM) noexcept {
+        if (!key || !rawVal) return false;
+        return set_by_key(StringSpan::from_cstr(key), StringSpan::from_cstr(rawVal), origin);
     }
 
     // Resolves all pending var(--x, fallback) references in O(popcount(hasVarRef))!

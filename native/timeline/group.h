@@ -22,6 +22,7 @@
 #include "../geom/rect.h"
 #include "../cache/zobrist.h"
 #include "../geom/spatial.h"
+#include <bit>
 #include <cassert>
 #include <cmath>
 #include <cstring>
@@ -29,26 +30,28 @@
 namespace stockcut {
 namespace timeline {
 
-// Per-scope deterministic local ordering key (8 bytes, Cold Path tree sort).
+// Per-scope deterministic local ordering key (pure 64-bit unsigned integer).
 // NEVER adds child zIndex to parent zIndex — each div owns an isolated local Z-axis!
 // Compiles to a single 64-bit unsigned integer comparison (i64.lt_u).
-struct LocalOrderKey {
-    i32 zIndex;      // Local z-index inside the immediate enclosing scope
-    u8  phase;       // 0 = Div Paint Surface, 1 = Visual / Child Div, 2 = Scoped Effect
-    u8  reserved;
-    u16 sourceOrder; // Authoring declaration order within the scope
+using LocalOrderKey = u64;
 
-    [[nodiscard]] [[gnu::always_inline]] constexpr u64 to_u64() const noexcept {
-        return (static_cast<u64>(static_cast<u32>(zIndex) ^ 0x80000000u) << 32) |
-               (static_cast<u64>(phase) << 24) |
-               static_cast<u64>(sourceOrder);
-    }
+[[nodiscard]] [[gnu::always_inline]] inline constexpr LocalOrderKey make_order_key(
+    i32 zIndex, u8 phase, u16 sourceOrder
+) noexcept {
+    return (static_cast<u64>(static_cast<u32>(zIndex) ^ 0x80000000u) << 32) |
+           (static_cast<u64>(phase) << 24) |
+           static_cast<u64>(sourceOrder);
+}
 
-    [[nodiscard]] [[gnu::always_inline]] constexpr bool operator<(const LocalOrderKey& o) const noexcept {
-        return to_u64() < o.to_u64();
-    }
-};
-static_assert(sizeof(LocalOrderKey) == 8);
+[[nodiscard]] [[gnu::always_inline]] inline constexpr i32 order_key_z(LocalOrderKey k) noexcept {
+    return static_cast<i32>(static_cast<u32>(k >> 32) ^ 0x80000000u);
+}
+[[nodiscard]] [[gnu::always_inline]] inline constexpr u8 order_key_phase(LocalOrderKey k) noexcept {
+    return static_cast<u8>((k >> 24) & 0xFFu);
+}
+[[nodiscard]] [[gnu::always_inline]] inline constexpr u16 order_key_src(LocalOrderKey k) noexcept {
+    return static_cast<u16>(k & 0xFFFFu);
+}
 
 enum GroupIsoFlags : u32 {
     GRP_ISO_NONE                   = 0u,
@@ -62,7 +65,8 @@ enum GroupIsoFlags : u32 {
     GRP_ISO_CAN_PULL_FUSE          = 1u << 7,  // Div's own FX chain is 0-halo Pull-fusable
     GRP_ISO_CHILD_ISOLATED         = 1u << 8,  // At least one descendant group is Tier 1/2
     GRP_ISO_HAS_MULTIPASS_CHILD_FX = 1u << 9,  // Descendant leaf disqualifies Tier-1 PullFused
-    GRP_ISO_HAS_SHADER_CHILD       = 1u << 10  // Descendant leaf owns any GPU Spec shader (pre-baked TT guard)
+    GRP_ISO_HAS_SHADER_CHILD       = 1u << 10, // Descendant leaf owns any GPU Spec shader (pre-baked TT guard)
+    GRP_ISO_HAS_COMPOSITE          = 1u << 11  // Child uses Porter-Duff boolean composite -> requires clean (0,0,0,0) IsolatedRt
 };
 
 enum GroupExtraFlags : u8 {
@@ -150,70 +154,88 @@ static_assert(sizeof(GroupEval) == 64 && alignof(GroupEval) == 64,
 // ============================================================================
 using GroupTrackBlock = Codec<Block<8, 1>, MediaType::Image, 0x3FULL, 0ULL>;
 
-struct alignas(32) GroupAnimTrack {
-    i32   startMs    = 0;           //  0.. 3
-    i32   endMs      = 0;           //  4.. 7
-    float baseRotDeg = 0.0f;        //  8..11
-    float baseScaleX = 1.0f;        // 12..15
-    float baseScaleY = 1.0f;        // 16..19
-    float spinSpeed  = 0.0f;        // 20..23 (deg/sec)
-    u32   reserved0  = 0u;          // 24..27
-    u16   trackHead  = INVALID_U16; // 28..29: Head index in ScopeArena::groupTracks
-    u8    flags      = 0u;          // 30
-    u8    hasTrack   = 0u;          // 31
-
-    inline void sample(
-        double nowMs,
-        float baseOpacity,
-        const Track* tracksPool,
-        const u16* trackNextPool,
-        u32 trackPoolCount,
-        const KfArena* kfArena,
-        float liveBass,
-        const AudioMap* audio,
-        float& outDx, float& outDy, float& outRot,
-        float& outSx, float& outSy, float& outOp
-    ) const noexcept {
-        GroupTrackBlock blk{};
-        blk.reg[0] = 0.0f;
-        blk.reg[1] = 0.0f;
-        blk.reg[2] = baseRotDeg;
-        blk.reg[3] = baseScaleX;
-        blk.reg[4] = baseScaleY;
-        blk.reg[5] = baseOpacity;
-
-        const double elapsedMs = nowMs - static_cast<double>(startMs);
-        if (trackHead != INVALID_U16 && tracksPool && kfArena && kfArena->buffer) {
-            const i32 relMs    = static_cast<i32>(std::llround(elapsedMs));
-            const float nowSec = static_cast<float>(nowMs * 0.001);
-            for (u16 ti = trackHead; ti != INVALID_U16 && ti < trackPoolCount;
-                 ti = (trackNextPool ? trackNextPool[ti] : INVALID_U16)) {
-                tracksPool[ti].eval_direct(*kfArena, relMs, blk, nullptr, liveBass, nowSec, audio);
-            }
-        }
-        outDx  = blk.reg[0];
-        outDy  = blk.reg[1];
-        outRot = blk.reg[2];
-        outSx  = blk.reg[3];
-        outSy  = blk.reg[4];
-        outOp  = blk.reg[5];
-        if (spinSpeed != 0.0f && elapsedMs > 0.0) {
-            outRot += spinSpeed * static_cast<float>(elapsedMs * 0.001);
-        }
-    }
-};
-static_assert(sizeof(GroupAnimTrack) == 32 && alignof(GroupAnimTrack) == 32,
+// Anonymous 32B 2xVec4f GroupAnimTrack (exact 32B, 0 bespoke struct!):
+//   [0] = { bit(i32 startMs), bit(i32 endMs), baseRotDeg, baseScaleX }
+//   [1] = { baseScaleY, spinSpeed, 0.0f, bit(trackHead | (flags<<16) | (hasTrack<<24)) }
+using GroupAnimTrack = MultiArray<Vec4f, 2>;
+static_assert(sizeof(GroupAnimTrack) == 32 && alignof(GroupAnimTrack) == 16,
               "GroupAnimTrack must be exactly 32 bytes (half cacheline, zero padding)");
 
-// Cold-Path leaf descriptor enforcing strict Tier-1 PullFused contract (ZERO runtime guessing!)
-struct LeafClassifyInfo {
-    Rect<float> baseBox{};
-    Key         fxChainKey  = 0ULL; // 0 if plain, unique Spec key if GPU shader attached
-    u8          isVisual    = 0u;
-    u8          canPull     = 0u;   // 1 iff provably Pull-compatible (non-text, no units, no backdrop/grid/multipass)
-    u8          hasShaderFx = 0u;   // 1 iff slot owns any GPU Spec shader
-    u8          needsDynTex = 0u;   // 1 iff Video / Path / sample-stage FX (uses 1 of 4 dynTex sampler2D slots)
-};
+[[nodiscard]] [[gnu::always_inline]] inline GroupAnimTrack make_group_anim_default() noexcept {
+    return GroupAnimTrack{{
+        Vec4f{ 0.0f, 0.0f, 0.0f, 1.0f },
+        Vec4f{ 1.0f, 0.0f, 0.0f, std::bit_cast<float>(static_cast<u32>(INVALID_U16)) }
+    }};
+}
+[[nodiscard]] [[gnu::always_inline]] inline i32   ga_start_ms(const GroupAnimTrack& t) noexcept { return std::bit_cast<i32>(t[0].x); }
+[[nodiscard]] [[gnu::always_inline]] inline i32   ga_end_ms(const GroupAnimTrack& t) noexcept   { return std::bit_cast<i32>(t[0].y); }
+[[nodiscard]] [[gnu::always_inline]] inline u32   ga_packed(const GroupAnimTrack& t) noexcept   { return std::bit_cast<u32>(t[1].w); }
+[[nodiscard]] [[gnu::always_inline]] inline u16   ga_head(const GroupAnimTrack& t) noexcept     { return static_cast<u16>(ga_packed(t) & 0xFFFFu); }
+[[nodiscard]] [[gnu::always_inline]] inline bool  ga_has_track(const GroupAnimTrack& t) noexcept{ return (ga_packed(t) >> 24u) != 0u; }
+[[gnu::always_inline]] inline void ga_set_range(GroupAnimTrack& t, i32 s, i32 e) noexcept {
+    t[0].x = std::bit_cast<float>(s);
+    t[0].y = std::bit_cast<float>(e);
+}
+[[gnu::always_inline]] inline void ga_set_head(GroupAnimTrack& t, u16 h) noexcept {
+    const u32 p = (ga_packed(t) & 0xFFFF0000u) | static_cast<u32>(h);
+    t[1].w = std::bit_cast<float>(p);
+}
+[[gnu::always_inline]] inline void ga_set_active(GroupAnimTrack& t, bool on) noexcept {
+    const u32 p = (ga_packed(t) & 0x00FFFFFFu) | (static_cast<u32>(on) << 24u);
+    t[1].w = std::bit_cast<float>(p);
+}
+
+inline void sample_group_anim(
+    const GroupAnimTrack& tr,
+    double nowMs,
+    float baseOpacity,
+    const Track* tracksPool,
+    const u16* trackNextPool,
+    u32 trackPoolCount,
+    const KfArena* kfArena,
+    float liveBass,
+    const AudioMap* audio,
+    float& outDx, float& outDy, float& outRot,
+    float& outSx, float& outSy, float& outOp
+) noexcept {
+    GroupTrackBlock blk{};
+    blk.reg[0] = 0.0f;
+    blk.reg[1] = 0.0f;
+    blk.reg[2] = tr[0].z;
+    blk.reg[3] = tr[0].w;
+    blk.reg[4] = tr[1].x;
+    blk.reg[5] = baseOpacity;
+
+    const double elapsedMs = nowMs - static_cast<double>(ga_start_ms(tr));
+    const u16 head = ga_head(tr);
+    if (head != INVALID_U16 && tracksPool && kfArena && kfArena->buffer) {
+        const i32 relMs    = static_cast<i32>(std::llround(elapsedMs));
+        const float nowSec = static_cast<float>(nowMs * 0.001);
+        for (u16 ti = head; ti != INVALID_U16 && ti < trackPoolCount;
+             ti = (trackNextPool ? trackNextPool[ti] : INVALID_U16)) {
+            tracksPool[ti].eval_direct(*kfArena, relMs, blk, nullptr, liveBass, nowSec, audio);
+        }
+    }
+    outDx  = blk.reg[0];
+    outDy  = blk.reg[1];
+    outRot = blk.reg[2];
+    outSx  = blk.reg[3];
+    outSy  = blk.reg[4];
+    outOp  = blk.reg[5];
+    const float spinSpeed = tr[1].y;
+    if (spinSpeed != 0.0f && elapsedMs > 0.0) {
+        outRot += spinSpeed * static_cast<float>(elapsedMs * 0.001);
+    }
+}
+
+// Cold-Path leaf descriptor (anonymous Block<8, 1>):
+//   bits.words[0] = fxChainKey, reg[0..3] = baseBox {x0,y0,x1,y1}
+//   active.words[0]: bit0=isVisual, bit1=canPull, bit2=hasShaderFx, bit3=needsDynTex
+using LeafClassifyInfo = Block<8, 1>;
+constexpr u64 LEAF_CLS_VISUAL   = 1ULL << 0;
+constexpr u64 LEAF_CLS_CAN_PULL = 1ULL << 1;
+constexpr u64 LEAF_CLS_SHADER   = 1ULL << 2;
+constexpr u64 LEAF_CLS_DYN_TEX  = 1ULL << 3;
 
 // ============================================================================
 // 3. ScopeArena<Mask>: Self-Contained Composite Entity Table (SSOT, Rule 7.8)
@@ -269,7 +291,7 @@ struct ScopeArena {
             eval.ensure_capacity(needed, GroupEval{});
             memberBB.ensure_capacity(needed, Mask{});
             if (animTracks.capacity() > 0u) {
-                animTracks.ensure_capacity(needed, GroupAnimTrack{});
+                animTracks.ensure_capacity(needed, make_group_anim_default());
             }
             for (u32 i = oldCap; i < memberBB.capacity(); ++i) {
                 memberBB[i].clear();
@@ -279,7 +301,7 @@ struct ScopeArena {
 
     inline void ensure_anim_tracks(u32 needed) noexcept {
         if (needed > animTracks.capacity()) [[unlikely]] {
-            animTracks.ensure_capacity(max(needed, desc.capacity()), GroupAnimTrack{});
+            animTracks.ensure_capacity(max(needed, desc.capacity()), make_group_anim_default());
         }
     }
 
@@ -287,7 +309,7 @@ struct ScopeArena {
         assert(groupId < groupCount);
         ensure_anim_tracks(static_cast<u32>(groupId) + 1u);
         animTracks[groupId] = tr;
-        animTracks[groupId].hasTrack = 1u;
+        ga_set_active(animTracks[groupId], true);
         hasAnyDynamicGroup = 1u;
     }
 
@@ -321,7 +343,7 @@ struct ScopeArena {
         eval[id] = GroupEval{};
         memberBB[id].clear();
         if (animTracks.capacity() > id) {
-            animTracks[id] = GroupAnimTrack{};
+            animTracks[id] = make_group_anim_default();
         }
         if (d.depth > maxDepth) maxDepth = d.depth;
         if (d.parentGroup != INVALID_U16) {
@@ -440,18 +462,20 @@ struct ScopeArena {
                 if (s == gd.ownerSlot) return;
                 LeafClassifyInfo info{};
                 inspectLeaf(s, info);
-                if (!info.isVisual) return;
+                const u64 lf = info.active.words[0];
+                if ((lf & LEAF_CLS_VISUAL) == 0ULL) return;
                 ++visualLeafCnt;
-                if (info.hasShaderFx) anyShaderChild = true;
-                if (!info.canPull) allLeavesPullOk = false;
-                if (info.needsDynTex) ++dynTexLeafCnt;
-                if (info.fxChainKey != 0ULL && allLeavesPullOk) {
+                if ((lf & LEAF_CLS_SHADER) != 0ULL) anyShaderChild = true;
+                if ((lf & LEAF_CLS_CAN_PULL) == 0ULL) allLeavesPullOk = false;
+                if ((lf & LEAF_CLS_DYN_TEX) != 0ULL) ++dynTexLeafCnt;
+                const Key fKey = info.bits.words[0];
+                if (fKey != 0ULL && allLeavesPullOk) {
                     bool seen = false;
                     for (u32 k = 0u; k < distinctFxCnt; ++k) {
-                        if (distinctFxKeys[k] == info.fxChainKey) { seen = true; break; }
+                        if (distinctFxKeys[k] == fKey) { seen = true; break; }
                     }
                     if (!seen) {
-                        if (distinctFxCnt < 4u) distinctFxKeys[distinctFxCnt++] = info.fxChainKey;
+                        if (distinctFxCnt < 4u) distinctFxKeys[distinctFxCnt++] = fKey;
                         else allLeavesPullOk = false; // Exceeds PULL_MAX_ITEM_CHAINS (4)
                     }
                 }
@@ -459,7 +483,7 @@ struct ScopeArena {
                     if (boxCnt >= 32u) {
                         overlapFound = true;
                     } else {
-                        const Rect<float>& bx = info.baseBox;
+                        const Rect<float> bx{ info.reg[0], info.reg[1], info.reg[2], info.reg[3] };
                         for (u32 bi = 0u; bi < boxCnt; ++bi) {
                             const Rect<float>& o = sampleBoxes[bi];
                             if (bx.x0 < o.x1 && bx.x1 > o.x0 && bx.y0 < o.y1 && bx.y1 > o.y0) {
@@ -479,7 +503,8 @@ struct ScopeArena {
             const u32 f = gd.isoFlags;
             const bool needsOpacityIso = ((f & GRP_ISO_OPACITY_LT_1) != 0u) && ((f & GRP_ISO_OVERLAP_CHILD) != 0u);
             const bool needsIso =
-                ((f & (GRP_ISO_HAS_FX | GRP_ISO_HAS_INNER_FX | GRP_ISO_HAS_CLIP | GRP_ISO_NON_NORMAL_BLD)) != 0u) ||
+                ((f & (GRP_ISO_HAS_FX | GRP_ISO_HAS_INNER_FX | GRP_ISO_HAS_CLIP |
+                       GRP_ISO_NON_NORMAL_BLD | GRP_ISO_HAS_COMPOSITE)) != 0u) ||
                 needsOpacityIso;
 
             if (!needsIso) {
@@ -492,7 +517,7 @@ struct ScopeArena {
                 const bool canPull =
                     ownFxPullOk &&
                     !hasXform &&
-                    ((f & GRP_ISO_HAS_INNER_FX) == 0u) &&
+                    ((f & (GRP_ISO_HAS_INNER_FX | GRP_ISO_HAS_COMPOSITE)) == 0u) &&
                     ((f & GRP_ISO_CHILD_ISOLATED) == 0u) &&
                     ((f & GRP_ISO_HAS_MULTIPASS_CHILD_FX) == 0u) &&
                     ((f & GRP_ISO_HAS_CLIP) == 0u ||
@@ -555,9 +580,9 @@ struct ScopeArena {
             ge.effectiveTier = gd.tier;
 
             float dx = 0.0f, dy = 0.0f, rotDeg = 0.0f, sx = 1.0f, sy = 1.0f, op = gd.baseOpacity;
-            if (g < animTracks.capacity() && animTracks[g].hasTrack != 0u) {
-                animTracks[g].sample(
-                    nowMs, gd.baseOpacity,
+            if (g < animTracks.capacity() && ga_has_track(animTracks[g])) {
+                sample_group_anim(
+                    animTracks[g], nowMs, gd.baseOpacity,
                     groupTracks.data(), groupTrackNext.data(), groupTrackCount,
                     kfArena, liveBass, audio,
                     dx, dy, rotDeg, sx, sy, op);
