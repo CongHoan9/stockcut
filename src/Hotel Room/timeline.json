@@ -17,9 +17,9 @@
     "border-radius": "100%",
     "left": "51.8%",
     "top": "50%",
-    "width": "80%",
-    "height": "80%",
-    "mask-image": "radial-gradient(circle, transparent 25%)",
+    "width": "79%",
+    "height": "79%",
+    "mask-image": "radial-gradient(circle, transparent 27%)",
     "tracks": {
      "rotate": [
       {
@@ -42,11 +42,21 @@
     "src": "C:/Users/84352/Desktop/Video/Asset/image/cd-cover-mini-v2.png"
    },
    {
+    "type": "image",
+    "width": "30%",
+    "height": "20%",
+    "left": "24.5%",
+    "top": "50.2%",
+    "border-radius": "5%",
+    "src": "C:/Users/84352/Desktop/Video/Asset/image/Hoannaoh_logo.png"
+   },
+   {
     "type": "text",
-    "content": "@hoan.naoh",
+    "content": "Hotel room - FLVCKKA",
+    "text-align": "right",
+    "width": "90%",
+    "top": "2%",
     "font-size": 50,
-    "left": "76cqw",
-    "top": "2cqh",
     "rotate": 0
    }
   ]
