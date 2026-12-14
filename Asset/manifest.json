@@ -116,6 +116,12 @@
    "path": "/Asset/image/Parental_Advisory.png",
    "size": 26856,
    "scope": "builtin"
+  },
+  {
+   "name": "Hoannaoh_logo.png",
+   "path": "/Asset/image/Hoannaoh_logo.png",
+   "size": 861679,
+   "scope": "builtin"
   }
 
 
