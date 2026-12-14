@@ -110,6 +110,12 @@
    "path": "/Asset/image/cd-cover-mini-v2.png",
    "size": 7301738,
    "scope": "builtin"
+  },
+  {
+   "name": "Parental_Advisory.png",
+   "path": "/Asset/image/Parental_Advisory.png",
+   "size": 26856,
+   "scope": "builtin"
   }
 
 
