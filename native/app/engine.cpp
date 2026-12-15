@@ -689,7 +689,8 @@ WASM_EXPORT(wasm_render_set_resource_texture) void wasm_render_set_resource_text
     default_render().set_resource_texture(resourceId, texId);
 }
 WASM_EXPORT(wasm_render_calculate_resource_id) u32 wasm_render_calculate_resource_id(const char* src) {
-    return hash31_str(src);
+    if (!src || !*src) return 0u;
+    return hash31_bytes(src, std::strlen(src));
 }
 WASM_EXPORT(wasm_render_set_slot_glyph_cache) void wasm_render_set_slot_glyph_cache(u32 slot, u32 cacheSlot) {
     default_render().set_slot_glyph_cache(slot, cacheSlot);
@@ -732,7 +733,7 @@ WASM_EXPORT(wasm_pos_planes_eval_slice) u32 wasm_pos_planes_eval_slice(
 // Tier-2 Native WASM 2.0 + SIMD128 Micro-JIT Compiler Exports
 WASM_EXPORT(wasm_jit_compile_expr) u32 wasm_jit_compile_expr(const char* src, u32 len) {
     if (!src || len == 0u) return static_cast<u32>(jit::Status::InvalidTape);
-    const u16 tapeId = vm::VM::get().compile(src, len);
+    const u16 tapeId = vm::VM::get().compile(StringSpan{src, len});
     if (tapeId == 0u) return static_cast<u32>(jit::Status::InvalidTape);
     return static_cast<u32>(jit::Wasm::instance().compile_tape(tapeId));
 }
@@ -750,7 +751,7 @@ WASM_EXPORT(wasm_jit_get_binary_hash) u64 wasm_jit_get_binary_hash() {
 }
 WASM_EXPORT(wasm_jit_eval_vm_scalar_ref) u32 wasm_jit_eval_vm_scalar_ref(const char* src, u32 len, const float* inVec4Chunk, float* outVec4Chunk) {
     if (!src || len == 0u || !inVec4Chunk || !outVec4Chunk) return 0u;
-    const u16 tapeId = vm::VM::get().compile(src, len);
+    const u16 tapeId = vm::VM::get().compile(StringSpan{src, len});
     if (tapeId == 0u) return 0u;
     for (u32 lane = 0u; lane < 4u; ++lane) {
         vm::Env env{};

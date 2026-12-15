@@ -65,9 +65,9 @@ namespace stockcut::timeline::project
 
         // Resolve canonical MediaType & CtrlDef ID through Load-Once CtrlReg (supports custom Control inheritance)
         [[nodiscard]] inline MediaType resolveCtrlMediaType(
-            const char* name, u16* outTypeId = nullptr, bool* outIsFx = nullptr
+            StringSpan name, u16* outTypeId = nullptr, bool* outIsFx = nullptr
         ) noexcept {
-            if (name && name[0]) {
+            if (!name.empty()) {
                 if (const u16 cid = CtrlReg::get().find(name); cid != 0u) {
                     if (const CtrlDef* cd = CtrlReg::get().def(cid)) {
                         if (outTypeId) *outTypeId = cid;
@@ -77,8 +77,8 @@ namespace stockcut::timeline::project
                 }
             }
             if (outTypeId) *outTypeId = 0u;
-            if (outIsFx) *outIsFx = cstr_equal(name, "effect");
-            return make_media_type(name);
+            if (outIsFx) *outIsFx = span_equals_icase_n(name, "effect", 6u);
+            return make_media_type(name.data);
         }
 
         // Quick scan: does an item JSON object declare per-unit rules (so flat Text enters FlowArena)?
@@ -153,10 +153,10 @@ namespace stockcut::timeline::project
                 KfArena& arena, const JsonReader& json, u32 valStart, u32 valEnd
             ) const noexcept {
                 MultiArray<char, 512> specBuf{};
-                if (!json.readStringValue(valStart, valEnd, specBuf.data(), static_cast<u32>(specBuf.size()))) {
+                u32 specLen = 0u;
+                if (!json.readStringValue(valStart, valEnd, specBuf.data(), static_cast<u32>(specBuf.size()), specLen)) {
                     return curve::CURVE_INVALID;
                 }
-                const u32 specLen = static_cast<u32>(std::strlen(specBuf.data()));
                 return resolve(arena, specBuf.data(), specLen);
             }
 
@@ -172,10 +172,9 @@ namespace stockcut::timeline::project
                 u32 cursor = jsonContainerBodyStart(json, cs, ce);
                 u32 ks = 0u, ke = 0u, vs = 0u, ve = 0u;
                 while (json.nextObjectField(cursor, ce, ks, ke, vs, ve)) {
-                    if (!json.readStringValue(ks, ke, keyBuf.data(), static_cast<u32>(keyBuf.size()))) return false;
-                    if (!json.readStringValue(vs, ve, valBuf.data(), static_cast<u32>(valBuf.size()))) return false;
-                    const u32 keyLen = static_cast<u32>(std::strlen(keyBuf.data()));
-                    const u32 valLen = static_cast<u32>(std::strlen(valBuf.data()));
+                    u32 keyLen = 0u, valLen = 0u;
+                    if (!json.readStringValue(ks, ke, keyBuf.data(), static_cast<u32>(keyBuf.size()), keyLen)) return false;
+                    if (!json.readStringValue(vs, ve, valBuf.data(), static_cast<u32>(valBuf.size()), valLen)) return false;
                     if (keyLen == 0u || valLen == 0u) return false;
 
                     // Allow aliasing a parent curve OR baking any 6-family curve spec
@@ -404,17 +403,19 @@ namespace stockcut::timeline::project
                 return true;
             }
             MultiArray<char, 64> txt{};
-            if (!json.readStringValue(valStart, valEnd, txt.data(), static_cast<u32>(txt.size()))) {
+            u32 txtLen = 0u;
+            if (!json.readStringValue(valStart, valEnd, txt.data(), static_cast<u32>(txt.size()), txtLen)) {
                 return false;
             }
             const char* s = txt.data();
-            while (*s && curve::is_space_ch(*s)) ++s;
+            const char* const txtEnd = txt.data() + txtLen;
+            while (s < txtEnd && curve::is_space_ch(*s)) ++s;
             char* endPtr = nullptr;
             const double val = std::strtod(s, &endPtr);
             if (!endPtr || endPtr == s || !std::isfinite(val)) return false;
             const char* uPtr = endPtr;
-            while (*uPtr && curve::is_space_ch(*uPtr)) ++uPtr;
-            u32 uLen = static_cast<u32>(std::strlen(uPtr));
+            while (uPtr < txtEnd && curve::is_space_ch(*uPtr)) ++uPtr;
+            u32 uLen = static_cast<u32>(txtEnd - uPtr);
             while (uLen > 0u && curve::is_space_ch(uPtr[uLen - 1u])) --uLen;
             if (uLen == 0u || curve::eq_icase(uPtr, uLen, "deg")) {
                 outDeg = val;
@@ -666,7 +667,8 @@ namespace stockcut::timeline::project
                 u32 tCur = jsonContainerBodyStart(json, trS, trE);
                 u32 pKs = 0u, pKe = 0u, arrS = 0u, arrE = 0u;
                 while (json.nextObjectField(tCur, trE, pKs, pKe, arrS, arrE)) {
-                    if (!json.readStringValue(pKs, pKe, pKey.data(), static_cast<u32>(pKey.size()))) continue;
+                    u32 pKeyLen = 0u;
+                    if (!json.readStringValue(pKs, pKe, pKey.data(), static_cast<u32>(pKey.size()), pKeyLen)) continue;
                     if (!json.isArray(arrS, arrE)) continue;
 
                     u32 ptCount = 0u;
@@ -684,11 +686,11 @@ namespace stockcut::timeline::project
                     sortAndResolveTrackSegments(metas, ptCount, kfArena, segCurves);
 
                     Mask<u64[1]> propMask{};
-                    const bool isPArrayProp = cstr_equal(pKey.data(), "p");
+                    const bool isPArrayProp = (pKeyLen == 1u && pKey[0] == 'p');
                     const i32 pIdx = isPArrayProp ? -1 : parseFxParamIdx(pKey.data());
                     const auto* sp =
                         (!isPArrayProp && pIdx < 0 && namedSchema)
-                            ? reg.find_param(fx.schema(), effect_catalog::fnv1a_canon(pKey.data()))
+                            ? reg.find_param(fx.schema(), effect_catalog::fnv1a_canon_n(pKey.data(), pKeyLen))
                             : nullptr;
                     if (!isPArrayProp && (pIdx < 0 || static_cast<u32>(pIdx) >= copyCnt) &&
                         (!sp || sp->regOff >= copyCnt)) {
@@ -745,10 +747,10 @@ namespace stockcut::timeline::project
                             } else {
                                 MultiArray<char, 64> bBuf{};
                                 u32 bLen = 0u;
-                                if (json.readStringValue(vs, ve, bBuf.data(), static_cast<u32>(bBuf.size()))) {
+                                if (json.readStringValue(vs, ve, bBuf.data(), static_cast<u32>(bBuf.size()), bLen)) {
                                     if (sp->compCount >= 3u) {
                                         float rgba[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
-                                        if (parse_cold_json_color_f32<false>(StringSpan::from_cstr(bBuf.data()), pKey.data(), rgba)) {
+                                        if (parse_cold_json_color_f32<false>(StringSpan{bBuf.data(), bLen}, pKey.data(), rgba)) {
                                             for (u8 c = 0u; c < ccMax && c < 4u; ++c) {
                                                 kf.state.set_value(sp->regOff + c, rgba[c]);
                                             }
@@ -780,6 +782,7 @@ namespace stockcut::timeline::project
             while (json.nextArrayValue(cursor, fxArrEnd, elStart, elEnd)) {
                 const u32 curFxIdx = fxArrayIndex++;
                 fxName[0] = '\0';
+                u32 fxNameLen = 0u;
                 u32 objStart = 0u, objEnd = 0u;
                 bool hasNamedType = false;
                 if (json.isObject(elStart, elEnd)) {
@@ -789,14 +792,22 @@ namespace stockcut::timeline::project
                     const bool got = json.field(objStart, "type", ns, ne) ||
                                      json.field(objStart, "effect", ns, ne) ||
                                      json.field(objStart, "name", ns, ne);
-                    if (got && json.readStringValue(ns, ne, fxName.data(), static_cast<u32>(fxName.size()))) {
-                        trim_cstr_inplace(fxName.data());
-                        hasNamedType = (fxName[0] != '\0');
+                    u32 fxRawLen = 0u;
+                    if (got && json.readStringValue(ns, ne, fxName.data(), static_cast<u32>(fxName.size()), fxRawLen)) {
+                        const StringSpan tr = trim_span(StringSpan{fxName.data(), fxRawLen});
+                        if (tr.data != fxName.data() && tr.length > 0u) std::memmove(fxName.data(), tr.data, tr.length);
+                        fxName[tr.length] = '\0';
+                        fxNameLen = tr.length;
+                        hasNamedType = (fxNameLen != 0u);
                     }
                 } else {
-                    if (!json.readStringValue(elStart, elEnd, fxName.data(), static_cast<u32>(fxName.size()))) continue;
-                    trim_cstr_inplace(fxName.data());
-                    hasNamedType = (fxName[0] != '\0');
+                    u32 fxRawLen = 0u;
+                    if (!json.readStringValue(elStart, elEnd, fxName.data(), static_cast<u32>(fxName.size()), fxRawLen)) continue;
+                    const StringSpan tr = trim_span(StringSpan{fxName.data(), fxRawLen});
+                    if (tr.data != fxName.data() && tr.length > 0u) std::memmove(fxName.data(), tr.data, tr.length);
+                    fxName[tr.length] = '\0';
+                    fxNameLen = tr.length;
+                    hasNamedType = (fxNameLen != 0u);
                 }
 
                 // PATH A: ANONYMOUS 0-PROP / N-PROP SELF-EXECUTING EFFECT
@@ -854,9 +865,8 @@ namespace stockcut::timeline::project
                     CtrlReg::Op ovOp = CtrlReg::Op::Replace;
                     u32 fs = 0u, fe = 0u;
 
-                    if (json.field(objStart, "split", fs, fe) && json.readStringValue(fs, fe, tokBuf.data(), static_cast<u32>(tokBuf.size()))) {
-                        trim_cstr_inplace(tokBuf.data());
-                        splitCode = unit::parse_split(tokBuf.data());
+                    if (json.field(objStart, "split", fs, fe)) {
+                        splitCode = unit::split_from_hash(json.hash_canon_value(fs, fe));
                     }
                     if (json.field(objStart, "grid", fs, fe) && json.isArray(fs, fe)) {
                         u32 gc = fs + 1u, gs = 0u, ge = 0u;
@@ -876,31 +886,29 @@ namespace stockcut::timeline::project
                         unitDurMs = static_cast<float>(max(0.0, numTmp));
                         hasUnitTiming = true;
                     }
-                    if (json.field(objStart, "when", fs, fe) && json.readStringValue(fs, fe, whenBuf.data(), static_cast<u32>(whenBuf.size()))) {
-                        whenTapeId = engine.compile(whenBuf.data(), static_cast<u8>(HK_UNIT));
+                    u32 whenLen = 0u;
+                    if (json.field(objStart, "when", fs, fe) && json.readStringValue(fs, fe, whenBuf.data(), static_cast<u32>(whenBuf.size()), whenLen)) {
+                        whenTapeId = engine.compile(whenBuf.data(), whenLen, static_cast<u8>(HK_UNIT));
                     }
-                    if (json.field(objStart, "blend", fs, fe) && json.readStringValue(fs, fe, tokBuf.data(), static_cast<u32>(tokBuf.size()))) {
-                        trim_cstr_inplace(tokBuf.data());
-                        explicitBlend = parse_blend(tokBuf.data());
+                    if (json.field(objStart, "blend", fs, fe)) {
+                        explicitBlend = blend_from_hash(json.hash_canon_value(fs, fe));
                     }
-                    if (json.field(objStart, "override", fs, fe) && json.readStringValue(fs, fe, tokBuf.data(), static_cast<u32>(tokBuf.size()))) {
-                        trim_cstr_inplace(tokBuf.data());
-                        ovOp = CtrlReg::parse_op(tokBuf.data());
+                    if (json.field(objStart, "override", fs, fe)) {
+                        ovOp = CtrlReg::op_from_hash(json.hash_canon_value(fs, fe));
                     }
 
                     u8 hintHook = (parentFxSlot != effect_catalog::FxArena::kInvalidSlot)
                                   ? static_cast<u8>(HK_FX_UPD)
                                   : static_cast<u8>(HK_NB);
+                    u32 logicLen = 0u;
                     logicBuf[0] = '\0';
-                    if (json.field(objStart, "logic", fs, fe) && json.readStringValue(fs, fe, logicBuf, kLogicBufCap)) {
+                    if (json.field(objStart, "logic", fs, fe) && json.readStringValue(fs, fe, logicBuf, kLogicBufCap, logicLen)) {
                         // auto-infer hook
                     } else {
                         u32 hc = objStart + 1u, ks = 0u, ke = 0u, vs = 0u, ve = 0u;
                         while (json.nextObjectField(hc, objEnd, ks, ke, vs, ve)) {
-                            if (!json.readStringValue(ks, ke, pKey.data(), static_cast<u32>(pKey.size()))) continue;
-                            if (pKey[0] != 'o' && pKey[0] != 'O') continue;
-                            const Hook hk = parse_hook(pKey.data());
-                            if (hk < HK_NB && json.readStringValue(vs, ve, logicBuf, kLogicBufCap)) {
+                            const Hook hk = hook_from_hash(json.hash_canon_value(ks, ke));
+                            if (hk < HK_NB && json.readStringValue(vs, ve, logicBuf, kLogicBufCap, logicLen)) {
                                 hintHook = static_cast<u8>(hk);
                                 break;
                             }
@@ -908,8 +916,8 @@ namespace stockcut::timeline::project
                     }
 
                     u16 tapeId = 0u;
-                    if (logicBuf[0] != '\0') {
-                        tapeId = engine.compile(logicBuf, hintHook);
+                    if (logicLen != 0u) {
+                        tapeId = engine.compile(logicBuf, logicLen, hintHook);
                     }
                     const vm::Tape* tp = engine.at(tapeId);
 
@@ -1025,16 +1033,17 @@ namespace stockcut::timeline::project
                             ur.staggerMs = staggerMs;
                             ur.durMs     = unitDurMs;
                             ur.fxSlot    = effect_catalog::FxArena::kInvalidSlot;
-                            if (json.field(uelS, "when", fs, fe) && json.readStringValue(fs, fe, whenBuf.data(), static_cast<u32>(whenBuf.size()))) {
-                                ur.whenTape = engine.compile(whenBuf.data(), static_cast<u8>(HK_UNIT));
+                            u32 uWhenLen = 0u;
+                            if (json.field(uelS, "when", fs, fe) && json.readStringValue(fs, fe, whenBuf.data(), static_cast<u32>(whenBuf.size()), uWhenLen)) {
+                                ur.whenTape = engine.compile(whenBuf.data(), uWhenLen, static_cast<u8>(HK_UNIT));
                             }
-                            if (json.field(uelS, "blend", fs, fe) && json.readStringValue(fs, fe, tokBuf.data(), static_cast<u32>(tokBuf.size()))) {
-                                trim_cstr_inplace(tokBuf.data());
-                                ur.blend = parse_blend(tokBuf.data());
+                            if (json.field(uelS, "blend", fs, fe)) {
+                                ur.blend = blend_from_hash(json.hash_canon_value(fs, fe));
                             }
+                            u32 uLogicLen = 0u;
                             logicBuf[0] = '\0';
-                            if (json.field(uelS, "logic", fs, fe) && json.readStringValue(fs, fe, logicBuf, kLogicBufCap)) {
-                                const u16 utid = engine.compile(logicBuf, static_cast<u8>(HK_NB));
+                            if (json.field(uelS, "logic", fs, fe) && json.readStringValue(fs, fe, logicBuf, kLogicBufCap, uLogicLen)) {
+                                const u16 utid = engine.compile(logicBuf, uLogicLen, static_cast<u8>(HK_NB));
                                 if (const vm::Tape* utp = engine.at(utid)) {
                                     if (utp->flags & vm::tf::CPU) ur.cpuTape = utid;
                                     if (utp->schema != 0u) ur.gpuSchema = utp->schema;
@@ -1053,7 +1062,7 @@ namespace stockcut::timeline::project
 
                 // PATH B: NAMED EFFECT (Disk .zip/.glsl OR Lazy Built-in Intrinsic in EffectRegistry)
                 if (!hasNamedType) continue;
-                const u32 h = effect_catalog::fnv1a_canon(fxName.data());
+                const u32 h = effect_catalog::fnv1a_canon_n(fxName.data(), fxNameLen);
                 const u16 sid = reg.find_or_builtin(h);
                 if (sid == 0u) {
                     reg.record_missing(fxName.data(), h);
@@ -1066,14 +1075,20 @@ namespace stockcut::timeline::project
                     u32 oc = oStart + 1u;
                     u32 ks = 0u, ke = 0u, vs = 0u, ve = 0u;
                     while (json.nextObjectField(oc, oEnd, ks, ke, vs, ve)) {
-                        if (!json.readStringValue(ks, ke, pKey.data(), static_cast<u32>(pKey.size()))) continue;
-                        if (cstr_equal(pKey.data(), "type") || cstr_equal(pKey.data(), "effect") ||
-                            cstr_equal(pKey.data(), "name") || cstr_equal(pKey.data(), "params") ||
-                            cstr_equal(pKey.data(), "id") || cstr_equal(pKey.data(), "effects") ||
-                            cstr_equal(pKey.data(), "tracks") || cstr_equal(pKey.data(), "curves")) continue;
+                        u32 pKeyLen = 0u;
+                        if (!json.readStringValue(ks, ke, pKey.data(), static_cast<u32>(pKey.size()), pKeyLen)) continue;
+                        const u32 pKeyHash = effect_catalog::fnv1a_canon_n(pKey.data(), pKeyLen);
+                        if (pKeyHash == effect_catalog::fnv1a_canon("type") ||
+                            pKeyHash == effect_catalog::fnv1a_canon("effect") ||
+                            pKeyHash == effect_catalog::fnv1a_canon("name") ||
+                            pKeyHash == effect_catalog::fnv1a_canon("params") ||
+                            pKeyHash == effect_catalog::fnv1a_canon("id") ||
+                            pKeyHash == effect_catalog::fnv1a_canon("effects") ||
+                            pKeyHash == effect_catalog::fnv1a_canon("tracks") ||
+                            pKeyHash == effect_catalog::fnv1a_canon("curves")) continue;
                         double num = 0.0;
                         if (json.valueNumber(vs, ve, num)) {
-                            arena.set_param_by_name(fxSlot, pKey.data(), static_cast<float>(num));
+                            arena.set_param_f32(fxSlot, pKeyHash, static_cast<float>(num));
                         } else if (json.isArray(vs, ve)) {
                             float v[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
                             u8 cnt = 0u;
@@ -1082,30 +1097,29 @@ namespace stockcut::timeline::project
                                 double d = 0.0;
                                 if (json.valueNumber(as, ae, d)) v[cnt++] = static_cast<float>(d);
                             }
-                            if (cnt > 0u) arena.set_param_by_name(fxSlot, pKey.data(), v[0], v[1], v[2], v[3], cnt);
+                            if (cnt > 0u) arena.set_param_f32(fxSlot, pKeyHash, v[0], v[1], v[2], v[3], cnt);
                         } else {
                             MultiArray<char, 64> bBuf{};
                             u32 bLen = 0u;
-                            if (json.readStringValue(vs, ve, bBuf.data(), static_cast<u32>(bBuf.size()))) {
-                                const effect_registry::EffectOption* eOpt =
-                                    reg.find_option(sid, effect_catalog::fnv1a_canon(pKey.data()));
+                            if (json.readStringValue(vs, ve, bBuf.data(), static_cast<u32>(bBuf.size()), bLen)) {
+                                const effect_registry::EffectOption* eOpt = reg.find_option(sid, pKeyHash);
                                 if (eOpt && eOpt->kind == static_cast<u8>(effect_registry::ParamKind::Enum)) {
                                     float eVal = 0.0f;
-                                    if (reg.resolve_enum(*eOpt, effect_catalog::fnv1a_canon(bBuf.data()), eVal)) {
-                                        arena.set_param_by_name(fxSlot, pKey.data(), eVal);
+                                    if (reg.resolve_enum(*eOpt, effect_catalog::fnv1a_canon_n(bBuf.data(), bLen), eVal)) {
+                                        arena.set_param_f32(fxSlot, pKeyHash, eVal);
                                     }
                                 } else if (!eOpt ||
                                            eOpt->kind == static_cast<u8>(effect_registry::ParamKind::Color) ||
                                            eOpt->compCount >= 3u) {
                                     float rgba[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
-                                    if (parse_cold_json_color_f32<false>(StringSpan::from_cstr(bBuf.data()), pKey.data(), rgba)) {
-                                        arena.set_param_by_name(fxSlot, pKey.data(), rgba[0], rgba[1], rgba[2], rgba[3], 4u);
+                                    if (parse_cold_json_color_f32<false>(StringSpan{bBuf.data(), bLen}, pKey.data(), rgba)) {
+                                        arena.set_param_f32(fxSlot, pKeyHash, rgba[0], rgba[1], rgba[2], rgba[3], 4u);
                                     }
                                 }
                             } else if (json.copySpan(vs, ve, bBuf.data(), static_cast<u32>(bBuf.size()), bLen) && bLen < bBuf.size()) {
                                 bBuf[bLen] = '\0';
-                                if (cstr_iequal(bBuf.data(), "true"))       arena.set_param_by_name(fxSlot, pKey.data(), 1.0f);
-                                else if (cstr_iequal(bBuf.data(), "false")) arena.set_param_by_name(fxSlot, pKey.data(), 0.0f);
+                                if (cstr_iequal(bBuf.data(), "true"))       arena.set_param_f32(fxSlot, pKeyHash, 1.0f);
+                                else if (cstr_iequal(bBuf.data(), "false")) arena.set_param_f32(fxSlot, pKeyHash, 0.0f);
                             }
                         }
                     }
@@ -1182,8 +1196,7 @@ namespace stockcut::timeline::project
             if (json.field(itemStart, "detach", detS, detE) && json.isArray(detS, detE)) {
                 u32 dc = detS + 1u, ds = 0u, de = 0u;
                 while (json.nextArrayValue(dc, detE, ds, de)) {
-                    if (!json.readStringValue(ds, de, tokBuf.data(), static_cast<u32>(tokBuf.size()))) continue;
-                    const Hook hk = parse_hook(tokBuf.data());
+                    const Hook hk = hook_from_hash(json.hash_canon_value(ds, de));
                     if (hk < HK_NB) {
                         const u16 cid = getClone();
                         if (cid != 0u) {
@@ -1197,34 +1210,29 @@ namespace stockcut::timeline::project
             CtrlReg::Op itemOvOp = CtrlReg::Op::Replace;
             {
                 u32 ovS = 0u, ovE = 0u;
-                if (json.field(itemStart, "override", ovS, ovE) &&
-                    json.readStringValue(ovS, ovE, tokBuf.data(), static_cast<u32>(tokBuf.size()))) {
-                    trim_cstr_inplace(tokBuf.data());
-                    itemOvOp = CtrlReg::parse_op(tokBuf.data());
+                if (json.field(itemStart, "override", ovS, ovE)) {
+                    itemOvOp = CtrlReg::op_from_hash(json.hash_canon_value(ovS, ovE));
                 }
             }
 
             u32 ic = itemStart + 1u, ks = 0u, ke = 0u, hs = 0u, he = 0u;
             while (json.nextObjectField(ic, itemEnd, ks, ke, hs, he)) {
-                if (!json.readStringValue(ks, ke, keyBuf.data(), static_cast<u32>(keyBuf.size()))) continue;
-                if (keyBuf[0] != 'o' && keyBuf[0] != 'O') continue;
-                const Hook hk = parse_hook(keyBuf.data());
+                const Hook hk = hook_from_hash(json.hash_canon_value(ks, ke));
                 if (hk >= HK_NB) continue;
                 // On Text items, onInit & onAdd are compiled through SpanBuilder + CtrlAddDefaults (not raw VM item hooks)
                 if (position.item(slot).type == MediaType::Text && (hk == HK_INIT || hk == HK_ADD)) continue;
                 CtrlReg::Op hkOp = itemOvOp;
+                u32 codeLen = 0u;
                 if (json.isObject(hs, he)) {
                     u32 ls = 0u, le = 0u, os = 0u, oe = 0u;
-                    if (json.field(hs, "override", os, oe) &&
-                        json.readStringValue(os, oe, tokBuf.data(), static_cast<u32>(tokBuf.size()))) {
-                        trim_cstr_inplace(tokBuf.data());
-                        hkOp = CtrlReg::parse_op(tokBuf.data());
+                    if (json.field(hs, "override", os, oe)) {
+                        hkOp = CtrlReg::op_from_hash(json.hash_canon_value(os, oe));
                     }
-                    if (!json.field(hs, "logic", ls, le) || !json.readStringValue(ls, le, codeBuf, kCodeBufCap)) continue;
-                } else if (!json.readStringValue(hs, he, codeBuf, kCodeBufCap)) {
+                    if (!json.field(hs, "logic", ls, le) || !json.readStringValue(ls, le, codeBuf, kCodeBufCap, codeLen)) continue;
+                } else if (!json.readStringValue(hs, he, codeBuf, kCodeBufCap, codeLen)) {
                     continue;
                 }
-                const u16 tid = engine.compile(codeBuf, static_cast<u8>(hk));
+                const u16 tid = engine.compile(codeBuf, codeLen, static_cast<u8>(hk));
                 const vm::Tape* tp = engine.at(tid);
                 if (!tp) continue;
                 if (hk == HK_UNIT) {
@@ -1238,8 +1246,8 @@ namespace stockcut::timeline::project
                     ur.gridX     = 1u;
                     ur.gridY     = 1u;
                     u32 spS = 0u, spE = 0u;
-                    if (json.field(itemStart, "split", spS, spE) && json.readStringValue(spS, spE, tokBuf.data(), static_cast<u32>(tokBuf.size()))) {
-                        ur.split = unit::parse_split(tokBuf.data());
+                    if (json.field(itemStart, "split", spS, spE)) {
+                        ur.split = unit::split_from_hash(json.hash_canon_value(spS, spE));
                     }
                     if (json.field(itemStart, "grid", spS, spE) && json.isArray(spS, spE)) {
                         u32 gc = spS + 1u, gs = 0u, ge = 0u;
@@ -1300,8 +1308,8 @@ namespace stockcut::timeline::project
                     u8 splitCode = 1u, gridX = 1u, gridY = 1u;
                     float staggerMs = 0.0f, unitDurMs = 0.0f;
                     u32 spS = 0u, spE = 0u;
-                    if (json.field(itemStart, "split", spS, spE) && json.readStringValue(spS, spE, tokBuf.data(), static_cast<u32>(tokBuf.size()))) {
-                        splitCode = unit::parse_split(tokBuf.data());
+                    if (json.field(itemStart, "split", spS, spE)) {
+                        splitCode = unit::split_from_hash(json.hash_canon_value(spS, spE));
                     }
                     if (json.field(itemStart, "grid", spS, spE) && json.isArray(spS, spE)) {
                         u32 gc = spS + 1u, gs = 0u, ge = 0u;
@@ -1567,24 +1575,10 @@ namespace stockcut::timeline::project
             if (on) l[5] |= static_cast<u64>(bit);
             else    l[5] &= ~static_cast<u64>(bit);
         }
-                inline constexpr const MultiArray<stockcut::prop::Schema, stockcut::prop::STANDARD_PROP_COUNT> &scenePropertyByEnum =
+        inline constexpr const MultiArray<stockcut::prop::Schema, stockcut::prop::STANDARD_PROP_COUNT> &scenePropertyByEnum =
             stockcut::prop::kSchemas;
         static_assert(stockcut::prop::STANDARD_PROP_COUNT == SCENE_PROPERTY_COUNT,
                       "prop::kSchemas must stay aligned with SCENE_PROPERTY_COUNT");
-        struct SceneStyleValue
-        {
-            MultiArray<char, MAX_STYLE_VALUE_TEXT> text; // KHONG CO {}
-            bool found = false;
-            bool numericSource = false;
-            bool important = false;
-            SceneStyleValue() noexcept { text[0] = '\0'; }
-        };
-        bool findCssTextProperty(
-            const JsonReader &json,
-            u32 valueStart,
-            u32 valueEnd,
-            const stockcut::prop::Schema &spec,
-            SceneStyleValue &output);
         // Generic axis track array reusing ds::List<double, 8> (0 heap <= 8 tracks):
         // [0]=minSize, [1]=maxSize, [2]=frWeight, [3]=resolved; count = tr[0].len.
         using Tracks = MultiArray<List<double, 8>, 4>;
@@ -1759,6 +1753,9 @@ namespace stockcut::timeline::project
             i32 parentIndex;
             u16 ctrlId;
             u16 propNodeIdx;
+            u8 typeLen;
+            u8 nameLen;
+            u8 parentNameLen;
             bool hasName;
             bool hasSyntheticName;
         };
@@ -1838,13 +1835,20 @@ namespace stockcut::timeline::project
             u32 objectStart,
             const char *fieldName,
             char *output,
-            u32 capacity)
+            u32 capacity,
+            u32 *outLen = nullptr)
         {
             u32 valueStart = 0;
             u32 valueEnd = 0;
             if (!json.field(objectStart, fieldName, valueStart, valueEnd))
+            {
+                if (outLen) *outLen = 0u;
                 return false;
-            return json.readStringValue(valueStart, valueEnd, output, capacity);
+            }
+            u32 len = 0u;
+            const bool ok = json.readStringValue(valueStart, valueEnd, output, capacity, len);
+            if (outLen) *outLen = ok ? len : 0u;
+            return ok;
         }
         bool readFirstStringField(
             const JsonReader &json,
@@ -1852,12 +1856,17 @@ namespace stockcut::timeline::project
             const char *first,
             const char *second,
             char *output,
-            u32 capacity)
+            u32 capacity,
+            u32 *outLen = nullptr)
         {
-            if (readStringField(json, objectStart, first, output, capacity) &&
-                output[0])
+            u32 len = 0u;
+            if (readStringField(json, objectStart, first, output, capacity, &len) &&
+                len > 0u)
+            {
+                if (outLen) *outLen = len;
                 return true;
-            return readStringField(json, objectStart, second, output, capacity);
+            }
+            return readStringField(json, objectStart, second, output, capacity, outLen);
         }
         // Anonymous style rule target span: [0]=ruleStart, [1]=ruleEnd, [2]=static_cast<u32>(targetType).
         using StyleRuleTargetOffset = MultiArray<u32, 3>;
@@ -2198,7 +2207,7 @@ namespace stockcut::timeline::project
             return true;
         }
         bool dWriteChar(char c) noexcept { return dWriteBytes(&c, 1u); }
-        bool dWriteLit(const char *s) noexcept { return dWriteBytes(s, static_cast<u32>(std::strlen(s))); }
+        bool dWriteLit(StringSpan s) noexcept { return dWriteBytes(s.data, s.length); }
         bool dWriteNum(double v) noexcept
         {
             char buf[48]{};
@@ -2241,7 +2250,7 @@ namespace stockcut::timeline::project
         bool dWriteTrackPt(
             const char *src,
             double atMs,
-            const char *valJson,
+            StringSpan valJson,
             u32 curveStart,
             u32 curveEnd,
             bool &firstPt) noexcept
@@ -2263,7 +2272,7 @@ namespace stockcut::timeline::project
             const char *src,
             const ClipStream &clip,
             u8 propBit,
-            const char *propName,
+            StringSpan propName,
             bool &firstTrack) noexcept
         {
             const u8 inKind  = clip.get_value<u8, kCbInKind, 4>();
@@ -2272,18 +2281,21 @@ namespace stockcut::timeline::project
             const bool outHits = clip.get_value<bool, kCbHasOut>() && ((transPropMask(outKind, false) & propBit) != 0u);
             if (!inHits && !outHits) return true;
 
-            const char *restVal = "1";
+            StringSpan restVal = "1";
             if (propBit == kTrPropTranslateX || propBit == kTrPropTranslateY) restVal = "\"0%\"";
             else if (propBit == kTrPropClipPath) restVal = "\"inset(0% 0% 0% 0%)\"";
 
-            auto edgeVal = [&](u8 k, bool isIn) noexcept -> const char * {
+            auto edgeVal = [&](u8 k, bool isIn) noexcept -> StringSpan {
                 if (propBit == kTrPropOpacity) return "0";
                 if (propBit == kTrPropTranslateX)
-                    return (k == kTkSlideLeft) ? (isIn ? "\"100%\"" : "\"-100%\"") : (isIn ? "\"-100%\"" : "\"100%\"");
+                    return (k == kTkSlideLeft) ? (isIn ? StringSpan{"\"100%\""} : StringSpan{"\"-100%\""})
+                                               : (isIn ? StringSpan{"\"-100%\""} : StringSpan{"\"100%\""});
                 if (propBit == kTrPropTranslateY)
-                    return (k == kTkSlideUp)   ? (isIn ? "\"100%\"" : "\"-100%\"") : (isIn ? "\"-100%\"" : "\"100%\"");
+                    return (k == kTkSlideUp)   ? (isIn ? StringSpan{"\"100%\""} : StringSpan{"\"-100%\""})
+                                               : (isIn ? StringSpan{"\"-100%\""} : StringSpan{"\"100%\""});
                 if (propBit == kTrPropScale)
-                    return (k == kTkZoomIn)    ? (isIn ? "0.75" : "1.35") : (isIn ? "1.35" : "0.75");
+                    return (k == kTkZoomIn)    ? (isIn ? StringSpan{"0.75"} : StringSpan{"1.35"})
+                                               : (isIn ? StringSpan{"1.35"} : StringSpan{"0.75"});
                 if (k == kTkWipeLeft)  return "\"inset(0% 0% 0% 100%)\"";
                 if (k == kTkWipeRight) return "\"inset(0% 100% 0% 0%)\"";
                 if (k == kTkWipeUp)    return "\"inset(100% 0% 0% 0%)\"";
@@ -2945,16 +2957,17 @@ namespace stockcut::timeline::project
             if (json.field(itStart, "end", endStart, endEnd))
             {
                 MultiArray<char, MAX_TOKEN_TEXT> endText;
-                if (json.readStringValue(endStart, endEnd, endText.data(), static_cast<u32>(endText.size())))
+                u32 endLen = 0u;
+                if (json.readStringValue(endStart, endEnd, endText.data(), static_cast<u32>(endText.size()), endLen))
                 {
-                    if (cstr_equal(endText.data(), "100%"))
+                    if (endLen == 4u && std::memcmp(endText.data(), "100%", 4u) == 0)
                     {
                         eMs = 1e9;
                     }
                     else
                     {
                         double parsed = eMs;
-                        if (parse_css_number_prefix(StringSpan::from_cstr(endText.data()), parsed))
+                        if (parse_css_number_prefix(StringSpan{endText.data(), endLen}, parsed))
                         {
                             eMs = parsed;
                         }
@@ -3044,9 +3057,9 @@ namespace stockcut::timeline::project
             }
             return bestRule;
         }
-        bool hasClassToken(const char *classList, const char *token)
+        bool hasClassToken(const char *classList, const char *token) noexcept
         {
-            u32 cursor = 0;
+            u32 cursor = 0u;
             while (classList[cursor])
             {
                 while (classList[cursor] && is_ascii_space(classList[cursor]))
@@ -3054,15 +3067,13 @@ namespace stockcut::timeline::project
                 const u32 start = cursor;
                 while (classList[cursor] && !is_ascii_space(classList[cursor]))
                     ++cursor;
-                u32 tokenLength = 0;
-                while (token[tokenLength])
-                    ++tokenLength;
-                if (cursor - start != tokenLength)
-                    continue;
-                u32 index = 0;
-                while (index < tokenLength && classList[start + index] == token[index])
+                const u32 wordLen = cursor - start;
+                if (wordLen == 0u)
+                    break;
+                u32 index = 0u;
+                while (index < wordLen && token[index] && classList[start + index] == token[index])
                     ++index;
-                if (index == tokenLength)
+                if (index == wordLen && token[index] == '\0')
                     return true;
             }
             return false;
@@ -3087,35 +3098,36 @@ namespace stockcut::timeline::project
                 return false;
             return objectHasBassSource(json, paramsStart);
         }
+        static inline u32 trim_span_inplace(char *buf, u32 len) noexcept
+        {
+            const StringSpan tr = trim_span(StringSpan{buf, len});
+            if (tr.data != buf && tr.length > 0u) std::memmove(buf, tr.data, tr.length);
+            buf[tr.length] = '\0';
+            return tr.length;
+        }
         bool readTemplateName(
             const JsonReader &json,
             u32 objectStart,
             const char *mapName,
             char *output,
-            u32 capacity)
+            u32 capacity,
+            u32 *outLen = nullptr)
         {
             constexpr MultiArray<const char *, 3> names = {{"class", "name", "id"}};
             for (const char *fieldName : names)
             {
-                if (readStringField(json, objectStart, fieldName, output, capacity) &&
-                    output[0])
+                u32 rawL = 0u;
+                if (readStringField(json, objectStart, fieldName, output, capacity, &rawL) && rawL > 0u)
                 {
-                    trim_cstr_inplace(output);
-                    if (output[0])
-                        return true;
+                    const u32 tl = trim_span_inplace(output, rawL);
+                    if (tl > 0u) { if (outLen) *outLen = tl; return true; }
                 }
             }
-            if (!mapName[0])
-                return false;
-            u32 length = 0;
-            while (mapName[length])
-                ++length;
-            if (length >= capacity)
-                return false;
-            for (u32 i = 0; i <= length; ++i)
-                output[i] = mapName[i];
-            trim_cstr_inplace(output);
-            return output[0] != '\0';
+            if (!mapName || !mapName[0]) { if (outLen) *outLen = 0u; return false; }
+            const u32 length = static_cast<u32>(copy_cstr_bounded(output, capacity, mapName));
+            const u32 tl = trim_span_inplace(output, length);
+            if (outLen) *outLen = tl;
+            return tl > 0u;
         }
         bool addTemplate(
             const JsonReader &json,
@@ -3133,43 +3145,42 @@ namespace stockcut::timeline::project
             entry.mapClass[0] = '\0';
             entry.effect[0] = '\0';
             entry.parentName[0] = '\0';
+            entry.typeLen = 0u;
+            entry.nameLen = 0u;
+            entry.parentNameLen = 0u;
             entry.hasSyntheticName = false;
             entry.parentIndex = -1;
             entry.ctrlId = 0u;
             entry.propNodeIdx = 0u;
             entry.start = start;
             entry.end = end;
-            readStringField(json, start, "type", entry.type.data(), static_cast<u32>(entry.type.size()));
+            u32 rawTypeL = 0u, rawNameL = 0u, rawParL = 0u;
+            readStringField(json, start, "type", entry.type.data(), static_cast<u32>(entry.type.size()), &rawTypeL);
             readStringField(json, start, "effect", entry.effect.data(), static_cast<u32>(entry.effect.size()));
             entry.hasName = readTemplateName(
-                json, start, "", entry.name.data(), static_cast<u32>(entry.name.size()));
-            if (!entry.hasName && mapName[0])
+                json, start, "", entry.name.data(), static_cast<u32>(entry.name.size()), &rawNameL);
+            if (!entry.hasName && mapName && mapName[0])
             {
-                u32 nameLength = 0;
-                while (mapName[nameLength])
-                    ++nameLength;
-                if (nameLength >= entry.name.size())
-                    return false;
-                for (u32 i = 0; i <= nameLength; ++i)
-                {
-                    entry.name[i] = mapName[i];
-                    entry.mapClass[i] = mapName[i];
-                }
-                trim_cstr_inplace(entry.name.data());
-                entry.hasName = entry.name[0] != '\0';
+                const u32 nameLength = static_cast<u32>(copy_cstr_bounded(entry.name.data(), entry.name.size(), mapName));
+                copy_cstr_bounded(entry.mapClass.data(), entry.mapClass.size(), mapName);
+                rawNameL = trim_span_inplace(entry.name.data(), nameLength);
+                entry.hasName = (rawNameL > 0u);
                 entry.hasSyntheticName = entry.hasName;
             }
             // Single canonical inheritance key: "base"
-            readStringField(json, start, "base", entry.parentName.data(), static_cast<u32>(entry.parentName.size()));
-            trim_cstr_inplace(entry.parentName.data());
+            readStringField(json, start, "base", entry.parentName.data(), static_cast<u32>(entry.parentName.size()), &rawParL);
+            rawParL = trim_span_inplace(entry.parentName.data(), rawParL);
             trim_cstr_inplace(entry.effect.data());
             lower_ascii_inplace(entry.type.data());
             lower_ascii_inplace(entry.effect.data());
-            if (!entry.type[0] && entry.parentName[0])
+            if (rawTypeL == 0u && rawParL > 0u)
             {
-                copy_cstr_bounded(entry.type.data(), entry.type.size(), entry.parentName.data());
+                rawTypeL = static_cast<u32>(copy_cstr_bounded(entry.type.data(), entry.type.size(), entry.parentName.data()));
                 lower_ascii_inplace(entry.type.data());
             }
+            entry.typeLen       = static_cast<u8>(rawTypeL < 255u ? rawTypeL : 255u);
+            entry.nameLen       = static_cast<u8>(rawNameL < 255u ? rawNameL : 255u);
+            entry.parentNameLen = static_cast<u8>(rawParL  < 255u ? rawParL  : 255u);
 
             // Bake into Cold Property Plane (TemplateArena) at Cold Path
             if (entry.hasName)
@@ -3186,17 +3197,19 @@ namespace stockcut::timeline::project
                             break;
                         MultiArray<char, 48> key;
                         key[0] = '\0';
-                        json.readStringValue(kStart, kEnd, key.data(), static_cast<u32>(key.size()));
+                        u32 keyLen = 0u;
+                        json.readStringValue(kStart, kEnd, key.data(), static_cast<u32>(key.size()), keyLen);
                         if (cstr_equal(key.data(), "name") || cstr_equal(key.data(), "id") || cstr_equal(key.data(), "class") ||
                             cstr_equal(key.data(), "type") || cstr_equal(key.data(), "base") || cstr_equal(key.data(), "override") ||
                             cstr_equal(key.data(), "detach") || cstr_equal(key.data(), "effect") || cstr_equal(key.data(), "effects") ||
-                            ((key[0] == 'o' || key[0] == 'O') && parse_hook(key.data()) < HK_NB))
+                            hook_from_hash(ctrl_hash_n(key.data(), keyLen)) < HK_NB)
                             continue;
                         MultiArray<char, MAX_TEMPLATE_NAME> val;
                         val[0] = '\0';
-                        json.readStringValue(vStart, vEnd, val.data(), static_cast<u32>(val.size()));
+                        u32 valLen = 0u;
+                        json.readStringValue(vStart, vEnd, val.data(), static_cast<u32>(val.size()), valLen);
                         bool isImp = false;
-                        const StringSpan cleanVal = strip_important_suffix(StringSpan::from_cstr(val.data()), isImp);
+                        const StringSpan cleanVal = strip_important_suffix(StringSpan{val.data(), valLen}, isImp);
                         if (isImp && cleanVal.length < val.size()) {
                             if (cleanVal.data != val.data() && cleanVal.length > 0u) {
                                 std::memmove(val.data(), cleanVal.data, cleanVal.length);
@@ -3213,7 +3226,7 @@ namespace stockcut::timeline::project
                                 isNum = true;
                             }
                         }
-                        const prop::Id pId = prop::lookup(key.data());
+                        const prop::Id pId = prop::lookup(StringSpan{key.data(), keyLen});
                         if (pId < TemplateNode::MAX_PROPS)
                         {
                             if (isNum)
@@ -3265,10 +3278,9 @@ namespace stockcut::timeline::project
                     anySet = true;
                 }
                 u32 spS = 0u, spE = 0u;
-                if (json.field(valStart, "split", spS, spE) &&
-                    json.readStringValue(spS, spE, tokBuf.data(), static_cast<u32>(tokBuf.size())))
+                if (json.field(valStart, "split", spS, spE))
                 {
-                    outDef.splitMode = unit::parse_split(tokBuf.data());
+                    outDef.splitMode = unit::split_from_hash(json.hash_canon_value(spS, spE));
                     outDef.flags |= 8u;
                     anySet = true;
                 }
@@ -3278,15 +3290,15 @@ namespace stockcut::timeline::project
                     outDef.flags |= 8u;
                     anySet = true;
                 }
-                u32 ulS = 0u, ulE = 0u;
+                u32 ulS = 0u, ulE = 0u, ulLen = 0u;
                 if (json.field(valStart, "unitLogic", ulS, ulE) &&
-                    json.readStringValue(ulS, ulE, logicBuf, kLogicCap))
+                    json.readStringValue(ulS, ulE, logicBuf, kLogicCap, ulLen))
                 {
                     if (outUnitLogic && unitLogicCap > 0u)
                     {
                         copy_cstr_bounded(outUnitLogic, unitLogicCap, logicBuf);
                     }
-                    const u16 utid = engine.compile(logicBuf, static_cast<u8>(HK_UNIT));
+                    const u16 utid = engine.compile(logicBuf, ulLen, static_cast<u8>(HK_UNIT));
                     if (engine.at(utid))
                     {
                         outDef.unitTape = utid;
@@ -3299,15 +3311,15 @@ namespace stockcut::timeline::project
                                      vm::VM::diag_name(engine.last_diag().errCode));
                     }
                 }
-                u32 lS = 0u, lE = 0u;
+                u32 lS = 0u, lE = 0u, lLen = 0u;
                 if (json.field(valStart, "logic", lS, lE) &&
-                    json.readStringValue(lS, lE, logicBuf, kLogicCap))
+                    json.readStringValue(lS, lE, logicBuf, kLogicCap, lLen))
                 {
                     if (outSpanLogic && spanLogicCap > 0u)
                     {
                         copy_cstr_bounded(outSpanLogic, spanLogicCap, logicBuf);
                     }
-                    const u16 tid = engine.compile(logicBuf, static_cast<u8>(HK_ADD));
+                    const u16 tid = engine.compile(logicBuf, lLen, static_cast<u8>(HK_ADD));
                     if (const vm::Tape *tp = engine.at(tid))
                     {
                         outDef.spanTape = tid;
@@ -3327,13 +3339,14 @@ namespace stockcut::timeline::project
                 }
                 return anySet;
             }
-            if (json.readStringValue(valStart, valEnd, logicBuf, kLogicCap) && logicBuf[0])
+            u32 rawLogicLen = 0u;
+            if (json.readStringValue(valStart, valEnd, logicBuf, kLogicCap, rawLogicLen) && rawLogicLen > 0u)
             {
                 if (outSpanLogic && spanLogicCap > 0u)
                 {
                     copy_cstr_bounded(outSpanLogic, spanLogicCap, logicBuf);
                 }
-                const u16 tid = engine.compile(logicBuf, static_cast<u8>(HK_ADD));
+                const u16 tid = engine.compile(logicBuf, rawLogicLen, static_cast<u8>(HK_ADD));
                 if (const vm::Tape *tp = engine.at(tid))
                 {
                     outDef.spanTape = tid;
@@ -3411,11 +3424,11 @@ namespace stockcut::timeline::project
             }
 
             // 2. Explicit "preset" (Axis 1 Visual Template)
-            u32 fs = 0u, fe = 0u;
+            u32 fs = 0u, fe = 0u, tokLen = 0u;
             if (json.field(objStart, "preset", fs, fe) &&
-                json.readStringValue(fs, fe, tokBuf.data(), static_cast<u32>(tokBuf.size())))
+                json.readStringValue(fs, fe, tokBuf.data(), static_cast<u32>(tokBuf.size()), tokLen))
             {
-                const StringSpan sp = trim_span(StringSpan::from_cstr(tokBuf.data()));
+                const StringSpan sp = trim_span(StringSpan{tokBuf.data(), tokLen});
                 pm |= 1u;
                 if (txt::is_preset_none_token(sp))
                 {
@@ -3433,10 +3446,10 @@ namespace stockcut::timeline::project
 
             // 3. Explicit "in" / "loop" / "out" (Axis 2 3-Phase CapCut Motion Presets)
             auto parsePhase = [&](const char *fieldName, txt::MotionPhase phase, u8 &targetId, u8 defFlagBit, u8 maskBit) noexcept {
-                u32 ps = 0u, pe = 0u;
+                u32 ps = 0u, pe = 0u, pLen = 0u;
                 if (!json.field(objStart, fieldName, ps, pe)) return;
-                if (!json.readStringValue(ps, pe, tokBuf.data(), static_cast<u32>(tokBuf.size()))) return;
-                const StringSpan sp = trim_span(StringSpan::from_cstr(tokBuf.data()));
+                if (!json.readStringValue(ps, pe, tokBuf.data(), static_cast<u32>(tokBuf.size()), pLen)) return;
+                const StringSpan sp = trim_span(StringSpan{tokBuf.data(), pLen});
                 pm |= maskBit;
                 if (txt::is_preset_none_token(sp))
                 {
@@ -3564,7 +3577,7 @@ namespace stockcut::timeline::project
                 TemplateSpec& entry = templates[i];
                 if (entry.parentName[0])
                 {
-                    entry.parentIndex = findGeneralTemplate(entry.parentName.data());
+                    entry.parentIndex = findGeneralTemplate(StringSpan{entry.parentName.data(), entry.parentNameLen});
                     TemplateNode* childNode = template_arena().find_template(entry.name.data());
                     TemplateNode* parentNode = template_arena().find_template(entry.parentName.data());
                     if (childNode && parentNode)
@@ -3574,8 +3587,8 @@ namespace stockcut::timeline::project
                 }
                 if (entry.hasName)
                 {
-                    const u16 initBase = entry.type[0] ? creg.find(entry.type.data()) : creg.builtin(Kind::Panel);
-                    entry.ctrlId = creg.reg_json(entry.name.data(), initBase != 0u ? initBase : creg.builtin(Kind::Panel));
+                    const u16 initBase = (entry.typeLen > 0u) ? creg.find(StringSpan{entry.type.data(), entry.typeLen}) : creg.builtin(Kind::Panel);
+                    entry.ctrlId = creg.reg_json(StringSpan{entry.name.data(), entry.nameLen}, initBase != 0u ? initBase : creg.builtin(Kind::Panel));
                     if (entry.ctrlId != 0u)
                     {
                         creg.set_prop_node(entry.ctrlId, entry.propNodeIdx);
@@ -3592,8 +3605,6 @@ namespace stockcut::timeline::project
             MultiArray<char, 4096> codeBufArr;
             char* const codeBuf = codeBufArr.data();
             constexpr u32 kCodeBufCap = 4096u;
-            MultiArray<char, 64> keyBuf;
-            MultiArray<char, 64> tokBuf;
 
             for (u32 i = 0; i < templateLength; ++i)
             {
@@ -3607,13 +3618,13 @@ namespace stockcut::timeline::project
                 {
                     baseId = templates[entry.parentIndex].ctrlId;
                 }
-                else if (entry.parentName[0])
+                else if (entry.parentNameLen > 0u)
                 {
-                    baseId = creg.find(entry.parentName.data());
+                    baseId = creg.find(StringSpan{entry.parentName.data(), entry.parentNameLen});
                 }
-                else if (entry.type[0])
+                else if (entry.typeLen > 0u)
                 {
-                    baseId = creg.find(entry.type.data());
+                    baseId = creg.find(StringSpan{entry.type.data(), entry.typeLen});
                 }
                 if (baseId != 0u && baseId != entry.ctrlId)
                 {
@@ -3627,8 +3638,7 @@ namespace stockcut::timeline::project
                     u32 dc = detS + 1u, ds = 0u, de = 0u;
                     while (json.nextArrayValue(dc, detE, ds, de))
                     {
-                        if (!json.readStringValue(ds, de, tokBuf.data(), static_cast<u32>(tokBuf.size()))) continue;
-                        const Hook hk = parse_hook(tokBuf.data());
+                        const Hook hk = hook_from_hash(json.hash_canon_value(ds, de));
                         if (hk < HK_NB) creg.detach(entry.ctrlId, hk);
                     }
                 }
@@ -3636,11 +3646,9 @@ namespace stockcut::timeline::project
                 // Read default override mode for this control ("replace" | "before" | "after" | "detach")
                 CtrlReg::Op ctrlOvOp = CtrlReg::Op::Replace;
                 u32 ovS = 0u, ovE = 0u;
-                if (json.field(entry.start, "override", ovS, ovE) &&
-                    json.readStringValue(ovS, ovE, tokBuf.data(), static_cast<u32>(tokBuf.size())))
+                if (json.field(entry.start, "override", ovS, ovE))
                 {
-                    trim_cstr_inplace(tokBuf.data());
-                    ctrlOvOp = CtrlReg::parse_op(tokBuf.data());
+                    ctrlOvOp = CtrlReg::op_from_hash(json.hash_canon_value(ovS, ovE));
                 }
 
                 // Compile all declared lifecycle hooks (onEval, onSample, onRender, onGeom, onUnit, onEmit, ...)
@@ -3651,9 +3659,7 @@ namespace stockcut::timeline::project
                 u32 ic = entry.start + 1u, ks = 0u, ke = 0u, hs = 0u, he = 0u;
                 while (json.nextObjectField(ic, entry.end, ks, ke, hs, he))
                 {
-                    if (!json.readStringValue(ks, ke, keyBuf.data(), static_cast<u32>(keyBuf.size()))) continue;
-                    if (keyBuf[0] != 'o' && keyBuf[0] != 'O') continue;
-                    const Hook hk = parse_hook(keyBuf.data());
+                    const Hook hk = hook_from_hash(json.hash_canon_value(ks, ke));
                     if (hk >= HK_NB) continue;
                     // 1. Declarative Text Span onInit (JSON array of spans OR mini-DSL string containing add(...))
                     if (hk == HK_INIT)
@@ -3663,9 +3669,10 @@ namespace stockcut::timeline::project
                             creg.set_init_json(entry.ctrlId, hs, he);
                             continue;
                         }
-                        if (json.readStringValue(hs, he, codeBuf, kCodeBufCap))
+                        u32 initLen = 0u;
+                        if (json.readStringValue(hs, he, codeBuf, kCodeBufCap, initLen))
                         {
-                            if (span_contains_icase(StringSpan::from_cstr(codeBuf), "add(", 4u))
+                            if (span_contains_icase(StringSpan{codeBuf, initLen}, "add(", 4u))
                             {
                                 creg.set_init_json(entry.ctrlId, hs, he);
                                 continue;
@@ -3685,22 +3692,21 @@ namespace stockcut::timeline::project
                         }
                     }
                     CtrlReg::Op hkOp = ctrlOvOp;
+                    u32 codeLen = 0u;
                     if (json.isObject(hs, he))
                     {
                         u32 ls = 0u, le = 0u, os = 0u, oe = 0u;
-                        if (json.field(hs, "override", os, oe) &&
-                            json.readStringValue(os, oe, tokBuf.data(), static_cast<u32>(tokBuf.size())))
+                        if (json.field(hs, "override", os, oe))
                         {
-                            trim_cstr_inplace(tokBuf.data());
-                            hkOp = CtrlReg::parse_op(tokBuf.data());
+                            hkOp = CtrlReg::op_from_hash(json.hash_canon_value(os, oe));
                         }
-                        if (!json.field(hs, "logic", ls, le) || !json.readStringValue(ls, le, codeBuf, kCodeBufCap)) continue;
+                        if (!json.field(hs, "logic", ls, le) || !json.readStringValue(ls, le, codeBuf, kCodeBufCap, codeLen)) continue;
                     }
-                    else if (!json.readStringValue(hs, he, codeBuf, kCodeBufCap))
+                    else if (!json.readStringValue(hs, he, codeBuf, kCodeBufCap, codeLen))
                     {
                         continue;
                     }
-                    const u16 tid = engine.compile(codeBuf, static_cast<u8>(hk));
+                    const u16 tid = engine.compile(codeBuf, codeLen, static_cast<u8>(hk));
                     if (const vm::Tape* tp = engine.at(tid))
                     {
                         creg.set_bc(entry.ctrlId, hk, hkOp, tid, tp->deps);
@@ -3750,11 +3756,17 @@ namespace stockcut::timeline::project
             const JsonReader &json,
             u32 itemStart,
             char *output,
-            u32 capacity)
+            u32 capacity,
+            u32 *outLen = nullptr)
         {
-            if (!readStringField(json, itemStart, "type", output, capacity))
+            u32 len = 0u;
+            if (!readStringField(json, itemStart, "type", output, capacity, &len))
+            {
+                if (outLen) *outLen = 0u;
                 return false;
+            }
             lower_ascii_inplace(output);
+            if (outLen) *outLen = len;
             return true;
         }
         bool readItemEffect(
@@ -3797,24 +3809,24 @@ namespace stockcut::timeline::project
             }
             return found;
         }
-        i32 findTypedTemplate(const char *type, const char *name)
+        i32 findTypedTemplate(const char *type, StringSpan name)
         {
-            const u32 nh = ctrl_hash(name);
+            const u32 nh = ctrl_hash_n(name.data, name.length);
             i32 found = -1;
             for (u32 i = 0; i < templateLength; ++i)
             {
                 const TemplateSpec &entry = templates[i];
                 if (entry.hasName && cstr_equal(entry.type.data(), type) &&
-                    ctrl_hash(entry.name.data()) == nh)
+                    ctrl_hash_n(entry.name.data(), entry.nameLen) == nh)
                     found = static_cast<i32>(i);
             }
             return found;
         }
-        i32 findGeneralTemplate(const char *name)
+        i32 findGeneralTemplate(StringSpan name)
         {
-            const u32 nh = ctrl_hash(name);
+            const u32 nh = ctrl_hash_n(name.data, name.length);
             for (u32 i = 0; i < templateLength; ++i)
-                if (templates[i].hasName && ctrl_hash(templates[i].name.data()) == nh)
+                if (templates[i].hasName && ctrl_hash_n(templates[i].name.data(), templates[i].nameLen) == nh)
                     return static_cast<i32>(i);
             return -1;
         }
@@ -3860,11 +3872,12 @@ namespace stockcut::timeline::project
             const char *src = json.data();
             if (!src || src[valueStart] != '"') return false;
             MultiArray<char, 512> buf;
+            u32 bLen = 0u;
             if ((valueEnd - valueStart) < buf.size() &&
-                json.readStringValue(valueStart, valueEnd, buf.data(), static_cast<u32>(buf.size())))
+                json.readStringValue(valueStart, valueEnd, buf.data(), static_cast<u32>(buf.size()), bLen))
             {
                 bool imp = false;
-                (void)strip_important_suffix(StringSpan::from_cstr(buf.data()), imp);
+                (void)strip_important_suffix(StringSpan{buf.data(), bLen}, imp);
                 return imp;
             }
             const u32 rawInnerEnd = (src[valueEnd - 1u] == '"') ? (valueEnd - 1u) : valueEnd;
@@ -3991,17 +4004,8 @@ namespace stockcut::timeline::project
                         keyEquals(json, incoming, "override") ||
                         keyEquals(json, incoming, "detach"))
                         continue;
-                    if (keyEnd > keyStart + 2u)
-                    {
-                        const char c0 = json.data()[keyStart + 1u];
-                        if (c0 == 'o' || c0 == 'O')
-                        {
-                            MultiArray<char, 32> hkBuf;
-                            if (json.readStringValue(keyStart, keyEnd, hkBuf.data(), static_cast<u32>(hkBuf.size())) &&
-                                parse_hook(hkBuf.data()) < HK_NB)
-                                continue;
-                        }
-                    }
+                    if (hook_from_hash(json.hash_canon_value(keyStart, keyEnd)) < HK_NB)
+                        continue;
                 }
                 i32 rootIndex = findFieldIndex(
                     json, rootFields, rootCount, keyStart, keyEnd);
@@ -4214,13 +4218,15 @@ namespace stockcut::timeline::project
                         continue;
                     if (!json.isObject(containerStart, containerEnd))
                     {
-                        SceneStyleValue inlineValue;
-                        if (findCssTextProperty(
-                                json, containerStart, containerEnd,
-                                spec,
-                                inlineValue))
+                        prop::Bag cssBag{};
+                        scanSceneCssDeclarations<prop::ORIGIN_STYLE>(json, containerStart, containerEnd, cssBag);
+                        if (cssBag.has(propId))
                         {
-                            copy_cstr_bounded(result.sourceText.data(), result.sourceText.size(), inlineValue.text.data());
+                            const StringSpan s = cssBag.span<false>(propId);
+                            const u32 cp = (s.length + 1u < result.sourceText.size())
+                                ? s.length : static_cast<u32>(result.sourceText.size() - 1u);
+                            if (cp > 0u) std::memcpy(result.sourceText.data(), s.data, cp);
+                            result.sourceText[cp] = '\0';
                             found = true;
                             outSourceOwned = true;
                         }
@@ -4267,255 +4273,6 @@ namespace stockcut::timeline::project
             fields[count++] = incoming;
             return true;
         }
-        bool scenePropertyMatches(
-            const JsonReader &json,
-            u32 keyStart,
-            u32 keyEnd,
-            const stockcut::prop::Schema &spec)
-        {
-            return json.stringValueEquals(keyStart, keyEnd, spec.kebab) ||
-                   (spec.camel && json.stringValueEquals(keyStart, keyEnd, spec.camel)) ||
-                   (spec.alias && json.stringValueEquals(keyStart, keyEnd, spec.alias));
-        }
-        bool copyStyleValue(
-            const JsonReader &json,
-            u32 valueStart,
-            u32 valueEnd,
-            SceneStyleValue &output)
-        {
-            output.found = false;
-            output.important = false;
-            if (valueStart < valueEnd && json.readStringValue(
-                                             valueStart, valueEnd, output.text.data(), static_cast<u32>(output.text.size())))
-            {
-                bool isImp = false;
-                const StringSpan clean = strip_important_suffix(StringSpan::from_cstr(output.text.data()), isImp);
-                if (isImp) {
-                    if (clean.data != output.text.data() && clean.length > 0u) {
-                        std::memmove(output.text.data(), clean.data, clean.length);
-                    }
-                    output.text[clean.length] = '\0';
-                }
-                output.found = true;
-                output.numericSource = false;
-                output.important = isImp;
-                return true;
-            }
-            u32 used = 0;
-            if (!json.copySpan(
-                    valueStart, valueEnd, output.text.data(), static_cast<u32>(output.text.size()), used) ||
-                used >= output.text.size())
-                return false;
-            output.text[used] = '\0';
-            output.found = true;
-            output.important = false;
-            output.numericSource = used &&
-                                   (output.text[0] == '-' ||
-                                    (output.text[0] >= '0' && output.text[0] <= '9'));
-            return true;
-        }
-        bool findObjectStyleProperty(
-            const JsonReader &json,
-            u32 objectStart,
-            u32 objectEnd,
-            const stockcut::prop::Schema &spec,
-            SceneStyleValue &output)
-        {
-            if (!json.isObject(objectStart, objectEnd))
-                return false;
-            bool found = false;
-            u32 cursor = objectStart + 1;
-            while (cursor < objectEnd)
-            {
-                u32 keyStart = 0;
-                u32 keyEnd = 0;
-                u32 valueStart = 0;
-                u32 valueEnd = 0;
-                if (!json.nextObjectField(
-                        cursor, objectEnd, keyStart, keyEnd, valueStart, valueEnd))
-                    break;
-                if (!scenePropertyMatches(json, keyStart, keyEnd, spec) ||
-                    spanIsNull(json, valueStart, valueEnd))
-                    continue;
-                SceneStyleValue cand;
-                if (!copyStyleValue(json, valueStart, valueEnd, cand))
-                    return false;
-                if (!found || !output.important || cand.important)
-                {
-                    output = cand;
-                    found = true;
-                }
-            }
-            return found;
-        }
-        bool findCssTextProperty(
-            const JsonReader &json,
-            u32 valueStart,
-            u32 valueEnd,
-            const stockcut::prop::Schema &spec,
-            SceneStyleValue &output)
-        {
-            MultiArray<char, MAX_CSS_DECLARATION_TEXT> declarations;
-            if (!json.readStringValue(
-                    valueStart, valueEnd, declarations.data(), static_cast<u32>(declarations.size())))
-                return false;
-            u32 length = 0;
-            while (declarations[length])
-                ++length;
-            u32 declarationStart = 0;
-            u32 depth = 0;
-            char quote = '\0';
-            bool found = false;
-            for (u32 position = 0; position <= length; ++position)
-            {
-                const char current = position < length ? declarations[position] : ';';
-                if (quote)
-                {
-                    if (current == quote)
-                        quote = '\0';
-                    continue;
-                }
-                if (current == '\'' || current == '"')
-                {
-                    quote = current;
-                    continue;
-                }
-                if (current == '(')
-                    ++depth;
-                else if (current == ')' && depth)
-                    --depth;
-                if (current != ';' || depth)
-                    continue;
-                u32 colon = declarationStart;
-                while (colon < position && declarations[colon] != ':')
-                    ++colon;
-                if (colon < position)
-                {
-                    u32 keyStart = declarationStart;
-                    while (keyStart < colon && is_ascii_space(declarations[keyStart]))
-                        ++keyStart;
-                    u32 keyEnd = colon;
-                    while (keyEnd > keyStart && is_ascii_space(declarations[keyEnd - 1]))
-                        --keyEnd;
-                    MultiArray<char, MAX_TEMPLATE_NAME> key;
-                    const u32 keyLength = keyEnd - keyStart;
-                    if (keyLength < key.size())
-                    {
-                        for (u32 i = 0; i < keyLength; ++i)
-                            key[i] = declarations[keyStart + i];
-                        key[keyLength] = '\0';
-                        MultiArray<char, MAX_TEMPLATE_NAME> normalizedKey;
-                        u32 normalizedLength = 0;
-                        for (u32 i = 0; key[i] && normalizedLength + 2 < normalizedKey.size(); ++i)
-                        {
-                            if (key[i] >= 'A' && key[i] <= 'Z')
-                            {
-                                normalizedKey[normalizedLength++] = '-';
-                                normalizedKey[normalizedLength++] = ascii_lower(key[i]);
-                            }
-                            else
-                            {
-                                normalizedKey[normalizedLength++] = ascii_lower(key[i]);
-                            }
-                        }
-                        normalizedKey[normalizedLength] = '\0';
-                        const bool matches = cstr_equal(normalizedKey.data(), spec.kebab) ||
-                                             (spec.alias && cstr_equal(normalizedKey.data(), spec.alias));
-                        if (matches)
-                        {
-                            u32 valueTextStart = colon + 1;
-                            while (valueTextStart < position &&
-                                   is_ascii_space(declarations[valueTextStart]))
-                                ++valueTextStart;
-                            u32 valueTextEnd = position;
-                            while (valueTextEnd > valueTextStart &&
-                                   is_ascii_space(declarations[valueTextEnd - 1]))
-                                --valueTextEnd;
-                            bool isImp = false;
-                            const StringSpan clean = strip_important_suffix(
-                                StringSpan{declarations.data() + valueTextStart, valueTextEnd - valueTextStart}, isImp);
-                            if (clean.length > 0u && clean.length < output.text.size() &&
-                                (!found || !output.important || isImp))
-                            {
-                                std::memcpy(output.text.data(), clean.data, clean.length);
-                                output.text[clean.length] = '\0';
-                                output.found = true;
-                                output.numericSource = false;
-                                output.important = isImp;
-                                found = true;
-                            }
-                        }
-                    }
-                }
-                declarationStart = position + 1;
-            }
-            return found;
-        }
-        bool findSceneStylePropertyBySpec(
-            const JsonReader &json,
-            u32 objectStart,
-            u32 objectEnd,
-            const stockcut::prop::Schema &spec,
-            SceneStyleValue &output)
-        {
-            output.found = false;
-            output.numericSource = false;
-            output.important = false;
-            output.text[0] = '\0';
-            bool found = findObjectStyleProperty(
-                json, objectStart, objectEnd, spec, output);
-            constexpr MultiArray<const char *, 2> containers = {{"style", "css"}};
-            for (const char *container : containers)
-            {
-                u32 valueStart = 0;
-                u32 valueEnd = 0;
-                if (!json.field(objectStart, container, valueStart, valueEnd))
-                    continue;
-                if (json.isObject(valueStart, valueEnd))
-                {
-                    SceneStyleValue nested;
-                    if (findObjectStyleProperty(
-                            json, valueStart, valueEnd, spec, nested) &&
-                        (!found || !output.important || nested.important))
-                    {
-                        output = nested;
-                        found = true;
-                    }
-                }
-                else
-                {
-                    SceneStyleValue nested;
-                    if (findCssTextProperty(
-                            json, valueStart, valueEnd, spec, nested) &&
-                        (!found || !output.important || nested.important))
-                    {
-                        output = nested;
-                        found = true;
-                    }
-                }
-            }
-            return found;
-        }
-        template <stockcut::prop::Key Prop>
-        bool findSceneStyleProperty(
-            const JsonReader &json,
-            u32 objectStart,
-            u32 objectEnd,
-            SceneStyleValue &output)
-        {
-            return findSceneStylePropertyBySpec(
-                json, objectStart, objectEnd,
-                scenePropertyByEnum[static_cast<u32>(Prop)], output);
-        }
-        bool parseSceneLength(
-            const char *text,
-            double reference,
-            double fallback,
-            double &result)
-        {
-            return stockcut::parse_scene_length(
-                StringSpan::from_cstr(text), reference, fallback, result);
-        }
         void estimateTextDimensions(
             const JsonReader &json,
             u32 start,
@@ -4524,21 +4281,20 @@ namespace stockcut::timeline::project
             double &outW,
             double &outH)
         {
-            SceneStyleValue fontSizeValue, lineHeightValue;
-            findSceneStyleProperty<prop::PROP_FONT_SIZE>(json, start, end, fontSizeValue);
-            findSceneStyleProperty<prop::PROP_LINE_HEIGHT>(json, start, end, lineHeightValue);
+            prop::Bag bag{};
+            scanScenePropsSinglePass<false>(json, start, end, bag);
             double fontSize = 50.0;
-            if (fontSizeValue.found && fontSizeValue.text[0])
+            if (bag.has(prop::PROP_FONT_SIZE))
             {
                 double parsed = 0.0;
-                if (parseSceneLength(fontSizeValue.text.data(), stageW, 50.0, parsed) && parsed > 0.0)
+                if (stockcut::parse_scene_length(bag.span<false>(prop::PROP_FONT_SIZE), stageW, 50.0, parsed) && parsed > 0.0)
                     fontSize = parsed;
             }
             double lineHeight = DEFAULT_LINE_HEIGHT;
-            if (lineHeightValue.found && lineHeightValue.text[0])
+            if (bag.has(prop::PROP_LINE_HEIGHT))
             {
                 double parsed = 0.0;
-                if (parseSceneLength(lineHeightValue.text.data(), 1.0, DEFAULT_LINE_HEIGHT, parsed) && parsed > 0.0)
+                if (stockcut::parse_scene_length(bag.span<false>(prop::PROP_LINE_HEIGHT), 1.0, DEFAULT_LINE_HEIGHT, parsed) && parsed > 0.0)
                     lineHeight = parsed;
             }
             u32 contentStart = 0, contentEnd = 0;
@@ -4636,7 +4392,7 @@ namespace stockcut::timeline::project
         [[nodiscard]] inline DisplayMode parseDisplayMode(const prop::Bag &bag) noexcept
         {
             if (!bag.has(prop::PROP_DISPLAY)) return DisplayMode::Default;
-            const StringSpan sp = trim_span(bag.span(prop::PROP_DISPLAY));
+            const StringSpan sp = bag.span<false>(prop::PROP_DISPLAY);
             if (sp.empty()) return DisplayMode::Default;
             static constexpr MultiArray<const char *, 6> kKeys = {{
                 "none", "contents", "flex", "inline-flex", "grid", "inline-grid"
@@ -4653,7 +4409,7 @@ namespace stockcut::timeline::project
         [[nodiscard]] inline PosMode parsePosMode(const prop::Bag &bag) noexcept
         {
             if (!bag.has(prop::PROP_POSITION)) return PosMode::Static;
-            const StringSpan sp = trim_span(bag.span(prop::PROP_POSITION));
+            const StringSpan sp = bag.span<false>(prop::PROP_POSITION);
             static constexpr MultiArray<const char *, 4> kKeys = {{
                 "fixed", "absolute", "relative", "sticky"
             }};
@@ -4711,7 +4467,7 @@ namespace stockcut::timeline::project
             if (divBag.has(prop::PROP_FLEX_FLOW))
             {
                 flowPrec = divBag.precedence(prop::PROP_FLEX_FLOW);
-                const StringSpan ff = trim_span(divBag.span(prop::PROP_FLEX_FLOW));
+                const StringSpan ff = divBag.span<false>(prop::PROP_FLEX_FLOW);
                 if (spanContainsWordIcase(ff, "column-reverse", 14u))      { outIsCol = true;  outIsRev = true; }
                 else if (spanContainsWordIcase(ff, "column", 6u))          { outIsCol = true;  outIsRev = false; }
                 else if (spanContainsWordIcase(ff, "row-reverse", 11u))    { outIsCol = false; outIsRev = true; }
@@ -4722,14 +4478,14 @@ namespace stockcut::timeline::project
             }
             if (divBag.has(prop::PROP_FLEX_DIRECTION) && divBag.precedence(prop::PROP_FLEX_DIRECTION) >= flowPrec)
             {
-                const StringSpan fd = trim_span(divBag.span(prop::PROP_FLEX_DIRECTION));
+                const StringSpan fd = divBag.span<false>(prop::PROP_FLEX_DIRECTION);
                 outIsCol = fd.length >= 6u && cstr_equal_icase_n(fd.data, "column", 6u);
                 outIsRev = (outIsCol && fd.length >= 14u && cstr_equal_icase_n(fd.data + 6u, "-reverse", 8u)) ||
                            (!outIsCol && fd.length >= 11u && cstr_equal_icase_n(fd.data, "row-reverse", 11u));
             }
             if (divBag.has(prop::PROP_FLEX_WRAP) && divBag.precedence(prop::PROP_FLEX_WRAP) >= flowPrec)
             {
-                const StringSpan fw = trim_span(divBag.span(prop::PROP_FLEX_WRAP));
+                const StringSpan fw = divBag.span<false>(prop::PROP_FLEX_WRAP);
                 if (span_equals_icase_n(fw, "wrap-reverse", 12u)) outWrapMode = 2u;
                 else if (span_equals_icase_n(fw, "wrap", 4u))     outWrapMode = 1u;
                 else                                              outWrapMode = 0u;
@@ -4752,7 +4508,7 @@ namespace stockcut::timeline::project
             if (bag.has(placeP))
             {
                 pPrec = bag.precedence(placeP);
-                const StringSpan s = trim_span(bag.span(placeP));
+                const StringSpan s = bag.span<false>(placeP);
                 u32 split = 0u;
                 while (split < s.length && !is_ascii_space(s.data[split])) ++split;
                 const StringSpan t0{s.data, split};
@@ -4846,7 +4602,7 @@ namespace stockcut::timeline::project
             {
                 if (!bag.has(sideProps[i])) continue;
                 if (bag.precedence(sideProps[i]) < shortPrec) continue;
-                assignIdx(i, trim_span(bag.span(sideProps[i])));
+                assignIdx(i, bag.span<false>(sideProps[i]));
             }
         }
 
@@ -5371,7 +5127,7 @@ namespace stockcut::timeline::project
                 sp.intrH += sp.padding[0] + sp.padding[2] + sp.bw * 2.0;
             }
             if (bag.has(prop::PROP_BOX_SIZING) &&
-                span_equals_icase_n(trim_span(bag.span(prop::PROP_BOX_SIZING)), "content-box", 11u))
+                span_equals_icase_n(bag.span<false>(prop::PROP_BOX_SIZING), "content-box", 11u))
             {
                 sp.borderBox = false;
             }
@@ -5415,7 +5171,7 @@ namespace stockcut::timeline::project
             if (bag.has(prop::PROP_FLEX))
             {
                 flexPrec = bag.precedence(prop::PROP_FLEX);
-                const StringSpan fs = trim_span(bag.span(prop::PROP_FLEX));
+                const StringSpan fs = bag.span<false>(prop::PROP_FLEX);
                 if (span_equals_icase_n(fs, "none", 4u))
                 {
                     sp.grow = 0.0; sp.shrink = 0.0; sp.basisAuto = true;
@@ -5476,7 +5232,7 @@ namespace stockcut::timeline::project
                 sp.shrink = std::max(0.0, bag.lead_num(prop::PROP_FLEX_SHRINK, 1.0));
             if (bag.has(prop::PROP_FLEX_BASIS) && bag.precedence(prop::PROP_FLEX_BASIS) >= flexPrec)
             {
-                const StringSpan bs = trim_span(bag.span(prop::PROP_FLEX_BASIS));
+                const StringSpan bs = bag.span<false>(prop::PROP_FLEX_BASIS);
                 if (span_equals_icase_n(bs, "auto", 4u)) { sp.hasBasis = false; sp.basisAuto = true; }
                 else { sp.basis = 0.0; (void)resolveStageLen(bs, cbW, stageW, stageH, 0.0, sp.basis); sp.basis = std::max(0.0, sp.basis); sp.hasBasis = true; sp.basisAuto = false; }
             }
@@ -5887,7 +5643,7 @@ namespace stockcut::timeline::project
             if (divBag.has(prop::PROP_GRID_TEMPLATE))
             {
                 tmplPrec = divBag.precedence(prop::PROP_GRID_TEMPLATE);
-                const StringSpan gt = trim_span(divBag.span(prop::PROP_GRID_TEMPLATE));
+                const StringSpan gt = divBag.span<false>(prop::PROP_GRID_TEMPLATE);
                 u32 slash = 0u, depth = 0u;
                 while (slash < gt.length)
                 {
@@ -5924,7 +5680,7 @@ namespace stockcut::timeline::project
             bool flowColumn = false, flowDense = false;
             if (divBag.has(prop::PROP_GRID_AUTO_FLOW))
             {
-                const StringSpan af = trim_span(divBag.span(prop::PROP_GRID_AUTO_FLOW));
+                const StringSpan af = divBag.span<false>(prop::PROP_GRID_AUTO_FLOW);
                 if (spanContainsWordIcase(af, "column", 6u)) flowColumn = true;
                 if (spanContainsWordIcase(af, "dense",  5u)) flowDense  = true;
             }
@@ -5950,7 +5706,7 @@ namespace stockcut::timeline::project
                 if (scratch.workBag.has(prop::PROP_GRID_AREA))
                 {
                     areaPrec = scratch.workBag.precedence(prop::PROP_GRID_AREA);
-                    const StringSpan ga = trim_span(scratch.workBag.span(prop::PROP_GRID_AREA));
+                    const StringSpan ga = scratch.workBag.span<false>(prop::PROP_GRID_AREA);
                     bool matchedNamed = false;
                     for (u32 ai = 0u; ai < namedAreaCount; ++ai)
                     {
@@ -5982,15 +5738,19 @@ namespace stockcut::timeline::project
                         MultiArray<char, MAX_STYLE_VALUE_TEXT> tmpRow{}, tmpCol{};
                         if (pCnt >= 1u)
                         {
-                            if (pCnt >= 3u) std::snprintf(tmpRow.data(), tmpRow.size(), "%.*s / %.*s", static_cast<int>(parts[0].length), parts[0].data, static_cast<int>(parts[2].length), parts[2].data);
-                            else            std::snprintf(tmpRow.data(), tmpRow.size(), "%.*s", static_cast<int>(parts[0].length), parts[0].data);
-                            parseGridLineSpec(StringSpan::from_cstr(tmpRow.data()), expRows, sp.rowStart, sp.rowSpan, sp.rowDefinite);
+                            const int rn = (pCnt >= 3u)
+                                ? std::snprintf(tmpRow.data(), tmpRow.size(), "%.*s / %.*s", static_cast<int>(parts[0].length), parts[0].data, static_cast<int>(parts[2].length), parts[2].data)
+                                : std::snprintf(tmpRow.data(), tmpRow.size(), "%.*s", static_cast<int>(parts[0].length), parts[0].data);
+                            const u32 rLen = (rn > 0) ? std::min(static_cast<u32>(rn), static_cast<u32>(tmpRow.size() - 1u)) : 0u;
+                            parseGridLineSpec(StringSpan{tmpRow.data(), rLen}, expRows, sp.rowStart, sp.rowSpan, sp.rowDefinite);
                         }
                         if (pCnt >= 2u)
                         {
-                            if (pCnt >= 4u) std::snprintf(tmpCol.data(), tmpCol.size(), "%.*s / %.*s", static_cast<int>(parts[1].length), parts[1].data, static_cast<int>(parts[3].length), parts[3].data);
-                            else            std::snprintf(tmpCol.data(), tmpCol.size(), "%.*s", static_cast<int>(parts[1].length), parts[1].data);
-                            parseGridLineSpec(StringSpan::from_cstr(tmpCol.data()), expCols, sp.colStart, sp.colSpan, sp.colDefinite);
+                            const int cn = (pCnt >= 4u)
+                                ? std::snprintf(tmpCol.data(), tmpCol.size(), "%.*s / %.*s", static_cast<int>(parts[1].length), parts[1].data, static_cast<int>(parts[3].length), parts[3].data)
+                                : std::snprintf(tmpCol.data(), tmpCol.size(), "%.*s", static_cast<int>(parts[1].length), parts[1].data);
+                            const u32 cLen = (cn > 0) ? std::min(static_cast<u32>(cn), static_cast<u32>(tmpCol.size() - 1u)) : 0u;
+                            parseGridLineSpec(StringSpan{tmpCol.data(), cLen}, expCols, sp.colStart, sp.colSpan, sp.colDefinite);
                         }
                     }
                 }
@@ -6014,15 +5774,16 @@ namespace stockcut::timeline::project
                     const bool hasE = scratch.workBag.has(kEnd)   && scratch.workBag.precedence(kEnd)   >= shortP;
                     if (!hasS && !hasE) return;
                     MultiArray<char, MAX_STYLE_VALUE_TEXT> comb{};
-                    const StringSpan sSpan = hasS ? trim_span(scratch.workBag.span(kStart)) : StringSpan{};
-                    const StringSpan eSpan = hasE ? trim_span(scratch.workBag.span(kEnd))   : StringSpan{};
+                    const StringSpan sSpan = hasS ? scratch.workBag.span<false>(kStart) : StringSpan{};
+                    const StringSpan eSpan = hasE ? scratch.workBag.span<false>(kEnd)   : StringSpan{};
                     if (hasS && hasE)
                     {
                         ioStart = -1; ioSpan = 1u; ioDef = false;
-                        std::snprintf(comb.data(), comb.size(), "%.*s / %.*s",
-                                      static_cast<int>(sSpan.length), sSpan.data,
-                                      static_cast<int>(eSpan.length), eSpan.data);
-                        parseGridLineSpec(StringSpan::from_cstr(comb.data()), expN, ioStart, ioSpan, ioDef);
+                        const int cn = std::snprintf(comb.data(), comb.size(), "%.*s / %.*s",
+                                                     static_cast<int>(sSpan.length), sSpan.data,
+                                                     static_cast<int>(eSpan.length), eSpan.data);
+                        const u32 cLen = (cn > 0) ? std::min(static_cast<u32>(cn), static_cast<u32>(comb.size() - 1u)) : 0u;
+                        parseGridLineSpec(StringSpan{comb.data(), cLen}, expN, ioStart, ioSpan, ioDef);
                     }
                     else if (hasS)
                     {
@@ -6035,15 +5796,17 @@ namespace stockcut::timeline::project
                     {
                         if (ioDef)
                         {
-                            std::snprintf(comb.data(), comb.size(), "%d / %.*s",
-                                          ioStart + 1, static_cast<int>(eSpan.length), eSpan.data);
-                            parseGridLineSpec(StringSpan::from_cstr(comb.data()), expN, ioStart, ioSpan, ioDef);
+                            const int cn = std::snprintf(comb.data(), comb.size(), "%d / %.*s",
+                                                         ioStart + 1, static_cast<int>(eSpan.length), eSpan.data);
+                            const u32 cLen = (cn > 0) ? std::min(static_cast<u32>(cn), static_cast<u32>(comb.size() - 1u)) : 0u;
+                            parseGridLineSpec(StringSpan{comb.data(), cLen}, expN, ioStart, ioSpan, ioDef);
                         }
                         else
                         {
-                            std::snprintf(comb.data(), comb.size(), "auto / %.*s",
-                                          static_cast<int>(eSpan.length), eSpan.data);
-                            parseGridLineSpec(StringSpan::from_cstr(comb.data()), expN, ioStart, ioSpan, ioDef);
+                            const int cn = std::snprintf(comb.data(), comb.size(), "auto / %.*s",
+                                                         static_cast<int>(eSpan.length), eSpan.data);
+                            const u32 cLen = (cn > 0) ? std::min(static_cast<u32>(cn), static_cast<u32>(comb.size() - 1u)) : 0u;
+                            parseGridLineSpec(StringSpan{comb.data(), cLen}, expN, ioStart, ioSpan, ioDef);
                         }
                     }
                 };
@@ -6446,40 +6209,36 @@ namespace stockcut::timeline::project
                 layout[6] = frame[8];
                 return true;
             }
-            SceneStyleValue width, height, left, top, transform, translate;
-            findSceneStyleProperty<prop::PROP_WIDTH>(json, objectStart, objectEnd, width);
-            findSceneStyleProperty<prop::PROP_HEIGHT>(json, objectStart, objectEnd, height);
-            findSceneStyleProperty<prop::PROP_LEFT>(json, objectStart, objectEnd, left);
-            findSceneStyleProperty<prop::PROP_TOP>(json, objectStart, objectEnd, top);
-            findSceneStyleProperty<prop::PROP_TRANSFORM>(json, objectStart, objectEnd, transform);
-            findSceneStyleProperty<prop::PROP_TRANSLATE>(json, objectStart, objectEnd, translate);
+            prop::Bag bag{};
+            scanScenePropsSinglePass<false>(json, objectStart, objectEnd, bag);
             MultiArray<char, MAX_TOKEN_TEXT> widthDefault;
             MultiArray<char, MAX_TOKEN_TEXT> heightDefault;
             const double fw = se_w(frame);
             const double fh = se_h(frame);
-            std::snprintf(widthDefault.data(), widthDefault.size(), "%.17gpx", fw);
-            std::snprintf(heightDefault.data(), heightDefault.size(), "%.17gpx", fh);
-            const char *widthText = !width.found ? widthDefault.data() : width.text.data();
-            const char *heightText = !height.found ? heightDefault.data() : height.text.data();
-            const char *leftText = left.found ? left.text.data() : "0px";
-            const char *topText = top.found ? top.text.data() : "0px";
-            const char *transformText = transform.found ? transform.text.data() : "";
-            const char *translateText = translate.found ? translate.text.data() : "";
+            const int wDefLen = std::snprintf(widthDefault.data(), widthDefault.size(), "%.17gpx", fw);
+            const int hDefLen = std::snprintf(heightDefault.data(), heightDefault.size(), "%.17gpx", fh);
+            const StringSpan values[6] = {
+                bag.has(prop::PROP_WIDTH)     ? bag.span<false>(prop::PROP_WIDTH)     : StringSpan{widthDefault.data(), static_cast<u32>(wDefLen > 0 ? wDefLen : 0)},
+                bag.has(prop::PROP_HEIGHT)    ? bag.span<false>(prop::PROP_HEIGHT)    : StringSpan{heightDefault.data(), static_cast<u32>(hDefLen > 0 ? hDefLen : 0)},
+                bag.has(prop::PROP_LEFT)      ? bag.span<false>(prop::PROP_LEFT)      : StringSpan{"0px"},
+                bag.has(prop::PROP_TOP)       ? bag.span<false>(prop::PROP_TOP)       : StringSpan{"0px"},
+                bag.has(prop::PROP_TRANSFORM) ? bag.span<false>(prop::PROP_TRANSFORM) : StringSpan{},
+                bag.has(prop::PROP_TRANSLATE) ? bag.span<false>(prop::PROP_TRANSLATE) : StringSpan{}
+            };
             EngineManager &manager = geom_scratch();
             char *input = manager.timelineSetupInputBuffer();
             if (!input)
                 return false;
+            const u32 cap = manager.timelineSetupInputCapacity();
             MultiArray<u32, 6> lengths;
-            char *cursor = input;
-            const MultiArray<const char *, 6> values = {{
-                widthText, heightText, leftText, topText, transformText, translateText}};
+            u32 used = 0u;
             for (u32 index = 0; index < 6; ++index)
             {
-                if (!copySceneValueToBuffer(
-                        cursor, manager.timelineSetupInputCapacity(),
-                        values[index], lengths[index]))
-                    return false;
-                cursor += lengths[index];
+                const u32 l = values[index].length;
+                if (used + l > cap) return false;
+                if (l > 0u) std::memcpy(input + used, values[index].data, l);
+                lengths[index] = l;
+                used += l;
             }
             double *result = manager.computeTimelineGeometry(
                 TIMELINE_GEOMETRY_HAS_WIDTH | TIMELINE_GEOMETRY_HAS_HEIGHT |
@@ -6497,32 +6256,27 @@ namespace stockcut::timeline::project
             (void)stageH;
             return true;
         }
+        static double opacityFromBag(const prop::Bag &bag) noexcept
+        {
+            if (!bag.has(prop::PROP_OPACITY))
+                return 1.0;
+            const StringSpan clean = bag.span<false>(prop::PROP_OPACITY);
+            if (clean.empty()) return 1.0;
+            double opacity = 1.0;
+            if (!parse_css_number_prefix(clean, opacity) || !std::isfinite(opacity))
+                return 1.0;
+            if (opacity > 1.0)
+                opacity /= 100.0;
+            return std::clamp(opacity, 0.0, 1.0);
+        }
         double sceneOpacity(
             const JsonReader &json,
             u32 objectStart,
             u32 objectEnd)
         {
-            SceneStyleValue value{};
-            if (!findSceneStyleProperty<prop::PROP_OPACITY>(
-                    json, objectStart, objectEnd, value))
-                return 1.0;
-            if (!value.text[0])
-                return 1.0;
-            bool isImp = false;
-            const StringSpan clean = strip_important_suffix(StringSpan::from_cstr(value.text.data()), isImp);
-            MultiArray<char, 64> numBuf;
-            if (clean.length == 0u || clean.length >= numBuf.size()) return 1.0;
-            std::memcpy(numBuf.data(), clean.data, clean.length);
-            numBuf[clean.length] = '\0';
-            char *end = nullptr;
-            double opacity = std::strtod(numBuf.data(), &end);
-            while (end && is_ascii_space(*end))
-                ++end;
-            if (!end || *end || !std::isfinite(opacity))
-                return 1.0;
-            if (value.numericSource && opacity > 1.0)
-                opacity /= 100.0;
-            return std::clamp(opacity, 0.0, 1.0);
+            prop::Bag bag{};
+            scanScenePropsSinglePass<false>(json, objectStart, objectEnd, bag);
+            return opacityFromBag(bag);
         }
         // Resolve deterministic Per-Scope LocalOrderKey (NEVER adds child zIndex to parent zIndex!)
         LocalOrderKey resolveNodeLocalOrderKey(
@@ -6533,23 +6287,23 @@ namespace stockcut::timeline::project
         {
             MultiArray<char, MAX_TEMPLATE_TYPE> typeName;
             typeName[0] = '\0';
-            readItemType(json, objStart, typeName.data(), static_cast<u32>(typeName.size()));
+            u32 typeLen = 0u;
+            readItemType(json, objStart, typeName.data(), static_cast<u32>(typeName.size()), &typeLen);
             bool isEffect = false;
-            const MediaType mType = resolveCtrlMediaType(typeName.data(), nullptr, &isEffect);
-            double z = (mType == MediaType::Audio)      ? 0.0
-                     : (mType == MediaType::Background) ? DEFAULT_BG_Z_INDEX
-                     : (isEffect)                       ? DEFAULT_EFFECT_Z_INDEX
-                                                        : 0.0;
+            const MediaType mType = resolveCtrlMediaType(StringSpan{typeName.data(), typeLen}, nullptr, &isEffect);
+            const bool isAdj = (typeLen == 10u && std::memcmp(typeName.data(), "adjustment", 10u) == 0);
+            double z = (mType == MediaType::Audio)               ? 0.0
+                     : (mType == MediaType::Background && !isAdj) ? DEFAULT_BG_Z_INDEX
+                     : (isEffect)                                 ? DEFAULT_EFFECT_Z_INDEX
+                                                                  : 0.0;
             if (mType != MediaType::Audio)
             {
-                SceneStyleValue zVal{};
-                if (findSceneStyleProperty<prop::PROP_Z_INDEX>(json, objStart, objEnd, zVal) && zVal.text[0])
+                prop::Bag bag{};
+                scanScenePropsSinglePass<false>(json, objStart, objEnd, bag);
+                if (bag.has(prop::PROP_Z_INDEX))
                 {
-                    char *end = nullptr;
-                    const double parsed = std::strtod(zVal.text.data(), &end);
-                    while (end && is_ascii_space(*end))
-                        ++end;
-                    if (end && !*end && std::isfinite(parsed))
+                    double parsed = 0.0;
+                    if (parse_css_number_prefix(bag.span<false>(prop::PROP_Z_INDEX), parsed) && std::isfinite(parsed))
                         z = parsed;
                 }
                 else if (templateLength > 0u)
@@ -6568,14 +6322,11 @@ namespace stockcut::timeline::project
                         const bool clsOk = !spec.hasName || hasClassToken(classList.data(), spec.name.data());
                         if (typeOk && effOk && clsOk)
                         {
-                            SceneStyleValue tz{};
-                            if (findSceneStyleProperty<prop::PROP_Z_INDEX>(json, spec.start, spec.end, tz) && tz.text[0])
+                            scanScenePropsSinglePass<false>(json, spec.start, spec.end, bag);
+                            if (bag.has(prop::PROP_Z_INDEX))
                             {
-                                char *end = nullptr;
-                                const double parsed = std::strtod(tz.text.data(), &end);
-                                while (end && is_ascii_space(*end))
-                                    ++end;
-                                if (end && !*end && std::isfinite(parsed))
+                                double parsed = 0.0;
+                                if (parse_css_number_prefix(bag.span<false>(prop::PROP_Z_INDEX), parsed) && std::isfinite(parsed))
                                 {
                                     z = parsed;
                                     break;
@@ -6704,9 +6455,13 @@ namespace stockcut::timeline::project
             {
                 const CompNode &node = sceneNodes[index];
                 MultiArray<char, MAX_TEMPLATE_TYPE> itemType;
-                if (!readItemType(json, node[0], itemType.data(), static_cast<u32>(itemType.size())))
+                u32 itemTypeLen = 0u;
+                if (!readItemType(json, node[0], itemType.data(), static_cast<u32>(itemType.size()), &itemTypeLen))
+                {
                     itemType[0] = '\0';
-                const char *type = itemType.data();
+                    itemTypeLen = 0u;
+                }
+                const StringSpan typeSpan{itemType.data(), itemTypeLen};
                 GroupTimeWindow inheritance{};
                 if (!collectGroupTimeWindow(
                         json, sl_gc(sceneLayouts[index]), inheritance))
@@ -6730,7 +6485,7 @@ namespace stockcut::timeline::project
                     endEnd = inheritance[4];
                     hasEnd = true;
                 }
-                const bool audio = (resolveCtrlMediaType(type) == MediaType::Audio);
+                const bool audio = (resolveCtrlMediaType(typeSpan) == MediaType::Audio);
                 for (u32 endpoint = 0; endpoint < 2; ++endpoint)
                 {
                     const bool exists = endpoint == 0 ? hasStart : hasEnd;
@@ -6873,9 +6628,10 @@ namespace stockcut::timeline::project
             const FieldSpan &field)
         {
             MultiArray<char, 64> keyBuf{};
-            if (!json.readStringValue(field[0], field[1], keyBuf.data(), static_cast<u32>(keyBuf.size())))
+            u32 keyLen = 0u;
+            if (!json.readStringValue(field[0], field[1], keyBuf.data(), static_cast<u32>(keyBuf.size()), keyLen))
                 return false;
-            const StringSpan ks = StringSpan::from_cstr(keyBuf.data());
+            const StringSpan ks{keyBuf.data(), keyLen};
             if (ks.length == 1u && (ks.data[0] == 'x' || ks.data[0] == 'y'))
                 return true;
             const prop::KeyPack kp = prop::resolve_key(ks);
@@ -6955,24 +6711,22 @@ namespace stockcut::timeline::project
             MultiArray<char, MAX_TEMPLATE_NAME> base;
             u32 idStart = 0;
             u32 idEnd = 0;
+            u32 baseLength = 0u;
             if (json.field(itemStart, "id", idStart, idEnd))
             {
-                if (!json.readStringValue(idStart, idEnd, base.data(), static_cast<u32>(base.size())))
+                if (!json.readStringValue(idStart, idEnd, base.data(), static_cast<u32>(base.size()), baseLength))
                 {
-                    u32 used = 0;
-                    if (!json.copySpan(idStart, idEnd, base.data(), static_cast<u32>(base.size()), used) ||
-                        used >= base.size())
+                    if (!json.copySpan(idStart, idEnd, base.data(), static_cast<u32>(base.size()), baseLength) ||
+                        baseLength >= base.size())
                         return false;
-                    base[used] = '\0';
+                    base[baseLength] = '\0';
                 }
             }
             else
             {
-                copy_cstr_bounded(base.data(), base.size(), "group");
+                std::memcpy(base.data(), "group", 6u);
+                baseLength = 5u;
             }
-            u32 baseLength = 0;
-            while (base[baseLength])
-                ++baseLength;
             constexpr const char *suffix = "_surface";
             constexpr u32 suffixLength = 8u;
             if (baseLength + suffixLength >= base.size())
@@ -6984,8 +6738,8 @@ namespace stockcut::timeline::project
         }
         bool writeSceneLayoutFields(
             const SceneLayout &layout,
-            const SceneStyleValue &transform,
-            const SceneStyleValue &translate,
+            StringSpan transform,
+            StringSpan translate,
             bool isText = false,
             bool explicitWidth = true,
             bool explicitHeight = true)
@@ -6993,29 +6747,27 @@ namespace stockcut::timeline::project
             MultiArray<char, MAX_STYLE_VALUE_TEXT> strippedTransform;
             const bool isSurf = sl_surface(layout);
             const bool isTL   = sl_top_left(layout);
-            if (transform.found && !isSurf)
+            if (!transform.empty() && !isSurf)
             {
                 if (isTL)
-                    stripPercentTranslations<true>(transform.text.data(), strippedTransform.data(),
+                    stripPercentTranslations<true>(transform.data, strippedTransform.data(),
                                                    static_cast<u32>(strippedTransform.size()));
                 else
-                    stripPercentTranslations<false>(transform.text.data(), strippedTransform.data(),
+                    stripPercentTranslations<false>(transform.data, strippedTransform.data(),
                                                     static_cast<u32>(strippedTransform.size()));
             }
             else
                 strippedTransform[0] = '\0';
-            const char *translateText = translate.found && !isSurf
-                                            ? translate.text.data()
-                                            : "";
+            const StringSpan translateSpan = (!translate.empty() && !isSurf) ? translate : StringSpan{};
             bool hasTranslatePercent = false;
-            for (u32 index = 0; translateText[index]; ++index)
-                if (translateText[index] == '%')
+            for (u32 index = 0; index < translateSpan.length; ++index)
+                if (translateSpan.data[index] == '%')
                     hasTranslatePercent = true;
 
             const bool preserveTranslate = isText && (!explicitWidth || !explicitHeight) && !isTL;
             const char *outTranslate = (isSurf || isTL)
                 ? "0 0"
-                : ((hasTranslatePercent && !preserveTranslate) ? "" : translateText);
+                : ((hasTranslatePercent && !preserveTranslate) ? "" : translateSpan.data);
 
             bool ok = writePxField("left", sl_x(layout)) && writeChar(',') &&
                       writePxField("top", sl_y(layout)) && writeChar(',') &&
@@ -7023,7 +6775,7 @@ namespace stockcut::timeline::project
                       writePxField("height", sl_h(layout));
             return ok && writeChar(',') &&
                    writeJsonString("transform") && writeChar(':') &&
-                   writeJsonString(transform.found && !isSurf
+                   writeJsonString(!transform.empty() && !isSurf
                                        ? strippedTransform.data()
                                        : "") &&
                    writeChar(',') && writeJsonString("translate") && writeChar(':') &&
@@ -7090,7 +6842,7 @@ namespace stockcut::timeline::project
             const JsonReader &json,
             const FieldSpan *fields,
             u32 count,
-            const char *type,
+            StringSpan type,
             double projectDurationMs,
             const FieldSpan *startOverride,
             const FieldSpan *endOverride,
@@ -7117,10 +6869,11 @@ namespace stockcut::timeline::project
                 return false;
             if (startMs < 0.0 || endMs < startMs)
                 return false;
-            zIndex = (mType == MediaType::Audio)      ? 0.0
-                   : (mType == MediaType::Background) ? DEFAULT_BG_Z_INDEX
-                   : (isEffect)                       ? DEFAULT_EFFECT_Z_INDEX
-                                                      : 0.0;
+            const bool isAdj = (type.length == 10u && std::memcmp(type.data, "adjustment", 10u) == 0);
+            zIndex = (mType == MediaType::Audio)               ? 0.0
+                   : (mType == MediaType::Background && !isAdj) ? DEFAULT_BG_Z_INDEX
+                   : (isEffect)                                 ? DEFAULT_EFFECT_Z_INDEX
+                                                                : 0.0;
             if (mType == MediaType::Audio)
                 return true;
             const FieldSpan *explicitZ = findMergedField(
@@ -7246,8 +6999,8 @@ namespace stockcut::timeline::project
             const JsonReader &json,
             const GroupInheritance &inheritance,
             const SceneLayout &layout,
-            const SceneStyleValue &transform,
-            const SceneStyleValue &translate,
+            StringSpan transform,
+            StringSpan translate,
             double opacity,
             MediaType itemMediaType = MediaType::None,
             double startMs = 0.0)
@@ -7354,7 +7107,7 @@ namespace stockcut::timeline::project
             const JsonReader &json,
             u32 itemStart,
             u32 itemEnd,
-            const char *type,
+            StringSpan type,
             const char *effect,
             double projectDurationMs,
             GroupInheritance &groupInheritance,
@@ -7379,7 +7132,7 @@ namespace stockcut::timeline::project
             bool isEffect = false;
             u16 itemCtrlId = 0u;
             const MediaType itemMediaType = resolveCtrlMediaType(type, &itemCtrlId, &isEffect);
-            const char* builtinKindType = type;
+            const char* builtinKindType = type.data;
             if (const CtrlDef* cd = CtrlReg::get().def(itemCtrlId))
             {
                 builtinKindType = ctrl_kind_name(cd->kind());
@@ -7447,14 +7200,11 @@ namespace stockcut::timeline::project
                 const u32 length = pos - begin;
                 if (length >= MAX_TEMPLATE_NAME || tokenCount == MAX_CLASS_TOKENS)
                     return false;
-                MultiArray<char, MAX_TEMPLATE_NAME> token; // KHONG CO {}
-                for (u32 i = 0; i < length; ++i)
-                    token[i] = classNames[begin + i];
-                token[length] = '\0';
+                const StringSpan tokSpan{classNames.data() + begin, length};
                 ++tokenCount;
-                i32 templateIndex = findTypedTemplate(builtinKindType, token.data());
+                i32 templateIndex = findTypedTemplate(builtinKindType, tokSpan);
                 if (templateIndex < 0)
-                    templateIndex = findGeneralTemplate(token.data());
+                    templateIndex = findGeneralTemplate(tokSpan);
                 if (templateIndex >= 0)
                 {
                     const TemplateSpec &entry = templates[templateIndex];
@@ -7517,7 +7267,7 @@ namespace stockcut::timeline::project
                                     paramsFields.data(), paramsCount))
                     return false;
             }
-            if (resolveCtrlMediaType(type) == MediaType::Audio)
+            if (itemMediaType == MediaType::Audio)
             {
                 zIndex = 0.0;
             }
@@ -7529,20 +7279,15 @@ namespace stockcut::timeline::project
             if (!std::isfinite(zIndex))
                 zIndex = 0.0;
             zIndex = std::clamp(std::trunc(zIndex), -MAX_SAFE_Z_INDEX, MAX_SAFE_Z_INDEX);
-            double opacity = groupInheritance.opacity *
-                             sceneOpacity(json, itemStart, itemEnd);
+            // Single-pass prop::Bag replaces 5 redundant findSceneStyleProperty JSON rescans!
+            prop::Bag itemBag{};
+            scanScenePropsSinglePass<false>(json, itemStart, itemEnd, itemBag);
+            double opacity = groupInheritance.opacity * opacityFromBag(itemBag);
             if (!std::isfinite(opacity))
                 opacity = 1.0;
             opacity = std::clamp(opacity, 0.0, 1.0);
-            SceneStyleValue transform{};
-            SceneStyleValue translate{};
-            if (sl_has_geom(sceneLayout))
-            {
-                findSceneStyleProperty<prop::PROP_TRANSFORM>(
-                    json, itemStart, itemEnd, transform);
-                findSceneStyleProperty<prop::PROP_TRANSLATE>(
-                    json, itemStart, itemEnd, translate);
-            }
+            const StringSpan transform = sl_has_geom(sceneLayout) ? itemBag.span(prop::PROP_TRANSFORM) : StringSpan{};
+            const StringSpan translate = sl_has_geom(sceneLayout) ? itemBag.span(prop::PROP_TRANSLATE) : StringSpan{};
             bool hasClassField = false;
             bool hasIdField = false;
             for (u32 i = 0; i < rootCount; ++i)
@@ -7591,14 +7336,10 @@ namespace stockcut::timeline::project
                 return false;
             if (sl_has_geom(sceneLayout))
             {
-                const MediaType resolvedT = resolveCtrlMediaType(type);
-                const bool isText = (resolvedT == MediaType::Text);
-                SceneStyleValue explicitW{}, explicitH{};
-                findSceneStyleProperty<prop::PROP_WIDTH>(json, itemStart, itemEnd, explicitW);
-                findSceneStyleProperty<prop::PROP_HEIGHT>(json, itemStart, itemEnd, explicitH);
+                const bool isText = (itemMediaType == MediaType::Text);
                 if (!writeChar(',') ||
                     !writeSceneLayoutFields(sceneLayout, transform, translate,
-                                           isText, explicitW.found, explicitH.found))
+                                           isText, itemBag.has(prop::PROP_WIDTH), itemBag.has(prop::PROP_HEIGHT)))
                     return false;
             }
             static constexpr MultiArray<const char *, 12> kSurfaceStripKeys = {{
@@ -7758,12 +7499,15 @@ namespace stockcut::timeline::project
                 double timelineEnd = 0.0;
                 double zIndex = 0.0;
                 const CompNode &node = sceneNodes[i];
-                readItemType(json, node[0], type.data(), static_cast<u32>(type.size()));
+                u32 typeLen = 0u;
+                readItemType(json, node[0], type.data(), static_cast<u32>(type.size()), &typeLen);
                 readItemEffect(json, node[0], effect.data(), static_cast<u32>(effect.size()));
                 const SceneLayout &sceneLayout = sceneLayouts[i];
+                const bool isDivBackdropSurf = sl_surface(sceneLayout) && (sl_mgc(sceneLayout) == sl_gc(sceneLayout));
                 if (sl_force_bg(sceneLayout))
                 {
-                    copy_cstr_bounded(type.data(), type.size(), "background");
+                    copy_cstr_bounded(type.data(), type.size(), isDivBackdropSurf ? "adjustment" : "background");
+                    typeLen = 10u;
                 }
                 const bool isAudioOrVideo = cstr_equal(type.data(), "audio") || cstr_equal(type.data(), "video");
                 if (isAudioOrVideo) ++compiledAudioVideoCount_;
@@ -7786,7 +7530,7 @@ namespace stockcut::timeline::project
                 bool invalidTimelineTime = false;
                 if (!writeMergedItem(
                         json, node[0], node[1],
-                        type.data(), effect.data(), projectDurationMs, groupInheritance,
+                        StringSpan{type.data(), typeLen}, effect.data(), projectDurationMs, groupInheritance,
                         sceneLayout, timelineStart, timelineEnd, zIndex,
                         invalidTimelineTime))
                 {
@@ -7813,7 +7557,7 @@ namespace stockcut::timeline::project
                                         memberGc < sceneGroupContextCount)
                                            ? sg_stage_z(sceneGroupContexts[memberGc])
                                            : static_cast<i32>(zIndex);
-                const float ownOpacity = sl_surface(sceneLayout)
+                const float ownOpacity = (sl_surface(sceneLayout) && !isDivBackdropSurf)
                                              ? 1.0f
                                              : static_cast<float>(sceneOpacity(json, node[0], node[1]));
                 const u8 spanFlags =
@@ -8087,7 +7831,7 @@ namespace stockcut::timeline::project
                         scratch.divBag.has(prop::PROP_MIN_WIDTH) || scratch.divBag.has(prop::PROP_MAX_WIDTH) ||
                         scratch.divBag.has(prop::PROP_MIN_HEIGHT) || scratch.divBag.has(prop::PROP_MAX_HEIGHT) ||
                         (scratch.divBag.has(prop::PROP_BOX_SIZING) &&
-                         span_equals_icase_n(trim_span(scratch.divBag.span(prop::PROP_BOX_SIZING)), "content-box", 11u));
+                         span_equals_icase_n(scratch.divBag.span<false>(prop::PROP_BOX_SIZING), "content-box", 11u));
                     if (needsOutOfFlowCss)
                     {
                         ChildBoxSpec sp{};
@@ -8249,32 +7993,49 @@ namespace stockcut::timeline::project
                 if (gOpac < 0.9999f)
                     gctx[17] |= GRP_ISO_OPACITY_LT_1;
 
+                // Axiom E2 + G4: Container div blend/composite (strip luma bits from gd.blendMode so it NEVER
+                // overflows Blend::Nb; encode luma matte mode into GRP_EX_* + GRP_ISO_HAS_FX for divSpecSlot!)
                 if (scratch.divBag.has(prop::PROP_BLEND_MODE))
                 {
-                    const u8 bm = parse_blend(scratch.divBag.cstr(prop::PROP_BLEND_MODE));
+                    const u8 op = composite_op_from_hash(scratch.divBag.hash_canon<false>(prop::PROP_BLEND_MODE));
+                    const u8 bm = composite_blend(op);
+                    const u8 lm = composite_luma_mode(op);
                     sg_set_blend(gctx, bm);
-                    if (bm != 0u)
+                    if (bm != 0u || lm != composite_luma::NONE)
                         gctx[17] |= GRP_ISO_NON_NORMAL_BLD;
+                    if (lm != composite_luma::NONE)
+                    {
+                        sg_or_extra(gctx, (lm == composite_luma::INV_LUMA) ? timeline::GRP_EX_INV_LUMA_MATTE : timeline::GRP_EX_LUMA_MATTE);
+                        gctx[17] |= GRP_ISO_HAS_FX;
+                    }
                 }
                 else if (se_comp(entry) != 0u)
                 {
-                    sg_set_blend(gctx, se_comp(entry));
+                    const u8 op = se_comp(entry);
+                    const u8 bm = composite_blend(op);
+                    const u8 lm = composite_luma_mode(op);
+                    sg_set_blend(gctx, bm);
                     gctx[17] |= GRP_ISO_NON_NORMAL_BLD;
+                    if (lm != composite_luma::NONE)
+                    {
+                        sg_or_extra(gctx, (lm == composite_luma::INV_LUMA) ? timeline::GRP_EX_INV_LUMA_MATTE : timeline::GRP_EX_LUMA_MATTE);
+                        gctx[17] |= GRP_ISO_HAS_FX;
+                    }
                 }
                 if (scratch.divBag.has(prop::PROP_COMPOSITE))
                 {
-                    gctx[19] = parse_blend(scratch.divBag.cstr(prop::PROP_COMPOSITE));
+                    gctx[19] = composite_op_from_hash(scratch.divBag.hash_canon<false>(prop::PROP_COMPOSITE));
                 }
 
                 bool hasOverflowClip = false;
                 if (scratch.divBag.has(prop::PROP_OVERFLOW))
                 {
-                    const StringSpan ov = trim_span(scratch.divBag.span(prop::PROP_OVERFLOW));
+                    const StringSpan ov = scratch.divBag.span<false>(prop::PROP_OVERFLOW);
                     hasOverflowClip = span_equals_icase_n(ov, "hidden", 6u) || span_equals_icase_n(ov, "clip", 4u);
                 }
                 if (scratch.divBag.has(prop::PROP_BORDER_RADIUS))
                 {
-                    const StringSpan brSp = trim_span(scratch.divBag.span(prop::PROP_BORDER_RADIUS));
+                    const StringSpan brSp = scratch.divBag.span<false>(prop::PROP_BORDER_RADIUS);
                     if (span_equals_icase_n(brSp, "50%", 3u) || span_equals_icase_n(brSp, "50% 50%", 7u))
                     {
                         gctx[16] = std::bit_cast<u32>(0.5f * std::min(gLocalW, gLocalH));
@@ -8324,8 +8085,8 @@ namespace stockcut::timeline::project
                 {
                     const bool hasR = scratch.divBag.has(prop::PROP_ROTATE);
                     const bool hasS = scratch.divBag.has(prop::PROP_SCALE);
-                    const char *xfS = scratch.divBag.cstr(prop::PROP_TRANSFORM);
-                    if (hasR || hasS || (xfS[0] && (std::strstr(xfS, "rotate") != nullptr || std::strstr(xfS, "scale") != nullptr)))
+                    const StringSpan xfS = scratch.divBag.span(prop::PROP_TRANSFORM);
+                    if (hasR || hasS || (!xfS.empty() && (span_contains_icase(xfS, "rotate", 6u) || span_contains_icase(xfS, "scale", 5u))))
                         sg_or_extra(gctx, GRP_EX_HAS_STATIC_XFORM);
                 }
 
@@ -8334,7 +8095,8 @@ namespace stockcut::timeline::project
                                       scratch.divBag.has(prop::PROP_BORDER) ||
                                       scratch.divBag.has(prop::PROP_BORDER_WIDTH) ||
                                       scratch.divBag.has(prop::PROP_BORDER_COLOR) ||
-                                      scratch.divBag.has(prop::PROP_BOX_SHADOW);
+                                      scratch.divBag.has(prop::PROP_BOX_SHADOW) ||
+                                      scratch.divBag.has(prop::PROP_BACKDROP_FILTER);
                 if (hasPaint)
                     sg_or_extra(gctx, GRP_EX_HAS_PAINT_SURF);
 
@@ -8351,8 +8113,11 @@ namespace stockcut::timeline::project
 
                 if (hasPaint)
                 {
+                    const bool divHasBackdrop = scratch.divBag.has(prop::PROP_BACKDROP_FILTER);
                     SceneLayout surfaceLayout = box;
-                    sl_set_gc(surfaceLayout, eGc, groupContext); // Inheritance parent (no double opacity!) + owned inside THIS div
+                    // CSS Filter Effects L2: container div's own `backdrop-filter` filters the enclosing parent FBO
+                    // BEFORE BeginGroup(groupContext) binds a fresh transparent child FBO!
+                    sl_set_gc(surfaceLayout, eGc, divHasBackdrop ? eGc : groupContext);
                     surfaceLayout[5] |= static_cast<u64>(SL_FLAG_HAS_GEOM | SL_FLAG_FORCE_BG | SL_FLAG_SURFACE | SL_FLAG_TOP_LEFT);
                     if (!appendSceneNode<false>(entry, surfaceLayout, leafCount))
                         return false;
@@ -8369,7 +8134,7 @@ namespace stockcut::timeline::project
                 if (scratch.divBag.has(prop::PROP_GAP))
                 {
                     gapPrec = scratch.divBag.precedence(prop::PROP_GAP);
-                    const StringSpan gs = trim_span(scratch.divBag.span(prop::PROP_GAP));
+                    const StringSpan gs = scratch.divBag.span<false>(prop::PROP_GAP);
                     u32 spPos = 0u;
                     while (spPos < gs.length && !is_ascii_space(gs.data[spPos])) ++spPos;
                     const StringSpan g0{gs.data, spPos};
@@ -8450,13 +8215,17 @@ namespace stockcut::timeline::project
                     {
                         const bool childHasComp = scratch.workBag.has(prop::PROP_COMPOSITE);
                         const u8 explicitComp = childHasComp
-                            ? parse_blend(scratch.workBag.cstr(prop::PROP_COMPOSITE))
+                            ? composite_op_from_hash(scratch.workBag.hash_canon<false>(prop::PROP_COMPOSITE))
                             : 0u;
                         const u8 gChildComp = sg_child_comp(gctx);
                         if (!childHasComp && visualChildOrd >= 1u && gChildComp != 0u)
                             childInhComp = gChildComp;
                         const u8 effComp = childHasComp ? explicitComp : childInhComp;
-                        if (blend_is_porter_duff(effComp) || (effComp != 0u && (childHasComp || childInhComp != 0u)))
+                        const u8 effBlend = composite_blend(effComp);
+                        const u8 effLuma  = composite_luma_mode(effComp);
+                        const bool childIsAdj = json.stringFieldEquals(childStart, "type", "adjustment");
+                        if (childIsAdj || blend_is_porter_duff(effBlend) || effLuma != composite_luma::NONE ||
+                            (effBlend != 0u && (childHasComp || childInhComp != 0u)))
                         {
                             sceneGroupContexts[groupContext][17] |= GRP_ISO_HAS_COMPOSITE;
                             if (!scratch.workBag.has(prop::PROP_Z_INDEX) &&
@@ -8946,24 +8715,17 @@ namespace stockcut::timeline::project
             setup.baseVolume = static_cast<float>(volume);
             return readAudioTracks(json, itemStart, durationMs, parentCurves, setup);
         }
-        double leadingNumberCstr(const char *text, double fallback)
+        bool extractRotateDegFromTransform(
+            StringSpan transformText,
+            double &angleOut) noexcept
         {
-            return text ? parse_leading_number(StringSpan::from_cstr(text), fallback) : fallback;
-        }
-        bool extractRotateDegFromTransformCstr(
-            const char *transformText,
-            double &angleOut)
-        {
-            if (!transformText)
-                return false;
-            for (u32 index = 0; transformText[index]; ++index)
+            for (u32 index = 0u; index + 7u <= transformText.length; ++index)
             {
-                if (std::strncmp(transformText + index, "rotate(", 7) != 0)
+                if (std::memcmp(transformText.data + index, "rotate(", 7u) != 0)
                     continue;
-                const char *valueStart = transformText + index + 7;
-                char *valueEnd = nullptr;
-                const double angle = std::strtod(valueStart, &valueEnd);
-                if (valueEnd != valueStart && std::isfinite(angle))
+                double angle = 0.0;
+                if (parse_css_number_prefix(StringSpan{transformText.data + index + 7u, transformText.length - index - 7u}, angle) &&
+                    std::isfinite(angle))
                 {
                     angleOut = angle;
                     return true;
@@ -8975,30 +8737,36 @@ namespace stockcut::timeline::project
         u32 parseStagedTimelineColor(
             EngineManager &manager,
             char *setupInput,
-            const char *colorText,
+            StringSpan colorText,
             u32 fallback,
-            const char *fieldName = "color")
+            const char *fieldName = "color") noexcept
         {
             (void)manager;
             (void)setupInput;
             bool isImp = false;
-            const StringSpan clean = strip_important_suffix(StringSpan::from_cstr(colorText), isImp);
+            const StringSpan clean = strip_important_suffix(colorText, isImp);
             return parse_cold_json_color(clean, fieldName, fallback);
         }
-        void resolveItemFontFamilyCstr(
+        void resolveItemFontFamily(
             const JsonReader &json,
             u32 itemStart,
-            const char *fontFamilyText,
+            StringSpan fontFamilySpan,
             bool hasFontFamily,
             char *out,
-            u32 cap)
+            u32 cap,
+            u32 *outLen = nullptr) noexcept
         {
             out[0] = '\0';
-            readFirstStringField(json, itemStart, "font-family", "fontFamily", out, cap);
-            if (!out[0] && hasFontFamily && fontFamilyText)
+            u32 len = 0u;
+            readFirstStringField(json, itemStart, "font-family", "fontFamily", out, cap, &len);
+            if (len == 0u && hasFontFamily && !fontFamilySpan.empty())
             {
-                copy_cstr_bounded(out, cap, fontFamilyText);
+                const u32 cLen = (fontFamilySpan.length < cap - 1u) ? fontFamilySpan.length : (cap - 1u);
+                std::memcpy(out, fontFamilySpan.data, cLen);
+                out[cLen] = '\0';
+                len = cLen;
             }
+            if (outLen) *outLen = len;
         }
 
         // Maps a CSS prop::Bits (!important set) into Block registers & bits via SSOT Schema (0 manual switches)
@@ -9414,13 +9182,13 @@ namespace stockcut::timeline::project
             if (allow(prop::PROP_BORDER_STYLE) &&
                 (!allow(prop::PROP_BORDER) || eff.best_of(prop::PROP_BORDER, prop::PROP_BORDER_STYLE) == prop::PROP_BORDER_STYLE))
             {
-                if (parseCssStrokeKeyword(trim_span(eff.span(prop::PROP_BORDER_STYLE)), bStyle))
+                if (parseCssStrokeKeyword(eff.span<false>(prop::PROP_BORDER_STYLE), bStyle))
                     hasS = true;
             }
             if (allow(prop::PROP_BORDER_COLOR) &&
                 (!allow(prop::PROP_BORDER) || eff.best_of(prop::PROP_BORDER, prop::PROP_BORDER_COLOR) == prop::PROP_BORDER_COLOR))
             {
-                bCol = parseStagedTimelineColor(mgr, setupInput, eff.cstr(prop::PROP_BORDER_COLOR), bCol, "border-color");
+                bCol = parseStagedTimelineColor(mgr, setupInput, eff.span<false>(prop::PROP_BORDER_COLOR), bCol, "border-color");
                 hasC = true;
             }
             // Table-driven per-side border & outline expansion (reuses parseCssBorderDecl — 0 duplicate parser!)
@@ -9460,11 +9228,11 @@ namespace stockcut::timeline::project
                     bw = static_cast<float>(std::max(0.0, v));
                     hasW = true;
                 }
-                if (allow(prop::PROP_OUTLINE_STYLE) && parseCssStrokeKeyword(trim_span(eff.span(prop::PROP_OUTLINE_STYLE)), bStyle))
+                if (allow(prop::PROP_OUTLINE_STYLE) && parseCssStrokeKeyword(eff.span<false>(prop::PROP_OUTLINE_STYLE), bStyle))
                     hasS = true;
                 if (allow(prop::PROP_OUTLINE_COLOR))
                 {
-                    bCol = parseStagedTimelineColor(mgr, setupInput, eff.cstr(prop::PROP_OUTLINE_COLOR), bCol, "outline-color");
+                    bCol = parseStagedTimelineColor(mgr, setupInput, eff.span<false>(prop::PROP_OUTLINE_COLOR), bCol, "outline-color");
                     hasC = true;
                 }
             }
@@ -9475,7 +9243,7 @@ namespace stockcut::timeline::project
                 if ((hasW || hasS) && !hasC && (bCol >> 24) == 0u && bw > 0.0f && bStyle != surf::Stroke::None)
                 {
                     bCol = eff.has(prop::PROP_COLOR)
-                               ? parseStagedTimelineColor(mgr, setupInput, eff.cstr(prop::PROP_COLOR), RGBA_OPAQUE_WHITE, "color")
+                               ? parseStagedTimelineColor(mgr, setupInput, eff.span<false>(prop::PROP_COLOR), RGBA_OPAQUE_WHITE, "color")
                                : RGBA_OPAQUE_WHITE;
                     hasC = true;
                 }
@@ -9489,7 +9257,7 @@ namespace stockcut::timeline::project
             // 3. CSS Box Shadow + standalone shadow-* keyframes
             if (allow(prop::PROP_BOX_SHADOW))
             {
-                const StringSpan bsRaw = trim_span(eff.span(prop::PROP_BOX_SHADOW));
+                const StringSpan bsRaw = eff.span<false>(prop::PROP_BOX_SHADOW);
                 float ox = 0.0f, oy = 0.0f, bl = 0.0f, sp = 0.0f;
                 u32 sc = RGBA_OPAQUE_BLACK;
                 bool inset = false, valid = false;
@@ -9530,7 +9298,7 @@ namespace stockcut::timeline::project
                 (!allow(prop::PROP_BOX_SHADOW) || eff.best_of(prop::PROP_BOX_SHADOW, prop::PROP_SHADOW_COLOR) == prop::PROP_BOX_SHADOW ? false : true))
             {
                 const u32 cur = outSurf.get_value<u32, surf::reg::SHADOW_COLOR>();
-                const u32 sc = parseStagedTimelineColor(mgr, setupInput, eff.cstr(prop::PROP_SHADOW_COLOR), cur, "shadow-color");
+                const u32 sc = parseStagedTimelineColor(mgr, setupInput, eff.span<false>(prop::PROP_SHADOW_COLOR), cur, "shadow-color");
                 outSurf.set_value<surf::reg::SHADOW_COLOR>(sc);
                 touchReg(surf::reg::SHADOW_COLOR);
                 legacyShadowTouched = true;
@@ -9555,7 +9323,7 @@ namespace stockcut::timeline::project
             // 4. CSS object-fit & object-position
             if (allow(prop::PROP_OBJECT_FIT))
             {
-                const StringSpan fs = trim_span(eff.span(prop::PROP_OBJECT_FIT));
+                const StringSpan fs = eff.span<false>(prop::PROP_OBJECT_FIT);
                 surf::Fit fit = surf::Fit::Fill;
                 if (span_equals_icase_n(fs, "contain", 7u))         fit = surf::Fit::Contain;
                 else if (span_equals_icase_n(fs, "cover", 5u))      fit = surf::Fit::Cover;
@@ -9733,7 +9501,7 @@ namespace stockcut::timeline::project
         {
             if (!eff.has(prop::PROP_MASK_IMAGE)) return false;
 
-            const StringSpan rawImg = trim_span(eff.span(prop::PROP_MASK_IMAGE));
+            const StringSpan rawImg = eff.span<false>(prop::PROP_MASK_IMAGE);
             if (rawImg.empty() || span_equals_icase_n(rawImg, "none", 4u))
             {
                 outSurf.set_value<surf::bit::HAS_MASK, 1>(false);
@@ -9897,7 +9665,7 @@ namespace stockcut::timeline::project
                         const u32 cLen = std::min<u32>(uSpan.length, static_cast<u32>(pathBuf.size() - 1u));
                         std::memcpy(pathBuf.data(), uSpan.data, cLen);
                         pathBuf[cLen] = '\0';
-                        u32 resId = hash31_str(pathBuf.data());
+                        u32 resId = hash31_bytes(pathBuf.data(), cLen);
                         if (ResEntry *res = resource_registry().find(pathBuf.data()))
                             resId = res->resourceId;
                         if (resId != 0u)
@@ -10282,6 +10050,38 @@ void main() {
             // Single SSOT schemas from EffectRegistry: separable 1D Gaussian blur + unified projective parallel shadow!
             outBlurId       = reg.find_or_builtin("css_blur_1d");
             outDropShadowId = reg.find_or_builtin("shadow");
+        }
+
+        // Shared Axiom G4 helper: composes linear BT.709 Luma -> Alpha (or Inv-Luma -> Alpha) `field_transfer` onto a Spec
+        static inline bool admitLumaTransferToSpec(
+            Position<> &pos,
+            u32 targetSlot,
+            u32 attachOwnerSlot,
+            bool invLuma) noexcept
+        {
+            auto &reg = effect_registry::EffectRegistry::instance();
+            const u16 sid = reg.find_or_builtin("field_transfer");
+            if (sid == 0u) return false;
+            auto &fxArena = pos.fx_arena();
+            const u16 ownerArg = (attachOwnerSlot != INVALID_U32) ? static_cast<u16>(attachOwnerSlot) : 0xFFFFu;
+            const u16 fxSlot = fxArena.instantiate_from_schema(sid, ownerArg);
+            if (fxSlot == effect_catalog::FxArena::kInvalidSlot) return false;
+            fxArena.set_param_by_name(fxSlot, "threshold", 0.5f);
+            fxArena.set_param_by_name(fxSlot, "softness", 0.5f);
+            fxArena.set_param_by_name(fxSlot, "edge_width", 0.0f);
+            fxArena.set_param_by_name(fxSlot, "bias", 0.0f);
+            fxArena.set_param_by_name(fxSlot, "preserve_rgb", 1.0f);
+            fxArena.set_param_by_name(fxSlot, "alpha_mode", 1.0f);
+            fxArena.set_param_by_name(fxSlot, "smooth", 0.0f);
+            fxArena.set_param_by_name(fxSlot, "src_alpha", 1.0f);
+            fxArena.set_param_by_name(fxSlot, "weights", 0.2126f, 0.7152f, 0.0722f, 0.0f, 4u);
+            fxArena.set_param_by_name(fxSlot, "low_color", 0.0f, 0.0f, 0.0f, invLuma ? 1.0f : 0.0f, 4u);
+            fxArena.set_param_by_name(fxSlot, "high_color", 1.0f, 1.0f, 1.0f, invLuma ? 0.0f : 1.0f, 4u);
+            if (attachOwnerSlot != INVALID_U32) pos.effects(attachOwnerSlot).attach(fxSlot);
+            Spec &sp = pos.specs().mut(targetSlot);
+            const bool ok = effect::admit_item_gpu_fx(pos.specs(), fxArena, sp, sid, fxSlot, 0u, 0u, 0u, 0u);
+            if (ok && attachOwnerSlot != INVALID_U32) cn::set_spec(pos.ctrl(attachOwnerSlot), true);
+            return ok;
         }
 
         // Compiles ALL W3C CSS `filter:` chains + standalone grading longhands + `text-shadow` uniformly onto `Specs`.
@@ -10752,9 +10552,10 @@ void main() {
                 return;
             constexpr u32 kStackTmp = 2048u;
             MultiArray<char, kStackTmp> tmp;
-            if (valueStart < valueEnd && json.readStringValue(valueStart, valueEnd, tmp.data(), kStackTmp))
+            u32 sLen = 0u;
+            if (valueStart < valueEnd && json.readStringValue(valueStart, valueEnd, tmp.data(), kStackTmp, sLen))
             {
-                out.set_factored(kp, StringSpan::from_cstr(tmp.data()), origin);
+                out.set_factored(kp, StringSpan{tmp.data(), sLen}, origin);
                 return;
             }
             const u32 spanLen = (valueEnd > valueStart) ? (valueEnd - valueStart) : 0u;
@@ -10762,9 +10563,9 @@ void main() {
             {
                 bigSpanScratch_.ensure_capacity(spanLen + 1u);
                 char *const big = bigSpanScratch_.data();
-                if (big && json.readStringValue(valueStart, valueEnd, big, spanLen + 1u))
+                if (big && json.readStringValue(valueStart, valueEnd, big, spanLen + 1u, sLen))
                 {
-                    out.set_factored(kp, StringSpan::from_cstr(big), origin);
+                    out.set_factored(kp, StringSpan{big, sLen}, origin);
                     return;
                 }
             }
@@ -10803,9 +10604,9 @@ void main() {
                 u32 ks = 0, ke = 0, vs = 0, ve = 0;
                 if (!json.nextObjectField(cursor, objectEnd, ks, ke, vs, ve))
                     break;
-                if (!json.readStringValue(ks, ke, keyBuf.data(), static_cast<u32>(keyBuf.size())))
+                u32 keyLen = 0u;
+                if (!json.readStringValue(ks, ke, keyBuf.data(), static_cast<u32>(keyBuf.size()), keyLen))
                     continue;
-                const u32 keyLen = static_cast<u32>(std::strlen(keyBuf.data()));
                 if constexpr (RootPass)
                 {
                     if constexpr (CaptureMeta)
@@ -10859,8 +10660,8 @@ void main() {
                     {
                         MultiArray<char, 512> vTmp;
                         u32 used = 0u;
-                        if (json.readStringValue(vs, ve, vTmp.data(), static_cast<u32>(vTmp.size())))
-                            out.set_var(keySpan, StringSpan::from_cstr(vTmp.data()), Origin);
+                        if (json.readStringValue(vs, ve, vTmp.data(), static_cast<u32>(vTmp.size()), used))
+                            out.set_var(keySpan, StringSpan{vTmp.data(), used}, Origin);
                         else if (json.copySpan(vs, ve, vTmp.data(), static_cast<u32>(vTmp.size()), used) && used < vTmp.size())
                             out.set_var(keySpan, StringSpan{vTmp.data(), used}, Origin);
                     }
@@ -10881,9 +10682,9 @@ void main() {
         {
             MultiArray<char, MAX_CSS_DECLARATION_TEXT> declarations;
             declarations[0] = '\0';
-            if (!json.readStringValue(valueStart, valueEnd, declarations.data(), static_cast<u32>(declarations.size())))
+            u32 length = 0u;
+            if (!json.readStringValue(valueStart, valueEnd, declarations.data(), static_cast<u32>(declarations.size()), length))
                 return;
-            const u32 length = static_cast<u32>(std::strlen(declarations.data()));
             u32 declarationStart = 0;
             u32 depth = 0;
             char quote = '\0';
@@ -10994,8 +10795,9 @@ void main() {
             MultiArray<char, 64> pk{};
             while (json.nextObjectField(cur, tracksEnd, ks, ke, vs, ve))
             {
-                if (!json.readStringValue(ks, ke, pk.data(), static_cast<u32>(pk.size()))) continue;
-                const prop::KeyPack kp = prop::resolve_key(StringSpan::from_cstr(pk.data()));
+                u32 pkLen = 0u;
+                if (!json.readStringValue(ks, ke, pk.data(), static_cast<u32>(pk.size()), pkLen)) continue;
+                const prop::KeyPack kp = prop::resolve_key(StringSpan{pk.data(), pkLen});
                 const prop::Id pid = prop::key_is_single(kp) ? prop::key_lane0(kp) : prop::INVALID_PROPERTY_ID;
                 if (isSpatialTrackPropId(pid)) return true;
             }
@@ -11072,9 +10874,9 @@ void main() {
             u32 pKs = 0u, pKe = 0u, arrS = 0u, arrE = 0u;
             while (trCount < kMaxTracks && ctx.json.nextObjectField(tCur, ctx.tracksEnd, pKs, pKe, arrS, arrE))
             {
-                if (!ctx.json.readStringValue(pKs, pKe, propKey.data(), static_cast<u32>(propKey.size()))) continue;
+                u32 keyLen = 0u;
+                if (!ctx.json.readStringValue(pKs, pKe, propKey.data(), static_cast<u32>(propKey.size()), keyLen)) continue;
                 if (!ctx.json.isArray(arrS, arrE)) continue;
-                const u32 keyLen = static_cast<u32>(std::strlen(propKey.data()));
                 const prop::KeyPack kp = prop::resolve_key(StringSpan{propKey.data(), keyLen});
                 prop::Id pid = prop::key_is_single(kp) ? prop::key_lane0(kp) : prop::INVALID_PROPERTY_ID;
                 if (pid == prop::INVALID_PROPERTY_ID && cstr_equal(propKey.data(), "text"))
@@ -11123,11 +10925,8 @@ void main() {
 
             // Helpers for reading scalar/length/color track point values into registers
             auto readValSpan = [&](u32 vs, u32 ve, char *buf, u32 cap, u32 &outLen) noexcept -> bool {
-                if (ctx.json.readStringValue(vs, ve, buf, cap))
-                {
-                    outLen = static_cast<u32>(std::strlen(buf));
+                if (ctx.json.readStringValue(vs, ve, buf, cap, outLen))
                     return true;
-                }
                 u32 used = 0u;
                 if (ctx.json.copySpan(vs, ve, buf, cap, used) && used < cap)
                 {
@@ -11226,9 +11025,9 @@ void main() {
                         }
                         for (u32 k = 0u; k < ptCount; ++k)
                         {
-                            if (ctx.json.readStringValue(ptm_val_start(ptMetas[k]), ptm_val_end(ptMetas[k]), ctx.scratchBuf, ctx.scratchCap))
+                            u32 slen = 0u;
+                            if (ctx.json.readStringValue(ptm_val_start(ptMetas[k]), ptm_val_end(ptMetas[k]), ctx.scratchBuf, ctx.scratchCap, slen))
                             {
-                                const u32 slen = static_cast<u32>(std::strlen(ctx.scratchBuf));
                                 stepArena.add_step(ctx.slot, ptm_offset(ptMetas[k]), ctx.scratchBuf, slen);
                                 contentMask |= (1u << k);
                             }
@@ -11329,7 +11128,7 @@ void main() {
                         if (readValSpan(vs, ve, txtVal.data(), static_cast<u32>(txtVal.size()), txtLen))
                         {
                             const u32 packed = parseStagedTimelineColor(
-                                ctx.manager, ctx.setupInput, txtVal.data(), baseUniversal.template get_value<u32, text_reg::COLOR>());
+                                ctx.manager, ctx.setupInput, StringSpan{txtVal.data(), txtLen}, baseUniversal.template get_value<u32, text_reg::COLOR>());
                             kfBuf[k].state.template set_value<text_reg::COLOR>(packed);
                         }
                         propForceMask.set_bit(text_reg::COLOR);
@@ -11340,7 +11139,7 @@ void main() {
                         if (readValSpan(vs, ve, txtVal.data(), static_cast<u32>(txtVal.size()), txtLen))
                         {
                             const u32 packed = parseStagedTimelineColor(
-                                ctx.manager, ctx.setupInput, txtVal.data(), baseUniversal.template get_value<u32, text_reg::BG_COLOR>());
+                                ctx.manager, ctx.setupInput, StringSpan{txtVal.data(), txtLen}, baseUniversal.template get_value<u32, text_reg::BG_COLOR>());
                             kfBuf[k].state.template set_value<text_reg::BG_COLOR>(packed);
                         }
                         propForceMask.set_bit(text_reg::BG_COLOR);
@@ -11351,7 +11150,7 @@ void main() {
                         if (readValSpan(vs, ve, txtVal.data(), static_cast<u32>(txtVal.size()), txtLen))
                         {
                             const u32 packed = parseStagedTimelineColor(
-                                ctx.manager, ctx.setupInput, txtVal.data(), baseUniversal.template get_value<u32, text_reg::STROKE_COLOR>());
+                                ctx.manager, ctx.setupInput, StringSpan{txtVal.data(), txtLen}, baseUniversal.template get_value<u32, text_reg::STROKE_COLOR>());
                             kfBuf[k].state.template set_value<text_reg::STROKE_COLOR>(packed);
                         }
                         propForceMask.set_bit(text_reg::STROKE_COLOR);
@@ -11816,9 +11615,10 @@ void main() {
                 if (jr.valueNumber(vs, ve, num) && std::isfinite(num))
                     return static_cast<i32>(std::llround(std::clamp(num, 0.0, parentDurationMs)));
                 MultiArray<char, 64> tBuf;
-                if (jr.readStringValue(vs, ve, tBuf.data(), static_cast<u32>(tBuf.size())))
+                u32 tLen = 0u;
+                if (jr.readStringValue(vs, ve, tBuf.data(), static_cast<u32>(tBuf.size()), tLen))
                 {
-                    const StringSpan trimmed = trim_span(StringSpan::from_cstr(tBuf.data()));
+                    const StringSpan trimmed = trim_span(StringSpan{tBuf.data(), tLen});
                     double pct = 0.0;
                     if (span_ends_with(trimmed, "%", 1))
                     {
@@ -11885,9 +11685,10 @@ void main() {
                 u32 pKs = 0u, pKe = 0u, arrS = 0u, arrE = 0u;
                 while (trJr.nextObjectField(tCur, trObjE, pKs, pKe, arrS, arrE))
                 {
-                    if (!trJr.readStringValue(pKs, pKe, pKey.data(), static_cast<u32>(pKey.size()))) continue;
+                    u32 pkLen = 0u;
+                    if (!trJr.readStringValue(pKs, pKe, pKey.data(), static_cast<u32>(pKey.size()), pkLen)) continue;
                     if (!trJr.isArray(arrS, arrE)) continue;
-                    const prop::KeyPack kp = prop::resolve_key(StringSpan::from_cstr(pKey.data()));
+                    const prop::KeyPack kp = prop::resolve_key(StringSpan{pKey.data(), pkLen});
                     const prop::Id pid = prop::key_is_single(kp) ? prop::key_lane0(kp) : prop::INVALID_PROPERTY_ID;
                     if (pid >= prop::STANDARD_PROP_COUNT || runProps.is_important(pid)) continue;
                     if ((pid == prop::PROP_COLOR || pid == prop::PROP_FILL) &&
@@ -11921,11 +11722,8 @@ void main() {
                     Mask<u64[1]> propForceMask{};
                     MultiArray<char, 128> valStr{};
                     auto readSpanValStr = [&](u32 vs, u32 ve, u32 &outLen) noexcept -> bool {
-                        if (trJr.readStringValue(vs, ve, valStr.data(), static_cast<u32>(valStr.size())))
-                        {
-                            outLen = static_cast<u32>(std::strlen(valStr.data()));
+                        if (trJr.readStringValue(vs, ve, valStr.data(), static_cast<u32>(valStr.size()), outLen))
                             return true;
-                        }
                         u32 used = 0u;
                         if (trJr.copySpan(vs, ve, valStr.data(), static_cast<u32>(valStr.size()), used) && used < valStr.size())
                         {
@@ -11957,7 +11755,7 @@ void main() {
                             u32 vl = 0u;
                             if (readSpanValStr(vs, ve, vl))
                                 kf.state.set_value<text_reg::COLOR>(
-                                    parseStagedTimelineColor(manager, setupInput, valStr.data(), RGBA_OPAQUE_WHITE));
+                                    parseStagedTimelineColor(manager, setupInput, StringSpan{valStr.data(), vl}, RGBA_OPAQUE_WHITE));
                             propForceMask.set_bit(text_reg::COLOR);
                         }
                         else if (pid == prop::PROP_BACKGROUND_COLOR || pid == prop::PROP_BACKGROUND)
@@ -11965,7 +11763,7 @@ void main() {
                             u32 vl = 0u;
                             if (readSpanValStr(vs, ve, vl))
                                 kf.state.set_value<text_reg::BG_COLOR>(
-                                    parseStagedTimelineColor(manager, setupInput, valStr.data(), 0u));
+                                    parseStagedTimelineColor(manager, setupInput, StringSpan{valStr.data(), vl}, 0u));
                             propForceMask.set_bit(text_reg::BG_COLOR);
                         }
                         else if (pid == prop::PROP_FLOW_WEIGHT)
@@ -12057,13 +11855,13 @@ void main() {
 
                 // 1. Verbatim UTF-8 text (ZERO auto-space!)
                 scratchBuf[0] = '\0';
+                u32 utf8Len = 0u;
                 u32 rTextStart = 0u, rTextEnd = 0u;
                 if (jr.field(rStart, "content", rTextStart, rTextEnd) ||
                     jr.field(rStart, "text", rTextStart, rTextEnd))
                 {
-                    jr.readStringValue(rTextStart, rTextEnd, scratchBuf, scratchCap);
+                    jr.readStringValue(rTextStart, rTextEnd, scratchBuf, scratchCap, utf8Len);
                 }
-                const u32 utf8Len = static_cast<u32>(std::strlen(scratchBuf));
 
                 txt::SpanDesc desc{};
                 desc.text       = StringSpan{scratchBuf, utf8Len};
@@ -12118,12 +11916,12 @@ void main() {
                 bool needStyle = false;
                 if (runProps.has(prop::PROP_COLOR))
                 {
-                    const u32 cCol = parseStagedTimelineColor(manager, setupInput, runProps.cstr(prop::PROP_COLOR), RGBA_OPAQUE_WHITE);
+                    const u32 cCol = parseStagedTimelineColor(manager, setupInput, runProps.span<false>(prop::PROP_COLOR), RGBA_OPAQUE_WHITE);
                     spanBlock.set_value<text_reg::COLOR>(cCol);
                     desc.styleFlags |= txt::SF_COLOR;
                     needStyle = true;
                 }
-                else if (spanOverridesVisual && spanVp && spanVp->colorCss)
+                else if (spanOverridesVisual && spanVp && !spanVp->colorCss.empty())
                 {
                     const u32 cCol = parseStagedTimelineColor(manager, setupInput, spanVp->colorCss, RGBA_OPAQUE_WHITE);
                     spanBlock.set_value<text_reg::COLOR>(cCol);
@@ -12132,8 +11930,10 @@ void main() {
                 }
                 if (runProps.has(prop::PROP_BACKGROUND_COLOR) || runProps.has(prop::PROP_BACKGROUND))
                 {
-                    const char *bgTxt = runProps.has(prop::PROP_BACKGROUND_COLOR) ? runProps.cstr(prop::PROP_BACKGROUND_COLOR) : runProps.cstr(prop::PROP_BACKGROUND);
-                    const u32 cBg = parseStagedTimelineColor(manager, setupInput, bgTxt, 0u);
+                    const StringSpan bgSp = runProps.has(prop::PROP_BACKGROUND_COLOR)
+                        ? runProps.span<false>(prop::PROP_BACKGROUND_COLOR)
+                        : runProps.span<false>(prop::PROP_BACKGROUND);
+                    const u32 cBg = parseStagedTimelineColor(manager, setupInput, bgSp, 0u);
                     if ((cBg >> 24) != 0u)
                     {
                         spanBlock.set_value<text_reg::BG_COLOR>(cBg);
@@ -12141,7 +11941,7 @@ void main() {
                         needStyle = true;
                     }
                 }
-                else if (spanOverridesVisual && spanVp && spanVp->bgColorCss)
+                else if (spanOverridesVisual && spanVp && !spanVp->bgColorCss.empty())
                 {
                     const u32 cBg = parseStagedTimelineColor(manager, setupInput, spanVp->bgColorCss, 0u);
                     if ((cBg >> 24) != 0u)
@@ -12182,14 +11982,15 @@ void main() {
                 // Mixed-Font / Font-Weight / Font-Style per Span (respecting VisualPreset override defaults)
                 MultiArray<char, 48> runFontName;
                 runFontName[0] = '\0';
-                const bool hasRunFont   = runProps.has(prop::PROP_FONT_FAMILY) || (spanOverridesVisual && spanVp && spanVp->fontFamily && spanVp->fontFamily[0]);
+                u32 runFontLen = 0u;
+                const bool hasRunFont   = runProps.has(prop::PROP_FONT_FAMILY) || (spanOverridesVisual && spanVp && !spanVp->fontFamily.empty());
                 const bool hasRunWeight = runProps.has(prop::PROP_FONT_WEIGHT) || (spanOverridesVisual && spanVp && spanVp->fontWeight != 0u);
                 u16 runWeight = static_cast<u16>(spanBlock.get_value<u32, text_reg::FONT_WEIGHT>());
                 if (runProps.has(prop::PROP_FONT_WEIGHT))
                 {
-                    const char *wStr = runProps.cstr(prop::PROP_FONT_WEIGHT);
-                    if (std::strstr(wStr, "bold") != nullptr || std::strstr(wStr, "Bold") != nullptr) runWeight = 700u;
-                    else if (std::strstr(wStr, "normal") != nullptr) runWeight = 400u;
+                    const StringSpan wSp = runProps.span<false>(prop::PROP_FONT_WEIGHT);
+                    if (span_contains_icase(wSp, "bold", 4u)) runWeight = 700u;
+                    else if (span_contains_icase(wSp, "normal", 6u)) runWeight = 400u;
                     else runWeight = static_cast<u16>(std::clamp(runProps.lead_num(prop::PROP_FONT_WEIGHT, 400.0), 100.0, 900.0));
                     spanBlock.set_value<text_reg::FONT_WEIGHT>(static_cast<u32>(runWeight));
                     needStyle = true;
@@ -12201,11 +12002,11 @@ void main() {
                     needStyle = true;
                 }
                 const bool hasRunStyle = runProps.has(prop::PROP_FONT_STYLE);
-                const char *rFontStyle = hasRunStyle ? runProps.cstr(prop::PROP_FONT_STYLE) : "";
                 bool runItalic = spanBlock.get_value<bool, text_bit::IS_ITALIC, 1>();
                 if (hasRunStyle)
                 {
-                    runItalic = (std::strstr(rFontStyle, "italic") != nullptr || std::strstr(rFontStyle, "oblique") != nullptr);
+                    const StringSpan rFontStyle = runProps.span<false>(prop::PROP_FONT_STYLE);
+                    runItalic = (span_contains_icase(rFontStyle, "italic", 6u) || span_contains_icase(rFontStyle, "oblique", 7u));
                     spanBlock.set_value<text_bit::IS_ITALIC, 1>(runItalic);
                     needStyle = true;
                 }
@@ -12219,25 +12020,27 @@ void main() {
                 {
                     if (runProps.has(prop::PROP_FONT_FAMILY))
                     {
-                        resolveItemFontFamilyCstr(jr, rStart, runProps.cstr(prop::PROP_FONT_FAMILY), true, runFontName.data(), static_cast<u32>(runFontName.size()));
+                        resolveItemFontFamily(jr, rStart, runProps.span<false>(prop::PROP_FONT_FAMILY), true, runFontName.data(), static_cast<u32>(runFontName.size()), &runFontLen);
                     }
-                    else if (spanOverridesVisual && spanVp && spanVp->fontFamily && spanVp->fontFamily[0])
+                    else if (spanOverridesVisual && spanVp && !spanVp->fontFamily.empty())
                     {
-                        copy_cstr_bounded(runFontName.data(), runFontName.size(), spanVp->fontFamily);
+                        runFontLen = std::min<u32>(spanVp->fontFamily.length, static_cast<u32>(runFontName.size() - 1u));
+                        std::memcpy(runFontName.data(), spanVp->fontFamily.data, runFontLen);
+                        runFontName[runFontLen] = '\0';
                     }
                     if (hasRunFont)
                     {
-                        if (!hasRunStyle && runFontName[0] &&
-                            (std::strstr(runFontName.data(), "Italic") != nullptr || std::strstr(runFontName.data(), "italic") != nullptr))
+                        if (!hasRunStyle && runFontLen > 0u &&
+                            span_contains_icase(StringSpan{runFontName.data(), runFontLen}, "italic", 6u))
                         {
                             runItalic = true;
                             spanBlock.set_value<text_bit::IS_ITALIC, 1>(true);
                         }
-                        spanBlock.set_value<text_reg::FONT_HASH>(hash31_str(runFontName.data()));
+                        spanBlock.set_value<text_reg::FONT_HASH>(hash31_bytes(runFontName.data(), runFontLen));
                         desc.fontFamily = runFontName.data();
                         desc.styleFlags |= txt::SF_FONT;
                     }
-                    const char *effFamily = (hasRunFont && runFontName[0]) ? runFontName.data() : (fontFamily ? fontFamily : "sans-serif");
+                    const char *effFamily = (hasRunFont && runFontLen > 0u) ? runFontName.data() : (fontFamily ? fontFamily : "sans-serif");
                     const u16 rFontId = runItalic
                         ? font::FontMap::instance().resolveFontFileId<true>(effFamily, runWeight)
                         : font::FontMap::instance().resolveFontFileId<false>(effFamily, runWeight);
@@ -12250,7 +12053,7 @@ void main() {
                 bool hasXform = false;
                 if (runProps.has(prop::PROP_SCALE))
                 {
-                    parse_css_scale_property(runProps.span(prop::PROP_SCALE), rScaleX, rScaleY);
+                    parse_css_scale_property(runProps.span<false>(prop::PROP_SCALE), rScaleX, rScaleY);
                     hasXform = true;
                 }
                 if (runProps.has(prop::PROP_SCALE_X)) { rScaleX = runProps.lead_num(prop::PROP_SCALE_X, rScaleX); hasXform = true; }
@@ -12260,10 +12063,11 @@ void main() {
                 float rTx = 0.0f, rTy = 0.0f;
                 if (runProps.has(prop::PROP_TRANSFORM))
                 {
-                    parse_css_transform_scale(runProps.span(prop::PROP_TRANSFORM), rScaleX, rScaleY);
+                    const StringSpan xfSp = runProps.span<false>(prop::PROP_TRANSFORM);
+                    parse_css_transform_scale(xfSp, rScaleX, rScaleY);
                     if (!runProps.has(prop::PROP_ROTATE))
-                        extractRotateDegFromTransformCstr(runProps.cstr(prop::PROP_TRANSFORM), rRot);
-                    parseTranslateXY(runProps.span(prop::PROP_TRANSFORM), rTx, rTy);
+                        extractRotateDegFromTransform(xfSp, rRot);
+                    parseTranslateXY(xfSp, rTx, rTy);
                     hasXform = true;
                 }
                 if (runProps.has(prop::PROP_TRANSLATE_X)) { rTx = static_cast<float>(runProps.lead_num(prop::PROP_TRANSLATE_X, rTx)); hasXform = true; }
@@ -12280,10 +12084,10 @@ void main() {
 
                 if (runProps.has(prop::PROP_TEXT_DECORATION))
                 {
-                    const char *rDeco = runProps.cstr(prop::PROP_TEXT_DECORATION);
-                    const u8 u = static_cast<u8>(std::strstr(rDeco, "underline") != nullptr);
-                    const u8 s = static_cast<u8>(std::strstr(rDeco, "line-through") != nullptr ||
-                                                 std::strstr(rDeco, "strikethrough") != nullptr);
+                    const StringSpan rDeco = runProps.span<false>(prop::PROP_TEXT_DECORATION);
+                    const u8 u = static_cast<u8>(span_contains_icase(rDeco, "underline", 9u));
+                    const u8 s = static_cast<u8>(span_contains_icase(rDeco, "line-through", 12u) ||
+                                                 span_contains_icase(rDeco, "strikethrough", 13u));
                     spanBlock.set_value<text_bit::DECORATION_UNDERLINE, 3>(
                         static_cast<u8>((u * TextDecoration::Underline) | (s * TextDecoration::Strikethrough)));
                     needStyle = true;
@@ -12291,13 +12095,14 @@ void main() {
 
                 // Per-span blendMode, split, stagger, logic/onUnit & 3-Phase Motion Preset override
                 MultiArray<char, 64> tokBuf{};
-                if (readFirstStringField(jr, rStart, "blendMode", "mix-blend-mode", tokBuf.data(), static_cast<u32>(tokBuf.size())))
+                u32 tokLen = 0u;
+                if (readFirstStringField(jr, rStart, "blendMode", "mix-blend-mode", tokBuf.data(), static_cast<u32>(tokBuf.size()), &tokLen))
                 {
-                    desc.blendMode = parse_blend(tokBuf.data());
+                    desc.blendMode = blend_from_hash(fnv1a_32_norm_n(tokBuf.data(), tokLen));
                 }
-                if (readStringField(jr, rStart, "split", tokBuf.data(), static_cast<u32>(tokBuf.size())))
+                if (readStringField(jr, rStart, "split", tokBuf.data(), static_cast<u32>(tokBuf.size()), &tokLen))
                 {
-                    desc.splitMode = unit::parse_split(tokBuf.data());
+                    desc.splitMode = unit::split_from_hash(fnv1a_32_norm_n(tokBuf.data(), tokLen));
                     desc.hasSplit  = true;
                 }
                 double stagNum = 0.0;
@@ -12313,6 +12118,7 @@ void main() {
                     MultiArray<char, 2048> spUnitCode;
                     spSpanCode[0] = '\0';
                     spUnitCode[0] = '\0';
+                    u32 spSpanLen = 0u, spUnitLen = 0u;
                     u32 lgS = 0u, lgE = 0u;
                     if (jr.field(rStart, "onAdd", lgS, lgE) || jr.field(rStart, "logic", lgS, lgE))
                     {
@@ -12323,11 +12129,11 @@ void main() {
                         }
                         else
                         {
-                            jr.readStringValue(lgS, lgE, spSpanCode.data(), 2048u);
+                            jr.readStringValue(lgS, lgE, spSpanCode.data(), 2048u, spSpanLen);
                         }
                     }
                     if ((jr.field(rStart, "onUnit", lgS, lgE) || jr.field(rStart, "unitLogic", lgS, lgE)) &&
-                        jr.readStringValue(lgS, lgE, spUnitCode.data(), 2048u) && spUnitCode[0])
+                        jr.readStringValue(lgS, lgE, spUnitCode.data(), 2048u, spUnitLen) && spUnitLen > 0u)
                     {
                         // captured in spUnitCode
                     }
@@ -12368,9 +12174,9 @@ void main() {
                     }
                     else
                     {
-                        if (spSpanCode[0])
+                        if (spSpanLen > 0u)
                         {
-                            const u16 tid = vm::VM::get().compile(spSpanCode.data(), static_cast<u8>(HK_ADD));
+                            const u16 tid = vm::VM::get().compile(StringSpan{spSpanCode.data(), spSpanLen}, static_cast<u8>(HK_ADD));
                             if (const vm::Tape *tp = vm::VM::get().at(tid))
                             {
                                 desc.spanTape = tid;
@@ -12381,9 +12187,9 @@ void main() {
                                 }
                             }
                         }
-                        if (spUnitCode[0])
+                        if (spUnitLen > 0u)
                         {
-                            const u16 utid = vm::VM::get().compile(spUnitCode.data(), static_cast<u8>(HK_UNIT));
+                            const u16 utid = vm::VM::get().compile(StringSpan{spUnitCode.data(), spUnitLen}, static_cast<u8>(HK_UNIT));
                             if (vm::VM::get().at(utid))
                             {
                                 desc.unitTape = utid;
@@ -12471,9 +12277,9 @@ void main() {
                     return;
                 }
                 MultiArray<char, 4096> dslPtr;
-                if (!jr.readStringValue(initStart, initEnd, dslPtr.data(), 4096u)) return;
+                u32 n = 0u;
+                if (!jr.readStringValue(initStart, initEnd, dslPtr.data(), 4096u, n)) return;
                 const char *s = dslPtr.data();
-                const u32 n = static_cast<u32>(std::strlen(s));
                 u32 pos = 0u;
                 while (pos < n && builder.span_count() < txt::MAX_SPANS_PER_SLOT)
                 {
@@ -12582,13 +12388,13 @@ void main() {
             if (builder.span_count() == 0u)
             {
                 scratchBuf[0] = '\0';
+                u32 utf8Len = 0u;
                 u32 cStart = 0u, cEnd = 0u;
                 if (json.field(itemStart, "content", cStart, cEnd) ||
                     json.field(itemStart, "text", cStart, cEnd))
                 {
-                    json.readStringValue(cStart, cEnd, scratchBuf, scratchCap);
+                    json.readStringValue(cStart, cEnd, scratchBuf, scratchCap, utf8Len);
                 }
-                const u32 utf8Len = static_cast<u32>(std::strlen(scratchBuf));
                 txt::SpanDesc d{};
                 d.text       = StringSpan{scratchBuf, utf8Len};
                 d.startRelMs = 0;
@@ -12907,29 +12713,31 @@ void main() {
                         // 1. Color / Background Color / Fill
                         if (t == static_cast<u32>(MediaType::Background)) {
                             if (ruleScanProps.has(prop::PROP_BACKGROUND_COLOR)) {
-                                preset.set_preset_value<text_reg::COLOR>(parseStagedTimelineColor(manager, setupInput, ruleScanProps.cstr(prop::PROP_BACKGROUND_COLOR), RGBA_OPAQUE_BLACK));
+                                preset.set_preset_value<text_reg::COLOR>(parseStagedTimelineColor(manager, setupInput, ruleScanProps.span<false>(prop::PROP_BACKGROUND_COLOR), RGBA_OPAQUE_BLACK));
                             } else if (ruleScanProps.has(prop::PROP_BACKGROUND)) {
-                                preset.set_preset_value<text_reg::COLOR>(parseStagedTimelineColor(manager, setupInput, ruleScanProps.cstr(prop::PROP_BACKGROUND), RGBA_OPAQUE_BLACK));
+                                preset.set_preset_value<text_reg::COLOR>(parseStagedTimelineColor(manager, setupInput, ruleScanProps.span<false>(prop::PROP_BACKGROUND), RGBA_OPAQUE_BLACK));
                             } else if (ruleScanProps.has(prop::PROP_COLOR)) {
-                                preset.set_preset_value<text_reg::COLOR>(parseStagedTimelineColor(manager, setupInput, ruleScanProps.cstr(prop::PROP_COLOR), RGBA_OPAQUE_BLACK));
+                                preset.set_preset_value<text_reg::COLOR>(parseStagedTimelineColor(manager, setupInput, ruleScanProps.span<false>(prop::PROP_COLOR), RGBA_OPAQUE_BLACK));
                             }
                         } else {
                             if (ruleScanProps.has(prop::PROP_FILL)) {
-                                preset.set_preset_value<text_reg::COLOR>(parseStagedTimelineColor(manager, setupInput, ruleScanProps.cstr(prop::PROP_FILL), RGBA_OPAQUE_WHITE));
+                                preset.set_preset_value<text_reg::COLOR>(parseStagedTimelineColor(manager, setupInput, ruleScanProps.span<false>(prop::PROP_FILL), RGBA_OPAQUE_WHITE));
                             } else if (ruleScanProps.has(prop::PROP_COLOR)) {
-                                preset.set_preset_value<text_reg::COLOR>(parseStagedTimelineColor(manager, setupInput, ruleScanProps.cstr(prop::PROP_COLOR), RGBA_OPAQUE_WHITE));
+                                preset.set_preset_value<text_reg::COLOR>(parseStagedTimelineColor(manager, setupInput, ruleScanProps.span<false>(prop::PROP_COLOR), RGBA_OPAQUE_WHITE));
                             }
                             if (ruleScanProps.has(prop::PROP_BACKGROUND_COLOR)) {
-                                preset.set_preset_value<text_reg::BG_COLOR>(parseStagedTimelineColor(manager, setupInput, ruleScanProps.cstr(prop::PROP_BACKGROUND_COLOR), 0u));
+                                preset.set_preset_value<text_reg::BG_COLOR>(parseStagedTimelineColor(manager, setupInput, ruleScanProps.span<false>(prop::PROP_BACKGROUND_COLOR), 0u));
                             } else if (ruleScanProps.has(prop::PROP_BACKGROUND)) {
-                                preset.set_preset_value<text_reg::BG_COLOR>(parseStagedTimelineColor(manager, setupInput, ruleScanProps.cstr(prop::PROP_BACKGROUND), 0u));
+                                preset.set_preset_value<text_reg::BG_COLOR>(parseStagedTimelineColor(manager, setupInput, ruleScanProps.span<false>(prop::PROP_BACKGROUND), 0u));
                             }
                         }
 
                         // 2. Stroke / Stroke Color & Width
                         if (ruleScanProps.has(prop::PROP_STROKE_COLOR) || ruleScanProps.has(prop::PROP_STROKE)) {
-                            const char *strokeTxt = ruleScanProps.has(prop::PROP_STROKE_COLOR) ? ruleScanProps.cstr(prop::PROP_STROKE_COLOR) : ruleScanProps.cstr(prop::PROP_STROKE);
-                            preset.set_preset_value<text_reg::STROKE_COLOR>(parseStagedTimelineColor(manager, setupInput, strokeTxt, RGBA_OPAQUE_BLACK));
+                            const StringSpan strokeSp = ruleScanProps.has(prop::PROP_STROKE_COLOR)
+                                ? ruleScanProps.span<false>(prop::PROP_STROKE_COLOR)
+                                : ruleScanProps.span<false>(prop::PROP_STROKE);
+                            preset.set_preset_value<text_reg::STROKE_COLOR>(parseStagedTimelineColor(manager, setupInput, strokeSp, RGBA_OPAQUE_BLACK));
                         }
                         if (ruleScanProps.has(prop::PROP_STROKE_WIDTH)) {
                             preset.set_preset_value<text_reg::STROKE_WIDTH>(static_cast<float>(ruleScanProps.lead_num(prop::PROP_STROKE_WIDTH, 1.0)));
@@ -12954,27 +12762,27 @@ void main() {
                             preset.set_preset_value<text_reg::FONT_WEIGHT>(static_cast<u32>(ruleScanProps.lead_num(prop::PROP_FONT_WEIGHT, 400.0)));
                         }
                         if (ruleScanProps.has(prop::PROP_FONT_STYLE)) {
-                            preset.set_value<text_bit::IS_ITALIC, 1>(std::strstr(ruleScanProps.cstr(prop::PROP_FONT_STYLE), "italic") != nullptr);
+                            preset.set_value<text_bit::IS_ITALIC, 1>(span_contains_icase(ruleScanProps.span<false>(prop::PROP_FONT_STYLE), "italic", 6u));
                             bitMasks[t] |= (1ULL << text_bit::IS_ITALIC);
                         }
                         if (ruleScanProps.has(prop::PROP_TEXT_ALIGN)) {
-                            const char *ta = ruleScanProps.cstr(prop::PROP_TEXT_ALIGN);
-                            preset.set_value<text_bit::TEXT_ALIGN_LO, 2>(cstr_equal(ta, "center") ? 1u : (cstr_equal(ta, "right") ? 2u : 0u));
+                            const StringSpan ta = ruleScanProps.span<false>(prop::PROP_TEXT_ALIGN);
+                            preset.set_value<text_bit::TEXT_ALIGN_LO, 2>(span_equals_icase_n(ta, "center", 6u) ? 1u : (span_equals_icase_n(ta, "right", 5u) ? 2u : 0u));
                             bitMasks[t] |= (3ULL << text_bit::TEXT_ALIGN_LO);
                         }
                         if (ruleScanProps.has(prop::PROP_TEXT_TRANSFORM)) {
-                            const char *tt = ruleScanProps.cstr(prop::PROP_TEXT_TRANSFORM);
-                            preset.set_value<text_bit::TEXT_TRANSFORM_LO, 2>(cstr_equal(tt, "uppercase") ? 1u : (cstr_equal(tt, "lowercase") ? 2u : 0u));
+                            const StringSpan tt = ruleScanProps.span<false>(prop::PROP_TEXT_TRANSFORM);
+                            preset.set_value<text_bit::TEXT_TRANSFORM_LO, 2>(span_equals_icase_n(tt, "uppercase", 9u) ? 1u : (span_equals_icase_n(tt, "lowercase", 9u) ? 2u : 0u));
                             bitMasks[t] |= (3ULL << text_bit::TEXT_TRANSFORM_LO);
                         }
                         if (ruleScanProps.has(prop::PROP_VISIBILITY)) {
-                            const StringSpan vSpan = ruleScanProps.span(prop::PROP_VISIBILITY);
+                            const StringSpan vSpan = ruleScanProps.span<false>(prop::PROP_VISIBILITY);
                             const bool hid = span_equals_icase_n(vSpan, "hidden", 6) || span_equals_icase_n(vSpan, "collapse", 8);
                             preset.set_value<text_bit::CSS_HIDDEN, 1>(hid);
                             bitMasks[t] |= (1ULL << text_bit::CSS_HIDDEN);
                         }
                         if (ruleScanProps.has(prop::PROP_FONT_FAMILY)) {
-                            preset.set_preset_value<text_reg::FONT_HASH>(hash31_str(ruleScanProps.cstr(prop::PROP_FONT_FAMILY)));
+                            preset.set_preset_value<text_reg::FONT_HASH>(ruleScanProps.hash31<false>(prop::PROP_FONT_FAMILY));
                         }
 
                         // 5. Filter
@@ -13210,12 +13018,13 @@ void main() {
             position->set_slot_top_level(slot, static_cast<u16>(topLevel), isChild > 0.5);
 
             MultiArray<char, MAX_TEMPLATE_TYPE> typeName;
+            u32 typeNameLen = 0u;
             if (!readStringField(
-                    json, itemStart, "type", typeName.data(), static_cast<u32>(typeName.size())))
+                    json, itemStart, "type", typeName.data(), static_cast<u32>(typeName.size()), &typeNameLen))
                 continue;
             u16 ctrlTypeId = 0u;
             bool isEffect = false;
-            const MediaType mediaType = resolveCtrlMediaType(typeName.data(), &ctrlTypeId, &isEffect);
+            const MediaType mediaType = resolveCtrlMediaType(StringSpan{typeName.data(), typeNameLen}, &ctrlTypeId, &isEffect);
             if (mediaType == MediaType::None && !isEffect)
                 continue;
             double startMs = 0.0;
@@ -13292,10 +13101,10 @@ void main() {
             const prop::Bag& eff = itemProps.cascade_with(matchedRule ? &ruleProps : nullptr, effBag);
             const prop::Id colPid = eff.best_of(prop::PROP_COLOR, prop::PROP_FILL);
             const bool hasColor = (colPid != prop::INVALID_PROPERTY_ID);
-            const char *colorText = hasColor ? eff.cstr(colPid) : "";
+            const StringSpan colorSpan = hasColor ? eff.span<false>(colPid) : StringSpan{};
             const prop::Id stkPid = eff.best_of(prop::PROP_STROKE_COLOR, prop::PROP_STROKE);
             const bool hasStrokeColor = (stkPid != prop::INVALID_PROPERTY_ID);
-            const char *strokeColorText = hasStrokeColor ? eff.cstr(stkPid) : "";
+            const StringSpan strokeColorSpan = hasStrokeColor ? eff.span<false>(stkPid) : StringSpan{};
 
             const double defaultFontSizeForItem =
                 (isText && itemVisualPreset && itemVisualPreset->fontSize > 0.0f)
@@ -13307,13 +13116,13 @@ void main() {
             const double lineHeight = eff.lead_num(prop::PROP_LINE_HEIGHT, DEFAULT_LINE_HEIGHT);
             const bool hasEffFontFamily =
                 eff.has(prop::PROP_FONT_FAMILY) ||
-                (isText && itemVisualPreset && itemVisualPreset->fontFamily && itemVisualPreset->fontFamily[0]);
-            const char *effFontFamilyStr =
+                (isText && itemVisualPreset && !itemVisualPreset->fontFamily.empty());
+            const StringSpan effFontFamilySpan =
                 eff.has(prop::PROP_FONT_FAMILY)
-                    ? eff.cstr(prop::PROP_FONT_FAMILY)
-                    : ((isText && itemVisualPreset && itemVisualPreset->fontFamily && itemVisualPreset->fontFamily[0])
+                    ? eff.span<false>(prop::PROP_FONT_FAMILY)
+                    : ((isText && itemVisualPreset && !itemVisualPreset->fontFamily.empty())
                            ? itemVisualPreset->fontFamily
-                           : "sans-serif");
+                           : StringSpan("sans-serif"));
             const bool hasOpacity = eff.has(prop::PROP_OPACITY);
             double parsedBaseOpacity = eff.lead_num(prop::PROP_OPACITY, 1.0);
             if (hasOpacity && parsedBaseOpacity > 1.0)
@@ -13453,11 +13262,11 @@ void main() {
             measure[2] = std::max(measure[2], measure[1]);
 
             // Parse CSS/Word flow rules cleanly via prop::Id (ZERO layoutMode!)
-            const char *whiteSpaceText   = eff.has(prop::PROP_WHITE_SPACE)   ? eff.cstr(prop::PROP_WHITE_SPACE)   : "normal";
-            const char *textOverflowText = eff.has(prop::PROP_TEXT_OVERFLOW) ? eff.cstr(prop::PROP_TEXT_OVERFLOW) : "clip";
-            const double wordGapPx       = std::max(0.0, eff.lead_num(prop::PROP_WORD_GAP, 0.0));
-            const bool isNoWrap          = span_equals_icase_n(StringSpan{whiteSpaceText, static_cast<u32>(std::strlen(whiteSpaceText))}, "nowrap", 6);
-            const bool isEllipsis        = span_equals_icase_n(StringSpan{textOverflowText, static_cast<u32>(std::strlen(textOverflowText))}, "ellipsis", 8);
+            const double wordGapPx = std::max(0.0, eff.lead_num(prop::PROP_WORD_GAP, 0.0));
+            const bool isNoWrap    = eff.has(prop::PROP_WHITE_SPACE) &&
+                                     span_equals_icase_n(eff.span<false>(prop::PROP_WHITE_SPACE), "nowrap", 6u);
+            const bool isEllipsis  = eff.has(prop::PROP_TEXT_OVERFLOW) &&
+                                     span_equals_icase_n(eff.span<false>(prop::PROP_TEXT_OVERFLOW), "ellipsis", 8u);
             bool isCssVisible = true;
             if (eff.has(prop::PROP_VISIBILITY)) {
                 const StringSpan vSpan = eff.span(prop::PROP_VISIBILITY);
@@ -13519,36 +13328,44 @@ void main() {
                 // Axiom B1: Parse arbitrary curved text (`textPath` object or SVG path string)
                 {
                     preParsedPathData[0] = '\0';
+                    u32 pathLenU32 = 0u;
                     u32 tpObjS = 0u, tpObjE = 0u;
                     const bool hasTpField = json.field(itemStart, "textPath", tpObjS, tpObjE) ||
                                             json.field(itemStart, "text-path", tpObjS, tpObjE);
                     const bool isTpObj = hasTpField && json.isObject(tpObjS, tpObjE);
                     if (isTpObj)
                     {
-                        (void)readFirstStringField(json, tpObjS, "d", "path", preParsedPathData.data(), static_cast<u32>(preParsedPathData.size()));
+                        (void)readFirstStringField(json, tpObjS, "d", "path", preParsedPathData.data(), static_cast<u32>(preParsedPathData.size()), &pathLenU32);
                     }
                     else if (hasTpField)
                     {
-                        (void)json.readStringValue(tpObjS, tpObjE, preParsedPathData.data(), static_cast<u32>(preParsedPathData.size()));
+                        (void)json.readStringValue(tpObjS, tpObjE, preParsedPathData.data(), static_cast<u32>(preParsedPathData.size()), pathLenU32);
                     }
                     else if (eff.has(prop::PROP_TEXT_PATH))
                     {
-                        copy_cstr_bounded(preParsedPathData.data(), preParsedPathData.size(), eff.cstr(prop::PROP_TEXT_PATH));
+                        const StringSpan sp = eff.span<false>(prop::PROP_TEXT_PATH);
+                        pathLenU32 = std::min<u32>(sp.length, static_cast<u32>(preParsedPathData.size() - 1u));
+                        std::memcpy(preParsedPathData.data(), sp.data, pathLenU32);
+                        preParsedPathData[pathLenU32] = '\0';
                     }
                     else if (eff.has(prop::PROP_PATH_DATA))
                     {
-                        copy_cstr_bounded(preParsedPathData.data(), preParsedPathData.size(), eff.cstr(prop::PROP_PATH_DATA));
+                        const StringSpan sp = eff.span<false>(prop::PROP_PATH_DATA);
+                        pathLenU32 = std::min<u32>(sp.length, static_cast<u32>(preParsedPathData.size() - 1u));
+                        std::memcpy(preParsedPathData.data(), sp.data, pathLenU32);
+                        preParsedPathData[pathLenU32] = '\0';
                     }
-                    preParsedPathLen = std::strlen(preParsedPathData.data());
+                    preParsedPathLen = pathLenU32;
                     if (preParsedPathLen > 0u)
                     {
                         float vbArr[4]{};
                         bool gotVb = false;
                         MultiArray<char, MAX_SHORT_TEXT> vbBuf{};
-                        if ((isTpObj && readStringField(json, tpObjS, "viewBox", vbBuf.data(), static_cast<u32>(vbBuf.size()))) ||
-                            readStringField(json, itemStart, "viewBox", vbBuf.data(), static_cast<u32>(vbBuf.size())))
+                        u32 vbLen = 0u;
+                        if ((isTpObj && readStringField(json, tpObjS, "viewBox", vbBuf.data(), static_cast<u32>(vbBuf.size()), &vbLen)) ||
+                            readStringField(json, itemStart, "viewBox", vbBuf.data(), static_cast<u32>(vbBuf.size()), &vbLen))
                         {
-                            gotVb = path::PathBounds::parse_viewbox(vbBuf.data(), std::strlen(vbBuf.data()), vbArr);
+                            gotVb = path::PathBounds::parse_viewbox(vbBuf.data(), vbLen, vbArr);
                         }
                         float startOffV = 0.0f;
                         bool startOffPct = false;
@@ -13564,12 +13381,13 @@ void main() {
                             }
                         };
                         MultiArray<char, 64> soBuf{};
+                        u32 soLen = 0u;
                         double soNum = 0.0;
                         if (isTpObj && json.numberField(tpObjS, "startOffset", soNum)) { startOffV = static_cast<float>(soNum); }
-                        else if (isTpObj && readFirstStringField(json, tpObjS, "startOffset", "start-offset", soBuf.data(), static_cast<u32>(soBuf.size())))
-                            parseStartOff(StringSpan::from_cstr(soBuf.data()));
+                        else if (isTpObj && readFirstStringField(json, tpObjS, "startOffset", "start-offset", soBuf.data(), static_cast<u32>(soBuf.size()), &soLen))
+                            parseStartOff(StringSpan{soBuf.data(), soLen});
                         else if (eff.has(prop::PROP_START_OFFSET))
-                            parseStartOff(eff.span(prop::PROP_START_OFFSET));
+                            parseStartOff(eff.span<false>(prop::PROP_START_OFFSET));
 
                         auto readBoolFieldOpt = [&](u32 objS, const char* key, bool& outVal) noexcept -> bool {
                             u32 vs = 0u, ve = 0u, bLen = 0u;
@@ -13585,19 +13403,20 @@ void main() {
 
                         float sideSign = 1.0f;
                         MultiArray<char, 32> sideBuf{};
+                        u32 sideLen = 0u;
                         double sideNum = 1.0;
                         bool revBool = false;
                         if (isTpObj && readBoolFieldOpt(tpObjS, "reverse", revBool) && revBool) sideSign = -1.0f;
                         else if (isTpObj && json.numberField(tpObjS, "side", sideNum)) sideSign = (sideNum < 0.0) ? -1.0f : 1.0f;
-                        else if (isTpObj && readStringField(json, tpObjS, "side", sideBuf.data(), static_cast<u32>(sideBuf.size())))
+                        else if (isTpObj && readStringField(json, tpObjS, "side", sideBuf.data(), static_cast<u32>(sideBuf.size()), &sideLen))
                         {
-                            const StringSpan ss = trim_span(StringSpan::from_cstr(sideBuf.data()));
+                            const StringSpan ss = trim_span(StringSpan{sideBuf.data(), sideLen});
                             if (span_equals_icase_n(ss, "right", 5u) || span_equals_icase_n(ss, "reverse", 7u) || span_equals_icase_n(ss, "inside", 6u))
                                 sideSign = -1.0f;
                         }
                         else if (eff.has(prop::PROP_PATH_SIDE))
                         {
-                            const StringSpan ss = trim_span(eff.span(prop::PROP_PATH_SIDE));
+                            const StringSpan ss = eff.span<false>(prop::PROP_PATH_SIDE);
                             if (span_equals_icase_n(ss, "right", 5u) || span_equals_icase_n(ss, "reverse", 7u) || span_equals_icase_n(ss, "inside", 6u) || eff.lead_num(prop::PROP_PATH_SIDE, 1.0) < 0.0)
                                 sideSign = -1.0f;
                         }
@@ -13616,10 +13435,11 @@ void main() {
                             else if (span_equals_icase_n(aSp, "start", 5u) || span_equals_icase_n(aSp, "left", 4u)) anchorFac = 0.0f;
                         };
                         MultiArray<char, 32> ancBuf{};
-                        if (isTpObj && readFirstStringField(json, tpObjS, "textAnchor", "text-anchor", ancBuf.data(), static_cast<u32>(ancBuf.size())))
-                            parseAnchor(StringSpan::from_cstr(ancBuf.data()));
+                        u32 ancLen = 0u;
+                        if (isTpObj && readFirstStringField(json, tpObjS, "textAnchor", "text-anchor", ancBuf.data(), static_cast<u32>(ancBuf.size()), &ancLen))
+                            parseAnchor(StringSpan{ancBuf.data(), ancLen});
                         else if (eff.has(prop::PROP_TEXT_ANCHOR))
-                            parseAnchor(eff.span(prop::PROP_TEXT_ANCHOR));
+                            parseAnchor(eff.span<false>(prop::PROP_TEXT_ANCHOR));
 
                         hasTextCurve = compiledTextCurve.compile_svg_path(
                             preParsedPathData.data(), preParsedPathLen,
@@ -13654,18 +13474,25 @@ void main() {
             else if (mediaType == MediaType::Path)
             {
                 preParsedPathData[0] = '\0';
-                if (!readFirstStringField(json, itemStart, "d", "path", preParsedPathData.data(), static_cast<u32>(preParsedPathData.size())))
+                u32 pathLenU32 = 0u;
+                if (!readFirstStringField(json, itemStart, "d", "path", preParsedPathData.data(), static_cast<u32>(preParsedPathData.size()), &pathLenU32))
                 {
                     if (eff.has(prop::PROP_PATH_DATA))
-                        copy_cstr_bounded(preParsedPathData.data(), preParsedPathData.size(), eff.cstr(prop::PROP_PATH_DATA));
+                    {
+                        const StringSpan sp = eff.span<false>(prop::PROP_PATH_DATA);
+                        pathLenU32 = std::min<u32>(sp.length, static_cast<u32>(preParsedPathData.size() - 1u));
+                        std::memcpy(preParsedPathData.data(), sp.data, pathLenU32);
+                        preParsedPathData[pathLenU32] = '\0';
+                    }
                 }
-                preParsedPathLen = std::strlen(preParsedPathData.data());
+                preParsedPathLen = pathLenU32;
                 MultiArray<char, MAX_SHORT_TEXT> vbText;
                 vbText[0] = '\0';
                 bool gotVb = false;
-                if (readStringField(json, itemStart, "viewBox", vbText.data(), static_cast<u32>(vbText.size())))
+                u32 vbLen = 0u;
+                if (readStringField(json, itemStart, "viewBox", vbText.data(), static_cast<u32>(vbText.size()), &vbLen))
                 {
-                    gotVb = path::PathBounds::parse_viewbox(vbText.data(), std::strlen(vbText.data()), preParsedPathBox);
+                    gotVb = path::PathBounds::parse_viewbox(vbText.data(), vbLen, preParsedPathBox);
                 }
                 if (!gotVb)
                 {
@@ -13723,7 +13550,7 @@ void main() {
             // ONCE (skip if expandSceneTree already expanded it into `cSpan` or `_nativeOverrides`!).
             if (isText && box::pad_any(textPad) && !(isChild > 0.5) && !cs_has_top_left_geom(cSpan) &&
                 eff.has(prop::PROP_BOX_SIZING) &&
-                span_equals_icase_n(trim_span(eff.span(prop::PROP_BOX_SIZING)), "content-box", 11u))
+                span_equals_icase_n(eff.span<false>(prop::PROP_BOX_SIZING), "content-box", 11u))
             {
                 u32 ovS = 0u, ovE = 0u, tmpS = 0u, tmpE = 0u;
                 const bool ovHasW = json.field(itemStart, "_nativeOverrides", ovS, ovE) &&
@@ -13784,7 +13611,7 @@ void main() {
             if ((!hasRotate || !eff.is_important(prop::PROP_ROTATE)) && eff.has(prop::PROP_TRANSFORM))
             {
                 double xfRot = rotate;
-                if (extractRotateDegFromTransformCstr(eff.cstr(prop::PROP_TRANSFORM), xfRot) && !hasRotate)
+                if (extractRotateDegFromTransform(eff.span<false>(prop::PROP_TRANSFORM), xfRot) && !hasRotate)
                 {
                     rotate = xfRot;
                     hasRotate = true;
@@ -13837,14 +13664,8 @@ void main() {
                 className[0] = '\0';
             const bool silk = hasClassToken(className.data(), "tl-silk");
             const bool hasAnimation = eff.has(prop::PROP_ANIMATION);
-            MultiArray<char, MAX_STYLE_VALUE_TEXT> animationLower;
-            if (hasAnimation)
-            {
-                copy_cstr_bounded(animationLower.data(), animationLower.size(), eff.cstr(prop::PROP_ANIMATION));
-                lower_ascii_inplace(animationLower.data());
-            }
             const bool infiniteAnimation = hasAnimation &&
-                                           std::strstr(animationLower.data(), "infinite") != nullptr;
+                                           span_contains_icase(eff.span<false>(prop::PROP_ANIMATION), "infinite", 8u);
             const bool bassItem = isBassItem(json, itemStart);
             const bool bassBackground =
                 mediaType == MediaType::Background && bassItem;
@@ -13854,36 +13675,41 @@ void main() {
                                                                                                           : static_cast<u8>(MediaTier::Static);
             MultiArray<char, MAX_KEY_TEXT> id;
             MultiArray<char, MAX_SOURCE_PATH_TEXT> source;
-            if (!readStringField(json, itemStart, "id", id.data(), static_cast<u32>(id.size())))
+            u32 idLen = 0u, srcLen = 0u;
+            if (!readStringField(json, itemStart, "id", id.data(), static_cast<u32>(id.size()), &idLen))
                 id[0] = '\0';
-            if (!readStringField(json, itemStart, "src", source.data(), static_cast<u32>(source.size())))
+            if (!readStringField(json, itemStart, "src", source.data(), static_cast<u32>(source.size()), &srcLen))
                 source[0] = '\0';
-            if (!source[0])
+            if (srcLen == 0u && idLen > 0u)
             {
-                copy_cstr_bounded(source.data(), source.size(), id.data());
+                srcLen = std::min<u32>(idLen, static_cast<u32>(source.size() - 1u));
+                std::memcpy(source.data(), id.data(), srcLen);
+                source[srcLen] = '\0';
             }
+            const bool isAdjustment = (typeNameLen == 10u && std::memcmp(typeName.data(), "adjustment", 10u) == 0);
             u32 resourceId = 0;
             if (mediaType == MediaType::Background)
             {
                 const prop::Id bgPid = eff.best_of(prop::PROP_BACKGROUND_COLOR, prop::PROP_BACKGROUND);
                 double isDivSurfVal = 0.0;
                 const bool isDivSurf = json.numberField(itemStart, "_divSurface", isDivSurfVal) && isDivSurfVal > 0.5;
+                const bool defTransparent = isDivSurf || isAdjustment;
                 if (bgPid != prop::INVALID_PROPERTY_ID)
                 {
-                    const StringSpan bgSp = trim_span(eff.span(bgPid));
+                    const StringSpan bgSp = eff.span<false>(bgPid);
                     resourceId = span_equals_icase_n(bgSp, "none", 4u)
                         ? 0u
-                        : parseStagedTimelineColor(manager, setupInput, eff.cstr(bgPid), isDivSurf ? 0u : RGBA_OPAQUE_BLACK);
+                        : parseStagedTimelineColor(manager, setupInput, bgSp, defTransparent ? 0u : RGBA_OPAQUE_BLACK);
                 }
                 else
                 {
-                    resourceId = isDivSurf ? 0u : RGBA_OPAQUE_BLACK;
+                    resourceId = defTransparent ? 0u : RGBA_OPAQUE_BLACK;
                 }
             }
             else
             {
-                resourceId = hash31_str(source.data());
-                if (source[0])
+                resourceId = hash31_bytes(source.data(), srcLen);
+                if (srcLen > 0u)
                 {
                     ResEntry* res = resource_registry().find(source.data());
                     if (res)
@@ -13960,33 +13786,33 @@ void main() {
             if (isText || hasTracks)
             {
                 char presetWeightBuf[16]{};
-                const char *defaultWeightStr = "400";
+                StringSpan defaultWeightSpan("400");
                 if (isText && itemVisualPreset && itemVisualPreset->fontWeight != 0u)
                 {
-                    std::snprintf(presetWeightBuf, sizeof(presetWeightBuf), "%u", static_cast<unsigned>(itemVisualPreset->fontWeight));
-                    defaultWeightStr = presetWeightBuf;
+                    const int wn = std::snprintf(presetWeightBuf, sizeof(presetWeightBuf), "%u", static_cast<unsigned>(itemVisualPreset->fontWeight));
+                    const u32 wLen = (wn > 0) ? std::min(static_cast<u32>(wn), static_cast<u32>(sizeof(presetWeightBuf) - 1u)) : 0u;
+                    defaultWeightSpan = StringSpan{presetWeightBuf, wLen};
                 }
-                const char *fontWeightText = eff.has(prop::PROP_FONT_WEIGHT) ? eff.cstr(prop::PROP_FONT_WEIGHT) : defaultWeightStr;
-                const char *textAlignText = eff.has(prop::PROP_TEXT_ALIGN) ? eff.cstr(prop::PROP_TEXT_ALIGN) : "left";
-                const char *defaultTransformStr =
-                    (isText && itemVisualPreset && (itemVisualPreset->flags & txt::vp_f::UPPERCASE)) ? "uppercase" : "none";
-                const char *textTransformText = eff.has(prop::PROP_TEXT_TRANSFORM) ? eff.cstr(prop::PROP_TEXT_TRANSFORM) : defaultTransformStr;
-                u32 inputOffset = 0;
-                const auto stageChars = [&](const char *value)
+                const StringSpan fontWeightSpan = eff.has(prop::PROP_FONT_WEIGHT) ? eff.span<false>(prop::PROP_FONT_WEIGHT) : defaultWeightSpan;
+                const StringSpan textAlignSpan  = eff.has(prop::PROP_TEXT_ALIGN)  ? eff.span<false>(prop::PROP_TEXT_ALIGN)  : StringSpan("left");
+                const StringSpan defaultTransformSpan =
+                    (isText && itemVisualPreset && (itemVisualPreset->flags & txt::vp_f::UPPERCASE)) ? StringSpan("uppercase") : StringSpan("none");
+                const StringSpan textTransformSpan = eff.has(prop::PROP_TEXT_TRANSFORM) ? eff.span<false>(prop::PROP_TEXT_TRANSFORM) : defaultTransformSpan;
+                u32 inputOffset = 0u;
+                const auto stageSpan = [&](StringSpan value) noexcept -> u32
                 {
-                    u32 length = 0;
-                    while (value[length])
-                        ++length;
+                    const u32 length = value.length;
                     if (inputOffset + length > TIMELINE_SETUP_INPUT_CAPACITY)
                         return 0u;
-                    std::memcpy(setupInput + inputOffset, value, length);
+                    if (length > 0u)
+                        std::memcpy(setupInput + inputOffset, value.data, length);
                     inputOffset += length;
                     return length;
                 };
-                const u32 fontLength = stageChars(effFontFamilyStr);
-                const u32 weightLength = stageChars(fontWeightText);
-                const u32 alignLength = stageChars(textAlignText);
-                const u32 transformTextLength = stageChars(textTransformText);
+                const u32 fontLength = stageSpan(effFontFamilySpan);
+                const u32 weightLength = stageSpan(fontWeightSpan);
+                const u32 alignLength = stageSpan(textAlignSpan);
+                const u32 transformTextLength = stageSpan(textTransformSpan);
                 const u32 easingLength = 0u;
                 u32 *normalizedTextStyle = manager.normalizeTimelineTextStyle(
                     fontLength, weightLength, alignLength,
@@ -14024,9 +13850,9 @@ void main() {
                     const float ax = static_cast<float>(geometry[4]);
                     const float ay = static_cast<float>(geometry[5]);
                     const u32 inheritedTextColor = RGBA_OPAQUE_WHITE;
-                    const bool hasPresetColor = (!hasColor && itemVisualPreset != nullptr && itemVisualPreset->colorCss != nullptr);
+                    const bool hasPresetColor = (!hasColor && itemVisualPreset != nullptr && !itemVisualPreset->colorCss.empty());
                     const u32 col = hasColor
-                                       ? parseStagedTimelineColor(manager, setupInput, colorText, inheritedTextColor)
+                                       ? parseStagedTimelineColor(manager, setupInput, colorSpan, inheritedTextColor)
                                        : (hasPresetColor
                                               ? parseStagedTimelineColor(manager, setupInput, itemVisualPreset->colorCss, inheritedTextColor)
                                               : inheritedTextColor);
@@ -14035,11 +13861,11 @@ void main() {
                         ? textStrokeShorthandCol
                         : parseStagedTimelineColor(
                               manager, setupInput,
-                              hasStrokeColor ? strokeColorText : "#000000", RGBA_OPAQUE_BLACK, "stroke-color");
+                              hasStrokeColor ? strokeColorSpan : StringSpan("#000000"), RGBA_OPAQUE_BLACK, "stroke-color");
                     const prop::Id tBgPid = eff.best_of(prop::PROP_BACKGROUND_COLOR, prop::PROP_BACKGROUND);
-                    const char *presetBgText = (itemVisualPreset && itemVisualPreset->bgColorCss) ? itemVisualPreset->bgColorCss : nullptr;
-                    const char *chosenTextBg = (tBgPid != prop::INVALID_PROPERTY_ID) ? eff.cstr(tBgPid) : presetBgText;
-                    const u32 textBgCol = chosenTextBg
+                    const StringSpan presetBgSpan = (itemVisualPreset && !itemVisualPreset->bgColorCss.empty()) ? itemVisualPreset->bgColorCss : StringSpan{};
+                    const StringSpan chosenTextBg = (tBgPid != prop::INVALID_PROPERTY_ID) ? eff.span<false>(tBgPid) : presetBgSpan;
+                    const u32 textBgCol = !chosenTextBg.empty()
                         ? parseStagedTimelineColor(manager, setupInput, chosenTextBg, 0u, "background-color")
                         : 0u;
                     const u16 fontWeight = static_cast<u16>(textStyleCodes[0]);
@@ -14048,17 +13874,20 @@ void main() {
                     const u8 textTransform = static_cast<u8>(textStyleCodes[3]);
                     const u16 lineCount = static_cast<u16>(measure[0]);
                     MultiArray<char, MAX_STYLE_VALUE_TEXT> fontName;
-                    resolveItemFontFamilyCstr(json, itemStart, effFontFamilyStr, hasEffFontFamily, fontName.data(), static_cast<u32>(fontName.size()));
-                    const u32 fontHash = hash31_str(fontName.data());
-                    const char *effFontStyle = eff.has(prop::PROP_FONT_STYLE) ? eff.cstr(prop::PROP_FONT_STYLE) : "";
-                    bool isItalic = (effFontStyle[0] && (std::strstr(effFontStyle, "italic") != nullptr || std::strstr(effFontStyle, "oblique") != nullptr));
-                    if (!isItalic && !effFontStyle[0] && itemVisualPreset && (itemVisualPreset->flags & txt::vp_f::ITALIC))
+                    u32 fontNameLen = 0u;
+                    resolveItemFontFamily(json, itemStart, effFontFamilySpan, hasEffFontFamily, fontName.data(), static_cast<u32>(fontName.size()), &fontNameLen);
+                    const u32 fontHash = hash31_bytes(fontName.data(), fontNameLen);
+                    const bool hasEffFontStyle = eff.has(prop::PROP_FONT_STYLE);
+                    const StringSpan effFontStyle = hasEffFontStyle ? eff.span<false>(prop::PROP_FONT_STYLE) : StringSpan{};
+                    bool isItalic = (!effFontStyle.empty() && (span_contains_icase(effFontStyle, "italic", 6u) || span_contains_icase(effFontStyle, "oblique", 7u)));
+                    if (!isItalic && effFontStyle.empty() && itemVisualPreset && (itemVisualPreset->flags & txt::vp_f::ITALIC))
                     {
                         isItalic = true;
                     }
-                    if (!isItalic && fontName[0])
+                    if (!isItalic && fontNameLen > 0u)
                     {
-                        isItalic = (std::strstr(fontName.data(), "Italic") != nullptr || std::strstr(fontName.data(), "italic") != nullptr || std::strstr(fontName.data(), "Oblique") != nullptr);
+                        const StringSpan fnSp{fontName.data(), fontNameLen};
+                        isItalic = (span_contains_icase(fnSp, "italic", 6u) || span_contains_icase(fnSp, "oblique", 7u));
                     }
                     const u16 resolvedFontFileId = isItalic
                                                     ? font::FontMap::instance().resolveFontFileId<true>(fontName.data(), fontWeight)
@@ -14066,14 +13895,15 @@ void main() {
                     // text-decoration / vertical-align -> bitmask (không ảnh hưởng tra file font)
                     u8 textDeco = TextDecoration::None;
                     {
-                        const char *decoStr = eff.has(prop::PROP_TEXT_DECORATION) ? eff.cstr(prop::PROP_TEXT_DECORATION) : "";
+                        const StringSpan decoSp = eff.has(prop::PROP_TEXT_DECORATION) ? eff.span<false>(prop::PROP_TEXT_DECORATION) : StringSpan{};
                         MultiArray<char, MAX_SHORT_TEXT> valign;
-                        if (!readFirstStringField(json, itemStart, "vertical-align", "verticalAlign", valign.data(), static_cast<u32>(valign.size())))
+                        u32 valignLen = 0u;
+                        if (!readFirstStringField(json, itemStart, "vertical-align", "verticalAlign", valign.data(), static_cast<u32>(valign.size()), &valignLen))
                             valign[0] = '\0';
-                        const u8 underline = static_cast<u8>(std::strstr(decoStr, "underline") != nullptr);
-                        const u8 strike = static_cast<u8>(std::strstr(decoStr, "line-through") != nullptr ||
-                                                          std::strstr(decoStr, "strikethrough") != nullptr);
-                        const u8 sup = static_cast<u8>(std::strstr(valign.data(), "super") != nullptr);
+                        const u8 underline = static_cast<u8>(span_contains_icase(decoSp, "underline", 9u));
+                        const u8 strike = static_cast<u8>(span_contains_icase(decoSp, "line-through", 12u) ||
+                                                          span_contains_icase(decoSp, "strikethrough", 13u));
+                        const u8 sup = static_cast<u8>(span_contains_icase(StringSpan{valign.data(), valignLen}, "super", 5u));
                         textDeco = static_cast<u8>(
                             (underline * TextDecoration::Underline) |
                             (strike * TextDecoration::Strikethrough) |
@@ -14159,48 +13989,50 @@ void main() {
             if (mediaType == MediaType::Path)
             {
                 const usize dLen = preParsedPathLen;
-                const u32 pathDataHash = hash31_str(preParsedPathData.data());
+                const u32 pathDataHash = hash31_bytes(preParsedPathData.data(), static_cast<u32>(dLen));
 
                 const prop::Id pfId = eff.best_of(prop::PROP_FILL, prop::PROP_COLOR);
-                const char *pathFillText = (pfId != prop::INVALID_PROPERTY_ID) ? eff.cstr(pfId) : nullptr;
+                const bool hasPathFill = (pfId != prop::INVALID_PROPERTY_ID);
+                const StringSpan pathFillSp = hasPathFill ? eff.span<false>(pfId) : StringSpan{};
                 const bool hasExplicitFill = eff.has(prop::PROP_FILL) || eff.has(prop::PROP_COLOR);
 
                 u32 fillColor = 0u;
                 bool hasFill = false;
                 bool inheritFill = false;
-                if (pathFillText && !cstr_equal(pathFillText, "none"))
+                if (hasPathFill && !span_equals_icase_n(pathFillSp, "none", 4u))
                 {
-                    fillColor = parseStagedTimelineColor(manager, setupInput, pathFillText, RGBA_OPAQUE_WHITE, "fill");
+                    fillColor = parseStagedTimelineColor(manager, setupInput, pathFillSp, RGBA_OPAQUE_WHITE, "fill");
                     hasFill = true;
                     inheritFill = !hasExplicitFill;
                 }
 
                 const prop::Id psId = eff.best_of(prop::PROP_STROKE, prop::PROP_STROKE_COLOR);
-                const char *pathStrokeText = (psId != prop::INVALID_PROPERTY_ID) ? eff.cstr(psId) : nullptr;
+                const bool hasPathStroke = (psId != prop::INVALID_PROPERTY_ID);
+                const StringSpan pathStrokeSp = hasPathStroke ? eff.span<false>(psId) : StringSpan{};
                 const double pathStrokeWidth = eff.lead_num(prop::PROP_STROKE_WIDTH, 1.0);
                 u32 strokeColor = 0u;
                 float strokeWidth = 0.0f;
                 bool hasStroke = false;
-                if (pathStrokeText && !cstr_equal(pathStrokeText, "none"))
+                if (hasPathStroke && !span_equals_icase_n(pathStrokeSp, "none", 4u))
                 {
-                    strokeColor = parseStagedTimelineColor(manager, setupInput, pathStrokeText, RGBA_OPAQUE_BLACK, "stroke");
+                    strokeColor = parseStagedTimelineColor(manager, setupInput, pathStrokeSp, RGBA_OPAQUE_BLACK, "stroke");
                     strokeWidth = static_cast<float>(pathStrokeWidth);
                     hasStroke = true;
                 }
 
-                const char *fillRuleText = eff.has(prop::PROP_FILL_RULE) ? eff.cstr(prop::PROP_FILL_RULE) : "";
-                const u8 fillRule = cstr_equal(fillRuleText, "evenodd")
+                const StringSpan fillRuleSp = eff.has(prop::PROP_FILL_RULE) ? eff.span<false>(prop::PROP_FILL_RULE) : StringSpan{};
+                const u8 fillRule = span_equals_icase_n(fillRuleSp, "evenodd", 7u)
                                        ? static_cast<u8>(path::PathFillRule::EvenOdd)
                                        : static_cast<u8>(path::PathFillRule::NonZero);
 
-                const char *lineCapText = eff.has(prop::PROP_STROKE_LINECAP) ? eff.cstr(prop::PROP_STROKE_LINECAP) : "";
-                const char *lineJoinText = eff.has(prop::PROP_STROKE_LINEJOIN) ? eff.cstr(prop::PROP_STROKE_LINEJOIN) : "";
-                const u8 lineCap = cstr_equal(lineCapText, "round")   ? static_cast<u8>(path::PathLineCap::Round)
-                                 : cstr_equal(lineCapText, "square")  ? static_cast<u8>(path::PathLineCap::Square)
-                                                                      : static_cast<u8>(path::PathLineCap::Butt);
-                const u8 lineJoin = cstr_equal(lineJoinText, "round") ? static_cast<u8>(path::PathLineJoin::Round)
-                                  : cstr_equal(lineJoinText, "bevel") ? static_cast<u8>(path::PathLineJoin::Bevel)
-                                                                      : static_cast<u8>(path::PathLineJoin::Miter);
+                const StringSpan lineCapSp  = eff.has(prop::PROP_STROKE_LINECAP)  ? eff.span<false>(prop::PROP_STROKE_LINECAP)  : StringSpan{};
+                const StringSpan lineJoinSp = eff.has(prop::PROP_STROKE_LINEJOIN) ? eff.span<false>(prop::PROP_STROKE_LINEJOIN) : StringSpan{};
+                const u8 lineCap = span_equals_icase_n(lineCapSp, "round", 5u)   ? static_cast<u8>(path::PathLineCap::Round)
+                                 : span_equals_icase_n(lineCapSp, "square", 6u)  ? static_cast<u8>(path::PathLineCap::Square)
+                                                                                 : static_cast<u8>(path::PathLineCap::Butt);
+                const u8 lineJoin = span_equals_icase_n(lineJoinSp, "round", 5u) ? static_cast<u8>(path::PathLineJoin::Round)
+                                  : span_equals_icase_n(lineJoinSp, "bevel", 5u) ? static_cast<u8>(path::PathLineJoin::Bevel)
+                                                                                 : static_cast<u8>(path::PathLineJoin::Miter);
 
                 // Invariant: bSlot.reg[0..3] holds canonical Spatial AABB {x0, y0, x1, y1} (NEVER baseW/baseH!)
                 bSlot.set_value(path_reg::STROKE_MITERLIMIT, 4.0f);
@@ -14258,14 +14090,29 @@ void main() {
                                               slotSurface, hasSlotSurface, position->mask_slab());
                 }
             }
-            const char *rawFilterText = eff.has(prop::PROP_FILTER) ? eff.cstr(prop::PROP_FILTER) : "";
+            const StringSpan rawFilterSpan = eff.has(prop::PROP_FILTER) ? eff.span<false>(prop::PROP_FILTER) : StringSpan{};
             bool filterCompiledViaSpec = false;
             if (mediaType != MediaType::Audio && mediaType != MediaType::None) {
                 filterCompiledViaSpec = compileCssFilterToSpec(
-                    StringSpan::from_cstr(rawFilterText), slot, slot, position,
+                    rawFilterSpan, slot, slot, position,
                     &slotSurface, &hasSlotSurface, slotImpProps.test_bit(prop::PROP_BOX_SHADOW),
                     manager, setupInput, geometry[2], geometry[3], stageWidth, stageHeight,
                     &eff, isText);
+                // Axiom G4: Scoped Backdrop Adjustment Layer (`type: "adjustment"` OR `backdrop-filter`)
+                bool hasBackdropFilter = false;
+                if (eff.has(prop::PROP_BACKDROP_FILTER)) {
+                    hasBackdropFilter = compileCssFilterToSpec(
+                        eff.span(prop::PROP_BACKDROP_FILTER), slot, slot, position,
+                        nullptr, nullptr, false,
+                        manager, setupInput, geometry[2], geometry[3], stageWidth, stageHeight,
+                        nullptr, false);
+                }
+                if (isAdjustment || hasBackdropFilter) {
+                    Spec &adjSp = position->specs().mut(slot);
+                    adjSp.flags |= spec_f::ADJUSTMENT;
+                    adjSp.rehash();
+                    cn::set_spec(position->ctrl(slot), true);
+                }
             }
             if (hasSlotSurface) {
                 position->set_slot_surface(slot, slotSurface);
@@ -14295,10 +14142,9 @@ void main() {
                 if (mediaType == MediaType::Text && hasContent)
                 {
                     u32 cs = 0u, ce = 0u;
-                    if ((json.field(itemStart, "content", cs, ce) || json.field(itemStart, "text", cs, ce)) &&
-                        json.readStringValue(cs, ce, baseTextBuf.data(), static_cast<u32>(baseTextBuf.size())))
+                    if (json.field(itemStart, "content", cs, ce) || json.field(itemStart, "text", cs, ce))
                     {
-                        baseTextLen = static_cast<u32>(std::strlen(baseTextBuf.data()));
+                        (void)json.readStringValue(cs, ce, baseTextBuf.data(), static_cast<u32>(baseTextBuf.size()), baseTextLen);
                     }
                 }
 
@@ -14374,17 +14220,18 @@ void main() {
                 if (mediaType == MediaType::Text && !useTextFlow)
                 {
                     MultiArray<char, MAX_TEMPLATE_NAME> fontFamilyStr;
-                    resolveItemFontFamilyCstr(json, itemStart, effFontFamilyStr, hasEffFontFamily, fontFamilyStr.data(), static_cast<u32>(fontFamilyStr.size()));
+                    u32 fontFamilyLen = 0u;
+                    resolveItemFontFamily(json, itemStart, effFontFamilySpan, hasEffFontFamily, fontFamilyStr.data(), static_cast<u32>(fontFamilyStr.size()), &fontFamilyLen);
                     const auto &stepArena = position->steps();
                     if (stepArena.has_steps(slot))
                     {
                         u32 initLen = 0u;
                         const char *initStr = stepArena.get_step_utf8(slot, 0u, initLen);
-                        stageOrApplyTextSource_(render, slot, initStr, initLen, fontFamilyStr.data());
+                        stageOrApplyTextSource_(render, slot, initStr, initLen, fontFamilyStr.data(), fontFamilyLen);
                     }
                     else
                     {
-                        stageOrApplyTextSource_(render, slot, baseTextBuf.data(), baseTextLen, fontFamilyStr.data());
+                        stageOrApplyTextSource_(render, slot, baseTextBuf.data(), baseTextLen, fontFamilyStr.data(), fontFamilyLen);
                     }
                 }
             }
@@ -14396,17 +14243,17 @@ void main() {
             }
             if (!hasTracks && mediaType == MediaType::Text && !useTextFlow && hasContent)
             {
-                u32 cs = 0, ce = 0;
+                u32 cs = 0, ce = 0, len = 0u;
                 const bool gotText = json.field(itemStart, "content", cs, ce) ||
                                      json.field(itemStart, "text", cs, ce);
                 if (gotText &&
-                    json.readStringValue(cs, ce, contentScratch.data(), static_cast<u32>(contentScratch.size())))
+                    json.readStringValue(cs, ce, contentScratch.data(), static_cast<u32>(contentScratch.size()), len))
                 {
-                    const u32 len = static_cast<u32>(std::strlen(contentScratch.data()));
                     MultiArray<char, MAX_TEMPLATE_NAME> fontFamilyStr;
-                    resolveItemFontFamilyCstr(json, itemStart, effFontFamilyStr, hasEffFontFamily, fontFamilyStr.data(), static_cast<u32>(fontFamilyStr.size()));
+                    u32 fontFamilyLen = 0u;
+                    resolveItemFontFamily(json, itemStart, effFontFamilySpan, hasEffFontFamily, fontFamilyStr.data(), static_cast<u32>(fontFamilyStr.size()), &fontFamilyLen);
                     const u64 newContentHash = MerkleDiff<MAX_TIMELINE_SLOTS>::hash_span_64(
-                        contentScratch.data(), len, hash31_str(fontFamilyStr.data())
+                        contentScratch.data(), len, hash31_bytes(fontFamilyStr.data(), fontFamilyLen)
                     );
                     activeTextHash[slot] = newContentHash;
 
@@ -14443,13 +14290,14 @@ void main() {
                     if (needsShape)
                     {
                         report.textShapeDirtyBB.set_bit(slot);
-                        stageOrApplyTextSource_(render, slot, contentScratch.data(), len, fontFamilyStr.data());
+                        stageOrApplyTextSource_(render, slot, contentScratch.data(), len, fontFamilyStr.data(), fontFamilyLen);
                     }
                 }
             }
             u32 colorsStart = 0, colorsEnd = 0;
             if (json.field(itemStart, "colors", colorsStart, colorsEnd) && json.isArray(colorsStart, colorsEnd))
             {
+                prop::Bag bassColBag;
                 u32 colorCount = 0;
                 u32 colCursor = colorsStart + 1;
                 while (colCursor < colorsEnd && colorCount < MAX_BASS_COLORS)
@@ -14457,16 +14305,15 @@ void main() {
                     u32 cStart = 0, cEnd = 0;
                     if (!json.nextArrayValue(colCursor, colorsEnd, cStart, cEnd) || !json.isObject(cStart, cEnd))
                         break;
-                    SceneStyleValue bgVal, txtVal;
-                    findSceneStyleProperty<prop::PROP_BACKGROUND_COLOR>(json, cStart, cEnd, bgVal);
-                    if (!bgVal.found)
-                        findSceneStyleProperty<prop::PROP_BACKGROUND>(json, cStart, cEnd, bgVal);
-                    findSceneStyleProperty<prop::PROP_COLOR>(json, cStart, cEnd, txtVal);
-                    const u32 bgHex = bgVal.found
-                                          ? parseStagedTimelineColor(manager, setupInput, bgVal.text.data(), RGBA_OPAQUE_BLACK)
+                    scanScenePropsSinglePass<false>(json, cStart, cEnd, bassColBag);
+                    const prop::Id bBgPid = bassColBag.has(prop::PROP_BACKGROUND_COLOR)
+                        ? prop::PROP_BACKGROUND_COLOR
+                        : (bassColBag.has(prop::PROP_BACKGROUND) ? prop::PROP_BACKGROUND : prop::INVALID_PROPERTY_ID);
+                    const u32 bgHex = (bBgPid != prop::INVALID_PROPERTY_ID)
+                                          ? parseStagedTimelineColor(manager, setupInput, bassColBag.span<false>(bBgPid), RGBA_OPAQUE_BLACK)
                                           : RGBA_OPAQUE_BLACK;
-                    const u32 txtHex = txtVal.found
-                                           ? parseStagedTimelineColor(manager, setupInput, txtVal.text.data(), RGBA_OPAQUE_WHITE)
+                    const u32 txtHex = bassColBag.has(prop::PROP_COLOR)
+                                           ? parseStagedTimelineColor(manager, setupInput, bassColBag.span<false>(prop::PROP_COLOR), RGBA_OPAQUE_WHITE)
                                            : RGBA_OPAQUE_WHITE;
                     position->set_bass_color(slot, colorCount, bgHex, txtHex);
                     ++colorCount;
@@ -14516,7 +14363,7 @@ void main() {
             }
             if (fxStatus == timeline::runtime::RUNTIME_LOAD_OK)
             {
-                const char *filterText = (rawFilterText && !filterCompiledViaSpec) ? rawFilterText : nullptr;
+                const char *filterText = (!rawFilterSpan.empty() && !filterCompiledViaSpec) ? rawFilterSpan.data : nullptr;
                 const auto* prevFx = rtRef.item(slot);
                 const bool hadFx = (prevFx != nullptr && prevFx->effect != EffectKind::None);
                 const bool hasNewFx = isEffect || (filterText != nullptr && filterText[0] != '\0');
@@ -14561,30 +14408,36 @@ void main() {
             }
             // Control Framework wiring: attach .effects[], link VisualTree, fire HK_CREATE
             compileCtrlEffectsArray(json, itemStart, itemEnd, slot, isEffect, *position, &rootCurves);
-            // Axiom E2: Porter-Duff Boolean Composite & Leaf mix-blend-mode -> SSOT Spec::blendVal
+            // Axiom E2 + G4: Porter-Duff Boolean Composite, Compositional Luma Track Matte (G1 o E2) & mix-blend-mode
             if (!isEffect && mediaType != MediaType::Audio && mediaType != MediaType::None)
             {
-                u8 leafBlend = 0u;
+                u8 compOp = 0u;
                 if (eff.has(prop::PROP_COMPOSITE))
                 {
-                    leafBlend = parse_blend(eff.cstr(prop::PROP_COMPOSITE));
+                    compOp = composite_op_from_hash(eff.hash_canon<false>(prop::PROP_COMPOSITE));
                 }
                 else if (cs_composite_op(cSpan) != 0u)
                 {
-                    leafBlend = cs_composite_op(cSpan);
+                    compOp = cs_composite_op(cSpan);
                 }
                 else if (eff.has(prop::PROP_BLEND_MODE))
                 {
-                    leafBlend = parse_blend(eff.cstr(prop::PROP_BLEND_MODE));
+                    compOp = composite_op_from_hash(eff.hash_canon<false>(prop::PROP_BLEND_MODE));
                 }
-                if (leafBlend != 0u)
+                const u8 leafBlend = composite_blend(compOp);
+                const u8 lumaMode  = composite_luma_mode(compOp);
+                if (leafBlend != 0u || lumaMode != composite_luma::NONE)
                 {
+                    if (lumaMode != composite_luma::NONE)
+                    {
+                        (void)admitLumaTransferToSpec(*position, slot, slot, lumaMode == composite_luma::INV_LUMA);
+                    }
                     Spec &sp = position->specs().mut(slot);
-                    if (sp.blendVal != static_cast<u8>(Blend::Shader))
+                    if (leafBlend != 0u && sp.blendVal != static_cast<u8>(Blend::Shader))
                     {
                         sp.blendVal = leafBlend;
-                        sp.rehash();
                     }
+                    sp.rehash();
                 }
             }
             {
@@ -14679,6 +14532,7 @@ void main() {
             const auto &fxReg = effect_registry::EffectRegistry::instance();
             auto &fxArena = position->fx_arena();
 
+            prop::Bag divBag;
             for (u32 g = 0u; g < sceneGroupContextCount; ++g)
             {
                 const SceneGroupContext &gc = sceneGroupContexts[g];
@@ -14704,25 +14558,38 @@ void main() {
                     (static_cast<Key>(gd.blendMode) << 16) ^
                     static_cast<Key>(static_cast<u8>(gd.clipShape)));
 
+                const bool hasDivSrc = (sourceJsonPtr_ != nullptr && sourceJsonLen_ > 0u &&
+                                        sg_src_end(gc) > sg_src_start(gc) && sg_src_end(gc) <= sourceJsonLen_);
+                const bool divHasFx    = (gd.isoFlags & timeline::GRP_ISO_HAS_FX) != 0u;
+                const bool divHasXform = (gd.isoFlags & timeline::GRP_ISO_DYNAMIC_XFORM) != 0u ||
+                                         (gd.extraFlags & timeline::GRP_EX_HAS_STATIC_XFORM) != 0u;
+                if (hasDivSrc && (divHasFx || divHasXform))
+                {
+                    scanScenePropsSinglePass<false>(sourceJson, sg_src_start(gc), sg_src_end(gc), divBag);
+                }
+
                 // Compile div-attached effects: [...] and CSS filter(...) into dedicated Spec slot (totalSpans + g)
                 const u32 divSpecSlot = slot + g;
                 position->specs().clear_slot(divSpecSlot);
-                if ((gd.isoFlags & timeline::GRP_ISO_HAS_FX) != 0u &&
-                    sourceJsonPtr_ != nullptr && sourceJsonLen_ > 0u &&
-                    sg_src_end(gc) > sg_src_start(gc) && sg_src_end(gc) <= sourceJsonLen_)
+                if (divHasFx && hasDivSrc)
                 {
                     compileEffectsArrayInto(
                         sourceJson, sg_src_start(gc),
                         [&](u32 h) noexcept -> u16 { return fxArena.instantiate_by_hash_or_builtin(h); },
                         *position, divSpecSlot, nullptr, effect_catalog::FxArena::kInvalidSlot, 0u, nullptr, &rootCurves);
-                    SceneStyleValue divFiltVal{};
-                    findSceneStyleProperty<prop::PROP_FILTER>(sourceJson, sg_src_start(gc), sg_src_end(gc), divFiltVal);
-                    if (divFiltVal.found && divFiltVal.text[0])
+                    if (divBag.has(prop::PROP_FILTER))
                     {
                         compileCssFilterToSpec(
-                            StringSpan::from_cstr(divFiltVal.text.data()),
+                            divBag.span<false>(prop::PROP_FILTER),
                             divSpecSlot, INVALID_U32, position, nullptr, nullptr, false,
                             manager, setupInput, gd.localW, gd.localH, stageWidth, stageHeight);
+                    }
+                    if ((gd.extraFlags & (timeline::GRP_EX_LUMA_MATTE | timeline::GRP_EX_INV_LUMA_MATTE)) != 0u)
+                    {
+                        (void)admitLumaTransferToSpec(
+                            *position, divSpecSlot, INVALID_U32,
+                            (gd.extraFlags & timeline::GRP_EX_INV_LUMA_MATTE) != 0u);
+                        position->specs().mut(divSpecSlot).rehash();
                     }
                     const Spec *sp = position->specs().at(divSpecSlot);
                     if (sp && sp->gpuFxCount > 0u)
@@ -14772,10 +14639,7 @@ void main() {
                 const u16 addedGid = scopeArena.add_group(gd);
 
                 // Compile div-level static/dynamic transform, spin, and keyframes into 32B GroupAnimTrack (SSOT: baseOpacity in GroupDesc)
-                if (((gd.isoFlags & timeline::GRP_ISO_DYNAMIC_XFORM) != 0u ||
-                     (gd.extraFlags & timeline::GRP_EX_HAS_STATIC_XFORM) != 0u) &&
-                    sourceJsonPtr_ != nullptr && sourceJsonLen_ > 0u &&
-                    sg_src_end(gc) > sg_src_start(gc) && sg_src_end(gc) <= sourceJsonLen_)
+                if (divHasXform && hasDivSrc)
                 {
                     timeline::GroupAnimTrack tr = timeline::make_group_anim_default();
                     GroupTimeWindow tw{};
@@ -14798,20 +14662,18 @@ void main() {
                     double spVal = 0.0;
                     if (sourceJson.numberField(sg_src_start(gc), "spin", spVal) && std::isfinite(spVal))
                         tr[1].y = static_cast<float>(spVal);
-                    SceneStyleValue rotV{}, sclV{}, xfV{};
-                    findSceneStyleProperty<prop::PROP_ROTATE>(sourceJson, sg_src_start(gc), sg_src_end(gc), rotV);
-                    findSceneStyleProperty<prop::PROP_SCALE>(sourceJson, sg_src_start(gc), sg_src_end(gc), sclV);
-                    findSceneStyleProperty<prop::PROP_TRANSFORM>(sourceJson, sg_src_start(gc), sg_src_end(gc), xfV);
-                    if (rotV.found && rotV.text[0])
-                        tr[0].z = static_cast<float>(std::strtod(rotV.text.data(), nullptr));
+                    const bool hasDivRot = divBag.has(prop::PROP_ROTATE);
+                    if (hasDivRot)
+                        tr[0].z = static_cast<float>(divBag.lead_num(prop::PROP_ROTATE, 0.0));
                     double bsx = 1.0, bsy = 1.0;
-                    if (sclV.found && sclV.text[0])
-                        parse_css_scale_property(StringSpan::from_cstr(sclV.text.data()), bsx, bsy);
-                    if (xfV.found && xfV.text[0])
+                    if (divBag.has(prop::PROP_SCALE))
+                        parse_css_scale_property(divBag.span<false>(prop::PROP_SCALE), bsx, bsy);
+                    if (divBag.has(prop::PROP_TRANSFORM))
                     {
-                        parse_css_transform_scale(StringSpan::from_cstr(xfV.text.data()), bsx, bsy);
+                        const StringSpan xfSp = divBag.span<false>(prop::PROP_TRANSFORM);
+                        parse_css_transform_scale(xfSp, bsx, bsy);
                         double xRot = 0.0;
-                        if (!rotV.found && extractRotateDegFromTransformCstr(xfV.text.data(), xRot))
+                        if (!hasDivRot && extractRotateDegFromTransform(xfSp, xRot))
                             tr[0].z = static_cast<float>(xRot);
                     }
                     tr[0].w = static_cast<float>(bsx);
@@ -14842,9 +14704,10 @@ void main() {
                         u32 gKs = 0u, gKe = 0u, gArrS = 0u, gArrE = 0u;
                         while (sourceJson.nextObjectField(dCur, dTrE, gKs, gKe, gArrS, gArrE))
                         {
-                            if (!sourceJson.readStringValue(gKs, gKe, gKey.data(), static_cast<u32>(gKey.size()))) continue;
+                            u32 gKeyLen = 0u;
+                            if (!sourceJson.readStringValue(gKs, gKe, gKey.data(), static_cast<u32>(gKey.size()), gKeyLen)) continue;
                             if (!sourceJson.isArray(gArrS, gArrE)) continue;
-                            const prop::KeyPack kp = prop::resolve_key(StringSpan::from_cstr(gKey.data()));
+                            const prop::KeyPack kp = prop::resolve_key(StringSpan{gKey.data(), gKeyLen});
                             const prop::Id pid = prop::key_is_single(kp) ? prop::key_lane0(kp) : prop::INVALID_PROPERTY_ID;
                             if (pid >= prop::STANDARD_PROP_COUNT) continue;
 
@@ -14867,11 +14730,8 @@ void main() {
                             Mask<u64[timeline::GroupTrackBlock::kRegBlocks]> gMask{};
                             MultiArray<char, 128> vStr{};
                             auto readDivStr = [&](u32 vs, u32 ve, u32 &outL) noexcept -> bool {
-                                if (sourceJson.readStringValue(vs, ve, vStr.data(), static_cast<u32>(vStr.size())))
-                                {
-                                    outL = static_cast<u32>(std::strlen(vStr.data()));
+                                if (sourceJson.readStringValue(vs, ve, vStr.data(), static_cast<u32>(vStr.size()), outL))
                                     return true;
-                                }
                                 u32 used = 0u;
                                 if (sourceJson.copySpan(vs, ve, vStr.data(), static_cast<u32>(vStr.size()), used) && used < vStr.size())
                                 {
@@ -15117,7 +14977,7 @@ void main() {
     }
 
     void stageOrApplyTextSource_(
-        Render& render, u32 slot, const char* utf8, u32 utf8Len, const char* fontFamily
+        Render& render, u32 slot, const char* utf8, u32 utf8Len, const char* fontFamily, u32 famLen
     ) noexcept
     {
         if (!ingStagedMode_)
@@ -15126,7 +14986,6 @@ void main() {
             render.ensure_slot_text_shaped(slot, 1.0f);
             return;
         }
-        const u32 famLen = (fontFamily && fontFamily[0]) ? static_cast<u32>(std::strlen(fontFamily)) : 0u;
         const u32 needChars = ingStagedTextCharUsed_ + utf8Len + 1u + famLen + 1u;
         if (needChars > ingStagedTextChars_.capacity()) [[unlikely]]
             ingStagedTextChars_.ensure_zeroed(needChars);

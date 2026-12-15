@@ -165,12 +165,9 @@ public:
 
     void clear() noexcept;
 
-    u16 compile(const char* src, u32 len, u8 hintHook = static_cast<u8>(HK_NB)) noexcept;
-    [[nodiscard]] inline u16 compile(const char* src, u8 hintHook = static_cast<u8>(HK_NB)) noexcept {
-        if (!src) return 0u;
-        u32 n = 0u;
-        while (src[n]) ++n;
-        return compile(src, n, hintHook);
+    u16 compile(const char* src, u32 len, u8 hintHook) noexcept;
+    [[nodiscard]] inline u16 compile(StringSpan src, u8 hintHook = static_cast<u8>(HK_NB)) noexcept {
+        return compile(src.data, src.length, hintHook);
     }
 
     [[nodiscard]] const Tape* at(u16 id) const noexcept;

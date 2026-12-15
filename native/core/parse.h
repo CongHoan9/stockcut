@@ -3,6 +3,7 @@
 // ============================================================================
 #pragma once
 #include "types.h"
+#include "hash.h"
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -19,6 +20,9 @@ namespace stockcut
         u32         length = 0;
 
         constexpr StringSpan() noexcept = default;
+        template <usize N>
+        constexpr StringSpan(const char (&lit)[N]) noexcept
+            : data(lit), length(static_cast<u32>(N - 1u)) {}
         constexpr StringSpan(const char* ptr, u32 len) noexcept
             : data(ptr ? ptr : ""), length(ptr ? len : 0u) {}
         constexpr StringSpan(const char* first, const char* last) noexcept
@@ -28,9 +32,7 @@ namespace stockcut
         static constexpr StringSpan from_cstr(const char* s) noexcept
         {
             if (!s) return {};
-            u32 len = 0;
-            while (s[len]) ++len;
-            return {s, len};
+            return {s, static_cast<u32>(__builtin_strlen(s))};
         }
 
         [[nodiscard]] constexpr bool empty() const noexcept { return length == 0; }
@@ -130,47 +132,78 @@ namespace stockcut
         return s;
     }
 
-    // Universal CSS Length & Math Law (Zero-Allocation, Table-Driven 26 W3C Units + calc/min/max/clamp)
+    // Universal CSS Length & Math Law (Zero-Allocation, O(1) Compile-Time LUT for 30 W3C Units + calc/min/max/clamp)
     namespace detail {
         enum class UnitRef : u8 {
             Fixed = 0u, RefPct = 1u,
             ContW = 2u, ContH = 3u, CqMin = 4u, CqMax = 5u,
             StageW = 6u, StageH = 7u, VMin = 8u, VMax = 9u, Font = 10u
         };
-        struct UnitRule { const char* name; UnitRef ref; double scale; };
-        inline constexpr UnitRule kLengthUnits[] = {
-            {"",      UnitRef::Fixed,  1.0},
-            {"px",    UnitRef::Fixed,  1.0},
-            {"%",     UnitRef::RefPct, 0.01},
-            {"cqw",   UnitRef::ContW,  0.01},
-            {"cqi",   UnitRef::ContW,  0.01},
-            {"cqh",   UnitRef::ContH,  0.01},
-            {"cqb",   UnitRef::ContH,  0.01},
-            {"cqmin", UnitRef::CqMin,  0.01},
-            {"cqmax", UnitRef::CqMax,  0.01},
-            {"vw",    UnitRef::StageW, 0.01},
-            {"dvw",   UnitRef::StageW, 0.01},
-            {"svw",   UnitRef::StageW, 0.01},
-            {"lvw",   UnitRef::StageW, 0.01},
-            {"vh",    UnitRef::StageH, 0.01},
-            {"dvh",   UnitRef::StageH, 0.01},
-            {"svh",   UnitRef::StageH, 0.01},
-            {"lvh",   UnitRef::StageH, 0.01},
-            {"vmin",  UnitRef::VMin,   0.01},
-            {"vmax",  UnitRef::VMax,   0.01},
-            {"em",    UnitRef::Font,   1.0},
-            {"rem",   UnitRef::Font,   1.0},
-            {"ch",    UnitRef::Font,   0.5},
-            {"ex",    UnitRef::Font,   0.5},
-            {"cap",   UnitRef::Font,   0.72},
-            {"ic",    UnitRef::Font,   1.0},
-            {"pt",    UnitRef::Fixed,  96.0 / 72.0},
-            {"pc",    UnitRef::Fixed,  16.0},
-            {"in",    UnitRef::Fixed,  96.0},
-            {"cm",    UnitRef::Fixed,  96.0 / 2.54},
-            {"mm",    UnitRef::Fixed,  96.0 / 25.4},
-            {"q",     UnitRef::Fixed,  96.0 / 101.6}
+        struct UnitRule { UnitRef ref; double scale; };
+        inline constexpr UnitRule kLengthUnits[30] = {
+            {UnitRef::Fixed,  1.0},          //  0: px
+            {UnitRef::RefPct, 0.01},         //  1: %
+            {UnitRef::ContW,  0.01},         //  2: cqw
+            {UnitRef::ContW,  0.01},         //  3: cqi
+            {UnitRef::ContH,  0.01},         //  4: cqh
+            {UnitRef::ContH,  0.01},         //  5: cqb
+            {UnitRef::CqMin,  0.01},         //  6: cqmin
+            {UnitRef::CqMax,  0.01},         //  7: cqmax
+            {UnitRef::StageW, 0.01},         //  8: vw
+            {UnitRef::StageW, 0.01},         //  9: dvw
+            {UnitRef::StageW, 0.01},         // 10: svw
+            {UnitRef::StageW, 0.01},         // 11: lvw
+            {UnitRef::StageH, 0.01},         // 12: vh
+            {UnitRef::StageH, 0.01},         // 13: dvh
+            {UnitRef::StageH, 0.01},         // 14: svh
+            {UnitRef::StageH, 0.01},         // 15: lvh
+            {UnitRef::VMin,   0.01},         // 16: vmin
+            {UnitRef::VMax,   0.01},         // 17: vmax
+            {UnitRef::Font,   1.0},          // 18: em
+            {UnitRef::Font,   1.0},          // 19: rem
+            {UnitRef::Font,   0.5},          // 20: ch
+            {UnitRef::Font,   0.5},          // 21: ex
+            {UnitRef::Font,   0.72},         // 22: cap
+            {UnitRef::Font,   1.0},          // 23: ic
+            {UnitRef::Fixed,  96.0 / 72.0},  // 24: pt
+            {UnitRef::Fixed,  16.0},         // 25: pc
+            {UnitRef::Fixed,  96.0},         // 26: in
+            {UnitRef::Fixed,  96.0 / 2.54},  // 27: cm
+            {UnitRef::Fixed,  96.0 / 25.4},  // 28: mm
+            {UnitRef::Fixed,  96.0 / 101.6}  // 29: q
         };
+        inline constexpr MultiArray<u64, 64> kLengthUnitLut = build_hash_lut<64>(MultiArray<u64, 30>{{
+            (static_cast<u64>(fnv1a_32_norm("px"))    << 32) | 0ULL,
+            (static_cast<u64>(fnv1a_32_norm("%"))     << 32) | 1ULL,
+            (static_cast<u64>(fnv1a_32_norm("cqw"))   << 32) | 2ULL,
+            (static_cast<u64>(fnv1a_32_norm("cqi"))   << 32) | 3ULL,
+            (static_cast<u64>(fnv1a_32_norm("cqh"))   << 32) | 4ULL,
+            (static_cast<u64>(fnv1a_32_norm("cqb"))   << 32) | 5ULL,
+            (static_cast<u64>(fnv1a_32_norm("cqmin")) << 32) | 6ULL,
+            (static_cast<u64>(fnv1a_32_norm("cqmax")) << 32) | 7ULL,
+            (static_cast<u64>(fnv1a_32_norm("vw"))    << 32) | 8ULL,
+            (static_cast<u64>(fnv1a_32_norm("dvw"))   << 32) | 9ULL,
+            (static_cast<u64>(fnv1a_32_norm("svw"))   << 32) | 10ULL,
+            (static_cast<u64>(fnv1a_32_norm("lvw"))   << 32) | 11ULL,
+            (static_cast<u64>(fnv1a_32_norm("vh"))    << 32) | 12ULL,
+            (static_cast<u64>(fnv1a_32_norm("dvh"))   << 32) | 13ULL,
+            (static_cast<u64>(fnv1a_32_norm("svh"))   << 32) | 14ULL,
+            (static_cast<u64>(fnv1a_32_norm("lvh"))   << 32) | 15ULL,
+            (static_cast<u64>(fnv1a_32_norm("vmin"))  << 32) | 16ULL,
+            (static_cast<u64>(fnv1a_32_norm("vmax"))  << 32) | 17ULL,
+            (static_cast<u64>(fnv1a_32_norm("em"))    << 32) | 18ULL,
+            (static_cast<u64>(fnv1a_32_norm("rem"))   << 32) | 19ULL,
+            (static_cast<u64>(fnv1a_32_norm("ch"))    << 32) | 20ULL,
+            (static_cast<u64>(fnv1a_32_norm("ex"))    << 32) | 21ULL,
+            (static_cast<u64>(fnv1a_32_norm("cap"))   << 32) | 22ULL,
+            (static_cast<u64>(fnv1a_32_norm("ic"))    << 32) | 23ULL,
+            (static_cast<u64>(fnv1a_32_norm("pt"))    << 32) | 24ULL,
+            (static_cast<u64>(fnv1a_32_norm("pc"))    << 32) | 25ULL,
+            (static_cast<u64>(fnv1a_32_norm("in"))    << 32) | 26ULL,
+            (static_cast<u64>(fnv1a_32_norm("cm"))    << 32) | 27ULL,
+            (static_cast<u64>(fnv1a_32_norm("mm"))    << 32) | 28ULL,
+            (static_cast<u64>(fnv1a_32_norm("q"))     << 32) | 29ULL
+        }});
 
         struct MathEval {
             const char* p;
@@ -187,41 +220,33 @@ namespace stockcut
                 while (pos < len && is_ascii_space(p[pos])) ++pos;
             }
 
-            inline bool match_fn(const char* name) noexcept {
-                u32 k = 0u;
-                while (name[k]) {
-                    if (pos + k >= len || ascii_lower(p[pos + k]) != name[k]) return false;
-                    ++k;
+            template <usize N>
+            inline bool match_fn(const char (&name)[N]) noexcept {
+                constexpr u32 kLen = static_cast<u32>(N - 1u);
+                if (pos + kLen >= len || p[pos + kLen] != '(') return false;
+                for (u32 k = 0u; k < kLen; ++k) {
+                    if (ascii_lower(p[pos + k]) != name[k]) return false;
                 }
-                if (pos + k >= len || p[pos + k] != '(') return false;
-                pos += k + 1u;
+                pos += kLen + 1u;
                 return true;
             }
 
-            inline bool resolve_unit(const char* unit, double& number) const noexcept {
-                for (const auto& u : kLengthUnits) {
-                    u32 k = 0u;
-                    while (unit[k] && u.name[k] && unit[k] == u.name[k]) ++k;
-                    if (unit[k] == u.name[k]) {
-                        double basis = 1.0;
-                        switch (u.ref) {
-                            case UnitRef::Fixed:  basis = 1.0; break;
-                            case UnitRef::RefPct: basis = ref; break;
-                            case UnitRef::ContW:  basis = contW; break;
-                            case UnitRef::ContH:  basis = contH; break;
-                            case UnitRef::CqMin:  basis = (contW < contH) ? contW : contH; break;
-                            case UnitRef::CqMax:  basis = (contW > contH) ? contW : contH; break;
-                            case UnitRef::StageW: basis = stageW; break;
-                            case UnitRef::StageH: basis = stageH; break;
-                            case UnitRef::VMin:   basis = (stageW < stageH) ? stageW : stageH; break;
-                            case UnitRef::VMax:   basis = (stageW > stageH) ? stageW : stageH; break;
-                            case UnitRef::Font:   basis = (fontPx > 0.0) ? fontPx : 16.0; break;
-                        }
-                        number *= basis * u.scale;
-                        return true;
-                    }
-                }
-                return false;
+            inline bool resolve_unit(const char* unit, u32 uLen, double& number) const noexcept {
+                if (uLen == 0u) return true;
+                const u8 idx = probe_hash_lut<64>(kLengthUnitLut, fnv1a_32_norm_n(unit, uLen), 0xFFu);
+                if (idx >= 30u) return false;
+                const UnitRule& u = kLengthUnits[idx];
+                const double bases[11] = {
+                    1.0, ref, contW, contH,
+                    (contW < contH) ? contW : contH,
+                    (contW > contH) ? contW : contH,
+                    stageW, stageH,
+                    (stageW < stageH) ? stageW : stageH,
+                    (stageW > stageH) ? stageW : stageH,
+                    (fontPx > 0.0) ? fontPx : 16.0
+                };
+                number *= bases[static_cast<u32>(u.ref)] * u.scale;
+                return true;
             }
 
             inline bool eval_expr(double& out, u32 depth) noexcept {
@@ -342,7 +367,7 @@ namespace stockcut
                 }
                 unit[uLen] = '\0';
                 if (negative) number = -number;
-                if (!resolve_unit(unit, number)) return false;
+                if (!resolve_unit(unit, uLen, number)) return false;
                 out = number;
                 return true;
             }
@@ -574,7 +599,8 @@ namespace stockcut
             case 'i': return match_suffix(name, "image") ? MediaType::Image : MediaType::None;
             case 'p': return match_suffix(name, "path") ? MediaType::Path : MediaType::None;
             case 't': return match_suffix(name, "text") ? MediaType::Text : MediaType::None;
-            case 'a': return match_suffix(name, "audio") ? MediaType::Audio : MediaType::None;
+            case 'a': return match_suffix(name, "audio") ? MediaType::Audio
+                             : match_suffix(name, "adjustment") ? MediaType::Background : MediaType::None;
             case 'e': return MediaType::None; // Effect là autonomous struct Effect riêng biệt, không thuộc MediaType
             case 'b': return match_suffix(name, "background") ? MediaType::Background : MediaType::None;
             case 'd': return match_suffix(name, "div") ? MediaType::Background : MediaType::None;
@@ -608,9 +634,13 @@ namespace stockcut
             case 6:
                 return MediaType::None; // Effect là autonomous struct Effect riêng biệt, không thuộc MediaType
             case 10:
-                return (span.data[0]=='b' && span.data[1]=='a' && span.data[2]=='c' && span.data[3]=='k' &&
-                        span.data[4]=='g' && span.data[5]=='r' && span.data[6]=='o' && span.data[7]=='u' &&
-                        span.data[8]=='n' && span.data[9]=='d') ? MediaType::Background : MediaType::None;
+                if (span.data[0]=='b' && span.data[1]=='a' && span.data[2]=='c' && span.data[3]=='k' &&
+                    span.data[4]=='g' && span.data[5]=='r' && span.data[6]=='o' && span.data[7]=='u' &&
+                    span.data[8]=='n' && span.data[9]=='d') return MediaType::Background;
+                if (span.data[0]=='a' && span.data[1]=='d' && span.data[2]=='j' && span.data[3]=='u' &&
+                    span.data[4]=='s' && span.data[5]=='t' && span.data[6]=='m' && span.data[7]=='e' &&
+                    span.data[8]=='n' && span.data[9]=='t') return MediaType::Background;
+                return MediaType::None;
             default:
                 return MediaType::None;
         }

@@ -105,14 +105,16 @@ bool CutProject::do_edit<TEMPLATE>(const char* payload, u32 len, HistDirty* outD
                 if (!json.nextObjectField(cursor, len - 1, kStart, kEnd, vStart, vEnd)) break;
                 MultiArray<char, 48> key;
                 key[0] = '\0';
-                json.readStringValue(kStart, kEnd, key.data(), key.size());
+                u32 keyLen = 0u;
+                json.readStringValue(kStart, kEnd, key.data(), static_cast<u32>(key.size()), keyLen);
                 if (isReservedTemplateKey(key.data())) continue;
 
                 MultiArray<char, 64> val;
                 val[0] = '\0';
-                json.readStringValue(vStart, vEnd, val.data(), val.size());
+                u32 valLen = 0u;
+                json.readStringValue(vStart, vEnd, val.data(), static_cast<u32>(val.size()), valLen);
                 bool isImp = false;
-                const StringSpan cleanVal = strip_important_suffix(StringSpan::from_cstr(val.data()), isImp);
+                const StringSpan cleanVal = strip_important_suffix(StringSpan{val.data(), valLen}, isImp);
                 if (isImp && cleanVal.length < val.size()) {
                     std::memmove(val.data(), cleanVal.data, cleanVal.length);
                     val[cleanVal.length] = '\0';
@@ -128,7 +130,7 @@ bool CutProject::do_edit<TEMPLATE>(const char* payload, u32 len, HistDirty* outD
                     }
                 }
 
-                const prop::Id pId = prop::lookup(key.data());
+                const prop::Id pId = prop::lookup(StringSpan{key.data(), keyLen});
                 if (pId < TemplateNode::MAX_PROPS) {
                     if (isNum) {
                         target->set_defined_property<true>(pId, key.data(), val.data(), numVal, isImp);

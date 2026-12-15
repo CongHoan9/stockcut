@@ -189,45 +189,29 @@ struct alignas(32) Dyn {
 };
 static_assert(sizeof(Dyn) == 32 && std::is_standard_layout_v<Dyn>);
 
-// split: 0=Whole, 1=Word, 2=Char(Grapheme), 3=Line, 4=GridNxM, 5=PathSeg (0 switch, O(1) LUT!)
-consteval MultiArray<u64, 32> build_split_lut() noexcept {
-    constexpr MultiArray<u64, 12> kEntries = {{
-        (static_cast<u64>(ctrl_hash("word"))     << 32) | 1ULL,
-        (static_cast<u64>(ctrl_hash("words"))    << 32) | 1ULL,
-        (static_cast<u64>(ctrl_hash("char"))     << 32) | 2ULL,
-        (static_cast<u64>(ctrl_hash("chars"))    << 32) | 2ULL,
-        (static_cast<u64>(ctrl_hash("grapheme")) << 32) | 2ULL,
-        (static_cast<u64>(ctrl_hash("line"))     << 32) | 3ULL,
-        (static_cast<u64>(ctrl_hash("lines"))    << 32) | 3ULL,
-        (static_cast<u64>(ctrl_hash("grid"))     << 32) | 4ULL,
-        (static_cast<u64>(ctrl_hash("tile"))     << 32) | 4ULL,
-        (static_cast<u64>(ctrl_hash("tiles"))    << 32) | 4ULL,
-        (static_cast<u64>(ctrl_hash("seg"))      << 32) | 5ULL,
-        (static_cast<u64>(ctrl_hash("subpath"))  << 32) | 5ULL
-    }};
-    MultiArray<u64, 32> tbl{};
-    for (usize i = 0u; i < 12u; ++i) {
-        const u32 h = static_cast<u32>(kEntries[i] >> 32);
-        u32 idx = (h ^ (h >> 16)) & 31u;
-        while (tbl[idx] != 0ULL) idx = (idx + 1u) & 31u;
-        tbl[idx] = kEntries[i] | 0x100ULL;
-    }
-    return tbl;
-}
-inline constexpr MultiArray<u64, 32> kSplitLut = build_split_lut();
+// split: 0=Whole, 1=Word, 2=Char(Grapheme), 3=Line, 4=GridNxM, 5=PathSeg (Axiom H3 shared LUT!)
+inline constexpr MultiArray<u64, 32> kSplitLut = build_hash_lut<32>(MultiArray<u64, 12>{{
+    (static_cast<u64>(ctrl_hash("word"))     << 32) | 1ULL,
+    (static_cast<u64>(ctrl_hash("words"))    << 32) | 1ULL,
+    (static_cast<u64>(ctrl_hash("char"))     << 32) | 2ULL,
+    (static_cast<u64>(ctrl_hash("chars"))    << 32) | 2ULL,
+    (static_cast<u64>(ctrl_hash("grapheme")) << 32) | 2ULL,
+    (static_cast<u64>(ctrl_hash("line"))     << 32) | 3ULL,
+    (static_cast<u64>(ctrl_hash("lines"))    << 32) | 3ULL,
+    (static_cast<u64>(ctrl_hash("grid"))     << 32) | 4ULL,
+    (static_cast<u64>(ctrl_hash("tile"))     << 32) | 4ULL,
+    (static_cast<u64>(ctrl_hash("tiles"))    << 32) | 4ULL,
+    (static_cast<u64>(ctrl_hash("seg"))      << 32) | 5ULL,
+    (static_cast<u64>(ctrl_hash("subpath"))  << 32) | 5ULL
+}});
 
-[[nodiscard]] constexpr u8 parse_split(const char* s) noexcept {
-    if (!s || !s[0]) return 0u;
-    const u32 h = ctrl_hash(s);
-    u32 idx = (h ^ (h >> 16)) & 31u;
-    for (;;) {
-        const u64 e = kSplitLut[idx];
-        if (e == 0ULL) return 0u;
-        if (static_cast<u32>(e >> 32) == h) return static_cast<u8>(e & 0xFFu);
-        idx = (idx + 1u) & 31u;
-    }
+[[nodiscard]] constexpr u8 split_from_hash(u32 canonHash) noexcept {
+    return probe_hash_lut<32>(kSplitLut, canonHash, 0u);
 }
-static_assert(parse_split("word") == 1u && parse_split("grapheme") == 2u && parse_split("subpath") == 5u,
+[[nodiscard]] constexpr u8 split_from_span(StringSpan s) noexcept {
+    return split_from_hash(ctrl_hash_n(s.data, s.length));
+}
+static_assert(split_from_span("word") == 1u && split_from_span("grapheme") == 2u && split_from_span("subpath") == 5u,
               "kSplitLut compile-time verification");
 
 struct alignas(32) Rule {

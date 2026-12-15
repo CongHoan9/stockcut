@@ -790,20 +790,26 @@ public:
         return cursor_;
     }
 
-    inline bool push_next(const T& val) noexcept {
-        const bool canPush = (cursor_ < this->storage + MaxCount);
-        *cursor_ = val;
-        cursor_ += canPush;
-        return canPush;
+    template <bool Checked = true>
+    inline auto push_next(const T& val) noexcept {
+        if constexpr (Checked) {
+            const bool canPush = (cursor_ < this->storage + MaxCount);
+            *cursor_ = val;
+            cursor_ += canPush;
+            return canPush;
+        } else {
+            *cursor_++ = val;
+        }
     }
 
-    inline void push_next_fast(const T& val) noexcept {
-        *cursor_++ = val;
-    }
-
+    template <bool Checked = true>
     inline T* next_slot() noexcept {
         T* slot = cursor_;
-        cursor_ += (cursor_ < this->storage + MaxCount);
+        if constexpr (Checked) {
+            cursor_ += (cursor_ < this->storage + MaxCount);
+        } else {
+            ++cursor_;
+        }
         return slot;
     }
 
@@ -820,10 +826,6 @@ public:
         T* slot = cursor_;
         cursor_ += (cond && (cursor_ < this->storage + MaxCount));
         return slot;
-    }
-
-    inline T* next_slot_fast() noexcept {
-        return cursor_++;
     }
 
     template <bool Cond>

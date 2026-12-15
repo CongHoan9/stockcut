@@ -22,6 +22,7 @@
 #include "../geom/rect.h"
 #include "../cache/zobrist.h"
 #include "../geom/spatial.h"
+#include "../render/spec.h"
 #include <bit>
 #include <cassert>
 #include <cmath>
@@ -74,7 +75,9 @@ enum GroupExtraFlags : u8 {
     GRP_EX_HAS_PAINT_SURF   = 1u << 0,
     GRP_EX_OVERFLOW_HIDDEN  = 1u << 1,
     GRP_EX_HAS_STATIC_XFORM = 1u << 2,
-    GRP_EX_DYN_LAYOUT       = 1u << 3
+    GRP_EX_DYN_LAYOUT       = 1u << 3,
+    GRP_EX_LUMA_MATTE       = 1u << 4, // Axiom G4: Group inherits/uses BT.709 Luma -> Alpha matte before blend
+    GRP_EX_INV_LUMA_MATTE   = 1u << 5  // Axiom G4: Group inherits/uses Inverted BT.709 Luma -> Alpha matte before blend
 };
 
 enum class GroupExecTier : u8 {
@@ -515,9 +518,13 @@ struct ScopeArena {
                 const bool ownFxPullOk = !hasOwnFx || ((f & GRP_ISO_CAN_PULL_FUSE) != 0u);
                 const bool hasXform = ((f & GRP_ISO_DYNAMIC_XFORM) != 0u) ||
                                       ((gd.extraFlags & GRP_EX_HAS_STATIC_XFORM) != 0u);
+                const bool hasLumaMatte = (gd.extraFlags & (GRP_EX_LUMA_MATTE | GRP_EX_INV_LUMA_MATTE)) != 0u;
+                const bool annihilatesOut = blend_annihilates_outside(gd.blendMode);
                 const bool canPull =
                     ownFxPullOk &&
                     !hasXform &&
+                    !hasLumaMatte &&
+                    !annihilatesOut &&
                     ((f & (GRP_ISO_HAS_INNER_FX | GRP_ISO_HAS_COMPOSITE)) == 0u) &&
                     ((f & GRP_ISO_CHILD_ISOLATED) == 0u) &&
                     ((f & GRP_ISO_HAS_MULTIPASS_CHILD_FX) == 0u) &&

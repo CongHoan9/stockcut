@@ -401,17 +401,17 @@ struct alignas(64) EffectArena {
         return (schemaId != 0u) ? instantiate_from_schema(schemaId, targetSlot) : kInvalidSlot;
     }
 
-    [[nodiscard]] inline u16 instantiate_by_name(const char* name, u16 targetSlot = kInvalidSlot) noexcept {
-        return instantiate_by_hash(fnv1a_canon(name), targetSlot);
+    [[nodiscard]] inline u16 instantiate_by_name(StringSpan name, u16 targetSlot = kInvalidSlot) noexcept {
+        return instantiate_by_hash(fnv1a_canon_span(name), targetSlot);
     }
 
-    // Direct O(1) register & bit write (0 hash lookup)
+    // Direct O(1) register & bit write (0 hash lookup; slab bounds proven by instantiate_from_schema)
     inline bool set_reg_f32(u16 slot, u32 localRegIdx, float val) noexcept {
         if (slot >= instanceCount) return false;
         Fx& it = items[slot];
         if (localRegIdx >= it.floats()) return false;
         const u32 idx = it.roff() + localRegIdx;
-        if (idx >= regSlab.capacity()) return false;
+        assert(idx < regSlab.capacity());
         regSlab[idx] = val;
         it.or_flags(fx_h::F_DIRTY);
         return true;
@@ -422,14 +422,16 @@ struct alignas(64) EffectArena {
         const Fx& it = items[slot];
         if (localRegIdx >= it.floats()) return 0.0f;
         const u32 idx = it.roff() + localRegIdx;
-        return (idx < regSlab.capacity()) ? regSlab[idx] : 0.0f;
+        assert(idx < regSlab.capacity());
+        return regSlab[idx];
     }
 
     inline bool set_bit(u16 slot, u32 bitIdx, bool val) noexcept {
         if (slot >= instanceCount) return false;
         Fx& it = items[slot];
         const u32 wordIdx = bitIdx >> 6;
-        if (wordIdx >= it.bwords() || it.boff() + wordIdx >= bitSlab.capacity()) return false;
+        if (wordIdx >= it.bwords()) return false;
+        assert(it.boff() + wordIdx < bitSlab.capacity());
         const u64 mask = 1ULL << (bitIdx & 63u);
         if (val) bitSlab[it.boff() + wordIdx] |= mask;
         else     bitSlab[it.boff() + wordIdx] &= ~mask;
@@ -440,7 +442,8 @@ struct alignas(64) EffectArena {
     [[nodiscard]] inline u64 get_bits(u16 slot) const noexcept {
         if (slot >= instanceCount) return 0ULL;
         const Fx& it = items[slot];
-        return (it.boff() < bitSlab.capacity()) ? bitSlab[it.boff()] : 0ULL;
+        assert(it.boff() < bitSlab.capacity());
+        return bitSlab[it.boff()];
     }
 
     inline bool reset_instance_defaults(u16 slot) noexcept {
@@ -467,7 +470,7 @@ struct alignas(64) EffectArena {
         const auto* p = effect_registry::EffectRegistry::instance().find_param(it.schema(), paramCanonHash);
         if (!p) return false;
         const u32 base = it.roff() + static_cast<u32>(p->regOff);
-        if (base + p->compCount > regSlab.capacity()) return false;
+        assert(base + p->compCount <= regSlab.capacity());
 
         const float vals[4] = { v0, v1, v2, v3 };
         const u8 n = (compsProvided < p->compCount) ? compsProvided : p->compCount;
@@ -479,14 +482,14 @@ struct alignas(64) EffectArena {
 
     inline bool set_param_by_name(
         u16 slot,
-        const char* paramName,
+        StringSpan paramName,
         float v0,
         float v1 = 0.0f,
         float v2 = 0.0f,
         float v3 = 0.0f,
         u8 compsProvided = 1u
     ) noexcept {
-        return set_param_f32(slot, fnv1a_canon(paramName), v0, v1, v2, v3, compsProvided);
+        return set_param_f32(slot, fnv1a_canon_span(paramName), v0, v1, v2, v3, compsProvided);
     }
 
     [[nodiscard]] inline float get_param_f32(u16 slot, u32 paramCanonHash, u8 lane = 0u) const noexcept {
@@ -698,82 +701,78 @@ struct alignas(64) EffectArena {
 using FxArena = EffectArena<>;
 
 // ============================================================================
-// ZERO-ALLOC STACK VIEW FOR ctrl.effects[] (FxList — 0 HEAP, 0 OWNED DATA)
+// ZERO-ALLOC STACK VIEW FOR ctrl.effects[] (FxList — NON-NULL REFS, 0 GUARDS)
 // ============================================================================
 struct FxList {
-    FxArena* arena;
-    CtrlNode*          owner;
-    u16                ownerSlot;
+    FxArena&  arena;
+    CtrlNode& owner;
+    u16       ownerSlot;
 
-    [[nodiscard]] inline u8   count() const noexcept { return owner ? cn::fx_cnt(*owner) : 0u; }
+    [[nodiscard]] inline u8   count() const noexcept { return cn::fx_cnt(owner); }
     [[nodiscard]] inline bool empty() const noexcept { return count() == 0u; }
 
     inline u16 push_hash(u32 canonHash) noexcept {
-        if (!arena || !owner) return FxArena::kInvalidSlot;
-        const u16 fxSlot = arena->instantiate_by_hash_or_builtin(canonHash, ownerSlot);
+        const u16 fxSlot = arena.instantiate_by_hash_or_builtin(canonHash, ownerSlot);
         if (fxSlot == FxArena::kInvalidSlot) return fxSlot;
-        arena->attach(*owner, fxSlot, ownerSlot);
+        arena.attach(owner, fxSlot, ownerSlot);
         return fxSlot;
     }
-    inline u16 push(const char* name) noexcept { return push_hash(fnv1a_canon(name)); }
+    inline u16 push(StringSpan name) noexcept { return push_hash(fnv1a_canon_span(name)); }
 
     inline u16 spawn(u16 tapeId, const float* initParams = nullptr, u32 initParamCnt = 0u) noexcept {
-        if (!arena || !owner) return FxArena::kInvalidSlot;
-        const u16 fxSlot = arena->spawn(tapeId, ownerSlot, initParams, initParamCnt);
+        const u16 fxSlot = arena.spawn(tapeId, ownerSlot, initParams, initParamCnt);
         if (fxSlot == FxArena::kInvalidSlot) return fxSlot;
-        arena->attach(*owner, fxSlot, ownerSlot);
+        arena.attach(owner, fxSlot, ownerSlot);
         return fxSlot;
     }
 
     inline u16 insert_hash(u32 idx, u32 canonHash) noexcept {
-        if (!arena || !owner) return FxArena::kInvalidSlot;
-        const u16 fxSlot = arena->instantiate_by_hash_or_builtin(canonHash, ownerSlot);
+        const u16 fxSlot = arena.instantiate_by_hash_or_builtin(canonHash, ownerSlot);
         if (fxSlot == FxArena::kInvalidSlot) return fxSlot;
-        arena->insert_at(*owner, idx, fxSlot, ownerSlot);
+        arena.insert_at(owner, idx, fxSlot, ownerSlot);
         return fxSlot;
     }
-    inline u16 insert(u32 idx, const char* name) noexcept { return insert_hash(idx, fnv1a_canon(name)); }
+    inline u16 insert(u32 idx, StringSpan name) noexcept { return insert_hash(idx, fnv1a_canon_span(name)); }
 
     inline bool attach(u16 fxSlot) noexcept {
-        return (arena && owner) && arena->attach(*owner, fxSlot, ownerSlot);
+        return arena.attach(owner, fxSlot, ownerSlot);
     }
     inline bool remove(u32 idx) noexcept {
-        return (arena && owner) && arena->detach_at(*owner, idx);
+        return arena.detach_at(owner, idx);
     }
     inline bool remove_hash(u32 canonHash) noexcept {
-        if (!arena || !owner) return false;
-        const u16 fxSlot = arena->find_in(*owner, canonHash);
-        return (fxSlot != FxArena::kInvalidSlot) && arena->detach(*owner, fxSlot);
+        const u16 fxSlot = arena.find_in(owner, canonHash);
+        return (fxSlot != FxArena::kInvalidSlot) && arena.detach(owner, fxSlot);
     }
-    inline bool remove_name(const char* name) noexcept { return remove_hash(fnv1a_canon(name)); }
-    inline void clear() noexcept { if (arena && owner) arena->detach_all(*owner); }
+    inline bool remove_name(StringSpan name) noexcept { return remove_hash(fnv1a_canon_span(name)); }
+    inline void clear() noexcept { arena.detach_all(owner); }
 
     [[nodiscard]] inline u16 at(u32 idx) const noexcept {
-        return (arena && owner) ? arena->at(*owner, idx) : FxArena::kInvalidSlot;
+        return arena.at(owner, idx);
     }
     [[nodiscard]] inline u16 find_hash(u32 canonHash) const noexcept {
-        return (arena && owner) ? arena->find_in(*owner, canonHash) : FxArena::kInvalidSlot;
+        return arena.find_in(owner, canonHash);
     }
-    [[nodiscard]] inline u16 find(const char* name) const noexcept { return find_hash(fnv1a_canon(name)); }
+    [[nodiscard]] inline u16 find(StringSpan name) const noexcept { return find_hash(fnv1a_canon_span(name)); }
 
-    inline bool set(const char* fxName, const char* param, float v0, float v1 = 0.0f, float v2 = 0.0f, float v3 = 0.0f, u8 comps = 1u) noexcept {
+    inline bool set(StringSpan fxName, StringSpan param, float v0, float v1 = 0.0f, float v2 = 0.0f, float v3 = 0.0f, u8 comps = 1u) noexcept {
         const u16 fxSlot = find(fxName);
         return (fxSlot != FxArena::kInvalidSlot) &&
-               arena->set_param_by_name(fxSlot, param, v0, v1, v2, v3, comps);
+               arena.set_param_by_name(fxSlot, param, v0, v1, v2, v3, comps);
     }
-    [[nodiscard]] inline float get(const char* fxName, const char* param, u8 lane = 0u) const noexcept {
+    [[nodiscard]] inline float get(StringSpan fxName, StringSpan param, u8 lane = 0u) const noexcept {
         const u16 fxSlot = find(fxName);
         return (fxSlot != FxArena::kInvalidSlot)
-            ? arena->get_param_f32(fxSlot, fnv1a_canon(param), lane) : 0.0f;
+            ? arena.get_param_f32(fxSlot, fnv1a_canon_span(param), lane) : 0.0f;
     }
     inline bool set_hook(u32 idx, u16 hookId) noexcept {
         const u16 fxSlot = at(idx);
-        return (fxSlot != FxArena::kInvalidSlot) && arena->set_hook(fxSlot, hookId);
+        return (fxSlot != FxArena::kInvalidSlot) && arena.set_hook(fxSlot, hookId);
     }
 
     template <typename Fn>
     inline void for_each(Fn&& fn) const noexcept {
-        if (arena && owner) arena->for_each_in(*owner, fn);
+        arena.for_each_in(owner, fn);
     }
 };
 

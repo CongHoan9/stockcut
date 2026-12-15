@@ -132,9 +132,6 @@ public:
     [[nodiscard]] [[gnu::always_inline]] inline u32 capacity_slots() const noexcept {
         return scene_->capacity_slots();
     }
-    [[nodiscard]] [[gnu::always_inline]] inline u32 clamp_slot(u32 slot) const noexcept {
-        return scene_->clamp_slot(slot);
-    }
 
     inline void ensure_horner_capacity(u32 needed) const noexcept {
         if (needed <= cache_.horner.capacity()) [[likely]] return;
@@ -427,7 +424,7 @@ public:
     [[nodiscard]] inline const TextBlock& base_slot_block(u32 slot) const noexcept { assert(slot < capacity_slots()); return scene_->blocks[slot]; }
     [[nodiscard]] inline TextBlock&       slot_block(u32 slot) noexcept            { assert(slot < capacity_slots()); return cache_.blocks[slot]; }
     [[nodiscard]] inline const TextBlock& slot_block(u32 slot) const noexcept      { assert(slot < capacity_slots()); return cache_.blocks[slot]; }
-    [[nodiscard]] inline const TextBlock& slot_text_block(u32 slot) const noexcept { return cache_.blocks[clamp_slot(slot)]; }
+    [[nodiscard]] inline const TextBlock& slot_text_block(u32 slot) const noexcept { return cache_.blocks[slot]; }
     [[nodiscard]] inline const TextBlock* slot_blocks_arena() const noexcept       { return cache_.blocks.data(); }
     [[nodiscard]] inline const TextBlock* text_params_arena() const noexcept       { return cache_.blocks.data(); }
 
@@ -464,10 +461,10 @@ public:
     }
 
     [[nodiscard]] [[gnu::always_inline]] inline bool has_surface(u32 slot) const noexcept {
-        return scene_->surfaces.has(clamp_slot(slot));
+        return scene_->surfaces.has(slot);
     }
     [[nodiscard]] [[gnu::always_inline]] inline const Surface* find_surface(u32 slot) const noexcept {
-        const u32 s = clamp_slot(slot);
+        const u32 s = slot;
         if (srow(SceneT::SurfAnim).test_bit(s)) {
             if (const Surface* c = cache_.surfaces.find(s)) return c;
         }
@@ -489,7 +486,7 @@ public:
     }
 
     inline void clear_slot_surface(u32 slot) noexcept {
-        const u32 s = clamp_slot(slot);
+        const u32 s = slot;
         scene_->surfaces.erase(s);
         scene_->clear_surf_tracks(s);
         cache_.surfaces.erase(s);
@@ -498,7 +495,7 @@ public:
 
     inline void set_slot_surface(u32 slot, const Surface& s) noexcept {
         ensure_slot_capacity(slot + 1u);
-        const u32 slIdx = clamp_slot(slot);
+        const u32 slIdx = slot;
         scene_->surfaces.ensure_slot(slIdx, surf::make_default(), 16u) = s;
         if (cache_.surfaces.has(slIdx)) cache_.surfaces.ensure_slot(slIdx, s, 8u) = s;
         scene_->bump_slot(slIdx);
@@ -519,7 +516,7 @@ public:
     ) noexcept {
         if (!frames || count == 0u) return;
         ensure_slot_capacity(slot + 1u);
-        const u32 s = clamp_slot(slot);
+        const u32 s = slot;
         if (resetChain || !scene_->surfaces.has(s)) {
             set_slot_surface(s, baseSurf);
         }
@@ -622,21 +619,21 @@ public:
 
     inline void set_slot_top_level(u32 slot, u16 topLevel, bool isGroupChild) noexcept {
         ensure_slot_capacity(slot + 1u);
-        const u32 s = clamp_slot(slot);
+        const u32 s = slot;
         regime_->slots[s].topLevelIndex = topLevel;
         regime_->slots[s].isGroupChild  = isGroupChild ? 1u : 0u;
     }
-    [[nodiscard]] inline u16  slot_top_level(u32 slot) const noexcept      { return regime_->slots[clamp_slot(slot)].topLevelIndex; }
-    [[nodiscard]] inline bool slot_is_group_child(u32 slot) const noexcept { return regime_->slots[clamp_slot(slot)].isGroupChild != 0u; }
+    [[nodiscard]] inline u16  slot_top_level(u32 slot) const noexcept      { return regime_->slots[slot].topLevelIndex; }
+    [[nodiscard]] inline bool slot_is_group_child(u32 slot) const noexcept { return regime_->slots[slot].isGroupChild != 0u; }
     inline void               set_top_level_count(u32 count) noexcept      { scene_->topCount = count; }
     [[nodiscard]] inline u32  get_top_level_count() const noexcept         { return scene_->topCount; }
 
     [[nodiscard]] inline i32 effective_order_key(u32 slot) const noexcept {
-        return scene_->effective_order_key(clamp_slot(slot));
+        return scene_->effective_order_key(slot);
     }
     inline void set_slot_order_key(u32 slot, i32 orderKey) noexcept {
         ensure_slot_capacity(slot + 1u);
-        const u32 s   = clamp_slot(slot);
+        const u32 s   = slot;
         const bool inZ = rrow(RegimeT::Visual).test_bit(s);
         if (inZ) remove_z_slot(*scene_, *regime_, s, batchDepth_);
         scene_->orderKey[s] = orderKey;
@@ -768,14 +765,14 @@ public:
     // ------------------------------------------------------------------------
     // Control Tree, Lifecycle Hooks & Scene Arenas
     // ------------------------------------------------------------------------
-    [[nodiscard]] inline CtrlNode&       ctrl(u32 slot) noexcept       { ensure_slot_capacity(slot + 1u); return scene_->ctrls[clamp_slot(slot)]; }
-    [[nodiscard]] inline const CtrlNode& ctrl(u32 slot) const noexcept { return scene_->ctrls[clamp_slot(slot)]; }
+    [[nodiscard]] inline CtrlNode&       ctrl(u32 slot) noexcept       { ensure_slot_capacity(slot + 1u); return scene_->ctrls[slot]; }
+    [[nodiscard]] inline const CtrlNode& ctrl(u32 slot) const noexcept { return scene_->ctrls[slot]; }
     [[nodiscard]] inline CtrlNode&       root_ctrl() noexcept          { return scene_->rootCtrl; }
     [[nodiscard]] inline const CtrlNode& root_ctrl() const noexcept    { return scene_->rootCtrl; }
 
     inline void set_ctrl_type(u32 slot, u16 typeId) noexcept {
         ensure_slot_capacity(slot + 1u);
-        const u32 s = clamp_slot(slot);
+        const u32 s = slot;
         CtrlNode& n = scene_->ctrls[s];
         cn::set_type_id(n, typeId);
         u32 hks = 0u, deps = 0u;
@@ -795,7 +792,7 @@ public:
         touch();
     }
     [[nodiscard]] inline u16 ctrl_type(u32 slot) const noexcept {
-        return cn::type_id(scene_->ctrls[clamp_slot(slot)]);
+        return cn::type_id(scene_->ctrls[slot]);
     }
 
     inline void unlink_child(u32 childSlot) noexcept {
@@ -805,7 +802,7 @@ public:
     inline void link_child(u32 parentSlot, u32 childSlot, void* addArg = nullptr) noexcept {
         ensure_slot_capacity(childSlot + 1u);
         if (parentSlot != ROOT_SLOT_SENTINEL) ensure_slot_capacity(parentSlot + 1u);
-        const u32 c = clamp_slot(childSlot);
+        const u32 c = childSlot;
         if (const CtrlNode* par = scene_->link_child_node(parentSlot, c)) {
             if (parentSlot != ROOT_SLOT_SENTINEL && cn::has_hook(*par, HK_ADD)) {
                 fire_hook(parentSlot, HK_ADD, static_cast<double>(timeMs_), addArg, c);
@@ -840,15 +837,15 @@ public:
     [[nodiscard]] [[gnu::always_inline]] inline const curve_path::CurveArena&     curves() const noexcept       { return scene_->curves; }
 
     inline void set_slot_text_pad(u32 slot, const box::BoxPad& pad) noexcept {
-        const u32 s = clamp_slot(slot);
+        const u32 s = slot;
         if (box::pad_any(pad)) scene_->textPads.ensure_slot(s, box::BoxPad{}) = pad;
         else                   scene_->textPads.erase(s);
     }
     [[nodiscard]] [[gnu::always_inline]] inline bool has_text_pad(u32 slot) const noexcept {
-        return scene_->textPads.has(clamp_slot(slot));
+        return scene_->textPads.has(slot);
     }
     [[nodiscard]] [[gnu::always_inline]] inline box::BoxPad text_pad(u32 slot) const noexcept {
-        if (const box::BoxPad* p = scene_->textPads.find(clamp_slot(slot))) return *p;
+        if (const box::BoxPad* p = scene_->textPads.find(slot)) return *p;
         return box::BoxPad{};
     }
 
@@ -865,26 +862,27 @@ public:
 
     [[nodiscard]] inline effect_catalog::FxList effects(u32 slot) noexcept {
         ensure_slot_capacity(slot + 1u);
-        const u32 s = clamp_slot(slot);
-        return effect_catalog::FxList{ &scene_->fx, &scene_->ctrls[s], static_cast<u16>(s) };
+        assert(slot < capacity_slots());
+        return effect_catalog::FxList{ scene_->fx, scene_->ctrls[slot], static_cast<u16>(slot) };
     }
     [[nodiscard]] inline effect_catalog::FxList stage_effects() noexcept {
-        return effect_catalog::FxList{ &scene_->fx, &scene_->rootCtrl, INVALID_U16 };
+        return effect_catalog::FxList{ scene_->fx, scene_->rootCtrl, INVALID_U16 };
     }
 
     inline bool fire_hook(u32 slot, Hook hk, double nowMs = 0.0, void* arg = nullptr, u32 sub = 0u) noexcept {
         const bool isRoot  = (slot == ROOT_SLOT_SENTINEL);
-        const CtrlNode& n  = isRoot ? scene_->rootCtrl : scene_->ctrls[clamp_slot(slot)];
+        assert(isRoot || slot < capacity_slots());
+        const CtrlNode& n  = isRoot ? scene_->rootCtrl : scene_->ctrls[slot];
         if (!cn::has_hook(n, hk)) return false;
         HookCtx ctx{};
         ctx.pos   = this;
         ctx.fx    = &scene_->fx;
         ctx.specs = &scene_->specs;
         ctx.audio = &scene_->audio;
-        ctx.blk   = isRoot ? static_cast<void*>(&cache_.rootBlock) : static_cast<void*>(&cache_.blocks[clamp_slot(slot)]);
+        ctx.blk   = isRoot ? static_cast<void*>(&cache_.rootBlock) : static_cast<void*>(&cache_.blocks[slot]);
         ctx.arg   = arg;
         ctx.t     = nowMs;
-        ctx.lt    = isRoot ? nowMs : (nowMs - static_cast<double>(scene_->items[clamp_slot(slot)].startMs));
+        ctx.lt    = isRoot ? nowMs : (nowMs - static_cast<double>(scene_->items[slot].startMs));
         ctx.bass  = (scene_->audio.totalSamples > 0u)
             ? scene_->audio.sample_level(nowMs >= 0.0 ? nowMs : 0.0)
             : 0.0f;
@@ -897,7 +895,7 @@ public:
 
     inline void activate_hooks(u32 slot, u32 extraDepMask) noexcept {
         ensure_slot_capacity(slot + 1u);
-        const u32 s   = clamp_slot(slot);
+        const u32 s   = slot;
         CtrlNode& n   = scene_->ctrls[s];
         const u32 dep = cn::deps(n) | (extraDepMask & 0x3Fu);
         cn::set_deps(n, dep);
@@ -911,7 +909,7 @@ public:
     }
 
     inline u32 emit_units(u32 slot) noexcept {
-        const u32 s   = clamp_slot(slot);
+        const u32 s   = slot;
         CtrlNode& n   = scene_->ctrls[s];
         auto& ua      = scene_->units;
         const Item& it = scene_->items[s];
@@ -1018,7 +1016,7 @@ public:
     }
 
     inline void eval_ctrl_hook(u32 slot, TimePoint nowMs) noexcept {
-        const u32 s       = clamp_slot(slot);
+        const u32 s       = slot;
         const CtrlNode& n = scene_->ctrls[s];
         const Item& it    = scene_->items[s];
         auto& fxArena     = scene_->fx;
@@ -1157,7 +1155,7 @@ public:
     // ------------------------------------------------------------------------
     inline void set_bass_params(u32 slot, float hop, u32 colorCount, u32 isBassActive) noexcept {
         ensure_slot_capacity(slot + 1u);
-        const u32 s = clamp_slot(slot);
+        const u32 s = slot;
         scene_->bass[s].hop          = (hop > 0.0f) ? hop : DEFAULT_BASS_HOP_F32;
         scene_->bass[s].colorCount   = (colorCount <= MAX_BASS_COLORS) ? colorCount : MAX_BASS_COLORS;
         scene_->bass[s].isBassActive = isBassActive;
@@ -1168,7 +1166,7 @@ public:
     }
     inline void set_bass_color(u32 slot, u32 colorIdx, u32 bgRgba, u32 textRgba) noexcept {
         ensure_slot_capacity(slot + 1u);
-        const u32 s = clamp_slot(slot);
+        const u32 s = slot;
         const u32 c = colorIdx & (MAX_BASS_COLORS - 1u);
         scene_->bass[s].colorsBg[c]   = bgRgba;
         scene_->bass[s].colorsText[c] = textRgba;
@@ -1177,26 +1175,26 @@ public:
     inline void set_bass_hit_data(u32 slot, const u16* hits, u32 count) noexcept {
         if (!hits) return;
         ensure_slot_capacity(slot + 1u);
-        const u32 s = clamp_slot(slot);
+        const u32 s = slot;
         const u32 n = (count <= MAX_BASS_HITS) ? count : MAX_BASS_HITS;
         scene_->bass[s].hitCount  = n;
         scene_->bass[s].hitOffset = scene_->hits.append(hits, n);
         touch();
     }
-    [[nodiscard]] inline const BassCfg& get_bass_params(u32 slot) const noexcept { return scene_->bass[clamp_slot(slot)]; }
+    [[nodiscard]] inline const BassCfg& get_bass_params(u32 slot) const noexcept { return scene_->bass[slot]; }
 
     [[nodiscard]] inline u32 resolve_bass_hit_index(u32 slot, TimePoint nowMs) const noexcept {
         return scene_->resolve_bass_hit_index(slot, nowMs);
     }
 
     [[nodiscard]] inline u32 resolve_bass_bg_color(u32 slot, TimePoint nowMs) const noexcept {
-        const u32 s       = clamp_slot(slot);
+        const u32 s       = slot;
         const BassCfg& bp = scene_->bass[s];
         if (!bp.isBassActive || bp.colorCount == 0u) return cache_.resId[s];
         return bp.colorsBg[resolve_bass_hit_index(s, nowMs)];
     }
     [[nodiscard]] inline u32 resolve_bass_text_color(u32 slot, TimePoint nowMs) const noexcept {
-        const u32 s       = clamp_slot(slot);
+        const u32 s       = slot;
         const BassCfg& bp = scene_->bass[s];
         if (!bp.isBassActive || bp.colorCount == 0u)
             return cache_.blocks[s].template get_value<u32, text_reg::COLOR>();
@@ -1219,7 +1217,7 @@ public:
     }
 
     [[nodiscard]] inline ColorRGBA resolve_slot_color(u32 slot, TimePoint nowMs) const noexcept {
-        const u32 s = clamp_slot(slot);
+        const u32 s = slot;
         if (__builtin_expect(regime_->hasBass, 0)) {
             const BassCfg& bp = scene_->bass[s];
             if (bp.isBassActive && bp.colorCount) {
@@ -1232,7 +1230,7 @@ public:
         return rgba::from_packed(cache_.blocks[s].template get_value<u32, text_reg::COLOR>());
     }
     [[nodiscard]] inline u32 resolve_text_color(u32 slot, TimePoint nowMs) const noexcept {
-        const u32 s = clamp_slot(slot);
+        const u32 s = slot;
         if (__builtin_expect(regime_->hasBass, 0)) {
             const BassCfg& bp = scene_->bass[s];
             if (bp.isBassActive && bp.colorCount)
@@ -1241,17 +1239,17 @@ public:
         return cache_.blocks[s].template get_value<u32, text_reg::COLOR>();
     }
     [[gnu::noinline]] u32 resolve_text_color_or_res(u32 slot, TimePoint nowMs) const noexcept {
-        const u32 s       = clamp_slot(slot);
+        const u32 s       = slot;
         const u32 typeIdx = static_cast<u32>(scene_->items[s].type);
         if (cache_.style.targets[typeIdx].has_prop(text_reg::COLOR) || scene_->items[s].resourceId != 0u)
             return cache_.resId[s];
         return resolve_text_color(s, nowMs);
     }
     [[nodiscard]] [[gnu::always_inline]] inline u32 resolve_text_bg_color(u32 slot) const noexcept {
-        return cache_.blocks[clamp_slot(slot)].template get_value<u32, text_reg::BG_COLOR>();
+        return cache_.blocks[slot].template get_value<u32, text_reg::BG_COLOR>();
     }
     [[nodiscard]] inline u32 text_bg_rgba(u32 slot) const noexcept {
-        const u32 s     = clamp_slot(slot);
+        const u32 s     = slot;
         const u32 rawBg = resolve_text_bg_color(s);
         if ((rawBg >> 24) == 0u) return 0u;
         ColorRGBA bg = rgba::from_packed(rawBg);
@@ -1259,18 +1257,18 @@ public:
         return rgba::to_packed(bg);
     }
     [[nodiscard]] [[gnu::always_inline]] inline u32 resolve_path_fill_color(u32 slot, TimePoint) const noexcept {
-        return cache_.blocks[clamp_slot(slot)].template get_value<u32, path_reg::EFFECTIVE_FILL_COL>();
+        return cache_.blocks[slot].template get_value<u32, path_reg::EFFECTIVE_FILL_COL>();
     }
     [[nodiscard]] [[gnu::always_inline]] inline u32 resolve_path_stroke_color(u32 slot, TimePoint) const noexcept {
-        return cache_.blocks[clamp_slot(slot)].template get_value<u32, path_reg::EFFECTIVE_STROKE_C>();
+        return cache_.blocks[slot].template get_value<u32, path_reg::EFFECTIVE_STROKE_C>();
     }
     [[nodiscard]] [[gnu::always_inline]] inline float resolve_path_stroke_width(u32 slot, TimePoint) const noexcept {
-        return cache_.blocks[clamp_slot(slot)].template get_value<float, path_reg::EFFECTIVE_STROKE_W>();
+        return cache_.blocks[slot].template get_value<float, path_reg::EFFECTIVE_STROKE_W>();
     }
 
     inline void set_slot_text_block(u32 slot, const TextBlock& b) noexcept {
         ensure_slot_capacity(slot + 1u);
-        const u32 s             = clamp_slot(slot);
+        const u32 s             = slot;
         const float prevOpacity = scene_->blocks[s].template get_value<float, text_reg::OPACITY>();
         TextBlock normalized    = b;
         if (!normalized.template get_value<bool>(0) && normalized.template get_value<float, text_reg::OPACITY>() == 0.0f) {
@@ -1302,25 +1300,25 @@ public:
     // ------------------------------------------------------------------------
     // Unified Contiguous Track & Keyframe API (0 Linked Lists!)
     // ------------------------------------------------------------------------
-    [[nodiscard]] inline const Track&   get_track(u32 slot) const noexcept       { return scene_->primary_track(clamp_slot(slot)); }
+    [[nodiscard]] inline const Track&   get_track(u32 slot) const noexcept       { return scene_->primary_track(slot); }
     [[nodiscard]] inline const KfArena& keyframe_arena() const noexcept          { return scene_->kf; }
     [[nodiscard]] inline KfArena&       keyframe_arena_mut() noexcept            { return scene_->kf; }
     [[nodiscard]] inline i32            keyframe_offset_ms(u32 slot, u32 kfIdx) const noexcept {
-        return scene_->primary_track(clamp_slot(slot)).offset_ms(scene_->kf, kfIdx);
+        return scene_->primary_track(slot).offset_ms(scene_->kf, kfIdx);
     }
 
     template <typename Fn>
     inline void for_each_slot_track(u32 slot, Fn&& fn) const noexcept {
-        scene_->for_each_slot_track(clamp_slot(slot), static_cast<Fn&&>(fn));
+        scene_->for_each_slot_track(slot, static_cast<Fn&&>(fn));
     }
 
     inline void clear_slot_tracks(u32 slot) noexcept {
-        scene_->clear_slot_tracks(clamp_slot(slot));
+        scene_->clear_slot_tracks(slot);
     }
 
     inline void set_slot_spatial_decomp(u32 slot, const SpatialFrame& baseSf) noexcept {
         ensure_slot_capacity(slot + 1u);
-        const u32 s = clamp_slot(slot);
+        const u32 s = slot;
         scene_->spatials.ensure_slot(s, SpatialFrame{}, 16u) = baseSf;
         srow(SceneT::Decomp).set_bit(s);
         rrow(RegimeT::PureBox).clear_bit(s);
@@ -1340,7 +1338,7 @@ public:
     ) noexcept {
         if (!inKfs || count == 0u) return;
         ensure_slot_capacity(slot + 1u);
-        const u32 s = clamp_slot(slot);
+        const u32 s = slot;
         Track baked{};
         baked.template bake_from_keyframes<M>(
             scene_->kf, inKfs, count, baseState, defaultCurve, 0u, forceSpatialFlag, forceAnimMask);
@@ -1361,7 +1359,7 @@ public:
         u32 contentMask = 0u
     ) noexcept {
         ensure_slot_capacity(slot + 1u);
-        const u32 s = clamp_slot(slot);
+        const u32 s = slot;
         if (kfMask) scene_->kfProps[s] = *kfMask;
         if (contentMask != 0u || scene_->spans[s].cnt != 0u) {
             scene_->ensure_primary_track(s).contentMask = contentMask;
@@ -1375,13 +1373,9 @@ public:
         touch();
     }
 
-    [[nodiscard]] inline bool has_animated_text_shape(u32 slot) const noexcept {
-        bool found = false;
-        scene_->for_each_slot_track(clamp_slot(slot), [&](const Track& tk) noexcept {
-            if (!tk.is_spatial_decomp() && (tk.animRegMaskLo & text_reg::kShapeRegMask) != 0u)
-                found = true;
-        });
-        return found;
+    [[nodiscard]] [[gnu::always_inline]] inline bool has_animated_text_shape(u32 slot) const noexcept {
+        assert(slot < capacity_slots());
+        return srow(SceneT::AnimShape).test_bit(slot);
     }
 
     template <typename M>
@@ -1397,7 +1391,7 @@ public:
         stockcut::Mask<u64[M::kRegBlocks]> forceAnimMask = stockcut::Mask<u64[M::kRegBlocks]>{}
     ) noexcept {
         ensure_slot_capacity(slot + 1u);
-        const u32 s = clamp_slot(slot);
+        const u32 s = slot;
         const u32 prevContentMask = (contentMask != 0u) ? contentMask : scene_->primary_track(s).contentMask;
         scene_->clear_slot_tracks(s);
         Track baked{};
@@ -1424,7 +1418,7 @@ public:
         float x, float y, float w, float h, float rotateDeg, float scale
     ) noexcept {
         ensure_slot_capacity(slot + 1u);
-        const u32 s = clamp_slot(slot);
+        const u32 s = slot;
         stage_slot_keyframe(*scene_, s, kfIdx, offsetMs, opacity, x, y, w, h, rotateDeg, scale);
         ensure_horner_capacity(scene_->trackUsed);
         prow(PoseT::Visible).clear_bit(s);
@@ -1435,7 +1429,7 @@ public:
 
     inline void set_track_info(u32 slot, u32 count, u32 defaultCurve, u32 contentMask = 0u, u32 hasSpatial = 1u, u64 kfProps = 0ULL) noexcept {
         ensure_slot_capacity(slot + 1u);
-        const u32 s = clamp_slot(slot);
+        const u32 s = slot;
         if (count == 0u && contentMask == 0u && scene_->spans[s].cnt == 0u) {
             if (kfProps != 0ULL) scene_->kfProps[s].words[0] |= kfProps;
             recompute_slot(s);
@@ -1458,7 +1452,7 @@ public:
         TimePoint* outPlateauRelEndMs = nullptr,
         TimePoint nowMs = 0
     ) const noexcept {
-        const u32 s         = clamp_slot(slot);
+        const u32 s         = slot;
         const auto sp       = scene_->spans[s];
         const bool hasDecomp = srow(SceneT::Decomp).test_bit(s);
         if (sp.cnt == 0u && !hasDecomp) return false;
@@ -1518,7 +1512,7 @@ public:
         TextBlock& outBlock,
         TimePoint nowMs = 0
     ) const noexcept {
-        const u32 s          = clamp_slot(slot);
+        const u32 s          = slot;
         const bool hasDyn    = srow(SceneT::DynCurve).test_bit(s);
         const bool hasDecomp = srow(SceneT::Decomp).test_bit(s);
         const float bass     = (hasDyn && scene_->audio.totalSamples > 0u)
@@ -1546,7 +1540,7 @@ public:
 
     inline void set_slot_custom_origin(u32 slot, float ox, float oy) noexcept {
         ensure_slot_capacity(slot + 1u);
-        const u32 s = clamp_slot(slot);
+        const u32 s = slot;
         scene_->pivots.ensure_slot(s, typename SceneT::Pivot{{0.0f, 0.0f}}, 8u) = typename SceneT::Pivot{{ox, oy}};
         srow(SceneT::Origin).set_bit(s);
         prow(PoseT::Pivot).set_bit(s);
@@ -1559,7 +1553,7 @@ public:
 
     inline void update_slot_text_bounds(u32 slot, float realW, float realH) noexcept {
         if (realW <= 0.0f || realH <= 0.0f) return;
-        const u32 s = clamp_slot(slot);
+        const u32 s = slot;
         Item& it    = scene_->items[s];
         if (it.type != MediaType::Text || scene_->curves.has(s)) return;
 
@@ -1732,7 +1726,7 @@ public:
     // ------------------------------------------------------------------------
     inline void set_property_masks(u32 slot, const prop::Bits& defMask, const prop::Bits& kfMask) noexcept {
         ensure_slot_capacity(slot + 1u);
-        const u32 s = clamp_slot(slot);
+        const u32 s = slot;
         scene_->defProps[s] = defMask;
         scene_->kfProps[s]  = kfMask;
         recompute_slot(s);
@@ -1740,7 +1734,7 @@ public:
     }
     inline void set_property_masks(u32 slot, u64 defMask, u64 kfMask) noexcept {
         ensure_slot_capacity(slot + 1u);
-        const u32 s = clamp_slot(slot);
+        const u32 s = slot;
         scene_->defProps[s].clear();
         scene_->defProps[s].words[0] = defMask;
         scene_->kfProps[s].clear();
@@ -1755,7 +1749,7 @@ public:
         u64 impBitMask = 0ULL
     ) noexcept {
         ensure_slot_capacity(slot + 1u);
-        const u32 s = clamp_slot(slot);
+        const u32 s = slot;
         scene_->impProps[s] = impProps;
         scene_->impReg[s]   = impRegMask;
         scene_->impBits[s]  = impBitMask;
@@ -1764,25 +1758,25 @@ public:
     }
 
     [[nodiscard]] inline u64 defined_props(u32 slot) const noexcept {
-        const u32 s = clamp_slot(slot);
+        const u32 s = slot;
         return scene_->defProps[s].any() ? scene_->defProps[s].words[0] : scene_->blocks[s].template get_active_word<0u>();
     }
     [[nodiscard]] inline u64 defined_props_word(u32 slot, u32 wordIdx) const noexcept {
-        const u32 s = clamp_slot(slot);
+        const u32 s = slot;
         if (scene_->defProps[s].any()) {
             return (wordIdx < prop::kPropWords) ? scene_->defProps[s].words[wordIdx] : 0ULL;
         }
         return (wordIdx == 0u) ? scene_->blocks[s].template get_active_word<0u>() : 0ULL;
     }
-    [[nodiscard]] inline const prop::Bits& defined_prop_mask(u32 slot) const noexcept   { return scene_->defProps[clamp_slot(slot)]; }
-    [[nodiscard]] inline u64               keyframed_props(u32 slot) const noexcept     { return scene_->kfProps[clamp_slot(slot)].words[0]; }
+    [[nodiscard]] inline const prop::Bits& defined_prop_mask(u32 slot) const noexcept   { return scene_->defProps[slot]; }
+    [[nodiscard]] inline u64               keyframed_props(u32 slot) const noexcept     { return scene_->kfProps[slot].words[0]; }
     [[nodiscard]] inline u64               keyframed_props_word(u32 slot, u32 wordIdx) const noexcept {
-        const u32 s = clamp_slot(slot);
+        const u32 s = slot;
         return (wordIdx < prop::kPropWords) ? scene_->kfProps[s].words[wordIdx] : 0ULL;
     }
-    [[nodiscard]] inline const prop::Bits& keyframed_prop_mask(u32 slot) const noexcept { return scene_->kfProps[clamp_slot(slot)]; }
-    [[nodiscard]] inline const prop::Bits& important_prop_mask(u32 slot) const noexcept { return scene_->impProps[clamp_slot(slot)]; }
-    [[nodiscard]] inline Key               static_zobrist_key(u32 slot) const noexcept  { return regime_->slots[clamp_slot(slot)].staticKey; }
+    [[nodiscard]] inline const prop::Bits& keyframed_prop_mask(u32 slot) const noexcept { return scene_->kfProps[slot]; }
+    [[nodiscard]] inline const prop::Bits& important_prop_mask(u32 slot) const noexcept { return scene_->impProps[slot]; }
+    [[nodiscard]] inline Key               static_zobrist_key(u32 slot) const noexcept  { return regime_->slots[slot].staticKey; }
 
     [[gnu::always_inline]] inline void ensure_z_shadows() const noexcept {
         if (__builtin_expect(regime_->zDirty, 0)) {
@@ -1800,23 +1794,23 @@ public:
     }
     [[nodiscard]] inline Mask z_shadow_bb(u32 slot) const noexcept {
         ensure_z_shadows();
-        return Mask(regime_->zPrefix[regime_->slots[clamp_slot(slot)].zLevel]);
+        return Mask(regime_->zPrefix[regime_->slots[slot].zLevel]);
     }
     [[nodiscard]] [[gnu::always_inline]] inline stockcut::Mask<const u64*> z_shadow_view(u32 slot) const noexcept {
         ensure_z_shadows();
-        return regime_->zPrefix[regime_->slots[clamp_slot(slot)].zLevel];
+        return regime_->zPrefix[regime_->slots[slot].zLevel];
     }
     [[nodiscard]] inline u32 z_rank_count() const noexcept        { ensure_z_shadows(); return regime_->zRankCount; }
-    [[nodiscard]] inline u32 z_rank_to_slot(u32 rank) const noexcept { ensure_z_shadows(); return regime_->rankToSlot[clamp_slot(rank)]; }
-    [[nodiscard]] inline u32 slot_to_z_rank(u32 slot) const noexcept { ensure_z_shadows(); return regime_->slotToRank[clamp_slot(slot)]; }
+    [[nodiscard]] inline u32 z_rank_to_slot(u32 rank) const noexcept { ensure_z_shadows(); return regime_->rankToSlot[rank]; }
+    [[nodiscard]] inline u32 slot_to_z_rank(u32 slot) const noexcept { ensure_z_shadows(); return regime_->slotToRank[slot]; }
     [[nodiscard]] inline u32 base_bg_insert_rank() const noexcept { ensure_z_shadows(); return regime_->bgInsertRank; }
 
     [[nodiscard]] inline ConstMaskView      static_fullscreen_blockers_bb() const noexcept { return rrow(RegimeT::FullBlocker); }
     [[nodiscard]] inline ConstMaskView      static_offscreen_bb() const noexcept           { return rrow(RegimeT::StaticOff); }
     [[nodiscard]] inline ConstMaskView      static_occluded_slots_bb() const noexcept      { ensure_z_shadows(); return rrow(RegimeT::StaticOcc); }
     [[nodiscard]] inline Bitboard           static_tile_footprint(u32 slot) const noexcept { assert(slot < capacity_slots()); return regime_->slots[slot].tileFootprint; }
-    [[nodiscard]] inline Bitboard           static_tile_footprint_bb(u32 slot) const noexcept  { return regime_->slots[clamp_slot(slot)].tileFootprint; }
-    [[nodiscard]] inline Bitboard           static_inner_footprint_bb(u32 slot) const noexcept { return regime_->slots[clamp_slot(slot)].innerFootprint; }
+    [[nodiscard]] inline Bitboard           static_tile_footprint_bb(u32 slot) const noexcept  { return regime_->slots[slot].tileFootprint; }
+    [[nodiscard]] inline Bitboard           static_inner_footprint_bb(u32 slot) const noexcept { return regime_->slots[slot].innerFootprint; }
     [[nodiscard]] inline Bitboard           slot_visible_tiles(u32 slot) const noexcept    { assert(slot < capacity_slots()); ensure_z_shadows(); return regime_->visibleTiles[slot]; }
     [[nodiscard]] inline const Rect<float>& slot_scissor_box(u32 slot) const noexcept      { assert(slot < capacity_slots()); ensure_z_shadows(); return regime_->scissor[slot]; }
     [[nodiscard]] inline bool               is_slot_fully_occluded(u32 slot) const noexcept     { assert(slot < capacity_slots()); ensure_z_shadows(); return regime_->slots[slot].isFullyOccluded != 0u; }
@@ -1869,8 +1863,8 @@ public:
         invalidate_horizon();
     }
 
-    [[nodiscard]] inline u32                       varying_props_mask(u32 slot) const noexcept { return static_cast<u32>(regime_->slots[clamp_slot(slot)].varyingProps); }
-    [[nodiscard]] [[gnu::always_inline]] inline u8 anim_plane_mask(u32 slot) const noexcept    { return regime_->slots[clamp_slot(slot)].animPlanes; }
+    [[nodiscard]] inline u32                       varying_props_mask(u32 slot) const noexcept { return static_cast<u32>(regime_->slots[slot].varyingProps); }
+    [[nodiscard]] [[gnu::always_inline]] inline u8 anim_plane_mask(u32 slot) const noexcept    { return regime_->slots[slot].animPlanes; }
     [[nodiscard]] [[gnu::always_inline]] inline auto chunk_kf_active_bb() const noexcept       { return regime_->kf_bb(regimeId_); }
     [[nodiscard]] [[gnu::always_inline]] inline Key  chunk_base_zobrist() const noexcept       { return regime_->entry(regimeId_).baseZobrist; }
     [[nodiscard]] inline Key                         running_dynamic_zobrist() const noexcept  { return dynKey_; }
@@ -1893,7 +1887,7 @@ public:
     }
 
     inline void interpolate_kinematic(u32 slot, TimePoint nowMs, Rect<float>& outBox, float& outOpacity, float& outRotate) const noexcept {
-        const u32 s          = clamp_slot(slot);
+        const u32 s          = slot;
         TextBlock tmp        = scene_->blocks[s];
         bool isRamping       = false;
         const i32 relMs      = static_cast<i32>(nowMs - scene_->items[s].startMs);
@@ -1923,7 +1917,7 @@ public:
     }
 
     [[nodiscard]] inline Key slot_leaf_hash(u32 slot, const State<Mask>& stateRecord) const noexcept {
-        const u32 s = clamp_slot(slot);
+        const u32 s = slot;
         if (!stateRecord.activeBB.test_bit(s) || stateRecord.culledSlotsBB.test_bit(s) || !rrow(RegimeT::Visual).test_bit(s)) {
             return 0ULL;
         }
@@ -1931,7 +1925,7 @@ public:
         return sl.staticKey ^ ((sl.varyingProps != 0u) ? cache_.slotDynKey[s] : 0ULL);
     }
     [[nodiscard]] inline Key slot_leaf_hash(u32 slot) const noexcept {
-        const u32 s = clamp_slot(slot);
+        const u32 s = slot;
         if (!rrow(RegimeT::Visual).test_bit(s)) return 0ULL;
         const auto& sl = regime_->slots[s];
         return sl.staticKey ^ ((sl.varyingProps != 0u) ? cache_.slotDynKey[s] : 0ULL);
@@ -1947,7 +1941,7 @@ public:
         bool& outIsContinuous,
         u32& outExtraKey
     ) const noexcept {
-        const u32 s        = clamp_slot(slot);
+        const u32 s        = slot;
         const Vec4f& bx    = pose_.box[s];
         const Vec4f& xf    = pose_.xform[s];
         const EvalMeta& mt = pose_.meta[s];
@@ -2009,7 +2003,7 @@ public:
     }
 
     inline void compute_slot_commit_digest(u32 slot, u64& outFullKey, u32& outSubCheck) const noexcept {
-        const u32 s    = clamp_slot(slot);
+        const u32 s    = slot;
         const Item& it = scene_->items[s];
         if (it.type == MediaType::None) {
             outFullKey  = 0ULL;
@@ -2133,7 +2127,7 @@ public:
             bool hasProject = false;
             if (scene_->specs.any()) [[unlikely]] {
                 if (const Spec* sp = scene_->specs.at(s)) {
-                    if ((sp->flags & spec_f::CANCEL) != 0u || sp->has_any_gpu_fx() || sp->auxMask != 0ULL) hasSpec = true;
+                    if ((sp->flags & spec_f::CANCEL) != 0u || sp->has_any_gpu_fx() || sp->auxMask != 0ULL || sp->is_adjustment()) hasSpec = true;
                     if (sp->hw_blend()) hwBlend = true;
                     if (sp->has_project()) hasProject = true;
                     if (sp->needs_backdrop() || sp->gridN > 1u || hasProject || blend_is_porter_duff(sp->blendVal)) noPull = true;
@@ -2205,10 +2199,10 @@ public:
         hasBakeDirty_ = false;
         return pose_.bake.data();
     }
-    [[nodiscard]] [[gnu::always_inline]] inline const Vec4f&    eval_box4(u32 slot) const noexcept   { return pose_.box[clamp_slot(slot)]; }
-    [[nodiscard]] [[gnu::always_inline]] inline const Vec4f&    eval_xform4(u32 slot) const noexcept { return pose_.xform[clamp_slot(slot)]; }
-    [[nodiscard]] [[gnu::always_inline]] inline const EvalMeta& eval_meta(u32 slot) const noexcept   { return pose_.meta[clamp_slot(slot)]; }
-    [[nodiscard]] [[gnu::always_inline]] inline bool            is_slot_visible(u32 slot) const noexcept { return prow(PoseT::Visible).test_bit(clamp_slot(slot)); }
+    [[nodiscard]] [[gnu::always_inline]] inline const Vec4f&    eval_box4(u32 slot) const noexcept   { return pose_.box[slot]; }
+    [[nodiscard]] [[gnu::always_inline]] inline const Vec4f&    eval_xform4(u32 slot) const noexcept { return pose_.xform[slot]; }
+    [[nodiscard]] [[gnu::always_inline]] inline const EvalMeta& eval_meta(u32 slot) const noexcept   { return pose_.meta[slot]; }
+    [[nodiscard]] [[gnu::always_inline]] inline bool            is_slot_visible(u32 slot) const noexcept { return prow(PoseT::Visible).test_bit(slot); }
     [[nodiscard]] inline EvalPlanesView eval_planes() const noexcept {
         return pose_.view(capacity_slots());
     }

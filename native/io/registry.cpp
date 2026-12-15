@@ -66,11 +66,13 @@ void ResReg::reset() noexcept {
 }
 
 u32 ResReg::hash_str(const char* str) noexcept {
-    return hash31_str(str);
+    if (!str || !*str) return 0u;
+    return hash31_bytes(str, std::strlen(str));
 }
 
 u64 ResReg::zobrist_str(const char* str) noexcept {
-    return (!str || !*str) ? 0ULL : fnv1a_64_str(str);
+    if (!str || !*str) return 0ULL;
+    return fnv1a_64_bytes(str, std::strlen(str));
 }
 
 void ResReg::insert_cluster_slot(u64 keyHash, u32 resId, u16 entryIdx) noexcept {

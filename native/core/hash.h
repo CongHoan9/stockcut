@@ -3,6 +3,7 @@
 // ============================================================================
 #pragma once
 #include "types.h"
+#include "memory.h"
 #include <cstring>
 #if defined(__wasm_simd128__)
 #include <wasm_simd128.h>
@@ -70,17 +71,8 @@ namespace stockcut
 
     // ------------------------------------------------------------------------
     // 4. Unified Base-31 Resource & Font ID Hash (ABI-synced with JS bridge)
+    //    Literal-only consteval helper; runtime code MUST pass explicit (data, len).
     // ------------------------------------------------------------------------
-    [[nodiscard]] constexpr u32 hash31_str(const char* str) noexcept
-    {
-        if (!str || !*str) return 0u;
-        u32 hash = 0u;
-        for (const char* p = str; *p; ++p) {
-            hash = (hash << 5) - hash + static_cast<u8>(*p);
-        }
-        return hash;
-    }
-
     [[nodiscard]] constexpr u32 hash31_bytes(const char* data, usize len) noexcept
     {
         if (!data || !len) return 0u;
@@ -89,6 +81,12 @@ namespace stockcut
             hash = (hash << 5) - hash + static_cast<u8>(*p);
         }
         return hash;
+    }
+
+    template <usize N>
+    [[nodiscard]] consteval u32 hash31_str(const char (&lit)[N]) noexcept
+    {
+        return hash31_bytes(lit, N - 1u);
     }
 
     // ------------------------------------------------------------------------
@@ -129,21 +127,16 @@ namespace stockcut
         return h;
     }
 
-    [[nodiscard]] constexpr u32 fnv1a_32_str(const char* str, u32 seed = FNV1A_32_OFFSET) noexcept
+    template <usize N>
+    [[nodiscard]] consteval u32 fnv1a_32_str(const char (&lit)[N], u32 seed = FNV1A_32_OFFSET) noexcept
     {
-        u32 h = seed;
-        if (str) {
-            for (const char* p = str; *p; ++p) {
-                h = fnv1a_32_step(h, static_cast<u8>(*p));
-            }
-        }
-        return h;
+        return fnv1a_32_n(lit, static_cast<u32>(N - 1u), seed);
     }
 
-    // Canonical lowercase + ('-'/' ' -> '_') FNV-1a 32-bit (shared by ctrl_hash & parse_blend)
+    // Canonical lowercase + ('-'/' ' -> '_') FNV-1a 32-bit (shared by ctrl_hash, LUTs & composite ops)
     [[nodiscard]] constexpr u32 fnv1a_32_norm_n(const char* s, u32 len) noexcept
     {
-        if (!s || len == 0u) return 0u;
+        if (len == 0u) return 0u;
         u32 h = FNV1A_32_OFFSET;
         for (u32 i = 0u; i < len; ++i) {
             u8 c = static_cast<u8>(s[i]);
@@ -154,12 +147,49 @@ namespace stockcut
         return h;
     }
 
-    [[nodiscard]] constexpr u32 fnv1a_32_norm(const char* s) noexcept
+    template <usize N>
+    [[nodiscard]] consteval u32 fnv1a_32_norm(const char (&lit)[N]) noexcept
     {
-        if (!s) return 0u;
-        u32 n = 0u;
-        while (s[n]) ++n;
-        return fnv1a_32_norm_n(s, n);
+        return fnv1a_32_norm_n(lit, static_cast<u32>(N - 1u));
+    }
+
+    // ------------------------------------------------------------------------
+    // 5b. Unified Compile-Time Open-Addressed Hash LUT (Axiom H3 — 0 duplicated LUTs!)
+    //     Packed u64 entry: [63..32]=canonHash, [31..0]=payload (bit 24 = occupied sentinel)
+    // ------------------------------------------------------------------------
+    template <usize Pow2, usize N>
+    consteval MultiArray<u64, Pow2> build_hash_lut(const MultiArray<u64, N>& entries) noexcept
+    {
+        static_assert((Pow2 & (Pow2 - 1u)) == 0u && Pow2 > N, "Hash LUT size must be power-of-2 > entry count");
+        MultiArray<u64, Pow2> tbl{};
+        constexpr u32 mask = static_cast<u32>(Pow2 - 1u);
+        for (usize i = 0u; i < N; ++i) {
+            const u32 h = static_cast<u32>(entries[i] >> 32);
+            u32 idx = (h ^ (h >> 16)) & mask;
+            while (tbl[idx] != 0ULL) idx = (idx + 1u) & mask;
+            tbl[idx] = entries[i] | (1ULL << 24);
+        }
+        return tbl;
+    }
+
+    template <usize Pow2>
+    [[nodiscard]] constexpr u64 probe_hash_lut_raw(const MultiArray<u64, Pow2>& tbl, u32 h) noexcept
+    {
+        constexpr u32 mask = static_cast<u32>(Pow2 - 1u);
+        u32 idx = (h ^ (h >> 16)) & mask;
+        for (;;) {
+            const u64 e = tbl[idx];
+            if (e == 0ULL) return 0ULL;
+            if (static_cast<u32>(e >> 32) == h) return e;
+            idx = (idx + 1u) & mask;
+        }
+    }
+
+    template <usize Pow2>
+    [[nodiscard]] constexpr u8 probe_hash_lut(const MultiArray<u64, Pow2>& tbl, u32 h, u8 fallback = 0u) noexcept
+    {
+        const u64 e = probe_hash_lut_raw<Pow2>(tbl, h);
+        return (e != 0ULL) ? static_cast<u8>(e & 0xFFu) : fallback;
     }
 
     [[nodiscard]] constexpr u64 fnv1a_64_step(u64 hash, u8 byte) noexcept
@@ -186,13 +216,12 @@ namespace stockcut
         return h;
     }
 
-    [[nodiscard]] constexpr u64 fnv1a_64_str(const char* str, u64 seed = FNV1A_64_OFFSET) noexcept
+    template <usize N>
+    [[nodiscard]] consteval u64 fnv1a_64_str(const char (&lit)[N], u64 seed = FNV1A_64_OFFSET) noexcept
     {
         u64 h = seed;
-        if (str) {
-            for (const char* p = str; *p; ++p) {
-                h = fnv1a_64_step(h, static_cast<u8>(*p));
-            }
+        for (usize i = 0u; i + 1u < N; ++i) {
+            h = fnv1a_64_step(h, static_cast<u8>(lit[i]));
         }
         return h;
     }

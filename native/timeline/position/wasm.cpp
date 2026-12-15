@@ -824,7 +824,7 @@ WASM_EXPORT(wasm_fx_register_glsl) u32 wasm_fx_register_glsl(
     auto& reg = effect_registry::EffectRegistry::instance();
     const char* glslPtr = reg.shader_upload_scratch();
     const auto* defPtr  = (defaultCount > 0u) ? reg.defaults_upload_scratch() : nullptr;
-    return static_cast<u32>(reg.register_glsl(canonicalName, aliasHash, glslPtr, glslLen, defPtr, defaultCount));
+    return static_cast<u32>(reg.register_glsl(StringSpan::from_cstr(canonicalName), aliasHash, glslPtr, glslLen, defPtr, defaultCount));
 }
 
 WASM_EXPORT(wasm_fx_alloc_zip_buf) u8* wasm_fx_alloc_zip_buf(u32 byteLen) {
@@ -844,11 +844,11 @@ WASM_EXPORT(wasm_fx_bind_alias) void wasm_fx_bind_alias(u32 schemaId, u32 aliasH
 }
 
 WASM_EXPORT(wasm_fx_canon_hash) u32 wasm_fx_canon_hash(const char* name) {
-    return effect_catalog::fnv1a_canon(name);
+    return effect_catalog::fnv1a_canon_span(StringSpan::from_cstr(name));
 }
 
 WASM_EXPORT(wasm_fx_find_schema) u32 wasm_fx_find_schema(const char* name) {
-    return static_cast<u32>(effect_registry::EffectRegistry::instance().find_by_name(name));
+    return static_cast<u32>(effect_registry::EffectRegistry::instance().find_by_name(StringSpan::from_cstr(name)));
 }
 
 WASM_EXPORT(wasm_fx_get_missing_count) u32 wasm_fx_get_missing_count() {
@@ -884,7 +884,7 @@ WASM_EXPORT(wasm_fx_arena_clear) void wasm_fx_arena_clear() {
 }
 
 WASM_EXPORT(wasm_fx_instantiate_by_name) u32 wasm_fx_instantiate_by_name(const char* name) {
-    return static_cast<u32>(timeline_position().fx_arena().instantiate_by_name(name));
+    return static_cast<u32>(timeline_position().fx_arena().instantiate_by_name(StringSpan::from_cstr(name)));
 }
 
 WASM_EXPORT(wasm_fx_reset_defaults) u32 wasm_fx_reset_defaults(u32 slot) {

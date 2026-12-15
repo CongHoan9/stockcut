@@ -93,22 +93,20 @@ namespace stockcut::timeline::project
             }
         }
 
-        bool extractPercentSlice(const char *raw, u32 &outFirst, u32 &outNumericEnd) noexcept
+        bool extractPercentSlice(const char *raw, u32 rawLen, u32 &outFirst, u32 &outNumericEnd) noexcept
         {
-            u32 first = 0;
-            while (is_ascii_space(raw[first]))
+            u32 first = 0u;
+            while (first < rawLen && is_ascii_space(raw[first]))
                 ++first;
-            u32 last = first;
-            while (raw[last])
-                ++last;
-            while (last > first && is_ascii_space(raw[last - 1]))
+            u32 last = rawLen;
+            while (last > first && is_ascii_space(raw[last - 1u]))
                 --last;
-            if (last <= first || raw[last - 1] != '%')
+            if (last <= first || raw[last - 1u] != '%')
                 return false;
-            u32 numericEnd = last - 1;
+            u32 numericEnd = last - 1u;
             while (numericEnd > first &&
-                   (is_ascii_space(raw[numericEnd - 1]) ||
-                    static_cast<u8>(raw[numericEnd - 1]) >= JSON_NON_ASCII_MIN))
+                   (is_ascii_space(raw[numericEnd - 1u]) ||
+                    static_cast<u8>(raw[numericEnd - 1u]) >= JSON_NON_ASCII_MIN))
             {
                 --numericEnd;
             }
@@ -241,7 +239,40 @@ namespace stockcut::timeline::project
     bool JsonReader::readStringValue(
         u32 start, u32 end, char *output, u32 capacity) const
     {
-        return readString(start, end, output, capacity);
+        return readString(start, end, output, capacity, nullptr);
+    }
+    bool JsonReader::readStringValue(
+        u32 start, u32 end, char *output, u32 capacity, u32 &outLen) const
+    {
+        return readString(start, end, output, capacity, &outLen);
+    }
+    // Single-pass zero-copy canonical FNV-1a 32-bit hash over a JSON string span (trimmed, lowercase, '-'/' '->'_').
+    u32 JsonReader::hash_canon_value(u32 start, u32 end) const noexcept
+    {
+        if (start >= end || end > size_ || data_[start] != '"')
+            return 0u;
+        u32 pos = start + 1u;
+        const u32 contentLimit = end - 1u;
+        // Fast path: trim raw leading/trailing ASCII spaces before hashing (zero escapes in 99.9% of tokens!)
+        while (pos < contentLimit && is_ascii_space(data_[pos])) ++pos;
+        u32 trimEnd = contentLimit;
+        while (trimEnd > pos && is_ascii_space(data_[trimEnd - 1u]) &&
+               (trimEnd < pos + 2u || data_[trimEnd - 2u] != '\\')) {
+            --trimEnd;
+        }
+        if (pos >= trimEnd) return 0u;
+        u32 h = FNV1A_32_OFFSET;
+        while (pos < trimEnd)
+        {
+            char ch = '\0';
+            if (!decodeJsonChar<false>(data_, pos, trimEnd, ch))
+                return 0u;
+            u8 c = static_cast<u8>(ch);
+            if (c >= 'A' && c <= 'Z') c = static_cast<u8>(c + 32u);
+            if (c == '-' || c == ' ') c = '_';
+            h = (h ^ c) * FNV1A_32_PRIME;
+        }
+        return h;
     }
     // Copies a source slice without interpreting it.
     bool JsonReader::copySpan(
@@ -279,9 +310,9 @@ namespace stockcut::timeline::project
     bool JsonReader::valueIsPercent(u32 start, u32 end) const
     {
         MultiArray<char, JSON_SCALAR_STR_CAP> value;
-        u32 first = 0, percentEnd = 0;
-        if (!readString(start, end, value.data(), JSON_SCALAR_STR_CAP) ||
-            !extractPercentSlice(value.data(), first, percentEnd))
+        u32 rawLen = 0u, first = 0u, percentEnd = 0u;
+        if (!readString(start, end, value.data(), JSON_SCALAR_STR_CAP, &rawLen) ||
+            !extractPercentSlice(value.data(), rawLen, first, percentEnd))
             return false;
         u32 pos = first;
         if (pos < percentEnd && value[pos] == '-')
@@ -299,60 +330,75 @@ namespace stockcut::timeline::project
         return pos == percentEnd && pos > first &&
                value[pos - 1] >= '0' && value[pos - 1] <= '9';
     }
-    // Converts a numeric, "ms"-suffixed, "s"-suffixed, or percentage string to milliseconds.
+    // Single-pass converter for numeric, "ms"-suffixed, "s"-suffixed, or percentage strings to milliseconds.
     bool JsonReader::timeValue(u32 start, u32 end, double &result) const
     {
-        if (!valueIsPercent(start, end))
-        {
-            if (number(start, end, result))
-                return true;
-            MultiArray<char, JSON_SCALAR_STR_CAP> unitText;
-            if (!readString(start, end, unitText.data(), JSON_SCALAR_STR_CAP))
-                return false;
-            u32 first = 0u;
-            while (is_ascii_space(unitText[first])) ++first;
-            u32 last = first;
-            while (unitText[last] != '\0') ++last;
-            while (last > first && is_ascii_space(unitText[last - 1u])) --last;
-            double mul = 0.0;
-            if (last >= first + 3u &&
-                (unitText[last - 2u] == 'm' || unitText[last - 2u] == 'M') &&
-                (unitText[last - 1u] == 's' || unitText[last - 1u] == 'S'))
-            {
-                mul = 1.0;
-                last -= 2u;
-            }
-            else if (last >= first + 2u &&
-                     (unitText[last - 1u] == 's' || unitText[last - 1u] == 'S'))
-            {
-                const char prev = unitText[last - 2u];
-                if ((prev >= '0' && prev <= '9') || prev == '.' || is_ascii_space(prev))
-                {
-                    mul = 1000.0;
-                    last -= 1u;
-                }
-            }
-            if (mul <= 0.0)
-                return false;
-            while (last > first && is_ascii_space(unitText[last - 1u])) --last;
-            unitText[last] = '\0';
-            double val = 0.0;
-            if (!decimalPercent(unitText.data() + first, val))
-                return false;
-            result = val * mul;
-            return result == result;
-        }
+        if (number(start, end, result))
+            return true;
         MultiArray<char, JSON_SCALAR_STR_CAP> text;
-        u32 first = 0, numericEnd = 0;
-        if (!readString(start, end, text.data(), JSON_SCALAR_STR_CAP) ||
-            !extractPercentSlice(text.data(), first, numericEnd))
+        u32 rawLen = 0u;
+        if (!readString(start, end, text.data(), JSON_SCALAR_STR_CAP, &rawLen))
             return false;
-        text[numericEnd] = '\0';
-        double percent = 0;
-        if (!decimalPercent(text.data() + first, percent))
+        u32 first = 0u;
+        while (first < rawLen && is_ascii_space(text[first])) ++first;
+        u32 last = rawLen;
+        while (last > first && is_ascii_space(text[last - 1u])) --last;
+        if (last <= first)
             return false;
-        result = percent * (DEFAULT_DURATION_1H_MS / JSON_PERCENT_DIVISOR);
-        return true;
+        if (text[last - 1u] == '%')
+        {
+            u32 pFirst = 0u, numericEnd = 0u;
+            if (!extractPercentSlice(text.data(), rawLen, pFirst, numericEnd))
+                return false;
+            // Strict percent grammar matching valueIsPercent: optional '-', digits, optional '.' + >=1 digit (rejects '+' and trailing '.')
+            u32 pos = pFirst;
+            if (pos < numericEnd && text[pos] == '-') ++pos;
+            while (pos < numericEnd && text[pos] >= '0' && text[pos] <= '9') ++pos;
+            if (pos < numericEnd && text[pos] == '.')
+            {
+                ++pos;
+                const u32 fracStart = pos;
+                while (pos < numericEnd && text[pos] >= '0' && text[pos] <= '9') ++pos;
+                if (pos != numericEnd || pos <= fracStart) return false;
+            }
+            else if (pos != numericEnd || pos <= pFirst || text[pos - 1u] < '0' || text[pos - 1u] > '9')
+            {
+                return false;
+            }
+            text[numericEnd] = '\0';
+            double percent = 0.0;
+            if (!decimalPercent(text.data() + pFirst, percent))
+                return false;
+            result = percent * (DEFAULT_DURATION_1H_MS / JSON_PERCENT_DIVISOR);
+            return true;
+        }
+        double mul = 0.0;
+        if (last >= first + 3u &&
+            (text[last - 2u] == 'm' || text[last - 2u] == 'M') &&
+            (text[last - 1u] == 's' || text[last - 1u] == 'S'))
+        {
+            mul = 1.0;
+            last -= 2u;
+        }
+        else if (last >= first + 2u &&
+                 (text[last - 1u] == 's' || text[last - 1u] == 'S'))
+        {
+            const char prev = text[last - 2u];
+            if ((prev >= '0' && prev <= '9') || prev == '.' || is_ascii_space(prev))
+            {
+                mul = 1000.0;
+                last -= 1u;
+            }
+        }
+        if (mul <= 0.0)
+            return false;
+        while (last > first && is_ascii_space(text[last - 1u])) --last;
+        text[last] = '\0';
+        double val = 0.0;
+        if (!decimalPercent(text.data() + first, val))
+            return false;
+        result = val * mul;
+        return result == result;
     }
     // Classifies separators that may legally terminate a JSON scalar.
     bool JsonReader::isValueDelimiter(char ch)
@@ -430,7 +476,7 @@ namespace stockcut::timeline::project
         return expected[out] == '\0';
     }
     // Decodes one bounded JSON string into a caller-provided fixed-capacity scratch buffer.
-    bool JsonReader::readString(u32 start, u32 end, char *out, u32 capacity) const
+    bool JsonReader::readString(u32 start, u32 end, char *out, u32 capacity, u32 *outLen) const
     {
         if (start >= end || data_[start] != '"' || capacity == 0)
             return false;
@@ -517,6 +563,7 @@ namespace stockcut::timeline::project
             }
         }
         out[used] = '\0';
+        if (outLen) *outLen = used;
         return true;
     }
     // Validates and skips one JSON value iteratively (ZERO recursion, UNLIMITED nesting depth via Stack<u8>!).
@@ -755,26 +802,24 @@ namespace stockcut::timeline::project
     bool JsonReader::number(u32 start, u32 end, double &result) const
     {
         MultiArray<char, JSON_SCALAR_STR_CAP> text;
+        u32 textLength = 0u;
         const bool isString = start < end && data_[start] == '"';
         if (isString)
         {
-            if (!readString(start, end, text.data(), JSON_SCALAR_STR_CAP))
+            if (!readString(start, end, text.data(), JSON_SCALAR_STR_CAP, &textLength))
                 return false;
         }
         else if (end - start < JSON_SCALAR_STR_CAP)
         {
-            const u32 length = end - start;
-            for (u32 i = 0; i < length; ++i)
+            textLength = end - start;
+            for (u32 i = 0; i < textLength; ++i)
                 text[i] = data_[start + i];
-            text[length] = '\0';
+            text[textLength] = '\0';
         }
         else
         {
             return false;
         }
-        u32 textLength = 0;
-        while (text[textLength])
-            ++textLength;
         while (textLength && is_ascii_space(text[textLength - 1]))
             text[--textLength] = '\0';
         u32 pos = 0;

@@ -238,7 +238,8 @@ struct alignas(64) Scene {
         DynCurve  = 7u,
         Bass      = 8u,
         Origin    = 9u,
-        BitCount  = 10u
+        AnimShape = 10u,
+        BitCount  = 11u
     };
 
     u32       cap         = static_cast<u32>(CAPACITY);
@@ -356,10 +357,6 @@ struct alignas(64) Scene {
     [[nodiscard]] [[gnu::always_inline]] inline u32 capacity_slots() const noexcept {
         if constexpr (Mask::kIsDynamic) return cap;
         else return static_cast<u32>(CAPACITY);
-    }
-    [[nodiscard]] [[gnu::always_inline]] inline u32 clamp_slot(u32 slot) const noexcept {
-        if constexpr (Mask::kIsDynamic) return slot & (cap - 1u);
-        else return slot & static_cast<u32>(CAPACITY - 1u);
     }
 
     [[nodiscard]] [[gnu::always_inline]] inline ViewMask row(Bit b) noexcept {
@@ -607,6 +604,10 @@ struct alignas(64) Scene {
     }
 
     inline u32 push_track(u32 s, const Track& tr, bool isSurf) noexcept {
+        if (!isSurf && tr.has_frames() && !tr.is_spatial_decomp() &&
+            (tr.animRegMaskLo & text_reg::kShapeRegMask) != 0u) {
+            row(AnimShape).set_bit(s);
+        }
         Span& sp = spans[s];
         const u32 used = static_cast<u32>(sp.cnt) + static_cast<u32>(sp.surf);
         if (sp.cap == 0u) {
@@ -660,6 +661,21 @@ struct alignas(64) Scene {
         return tracks[idx];
     }
 
+    inline void sync_anim_shape_bit(u32 s) noexcept {
+        const Span sp = spans[s];
+        bool any = false;
+        for (u32 i = 0u; i < sp.cnt; ++i) {
+            const Track& tk = tracks[sp.off + i];
+            if (tk.has_frames() && !tk.is_spatial_decomp() &&
+                (tk.animRegMaskLo & text_reg::kShapeRegMask) != 0u) {
+                any = true;
+                break;
+            }
+        }
+        if (any) row(AnimShape).set_bit(s);
+        else     row(AnimShape).clear_bit(s);
+    }
+
     inline void clear_slot_tracks(u32 s) noexcept {
         Span& sp = spans[s];
         if (sp.surf == 0u) {
@@ -673,6 +689,7 @@ struct alignas(64) Scene {
         spatials.erase(s);
         row(Decomp).clear_bit(s);
         row(DynCurve).clear_bit(s);
+        row(AnimShape).clear_bit(s);
         bump_slot(s);
     }
 
@@ -717,11 +734,13 @@ struct alignas(64) Scene {
     }
 
     inline void unlink_child(u32 childSlot) noexcept {
-        const u32 c     = clamp_slot(childSlot);
+        assert(childSlot < capacity_slots());
+        const u32 c     = childSlot;
         CtrlNode& ch    = ctrls[c];
         const u16 pSlot = cn::parent(ch);
         if (pSlot == INVALID_U16) return;
-        CtrlNode& par = (pSlot == ROOT_SLOT_SENTINEL) ? rootCtrl : ctrls[clamp_slot(pSlot)];
+        assert(pSlot == ROOT_SLOT_SENTINEL || pSlot < capacity_slots());
+        CtrlNode& par = (pSlot == ROOT_SLOT_SENTINEL) ? rootCtrl : ctrls[pSlot];
         u16 cur       = cn::first(par);
         u16 prev      = INVALID_U16;
         u32 guard     = 0u;
@@ -743,10 +762,12 @@ struct alignas(64) Scene {
     }
 
     inline CtrlNode* link_child_node(u32 parentSlot, u32 childSlot) noexcept {
-        const u32 c = clamp_slot(childSlot);
+        assert(childSlot < capacity_slots());
+        assert(parentSlot == ROOT_SLOT_SENTINEL || parentSlot < capacity_slots());
+        const u32 c = childSlot;
         if (parentSlot == c) return nullptr;
         unlink_child(c);
-        CtrlNode& par = (parentSlot == ROOT_SLOT_SENTINEL) ? rootCtrl : ctrls[clamp_slot(parentSlot)];
+        CtrlNode& par = (parentSlot == ROOT_SLOT_SENTINEL) ? rootCtrl : ctrls[parentSlot];
         CtrlNode& ch  = ctrls[c];
         cn::set_parent(ch, static_cast<u16>(parentSlot));
         cn::set_next(ch, INVALID_U16);
@@ -763,7 +784,8 @@ struct alignas(64) Scene {
 
     template <typename Fn>
     inline void for_each_child(u32 parentSlot, Fn&& fn) const noexcept {
-        const CtrlNode& par = (parentSlot == ROOT_SLOT_SENTINEL) ? rootCtrl : ctrls[clamp_slot(parentSlot)];
+        assert(parentSlot == ROOT_SLOT_SENTINEL || parentSlot < capacity_slots());
+        const CtrlNode& par = (parentSlot == ROOT_SLOT_SENTINEL) ? rootCtrl : ctrls[parentSlot];
         u16 cur             = cn::first(par);
         u32 idx             = 0u;
         const u32 lim       = capacity_slots();
@@ -776,7 +798,8 @@ struct alignas(64) Scene {
     }
 
     [[nodiscard]] inline u32 resolve_bass_hit_index(u32 slot, TimePoint nowMs) const noexcept {
-        const u32 s       = clamp_slot(slot);
+        assert(slot < capacity_slots());
+        const u32 s       = slot;
         const BassCfg& bp = bass[s];
         if (!bp.isBassActive || bp.colorCount == 0u) return 0u;
         const TimePoint startMs = items[s].startMs;

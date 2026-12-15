@@ -11,6 +11,7 @@
 #include "../core/ds.h"
 #include "../core/mask.h"
 #include "../core/hash.h"
+#include "../core/parse.h"
 
 namespace stockcut {
 
@@ -73,86 +74,98 @@ constexpr MultiArray<BlendFactors, static_cast<usize>(Blend::Nb)> kBlendFactors 
     return blend_annihilates_outside(static_cast<u8>(b));
 }
 
-// Single-source O(1) FNV-1a Blend & Boolean Composite Lookup Table (0 switch, 0 new structs!)
-constexpr MultiArray<u64, 34> kBlendAliasEntries = {{
-    (static_cast<u64>(fnv1a_32_norm("normal"))          << 32) | static_cast<u64>(Blend::Normal),
-    (static_cast<u64>(fnv1a_32_norm("union"))           << 32) | static_cast<u64>(Blend::Normal),
-    (static_cast<u64>(fnv1a_32_norm("over"))            << 32) | static_cast<u64>(Blend::Normal),
-    (static_cast<u64>(fnv1a_32_norm("source_over"))     << 32) | static_cast<u64>(Blend::Normal),
-    (static_cast<u64>(fnv1a_32_norm("invert"))          << 32) | static_cast<u64>(Blend::Invert),
-    (static_cast<u64>(fnv1a_32_norm("invert_backdrop")) << 32) | static_cast<u64>(Blend::Invert),
-    (static_cast<u64>(fnv1a_32_norm("difference"))      << 32) | static_cast<u64>(Blend::Invert),
-    (static_cast<u64>(fnv1a_32_norm("multiply"))        << 32) | static_cast<u64>(Blend::Multiply),
-    (static_cast<u64>(fnv1a_32_norm("multiply_bg"))     << 32) | static_cast<u64>(Blend::Multiply),
-    (static_cast<u64>(fnv1a_32_norm("screen"))          << 32) | static_cast<u64>(Blend::Screen),
-    (static_cast<u64>(fnv1a_32_norm("screen_bg"))       << 32) | static_cast<u64>(Blend::Screen),
-    (static_cast<u64>(fnv1a_32_norm("add"))             << 32) | static_cast<u64>(Blend::Add),
-    (static_cast<u64>(fnv1a_32_norm("additive"))        << 32) | static_cast<u64>(Blend::Add),
-    (static_cast<u64>(fnv1a_32_norm("erase"))           << 32) | static_cast<u64>(Blend::Erase),
-    (static_cast<u64>(fnv1a_32_norm("knockout"))        << 32) | static_cast<u64>(Blend::Erase),
-    (static_cast<u64>(fnv1a_32_norm("subtract"))        << 32) | static_cast<u64>(Blend::Erase),
-    (static_cast<u64>(fnv1a_32_norm("cut"))             << 32) | static_cast<u64>(Blend::Erase),
-    (static_cast<u64>(fnv1a_32_norm("dst_out"))         << 32) | static_cast<u64>(Blend::Erase),
-    (static_cast<u64>(fnv1a_32_norm("destination_out")) << 32) | static_cast<u64>(Blend::Erase),
-    (static_cast<u64>(fnv1a_32_norm("sweep"))           << 32) | static_cast<u64>(Blend::Sweep),
-    (static_cast<u64>(fnv1a_32_norm("atop"))            << 32) | static_cast<u64>(Blend::Sweep),
-    (static_cast<u64>(fnv1a_32_norm("source_atop"))     << 32) | static_cast<u64>(Blend::Sweep),
-    (static_cast<u64>(fnv1a_32_norm("sweep_add"))       << 32) | static_cast<u64>(Blend::SweepAdd),
-    (static_cast<u64>(fnv1a_32_norm("atop_add"))        << 32) | static_cast<u64>(Blend::SweepAdd),
-    (static_cast<u64>(fnv1a_32_norm("light_sweep"))     << 32) | static_cast<u64>(Blend::SweepAdd),
-    (static_cast<u64>(fnv1a_32_norm("glow_sweep"))      << 32) | static_cast<u64>(Blend::SweepAdd),
-    (static_cast<u64>(fnv1a_32_norm("intersect"))       << 32) | static_cast<u64>(Blend::Intersect),
-    (static_cast<u64>(fnv1a_32_norm("in"))              << 32) | static_cast<u64>(Blend::Intersect),
-    (static_cast<u64>(fnv1a_32_norm("source_in"))       << 32) | static_cast<u64>(Blend::Intersect),
-    (static_cast<u64>(fnv1a_32_norm("clip"))            << 32) | static_cast<u64>(Blend::Clip),
-    (static_cast<u64>(fnv1a_32_norm("dst_in"))          << 32) | static_cast<u64>(Blend::Clip),
-    (static_cast<u64>(fnv1a_32_norm("destination_in"))  << 32) | static_cast<u64>(Blend::Clip),
-    (static_cast<u64>(fnv1a_32_norm("mask"))            << 32) | static_cast<u64>(Blend::Clip),
-    (static_cast<u64>(fnv1a_32_norm("subtract_inv"))    << 32) | static_cast<u64>(Blend::SubtractInv)
-}};
-constexpr MultiArray<u64, 5> kBlendAliasEntriesTail = {{
-    (static_cast<u64>(fnv1a_32_norm("inv_subtract"))    << 32) | static_cast<u64>(Blend::SubtractInv),
-    (static_cast<u64>(fnv1a_32_norm("out"))             << 32) | static_cast<u64>(Blend::SubtractInv),
-    (static_cast<u64>(fnv1a_32_norm("source_out"))      << 32) | static_cast<u64>(Blend::SubtractInv),
-    (static_cast<u64>(fnv1a_32_norm("exclude"))         << 32) | static_cast<u64>(Blend::Exclude),
-    (static_cast<u64>(fnv1a_32_norm("xor"))             << 32) | static_cast<u64>(Blend::Exclude)
-}};
-consteval MultiArray<u64, 128> build_blend_lut() noexcept {
-    MultiArray<u64, 128> tbl{};
-    auto ins = [&](u64 e) {
-        const u32 h = static_cast<u32>(e >> 32);
-        u32 idx = (h ^ (h >> 16)) & 127u;
-        while (tbl[idx] != 0ULL) idx = (idx + 1u) & 127u;
-        tbl[idx] = e | 0x100ULL; // bit 8 = occupied sentinel
-    };
-    for (usize i = 0u; i < 34u; ++i) ins(kBlendAliasEntries[i]);
-    for (usize i = 0u; i < 5u; ++i)  ins(kBlendAliasEntriesTail[i]);
-    return tbl;
+// Axiom G4: Packed composite op byte: bits [0..4] = Blend (0..12), bits [5..6] = Luma matte mode (0=alpha, 1=luma, 2=inv-luma)
+namespace composite_luma {
+    constexpr u8 NONE     = 0u;
+    constexpr u8 LUMA     = 1u;
+    constexpr u8 INV_LUMA = 2u;
 }
-inline constexpr MultiArray<u64, 128> kBlendLut = build_blend_lut();
+[[nodiscard]] constexpr u8 pack_composite_op(Blend b, u8 lumaMode = composite_luma::NONE) noexcept {
+    return static_cast<u8>((static_cast<u8>(b) & 0x1Fu) | ((lumaMode & 0x3u) << 5u));
+}
+[[nodiscard]] constexpr u8 composite_blend(u8 op) noexcept { return static_cast<u8>(op & 0x1Fu); }
+[[nodiscard]] constexpr u8 composite_luma_mode(u8 op) noexcept { return static_cast<u8>((op >> 5u) & 0x3u); }
 
-[[nodiscard]] constexpr u8 parse_blend(const char* s, u32 n) noexcept {
-    if (!s || n == 0u) return 0u;
-    const u32 h = fnv1a_32_norm_n(s, n);
-    u32 idx = (h ^ (h >> 16)) & 127u;
-    for (;;) {
-        const u64 e = kBlendLut[idx];
-        if (e == 0ULL) return 0u;
-        if (static_cast<u32>(e >> 32) == h) return static_cast<u8>(e & 0xFFu);
-        idx = (idx + 1u) & 127u;
-    }
+// Single-source O(1) FNV-1a Blend, Boolean Composite & Luma Track Matte LUT (Axiom H3 — 0 wrappers, 0 strlen!)
+inline constexpr MultiArray<u64, 128> kBlendLut = build_hash_lut<128>(MultiArray<u64, 57>{{
+    (static_cast<u64>(fnv1a_32_norm("normal"))             << 32) | static_cast<u64>(Blend::Normal),
+    (static_cast<u64>(fnv1a_32_norm("union"))              << 32) | static_cast<u64>(Blend::Normal),
+    (static_cast<u64>(fnv1a_32_norm("over"))               << 32) | static_cast<u64>(Blend::Normal),
+    (static_cast<u64>(fnv1a_32_norm("source_over"))        << 32) | static_cast<u64>(Blend::Normal),
+    (static_cast<u64>(fnv1a_32_norm("invert"))             << 32) | static_cast<u64>(Blend::Invert),
+    (static_cast<u64>(fnv1a_32_norm("invert_backdrop"))    << 32) | static_cast<u64>(Blend::Invert),
+    (static_cast<u64>(fnv1a_32_norm("difference"))         << 32) | static_cast<u64>(Blend::Invert),
+    (static_cast<u64>(fnv1a_32_norm("multiply"))           << 32) | static_cast<u64>(Blend::Multiply),
+    (static_cast<u64>(fnv1a_32_norm("multiply_bg"))        << 32) | static_cast<u64>(Blend::Multiply),
+    (static_cast<u64>(fnv1a_32_norm("screen"))             << 32) | static_cast<u64>(Blend::Screen),
+    (static_cast<u64>(fnv1a_32_norm("screen_bg"))          << 32) | static_cast<u64>(Blend::Screen),
+    (static_cast<u64>(fnv1a_32_norm("add"))                << 32) | static_cast<u64>(Blend::Add),
+    (static_cast<u64>(fnv1a_32_norm("additive"))           << 32) | static_cast<u64>(Blend::Add),
+    (static_cast<u64>(fnv1a_32_norm("erase"))              << 32) | static_cast<u64>(Blend::Erase),
+    (static_cast<u64>(fnv1a_32_norm("knockout"))           << 32) | static_cast<u64>(Blend::Erase),
+    (static_cast<u64>(fnv1a_32_norm("subtract"))           << 32) | static_cast<u64>(Blend::Erase),
+    (static_cast<u64>(fnv1a_32_norm("cut"))                << 32) | static_cast<u64>(Blend::Erase),
+    (static_cast<u64>(fnv1a_32_norm("dst_out"))            << 32) | static_cast<u64>(Blend::Erase),
+    (static_cast<u64>(fnv1a_32_norm("destination_out"))    << 32) | static_cast<u64>(Blend::Erase),
+    (static_cast<u64>(fnv1a_32_norm("sweep"))              << 32) | static_cast<u64>(Blend::Sweep),
+    (static_cast<u64>(fnv1a_32_norm("atop"))               << 32) | static_cast<u64>(Blend::Sweep),
+    (static_cast<u64>(fnv1a_32_norm("source_atop"))        << 32) | static_cast<u64>(Blend::Sweep),
+    (static_cast<u64>(fnv1a_32_norm("sweep_add"))          << 32) | static_cast<u64>(Blend::SweepAdd),
+    (static_cast<u64>(fnv1a_32_norm("atop_add"))           << 32) | static_cast<u64>(Blend::SweepAdd),
+    (static_cast<u64>(fnv1a_32_norm("light_sweep"))        << 32) | static_cast<u64>(Blend::SweepAdd),
+    (static_cast<u64>(fnv1a_32_norm("glow_sweep"))         << 32) | static_cast<u64>(Blend::SweepAdd),
+    (static_cast<u64>(fnv1a_32_norm("intersect"))          << 32) | static_cast<u64>(Blend::Intersect),
+    (static_cast<u64>(fnv1a_32_norm("in"))                 << 32) | static_cast<u64>(Blend::Intersect),
+    (static_cast<u64>(fnv1a_32_norm("source_in"))          << 32) | static_cast<u64>(Blend::Intersect),
+    (static_cast<u64>(fnv1a_32_norm("clip"))               << 32) | static_cast<u64>(Blend::Clip),
+    (static_cast<u64>(fnv1a_32_norm("dst_in"))             << 32) | static_cast<u64>(Blend::Clip),
+    (static_cast<u64>(fnv1a_32_norm("destination_in"))     << 32) | static_cast<u64>(Blend::Clip),
+    (static_cast<u64>(fnv1a_32_norm("mask"))               << 32) | static_cast<u64>(Blend::Clip),
+    (static_cast<u64>(fnv1a_32_norm("subtract_inv"))       << 32) | static_cast<u64>(Blend::SubtractInv),
+    (static_cast<u64>(fnv1a_32_norm("inv_subtract"))       << 32) | static_cast<u64>(Blend::SubtractInv),
+    (static_cast<u64>(fnv1a_32_norm("out"))                << 32) | static_cast<u64>(Blend::SubtractInv),
+    (static_cast<u64>(fnv1a_32_norm("source_out"))         << 32) | static_cast<u64>(Blend::SubtractInv),
+    (static_cast<u64>(fnv1a_32_norm("exclude"))            << 32) | static_cast<u64>(Blend::Exclude),
+    (static_cast<u64>(fnv1a_32_norm("xor"))                << 32) | static_cast<u64>(Blend::Exclude),
+    // Axiom G4 Compositional Luma Track Matte (G1 o E2): ZERO new Blend enums, ZERO new renderer branches!
+    (static_cast<u64>(fnv1a_32_norm("luma_clip"))          << 32) | pack_composite_op(Blend::Clip,      composite_luma::LUMA),
+    (static_cast<u64>(fnv1a_32_norm("luma_mask"))          << 32) | pack_composite_op(Blend::Clip,      composite_luma::LUMA),
+    (static_cast<u64>(fnv1a_32_norm("luma_matte"))         << 32) | pack_composite_op(Blend::Clip,      composite_luma::LUMA),
+    (static_cast<u64>(fnv1a_32_norm("luma_intersect"))     << 32) | pack_composite_op(Blend::Intersect, composite_luma::LUMA),
+    (static_cast<u64>(fnv1a_32_norm("luma_in"))            << 32) | pack_composite_op(Blend::Intersect, composite_luma::LUMA),
+    (static_cast<u64>(fnv1a_32_norm("luma_erase"))         << 32) | pack_composite_op(Blend::Erase,     composite_luma::LUMA),
+    (static_cast<u64>(fnv1a_32_norm("luma_cut"))           << 32) | pack_composite_op(Blend::Erase,     composite_luma::LUMA),
+    (static_cast<u64>(fnv1a_32_norm("luma_subtract"))      << 32) | pack_composite_op(Blend::Erase,     composite_luma::LUMA),
+    (static_cast<u64>(fnv1a_32_norm("luma_sweep"))         << 32) | pack_composite_op(Blend::Sweep,     composite_luma::LUMA),
+    (static_cast<u64>(fnv1a_32_norm("luma_atop"))          << 32) | pack_composite_op(Blend::Sweep,     composite_luma::LUMA),
+    (static_cast<u64>(fnv1a_32_norm("inv_luma_clip"))      << 32) | pack_composite_op(Blend::Clip,      composite_luma::INV_LUMA),
+    (static_cast<u64>(fnv1a_32_norm("inv_luma_mask"))      << 32) | pack_composite_op(Blend::Clip,      composite_luma::INV_LUMA),
+    (static_cast<u64>(fnv1a_32_norm("inv_luma_matte"))     << 32) | pack_composite_op(Blend::Clip,      composite_luma::INV_LUMA),
+    (static_cast<u64>(fnv1a_32_norm("inv_luma_intersect")) << 32) | pack_composite_op(Blend::Intersect, composite_luma::INV_LUMA),
+    (static_cast<u64>(fnv1a_32_norm("inv_luma_in"))        << 32) | pack_composite_op(Blend::Intersect, composite_luma::INV_LUMA),
+    (static_cast<u64>(fnv1a_32_norm("inv_luma_erase"))     << 32) | pack_composite_op(Blend::Erase,     composite_luma::INV_LUMA),
+    (static_cast<u64>(fnv1a_32_norm("inv_luma_cut"))       << 32) | pack_composite_op(Blend::Erase,     composite_luma::INV_LUMA),
+    (static_cast<u64>(fnv1a_32_norm("inv_luma_sweep"))     << 32) | pack_composite_op(Blend::Sweep,     composite_luma::INV_LUMA)
+}});
+
+[[nodiscard]] constexpr u8 composite_op_from_hash(u32 canonHash) noexcept {
+    return probe_hash_lut<128>(kBlendLut, canonHash, 0u);
 }
-static_assert(parse_blend("normal", 6) == static_cast<u8>(Blend::Normal) &&
-              parse_blend("sweep_add", 9) == static_cast<u8>(Blend::SweepAdd) &&
-              parse_blend("xor", 3) == static_cast<u8>(Blend::Exclude) &&
-              parse_blend("destination_in", 14) == static_cast<u8>(Blend::Clip),
-              "kBlendLut compile-time O(1) verification");
-[[nodiscard]] constexpr u8 parse_blend(const char* s) noexcept {
-    if (!s || !s[0]) return 0u;
-    u32 n = 0u;
-    while (s[n]) ++n;
-    return parse_blend(s, n);
+[[nodiscard]] constexpr u8 composite_op(StringSpan s) noexcept {
+    return composite_op_from_hash(fnv1a_32_norm_n(s.data, s.length));
 }
+[[nodiscard]] constexpr u8 blend_from_hash(u32 canonHash) noexcept {
+    return composite_blend(composite_op_from_hash(canonHash));
+}
+static_assert(composite_blend(composite_op("normal")) == static_cast<u8>(Blend::Normal) &&
+              composite_blend(composite_op("sweep_add")) == static_cast<u8>(Blend::SweepAdd) &&
+              composite_blend(composite_op("xor")) == static_cast<u8>(Blend::Exclude) &&
+              composite_blend(composite_op("destination_in")) == static_cast<u8>(Blend::Clip) &&
+              composite_blend(composite_op("luma-clip")) == static_cast<u8>(Blend::Clip) &&
+              composite_luma_mode(composite_op("luma-clip")) == composite_luma::LUMA &&
+              composite_blend(composite_op("inv-luma-erase")) == static_cast<u8>(Blend::Erase) &&
+              composite_luma_mode(composite_op("inv-luma-erase")) == composite_luma::INV_LUMA,
+              "kBlendLut compile-time O(1) verification (E2 + G4 + H3)");
 
 namespace spec_f {
     constexpr u16 BACKDROP   = 1u << 0;
@@ -162,9 +175,11 @@ namespace spec_f {
     constexpr u16 CANCEL     = 1u << 4;
     constexpr u16 TIME_REMAP = 1u << 5;
     constexpr u16 TRIM       = 1u << 6;
-    constexpr u16 TIME_FX    = 1u << 7; // Admitted GPU FX depends on continuous time / audio (disables Static Horizon)
-    constexpr u16 ITEM_FX    = 1u << 8; // Has non-projective object-stage GPU FX in fxSlab_
-    constexpr u16 PROJECT    = 1u << 9; // Has projective-stage GPU FX (Central Projection) in fxSlab_
+    constexpr u16 TIME_FX    = 1u << 7;  // Admitted GPU FX depends on continuous time / audio (disables Static Horizon)
+    constexpr u16 ITEM_FX    = 1u << 8;  // Has non-projective object-stage GPU FX in fxSlab_
+    constexpr u16 PROJECT       = 1u << 9;  // Has projective-stage GPU FX (Central Projection) in fxSlab_
+    constexpr u16 ADJUSTMENT    = 1u << 10; // Axiom G4: Scoped Backdrop Adjustment Layer (filters enclosing targetFbo)
+    constexpr u16 NON_OPAQUE_FX = 1u << 11; // Axiom H1: >= 1 admitted GPU FX entry is non-opaque-out (abiStage != 2 or !SCHEMA_FLAG_OPAQUE_OUT)
 }
 
 constexpr u32 MAX_ITEM_GPU_FX = 32u;
@@ -230,8 +245,11 @@ struct alignas(64) Spec {
     [[nodiscard]] constexpr bool  hw_blend() const noexcept {
         return blend_is_hw(blendVal);
     }
+    [[nodiscard]] constexpr bool  is_adjustment() const noexcept {
+        return (flags & spec_f::ADJUSTMENT) != 0u;
+    }
     [[nodiscard]] constexpr bool  needs_backdrop() const noexcept {
-        return (flags & spec_f::BACKDROP) != 0u || blendVal == static_cast<u8>(Blend::Shader);
+        return (flags & (spec_f::BACKDROP | spec_f::ADJUSTMENT)) != 0u || blendVal == static_cast<u8>(Blend::Shader);
     }
     [[nodiscard]] constexpr bool  has_shader() const noexcept {
         return (flags & spec_f::ITEM_FX) != 0u;
@@ -312,12 +330,18 @@ public:
     }
     [[gnu::always_inline]] inline void bump_epoch() noexcept { ++epoch_; }
 
-    [[nodiscard]] [[gnu::always_inline]] inline const Spec* at(u32 slot) const noexcept {
-        return mask_.test_bit(slot) ? &data_[slot] : nullptr;
+    template <bool Checked = true>
+    [[nodiscard]] [[gnu::always_inline]] inline decltype(auto) at(u32 slot) const noexcept {
+        if constexpr (Checked) {
+            return mask_.test_bit(slot) ? &data_[slot] : nullptr;
+        } else {
+            assert(mask_.test_bit(slot));
+            return static_cast<const Spec&>(data_[slot]);
+        }
     }
-    [[nodiscard]] [[gnu::always_inline]] inline const Spec& at_unchecked(u32 slot) const noexcept {
-        assert(mask_.test_bit(slot));
-        return data_[slot];
+
+    [[nodiscard]] static constexpr bool is_fx_entry_opaque_out(const GpuFxEntry& e) noexcept {
+        return e.abiStage == 2u && ((e.paramMeta >> 24u) & (1u << 4u)) != 0u;
     }
 
     // SINGLE COLD-PATH ADMISSION GATE: invalid entries (schemaId==0, algebraWord==0, >MAX_ITEM_GPU_FX)
@@ -346,7 +370,11 @@ public:
                     if (halo > sp.haloPx) sp.haloPx = halo;
                     if (gN > sp.gridN) sp.gridN = gN;
                     if (stageFlag == spec_f::PROJECT && !sp.has_project()) ++projCount_;
-                    sp.flags |= allFlags;
+                    u16 nonOpaqueBit = 0u;
+                    for (u32 j = 0u; j < sp.gpuFxCount; ++j) {
+                        if (!is_fx_entry_opaque_out(dst[j])) { nonOpaqueBit = spec_f::NON_OPAQUE_FX; break; }
+                    }
+                    sp.flags = static_cast<u16>((sp.flags & ~spec_f::NON_OPAQUE_FX) | allFlags | nonOpaqueBit);
                     sp.key = hash_mix64(sp.key ? sp.key : HASH_GOLDEN_64,
                                         (static_cast<u64>(entry.schemaId) << 32) | entry.sourceHash);
                     ++epoch_;
@@ -392,7 +420,7 @@ public:
         if (halo > sp.haloPx) sp.haloPx = halo;
         if (gN > sp.gridN) sp.gridN = gN;
         if (stageFlag == spec_f::PROJECT && !sp.has_project()) ++projCount_;
-        sp.flags |= allFlags;
+        sp.flags |= static_cast<u16>(allFlags | (is_fx_entry_opaque_out(entry) ? 0u : spec_f::NON_OPAQUE_FX));
         sp.key = hash_mix64(sp.key ? sp.key : HASH_GOLDEN_64,
                             (static_cast<u64>(entry.schemaId) << 32) |
                             (static_cast<u64>(entry.instanceSlot) << 16) |
@@ -409,17 +437,9 @@ public:
         return Span<const GpuFxEntry>(fxSlab_.data() + sp.gpuFxBegin, sp.gpuFxCount);
     }
 
-    // Single Source of Truth (0 shadow state): checks pre-validated GpuFxEntry::paramMeta[24..31]
-    // for SCHEMA_FLAG_OPAQUE_OUT (bit 4) across every GPU FX stage in `sp`.
-    [[nodiscard]] inline bool is_spec_opaque_out(const Spec& sp) const noexcept {
-        if (sp.gpuFxCount == 0u) return true;
-        const GpuFxEntry* entries = fxSlab_.data() + sp.gpuFxBegin;
-        for (u32 i = 0u; i < sp.gpuFxCount; ++i) {
-            if (entries[i].abiStage != 2u || ((entries[i].paramMeta >> 24u) & (1u << 4u)) == 0u) {
-                return false;
-            }
-        }
-        return true;
+    // Axiom H1 O(1) Eager Monoid Reader: spec_f::NON_OPAQUE_FX is folded once in push_gpu_fx (0 loops!).
+    [[nodiscard]] [[gnu::always_inline]] static constexpr bool is_spec_opaque_out(const Spec& sp) noexcept {
+        return (sp.flags & spec_f::NON_OPAQUE_FX) == 0u;
     }
 
 private:

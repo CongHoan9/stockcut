@@ -943,9 +943,10 @@ void main() {
             u32   tapeCursor    = 0u;
             u32   dynTexCount   = 0u;
             u32   planBank      = 0u;
-            u16   batchSpecMask = 0u;
-            bool  opaquePass    = false;
-            Blend activeBlend   = Blend::Normal;
+            u16   batchSpecMask  = 0u;
+            bool  opaquePass     = false;
+            bool  anySampleChain = false;
+            Blend activeBlend    = Blend::Normal;
 
             template <typename Host> inline void set_hw_blend(Host& host, Blend op) noexcept
             {
@@ -1040,9 +1041,10 @@ void main() {
                     return;
                 }
 
-                const u16 effMask = opaquePass
-                    ? static_cast<u16>(batchSpecMask | effect::ITEM_BATCH_SPEC_OPAQUE_OUT)
-                    : batchSpecMask;
+                const u16 effMask = static_cast<u16>(
+                    batchSpecMask |
+                    (anySampleChain ? effect::ITEM_BATCH_SPEC_DYN_TEX : 0u) |
+                    (opaquePass ? effect::ITEM_BATCH_SPEC_OPAQUE_OUT : 0u));
                 host.fuseGpu_.run_item_batch_instanced(host.gpuState_, 
                     Span<const effect::PullItemFxDesc>(chains.data(), chainCount),
                     effMask,
@@ -1071,6 +1073,7 @@ void main() {
                     chainCount = 0u;
                     tapeCursor = 0u;
                     dynTexCount = 0u;
+                    anySampleChain = false;
                 }
                 if (!opaquePass && activeBlend != Blend::Normal)
                 {
@@ -1324,9 +1327,11 @@ void main() {
                             chainSpecKeys[newC]     = rawSpecKey;
                             chainLastTapeHash[newC] = h;
                             chainLastTapeOff[newC]  = fxTapeOff;
-                            chainHasSample[newC]    = ie.hasSampleStage;
+                            const u8 hasSample = ie.has_sample_stage() ? 1u : 0u;
+                            chainHasSample[newC]    = hasSample;
+                            if (hasSample != 0u) anySampleChain = true;
                             foundChain              = newC + 1u;
-                            needsDyn                = (ie.hasSampleStage != 0u);
+                            needsDyn                = (hasSample != 0u);
                         }
                     }
 
@@ -2168,7 +2173,10 @@ void main() {
             const Spec &spec,
             GLuint whiteTex,
             GLuint customInTex = 0u,
-            const Vec4f *customRect = nullptr) noexcept
+            const Vec4f *customRect = nullptr,
+            bool zeroRot = false,
+            float customAlpha = -1.0f,
+            bool constAlphaBlend = false) noexcept
         {
 #if defined(__EMSCRIPTEN__)
             const GLuint targetFbo = gpuState_.currentFbo;
@@ -2178,7 +2186,9 @@ void main() {
             const Vec4f r4 = customRect ? *customRect : qp.rect4[idx];
             if (r4.z <= 0.0f || r4.w <= 0.0f) return false;
             const Vec4f xf = qp.xform4[idx];
-            const float alpha = customRect ? 1.0f : qp.color4[idx].w;
+            const float rotVal = zeroRot ? 0.0f : xf.z;
+            const float alpha = (customAlpha >= 0.0f) ? customAlpha : (customRect ? 1.0f : qp.color4[idx].w);
+            const float fxAlpha = constAlphaBlend ? 1.0f : alpha;
             const QuadMeta m = qp.meta[idx];
             const u32 texId = qp.texIds[idx];
 
@@ -2187,7 +2197,9 @@ void main() {
             if (wasOpaque) item_fx_batcher().opaquePass = true;
 
             const float pad = customRect ? 0.0f : static_cast<float>(spec.padPx);
-            if (spec.needs_backdrop())
+            const bool needAuxBackdrop =
+                ((spec.flags & spec_f::BACKDROP) != 0u) || (spec.blendVal == static_cast<u8>(Blend::Shader));
+            if (needAuxBackdrop)
             {
                 const Rect<float> ab = qp.viewport_aabb(idx);
                 const float ex0 = max(0.0f, ab.x0 - pad);
@@ -2207,7 +2219,7 @@ void main() {
             // HOT PATH: 0 if, 0 pointer chasing, 0 EffectRegistry/EffectArena lookups (pre-validated at Cold Admission Gate!)
             effect::FxCall calls[effect::FUSION_MAX_INPUT_EFFECTS];
             const u32 callCnt = effect::collect_item_fx_calls(
-                activePos.specs(), spec, m.slot, timeSec, bass, alpha, calls);
+                activePos.specs(), spec, m.slot, timeSec, bass, fxAlpha, calls);
 
             if (!itemSpecPlanTT_) [[unlikely]] {
                 itemSpecPlanTT_ = make_unique_aligned<ItemSpecPlanTT>();
@@ -2244,13 +2256,20 @@ void main() {
                 else
                 {
                     gpuState_.set_blend<true>();
-                    if (spec.hw_blend()) apply_blend(spec.blend(), whiteTex);
-                    else                 gpuState_.set_blend_func_separate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+                    if (constAlphaBlend && !spec.hw_blend())
+                    {
+                        glBlendColor(0.0f, 0.0f, 0.0f, alpha);
+                        gpuState_.set_blend_func_separate(
+                            GL_CONSTANT_ALPHA, GL_ONE_MINUS_CONSTANT_ALPHA,
+                            GL_CONSTANT_ALPHA, GL_ONE_MINUS_CONSTANT_ALPHA);
+                    }
+                    else if (spec.hw_blend()) apply_blend(spec.blend(), whiteTex);
+                    else                      gpuState_.set_blend_func_separate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
                 }
                 if (fuseGpu_.run_item_quad(gpuState_, 
                         itemPlan, itemPlan.epochs[0], inTex,
                         r4.x - active_origin_x(), r4.y - active_origin_y(), r4.z, r4.w,
-                        xf.x - active_origin_x(), xf.y - active_origin_y(), xf.z, pad,
+                        xf.x - active_origin_x(), xf.y - active_origin_y(), rotVal, pad,
                         invTargetW2, negInvTargetH2, ndcZ, gridN))
                 {
                     if (gridN > 1u) glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(gridN * gridN * 6u));
@@ -2316,14 +2335,21 @@ void main() {
                 else
                 {
                     gpuState_.set_blend<true>();
-                    if (spec.hw_blend()) apply_blend(spec.blend(), whiteTex);
-                    else                 gpuState_.set_blend_func_separate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+                    if (constAlphaBlend && !spec.hw_blend())
+                    {
+                        glBlendColor(0.0f, 0.0f, 0.0f, alpha);
+                        gpuState_.set_blend_func_separate(
+                            GL_CONSTANT_ALPHA, GL_ONE_MINUS_CONSTANT_ALPHA,
+                            GL_CONSTANT_ALPHA, GL_ONE_MINUS_CONSTANT_ALPHA);
+                    }
+                    else if (spec.hw_blend()) apply_blend(spec.blend(), whiteTex);
+                    else                      gpuState_.set_blend_func_separate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
                 }
                 if (fuseGpu_.run_item_quad(gpuState_, 
                         itemPlan, itemPlan.epochs[itemPlan.epochCount - 1u], curInTex,
                         r4.x - pad - active_origin_x(), r4.y - pad - active_origin_y(),
                         static_cast<float>(ppW), static_cast<float>(ppH),
-                        xf.x - active_origin_x(), xf.y - active_origin_y(), xf.z, 0.0f,
+                        xf.x - active_origin_x(), xf.y - active_origin_y(), rotVal, 0.0f,
                         invTargetW2, negInvTargetH2, ndcZ, gridN))
                 {
                     if (gridN > 1u) glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(gridN * gridN * 6u));
@@ -2334,13 +2360,15 @@ void main() {
                 if (rtB != INVALID_U32) release_group_rt(rtB);
             }
 
-            if (activeBlend_ != Blend::Normal)
+            if (constAlphaBlend || activeBlend_ != Blend::Normal)
             {
-                apply_blend(Blend::Normal, whiteTex);
+                gpuState_.set_blend_func_separate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+                activeBlend_ = Blend::Normal;
             }
             return drew;
 #else
             (void)qp; (void)idx; (void)spec; (void)whiteTex;
+            (void)customInTex; (void)customRect; (void)zeroRot; (void)customAlpha; (void)constAlphaBlend;
             return false;
 #endif
         }
@@ -3208,7 +3236,7 @@ void main() {
             }
 
             const Spec *slotSpec = (!forceNormalBlend && (cmdFlags & (QCMD_HAS_SPEC | QCMD_HW_BLEND)) != 0u)
-                ? pos.specs().at(m.slot) : nullptr;
+                ? &pos.specs().at<false>(m.slot) : nullptr;
             const Blend slotBlend = (slotSpec && slotSpec->hw_blend()) ? slotSpec->blend() : Blend::Normal;
             if (slotBlend != Blend::Normal) [[unlikely]]
             {
@@ -3755,7 +3783,9 @@ void main() {
             }
 
             const ColorRGBA bc = rgba::premult(rgba::from_packed(sf.get_value<u32, surf::reg::BORDER_COLOR>()), itemOpacity);
-            const ColorRGBA sc = rgba::premult(rgba::from_packed(sf.get_value<u32, surf::reg::SHADOW_COLOR>()), itemOpacity);
+            const ColorRGBA sc = sf.get_value<bool, surf::bit::HAS_SHADOW, 1>()
+                ? rgba::premult(rgba::from_packed(sf.get_value<u32, surf::reg::SHADOW_COLOR>()), itemOpacity)
+                : ColorRGBA{0.0f, 0.0f, 0.0f, 0.0f};
             const float bwPx = sf.get_value<bool, surf::bit::HAS_BORDER, 1>() ? max(0.0f, sf.get_value<float, surf::reg::BORDER_WIDTH>()) : 0.0f;
             const u8 bStyle  = sf.get_value<u8, surf::bit::STROKE_LO, 2>();
             const bool isInset = sf.get_value<bool, surf::bit::SHADOW_IN, 1>();
@@ -3900,20 +3930,17 @@ void main() {
                 {
                     if ((cmdFlags & (QCMD_HAS_SPEC | QCMD_HW_BLEND)) != 0u) [[unlikely]]
                     {
-                        slotSpec = pos.specs().at(m.slot);
-                        if (slotSpec)
+                        slotSpec = &pos.specs().at<false>(m.slot);
+                        if ((slotSpec->flags & spec_f::CANCEL) != 0u) [[unlikely]] return;
+                        if constexpr (AllowAnnihilate)
                         {
-                            if ((slotSpec->flags & spec_f::CANCEL) != 0u) [[unlikely]] return;
-                            if constexpr (AllowAnnihilate)
-                            {
-                                if (slotSpec->hw_blend()) hwBlend = slotSpec->blend();
-                            }
-                            else if (slotSpec->hw_blend())
-                            {
-                                scratchNormalSpec = *slotSpec;
-                                scratchNormalSpec.blendVal = static_cast<u8>(Blend::Normal);
-                                slotSpec = &scratchNormalSpec;
-                            }
+                            if (slotSpec->hw_blend()) hwBlend = slotSpec->blend();
+                        }
+                        else if (slotSpec->hw_blend())
+                        {
+                            scratchNormalSpec = *slotSpec;
+                            scratchNormalSpec.blendVal = static_cast<u8>(Blend::Normal);
+                            slotSpec = &scratchNormalSpec;
                         }
                     }
                 }
@@ -3923,7 +3950,7 @@ void main() {
                 // fullscreen blit onto current group FBO using hardware kBlendFactors[hwBlend] (0 new shaders!).
                 if constexpr (kHasSpec && AllowAnnihilate)
                 {
-                    if (blend_annihilates_outside(hwBlend)) [[unlikely]]
+                    if (blend_annihilates_outside(hwBlend) && !(slotSpec && slotSpec->is_adjustment())) [[unlikely]]
                     {
 #if defined(STOCKCUT_HAS_GLES3)
                         if (item_fx_batcher().chainCount > 0u) item_fx_batcher().flush_and_reset(*this, whiteTex);
@@ -3996,21 +4023,16 @@ void main() {
                         surfPtr = pos.find_surface(m.slot);
                         if (surfPtr)
                         {
-                            const bool hasMask = surfPtr->get_value<bool, surf::bit::HAS_MASK, 1>();
-                            hasSdfEdge =
-                                hasMask ||
-                                surfPtr->get_value<bool, surf::bit::HAS_RADIUS, 1>() ||
-                                surfPtr->get_value<bool, surf::bit::HAS_BORDER, 1>() ||
-                                surfPtr->get_value<bool, surf::bit::HAS_SHADOW, 1>() ||
-                                surfPtr->get_value<bool, surf::bit::HAS_CLIP, 1>();
-                            if (hasMask) maskSlab = &pos.mask_slab();
+                            const u64 sBits = surfPtr->get_bit_word<0u>();
+                            hasSdfEdge = (sBits & surf::bit::kSdfEdgeBits) != 0ULL;
+                            if ((sBits & (1ULL << surf::bit::HAS_MASK)) != 0ULL) maskSlab = &pos.mask_slab();
                         }
                     }
                 }
 
                 if constexpr (RenderMode == QUAD_MODE_TEXT)
                 {
-                    auto emit_text_sdf_bg = [&](float bx, float by, float bw, float bh, float px, float py) noexcept {
+                    auto emit_text_sdf_bg = [&](float bx, float by, float bw, float bh, float px, float py, bool forceNormal) noexcept {
                         if constexpr (kHasSurf) {
                             if (hasSdfEdge) [[unlikely]] {
                                 if (item_fx_batcher().chainCount > 0u) item_fx_batcher().flush_and_reset(*this, whiteTex);
@@ -4021,13 +4043,105 @@ void main() {
                                 const ColorRGBA bgCol = ((bgPacked >> 24) != 0u)
                                     ? rgba::premult(rgba::from_packed(bgPacked), itemOp)
                                     : ColorRGBA{0, 0, 0, 0};
-                                if constexpr (kHasSpec) { if (hwBlend != Blend::Normal) apply_blend(hwBlend, whiteTex); }
+                                if constexpr (kHasSpec) { if (!forceNormal && hwBlend != Blend::Normal) apply_blend(hwBlend, whiteTex); }
                                 draw_css_surface_quad(*surfPtr, bx, by, bw, bh, px, py, rotRad,
                                                       active_origin_x(), active_origin_y(), bgCol.x, bgCol.y, bgCol.z, bgCol.w,
                                                       itemOp, 0u, QUAD_MODE_COLOR, currentQuadZRank_, currentInvMaxZ_, whiteTex, maskSlab);
-                                if constexpr (kHasSpec) { if (hwBlend != Blend::Normal) apply_blend(Blend::Normal, whiteTex); }
+                                if constexpr (kHasSpec) { if (!forceNormal && hwBlend != Blend::Normal) apply_blend(Blend::Normal, whiteTex); }
                             }
                         }
+                    };
+
+                    // Text Item-Shader Parity: rasterize text into tight padded RT, Y-flip to v=0-at-top, run execute_item_gpu_spec!
+                    auto run_text_with_item_shader = [&](float tBx, float tBy, float tBw, float tBh, float tPx, float tPy, auto&& emitRaw) noexcept -> bool {
+                        if constexpr (kHasSpec) {
+                            if (slotSpec && slotSpec->has_shader()) [[unlikely]] {
+#if defined(STOCKCUT_HAS_GLES3)
+                                const bool prevOpaque = item_fx_batcher().opaquePass;
+                                const float prevInvMaxZ = currentInvMaxZ_;
+                                const u32 prevZRank = currentQuadZRank_;
+                                if (item_fx_batcher().chainCount > 0u) item_fx_batcher().flush_and_reset(*this, whiteTex);
+                                flush_plain_batch_only(whiteTex);
+                                const GLuint prevFbo = gpuState_.currentFbo;
+                                const u32    prevW   = gpuState_.currentViewportW;
+                                const u32    prevH   = gpuState_.currentViewportH;
+                                if (prevW == 0u || prevH == 0u) return false;
+                                const float ox = active_origin_x();
+                                const float oy = active_origin_y();
+                                float sPad = static_cast<float>(max<u16>(slotSpec->padPx, slotSpec->haloPx)) + 4.0f;
+                                if (surfPtr) {
+                                    float pL = 0.0f, pT = 0.0f, pR = 0.0f, pB = 0.0f;
+                                    compute_surface_shadow_pad(*surfPtr, pL, pT, pR, pB);
+                                    sPad = max(sPad, max(max(pL, pR), max(pT, pB)) + 2.0f);
+                                }
+                                float minX = tBx, minY = tBy, maxX = tBx + tBw, maxY = tBy + tBh;
+                                if (rotRad != 0.0f) {
+                                    const float cR = std::cos(rotRad), sR = std::sin(rotRad);
+                                    const float cx[2] = { tBx - tPx, tBx + tBw - tPx };
+                                    const float cy[2] = { tBy - tPy, tBy + tBh - tPy };
+                                    minX = 1e9f; minY = 1e9f; maxX = -1e9f; maxY = -1e9f;
+                                    for (u32 xi = 0u; xi < 2u; ++xi) {
+                                        for (u32 yi = 0u; yi < 2u; ++yi) {
+                                            const float wx = tPx + cx[xi] * cR - cy[yi] * sR;
+                                            const float wy = tPy + cx[xi] * sR + cy[yi] * cR;
+                                            minX = min(minX, wx); maxX = max(maxX, wx);
+                                            minY = min(minY, wy); maxY = max(maxY, wy);
+                                        }
+                                    }
+                                }
+                                const i32 ix0 = clamp<i32>(static_cast<i32>(std::floor(minX - ox - sPad)), 0, static_cast<i32>(prevW));
+                                const i32 iy0 = clamp<i32>(static_cast<i32>(std::floor(minY - oy - sPad)), 0, static_cast<i32>(prevH));
+                                const i32 ix1 = clamp<i32>(static_cast<i32>(std::ceil (maxX - ox + sPad)), 0, static_cast<i32>(prevW));
+                                const i32 iy1 = clamp<i32>(static_cast<i32>(std::ceil (maxY - oy + sPad)), 0, static_cast<i32>(prevH));
+                                if (ix1 <= ix0 || iy1 <= iy0) return true;
+                                const u32 rtW = static_cast<u32>(ix1 - ix0);
+                                const u32 rtH = static_cast<u32>(iy1 - iy0);
+                                const float rtOx = ox + static_cast<float>(ix0);
+                                const float rtOy = oy + static_cast<float>(iy0);
+                                const bool prevSc = gpuState_.scissorEnabled;
+                                const bool prevDt = gpuState_.depthTestEnabled;
+                                const bool prevDw = gpuState_.depthWriteEnabled;
+                                const u32 rtAIdx = acquire_group_rt(rtW, rtH);
+                                const u32 rtBIdx = acquire_group_rt(rtW, rtH);
+                                const PassRenderTarget &rtA = groupRtPool_[rtAIdx];
+                                const PassRenderTarget &rtB = groupRtPool_[rtBIdx];
+                                const RenderSurfaceFrame txtFrame = make_surface_frame(
+                                    rtA.fbo, 0u, rtA.tex, 0u, rtAIdx, INVALID_U32, rtW, rtH, rtOx, rtOy);
+                                targetStack_.push(txtFrame);
+                                gpuState_.bind_framebuffer(rtA.fbo, rtW, rtH);
+                                gpuState_.set_scissor<false>();
+                                gpuState_.set_depth_test<false>();
+                                gpuState_.set_blend<false>();
+                                glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+                                glClear(GL_COLOR_BUFFER_BIT);
+                                gpuState_.set_blend<true>();
+                                apply_blend(Blend::Normal, whiteTex);
+                                begin_batch_pass<false>(rtW, rtH, 0.0f);
+                                emitRaw();
+                                flush_batch_pass(whiteTex);
+                                (void)targetStack_.pop();
+                                glBindFramebuffer(GL_READ_FRAMEBUFFER, rtA.fbo);
+                                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, rtB.fbo);
+                                glBlitFramebuffer(0, static_cast<i32>(rtH), static_cast<i32>(rtW), 0,
+                                                  0, 0, static_cast<i32>(rtW), static_cast<i32>(rtH),
+                                                  GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                                gpuState_.invalidate_fbo();
+                                release_group_rt(rtAIdx);
+                                gpuState_.bind_framebuffer(prevFbo, prevW, prevH);
+                                if (prevSc) gpuState_.set_scissor<true>();
+                                if (prevDt) gpuState_.set_depth_test<true>();
+                                if (prevDw) gpuState_.set_depth_write<true>(); else gpuState_.set_depth_write<false>();
+                                if (prevOpaque) begin_batch_pass<true>(prevW, prevH, prevInvMaxZ);
+                                else            begin_batch_pass<false>(prevW, prevH, prevInvMaxZ);
+                                currentQuadZRank_ = prevZRank;
+                                const Vec4f textRect{ rtOx, rtOy, static_cast<float>(rtW), static_cast<float>(rtH) };
+                                (void)execute_item_gpu_spec(qp, idx, *slotSpec, whiteTex, rtB.tex, &textRect, true, 1.0f, false);
+                                release_group_rt(rtBIdx);
+                                return true;
+#endif
+                            }
+                        }
+                        return false;
                     };
 
                     if ((cmdFlags & QCMD_FLOW_TEXT) != 0u)
@@ -4047,7 +4161,13 @@ void main() {
                                 box::pad_scaled(fsBg->pad, sSx, sSx));
                             fBx = frb[0].x; fBy = frb[0].y; fBw = frb[0].z; fBh = frb[0].w;
                         }
-                        emit_text_sdf_bg(fBx, fBy, fBw, fBh, fBx + fBw * 0.5f, fBy + fBh * 0.5f);
+                        const float fPx = fBx + fBw * 0.5f;
+                        const float fPy = fBy + fBh * 0.5f;
+                        if (run_text_with_item_shader(fBx, fBy, fBw, fBh, fPx, fPy, [&]() noexcept {
+                                emit_text_sdf_bg(fBx, fBy, fBw, fBh, fPx, fPy, true);
+                                emit_text_flow(pos, qp, idx, glyphAtlasTex, whiteTex, true);
+                            })) return;
+                        emit_text_sdf_bg(fBx, fBy, fBw, fBh, fPx, fPy, false);
                         emit_text_flow(pos, qp, idx, glyphAtlasTex, whiteTex, !AllowAnnihilate);
                         return;
                     }
@@ -4081,30 +4201,282 @@ void main() {
                     const float alignBaseX = rb[1].x + rb[1].z * run.alignFactor;
                     const float baseTopY = topMargin + run.supShift;
 
-                    emit_text_sdf_bg(boxX, boxY, boxW, boxH, effPivotX, effPivotY);
-                    if constexpr (kHasSpec) { if (hwBlend != Blend::Normal) [[unlikely]] apply_blend(hwBlend, whiteTex); }
-                    if (const curve_path::ArcCurve *cv = pos.curves().find(m.slot); cv && cv->valid != 0u) [[unlikely]]
-                    {
-                        emit_curved_text_glyphs(
-                            pos, *cv, run, qp, idx,
-                            boxX, boxY, boxW, boxH,
-                            rb[1].x, rb[1].y, rb[1].z, rb[1].w,
-                            effPivotX, effPivotY, glyphAtlasTex, whiteTex);
-                    }
-                    else
-                    {
-                        emit_text_glyphs(
-                            pos, run, qp, idx, boxX, boxY, boxW, boxH, alignBaseX, baseTopY, topMargin,
-                            effPivotX, effPivotY, glyphAtlasTex, whiteTex, wantDecoLines);
-                    }
-                    if constexpr (kHasSpec) { if (hwBlend != Blend::Normal) [[unlikely]] apply_blend(Blend::Normal, whiteTex); }
+                    auto emit_non_flow_text = [&](bool forceNormal) noexcept {
+                        emit_text_sdf_bg(boxX, boxY, boxW, boxH, effPivotX, effPivotY, forceNormal);
+                        if constexpr (kHasSpec) { if (!forceNormal && hwBlend != Blend::Normal) [[unlikely]] apply_blend(hwBlend, whiteTex); }
+                        if (const curve_path::ArcCurve *cv = pos.curves().find(m.slot); cv && cv->valid != 0u) [[unlikely]]
+                        {
+                            emit_curved_text_glyphs(
+                                pos, *cv, run, qp, idx,
+                                boxX, boxY, boxW, boxH,
+                                rb[1].x, rb[1].y, rb[1].z, rb[1].w,
+                                effPivotX, effPivotY, glyphAtlasTex, whiteTex);
+                        }
+                        else
+                        {
+                            emit_text_glyphs(
+                                pos, run, qp, idx, boxX, boxY, boxW, boxH, alignBaseX, baseTopY, topMargin,
+                                effPivotX, effPivotY, glyphAtlasTex, whiteTex, wantDecoLines);
+                        }
+                        if constexpr (kHasSpec) { if (!forceNormal && hwBlend != Blend::Normal) [[unlikely]] apply_blend(Blend::Normal, whiteTex); }
+                    };
+                    if (run_text_with_item_shader(boxX, boxY, boxW, boxH, effPivotX, effPivotY, [&]() noexcept {
+                            emit_non_flow_text(true);
+                        })) return;
+                    emit_non_flow_text(false);
                     return;
+                }
+
+                // Axiom G4: Scoped Backdrop Adjustment Layer (`type: "adjustment"` OR `backdrop-filter`)
+                // Captures halo-padded viewport region of targetFbo (root stage OR isolated div FBO) with WebGL2-safe
+                // edge clamping (0 dark blur border!), runs ANY fused/multi-pass shader chain via execute_item_gpu_spec,
+                // and applies exact I_after = mix(B, F(B), alpha_M) for axis-aligned, rotated, offscreen, & SDF-masked shapes!
+                if constexpr (kHasSpec)
+                {
+                    if (slotSpec && slotSpec->is_adjustment()) [[unlikely]]
+                    {
+                        if (slotSpec->has_shader())
+                        {
+#if defined(STOCKCUT_HAS_GLES3)
+                            if (item_fx_batcher().chainCount > 0u) item_fx_batcher().flush_and_reset(*this, whiteTex);
+                            flush_plain_batch_only(whiteTex);
+                            const GLuint targetFbo = gpuState_.currentFbo;
+                            const u32    targetW   = gpuState_.currentViewportW;
+                            const u32    targetH   = gpuState_.currentViewportH;
+                            const float  itemOp    = (m.slot != ROOT_SLOT_SENTINEL)
+                                                         ? pos.frame_blocks()[m.slot].get_value<float, fb_reg::OPACITY>()
+                                                         : a;
+                            if (targetW > 0u && targetH > 0u && itemOp > OPACITY_EPSILON && boundsW > 0.0f && boundsH > 0.0f)
+                            {
+                                const float ox = active_origin_x();
+                                const float oy = active_origin_y();
+                                float minX = boundsX, minY = boundsY, maxX = boundsX + boundsW, maxY = boundsY + boundsH;
+                                if (rotRad != 0.0f)
+                                {
+                                    const float cR = std::cos(rotRad), sR = std::sin(rotRad);
+                                    const float cx[2] = { boundsX - pivotX, boundsX + boundsW - pivotX };
+                                    const float cy[2] = { boundsY - pivotY, boundsY + boundsH - pivotY };
+                                    minX = 1e9f; minY = 1e9f; maxX = -1e9f; maxY = -1e9f;
+                                    for (u32 xi = 0u; xi < 2u; ++xi)
+                                    {
+                                        for (u32 yi = 0u; yi < 2u; ++yi)
+                                        {
+                                            const float wx = pivotX + cx[xi] * cR - cy[yi] * sR;
+                                            const float wy = pivotY + cx[xi] * sR + cy[yi] * cR;
+                                            minX = min(minX, wx); maxX = max(maxX, wx);
+                                            minY = min(minY, wy); maxY = max(maxY, wy);
+                                        }
+                                    }
+                                }
+                                const i32 vx0 = clamp<i32>(static_cast<i32>(std::floor(minX - ox)), 0, static_cast<i32>(targetW));
+                                const i32 vy0 = clamp<i32>(static_cast<i32>(std::floor(minY - oy)), 0, static_cast<i32>(targetH));
+                                const i32 vx1 = clamp<i32>(static_cast<i32>(std::ceil (maxX - ox)), 0, static_cast<i32>(targetW));
+                                const i32 vy1 = clamp<i32>(static_cast<i32>(std::ceil (maxY - oy)), 0, static_cast<i32>(targetH));
+                                if (vx1 > vx0 && vy1 > vy0)
+                                {
+                                    const i32 outW = vx1 - vx0;
+                                    const i32 outH = vy1 - vy0;
+                                    const i32 capPad = static_cast<i32>(max<u16>(slotSpec->padPx, slotSpec->haloPx));
+                                    const i32 bx0 = vx0 - capPad;
+                                    const i32 by0 = vy0 - capPad;
+                                    const i32 fullW = outW + capPad * 2;
+                                    const i32 fullH = outH + capPad * 2;
+                                    const i32 cx0 = clamp<i32>(bx0, 0, static_cast<i32>(targetW));
+                                    const i32 cy0 = clamp<i32>(by0, 0, static_cast<i32>(targetH));
+                                    const i32 cx1 = clamp<i32>(vx1 + capPad, 0, static_cast<i32>(targetW));
+                                    const i32 cy1 = clamp<i32>(vy1 + capPad, 0, static_cast<i32>(targetH));
+                                    const i32 dx0 = cx0 - bx0;
+                                    const i32 dy0 = cy0 - by0;
+                                    const i32 dx1 = dx0 + (cx1 - cx0);
+                                    const i32 dy1 = dy0 + (cy1 - cy0);
+                                    const i32 glCy0 = static_cast<i32>(targetH) - cy1;
+                                    const i32 glCy1 = static_cast<i32>(targetH) - cy0;
+
+                                    const u32 bgRtIdx = acquire_group_rt(static_cast<u32>(fullW), static_cast<u32>(fullH));
+                                    const PassRenderTarget &bgRt = groupRtPool_[bgRtIdx];
+                                    const bool prevSc = gpuState_.scissorEnabled;
+                                    GLint prevScBox[4] = { 0, 0, static_cast<GLint>(targetW), static_cast<GLint>(targetH) };
+                                    if (prevSc) glGetIntegerv(GL_SCISSOR_BOX, prevScBox);
+                                    gpuState_.set_scissor<false>();
+                                    glBindFramebuffer(GL_READ_FRAMEBUFFER, targetFbo);
+                                    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, bgRt.fbo);
+                                    // Interior Y-flip blit (screen-oriented targetFbo -> self-dual Y-down bgRt)
+                                    glBlitFramebuffer(cx0, glCy1, cx1, glCy0, dx0, dy0, dx1, dy1, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                                    // WebGL2-safe edge-clamp extension (READ=targetFbo != DRAW=bgRt) so blur/halo never bleeds dark borders!
+                                    if (dx0 > 0)     glBlitFramebuffer(cx0,     glCy1,     cx0 + 1, glCy0,     0,   dy0, dx0,   dy1,   GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                                    if (dx1 < fullW) glBlitFramebuffer(cx1 - 1, glCy1,     cx1,     glCy0,     dx1, dy0, fullW, dy1,   GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                                    if (dy0 > 0)     glBlitFramebuffer(cx0,     glCy1,     cx1,     glCy1 - 1, dx0, 0,   dx1,   dy0,   GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                                    if (dy1 < fullH) glBlitFramebuffer(cx0,     glCy0 + 1, cx1,     glCy0,     dx0, dy1, dx1,   fullH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                                    if (dx0 > 0     && dy0 > 0)     glBlitFramebuffer(cx0,     glCy1 - 1, cx0 + 1, glCy1,     0,   0,   dx0,   dy0,   GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                                    if (dx1 < fullW && dy0 > 0)     glBlitFramebuffer(cx1 - 1, glCy1 - 1, cx1,     glCy1,     dx1, 0,   fullW, dy0,   GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                                    if (dx0 > 0     && dy1 < fullH) glBlitFramebuffer(cx0,     glCy0,     cx0 + 1, glCy0 + 1, 0,   dy1, dx0,   fullH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                                    if (dx1 < fullW && dy1 < fullH) glBlitFramebuffer(cx1 - 1, glCy0,     cx1,     glCy0 + 1, dx1, dy1, fullW, fullH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                                    gpuState_.invalidate_fbo();
+                                    gpuState_.bind_framebuffer(targetFbo, targetW, targetH);
+
+                                    const Vec4f capRect{ static_cast<float>(bx0) + ox,
+                                                         static_cast<float>(by0) + oy,
+                                                         static_cast<float>(fullW),
+                                                         static_cast<float>(fullH) };
+                                    const bool needMaskComposite = (rotRad != 0.0f) || (hasSdfEdge && surfPtr != nullptr);
+                                    if (needMaskComposite)
+                                    {
+                                        const u32 fRtIdx = acquire_group_rt(static_cast<u32>(outW), static_cast<u32>(outH));
+                                        const u32 mRtIdx = acquire_group_rt(static_cast<u32>(outW), static_cast<u32>(outH));
+                                        const PassRenderTarget &fRt = groupRtPool_[fRtIdx];
+                                        const PassRenderTarget &mRt = groupRtPool_[mRtIdx];
+                                        const bool prevDt = gpuState_.depthTestEnabled;
+                                        const bool prevDw = gpuState_.depthWriteEnabled;
+                                        const bool prevOpaque = item_fx_batcher().opaquePass;
+                                        const float prevInvMaxZ = currentInvMaxZ_;
+                                        const u32 prevZRank = currentQuadZRank_;
+                                        const float vOx = static_cast<float>(vx0) + ox;
+                                        const float vOy = static_cast<float>(vy0) + oy;
+
+                                        // 1) Render filtered backdrop F(B) into exact screen-aligned fRt [vx0..vx1, vy0..vy1]
+                                        const RenderSurfaceFrame fFrame = make_surface_frame(
+                                            fRt.fbo, 0u, fRt.tex, 0u, fRtIdx, INVALID_U32,
+                                            static_cast<u32>(outW), static_cast<u32>(outH), vOx, vOy);
+                                        targetStack_.push(fFrame);
+                                        gpuState_.bind_framebuffer(fRt.fbo, static_cast<u32>(outW), static_cast<u32>(outH));
+                                        gpuState_.set_depth_test<false>();
+                                        gpuState_.set_blend<false>();
+                                        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+                                        glClear(GL_COLOR_BUFFER_BIT);
+                                        Spec filtNormalSpec = *slotSpec;
+                                        filtNormalSpec.blendVal = static_cast<u8>(Blend::Normal);
+                                        (void)execute_item_gpu_spec(qp, idx, filtNormalSpec, whiteTex, bgRt.tex, &capRect, true, 1.0f, false);
+                                        (void)targetStack_.pop();
+
+                                        // 2) Rasterize exact coverage mask alpha_M into screen-aligned mRt [vx0..vx1, vy0..vy1]
+                                        gpuState_.bind_framebuffer(mRt.fbo, static_cast<u32>(outW), static_cast<u32>(outH));
+                                        gpuState_.set_blend<false>();
+                                        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+                                        glClear(GL_COLOR_BUFFER_BIT);
+                                        gpuState_.set_blend<true>();
+                                        gpuState_.set_blend_func_separate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+                                        if (hasSdfEdge && surfPtr)
+                                        {
+                                            Surface maskOnly = *surfPtr;
+                                            maskOnly.set_value<surf::bit::HAS_BORDER, 1>(false);
+                                            maskOnly.set_value<surf::bit::HAS_SHADOW, 1>(false);
+                                            maskOnly.set_value<surf::reg::SHADOW_COLOR>(0u);
+                                            draw_css_surface_quad(maskOnly, boundsX, boundsY, boundsW, boundsH, pivotX, pivotY, rotRad,
+                                                                  vOx, vOy, 1.0f, 1.0f, 1.0f, itemOp, itemOp,
+                                                                  0u, QUAD_MODE_COLOR, 0u, 0.0f, whiteTex, maskSlab);
+                                        }
+                                        else
+                                        {
+                                            const RenderSurfaceFrame mFrame = make_surface_frame(
+                                                mRt.fbo, 0u, mRt.tex, 0u, mRtIdx, INVALID_U32,
+                                                static_cast<u32>(outW), static_cast<u32>(outH), vOx, vOy);
+                                            targetStack_.push(mFrame);
+                                            begin_batch_pass<false>(static_cast<u32>(outW), static_cast<u32>(outH), 0.0f);
+                                            push_batch_quad(boundsX, boundsY, boundsW, boundsH, pivotX, pivotY, rotRad,
+                                                            1.0f, 1.0f, 1.0f, itemOp,
+                                                            0u, static_cast<float>(QUAD_MODE_COLOR), 0u,
+                                                            0.0f, 0.0f, 1.0f, 1.0f, whiteTex);
+                                            flush_batch_pass(whiteTex);
+                                            (void)targetStack_.pop();
+                                        }
+
+                                        // 3) Modulate fRt *= mRt.a -> fRt holds exact alpha_M * F(B) (0 new shaders!)
+                                        gpuState_.bind_framebuffer(fRt.fbo, static_cast<u32>(outW), static_cast<u32>(outH));
+                                        gpuState_.set_blend<true>();
+                                        gpuState_.set_blend_func_separate(GL_ZERO, GL_SRC_ALPHA, GL_ZERO, GL_SRC_ALPHA);
+                                        gpuState_.use_program(copyProgram_);
+                                        gpuState_.bind_texture<0>(mRt.tex);
+                                        gpuState_.bind_vao(get_quad_vao());
+                                        glDrawArrays(GL_TRIANGLES, 0, 3);
+
+                                        // 4) Exact Axiom G4 composite onto targetFbo: (1 - alpha_M) * B + alpha_M * F(B)
+                                        gpuState_.bind_framebuffer(targetFbo, targetW, targetH);
+                                        glViewport(vx0, static_cast<GLint>(targetH) - vy1, static_cast<GLsizei>(outW), static_cast<GLsizei>(outH));
+                                        gpuState_.currentViewportW = 0u;
+                                        gpuState_.currentViewportH = 0u;
+                                        if (prevSc) {
+                                            glScissor(prevScBox[0], prevScBox[1], prevScBox[2], prevScBox[3]);
+                                            gpuState_.set_scissor<true>();
+                                        }
+                                        gpuState_.set_blend<true>();
+                                        if (!slotSpec->hw_blend())
+                                        {
+                                            // Pass A: B *= (1 - alpha_M)
+                                            gpuState_.set_blend_func_separate(GL_ZERO, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE_MINUS_SRC_ALPHA);
+                                            gpuState_.bind_texture<0>(mRt.tex);
+                                            glDrawArrays(GL_TRIANGLES, 0, 3);
+                                            // Pass B: dst += alpha_M * F(B)
+                                            gpuState_.set_blend_func_separate(GL_ONE, GL_ONE, GL_ONE, GL_ONE);
+                                            gpuState_.bind_texture<0>(fRt.tex);
+                                            glDrawArrays(GL_TRIANGLES, 0, 3);
+                                        }
+                                        else
+                                        {
+                                            const BlendFactors &bf = kBlendFactors[static_cast<usize>(hwBlend)];
+                                            gpuState_.set_blend_func_separate(bf.srcRGB, bf.dstRGB, bf.srcA, bf.dstA);
+                                            gpuState_.bind_texture<0>(fRt.tex);
+                                            glDrawArrays(GL_TRIANGLES, 0, 3);
+                                        }
+                                        gpuState_.bind_texture<0>(0);
+                                        gpuState_.set_blend_func_separate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+                                        activeBlend_ = Blend::Normal;
+                                        gpuState_.bind_framebuffer(targetFbo, targetW, targetH);
+                                        if (prevDt) gpuState_.set_depth_test<true>();
+                                        if (prevDw) gpuState_.set_depth_write<true>(); else gpuState_.set_depth_write<false>();
+                                        if (prevOpaque) begin_batch_pass<true>(targetW, targetH, prevInvMaxZ);
+                                        else            begin_batch_pass<false>(targetW, targetH, prevInvMaxZ);
+                                        currentQuadZRank_ = prevZRank;
+                                        release_group_rt(mRtIdx);
+                                        release_group_rt(fRtIdx);
+                                    }
+                                    else
+                                    {
+                                        // Axis-aligned unmasked fast path: clip halo to exact [vx0..vx1, vy0..vy1] via hardware scissor
+                                        // and blend exact mix(B, F(B), itemOp) via GL_CONSTANT_ALPHA!
+                                        i32 scX0 = vx0;
+                                        i32 scY0 = static_cast<i32>(targetH) - vy1;
+                                        i32 scX1 = vx1;
+                                        i32 scY1 = static_cast<i32>(targetH) - vy0;
+                                        if (prevSc)
+                                        {
+                                            scX0 = max<i32>(scX0, static_cast<i32>(prevScBox[0]));
+                                            scY0 = max<i32>(scY0, static_cast<i32>(prevScBox[1]));
+                                            scX1 = min<i32>(scX1, static_cast<i32>(prevScBox[0] + prevScBox[2]));
+                                            scY1 = min<i32>(scY1, static_cast<i32>(prevScBox[1] + prevScBox[3]));
+                                        }
+                                        if (scX1 > scX0 && scY1 > scY0)
+                                        {
+                                            gpuState_.set_scissor<true>();
+                                            glScissor(scX0, scY0, scX1 - scX0, scY1 - scY0);
+                                            (void)execute_item_gpu_spec(qp, idx, *slotSpec, whiteTex, bgRt.tex, &capRect,
+                                                                        true, itemOp, !slotSpec->hw_blend());
+                                        }
+                                        if (prevSc)
+                                        {
+                                            glScissor(prevScBox[0], prevScBox[1], prevScBox[2], prevScBox[3]);
+                                            gpuState_.set_scissor<true>();
+                                        }
+                                        else
+                                        {
+                                            gpuState_.set_scissor<false>();
+                                        }
+                                    }
+                                    release_group_rt(bgRtIdx);
+                                }
+                            }
+#endif
+                        }
+                        const bool hasOwnSurfacePaint = surfPtr && (
+                            surfPtr->get_value<bool, surf::bit::HAS_BORDER, 1>() ||
+                            surfPtr->get_value<bool, surf::bit::HAS_SHADOW, 1>());
+                        if (a <= OPACITY_EPSILON && !hasOwnSurfacePaint) return;
+                    }
                 }
 
                 // Surface + Custom GPU Shader / CSS Filter (pre-renders rounded/bordered/fitted Surface into RT first!)
                 if constexpr (kHasSpec)
                 {
-                    if (slotSpec && slotSpec->has_shader()) [[unlikely]]
+                    if (slotSpec && slotSpec->has_shader() && !slotSpec->is_adjustment()) [[unlikely]]
                     {
                         if constexpr (kHasSurf)
                         {
@@ -4421,18 +4793,66 @@ void main() {
             assert(groupCompProgram_ != 0u);
             if (srcTex == 0u || srcW == 0u || srcH == 0u || dstW == 0u || dstH == 0u)
                 return;
+            const usize bIdx = min<usize>(static_cast<usize>(gd.blendMode), static_cast<usize>(Blend::Nb) - 1u);
+            const bool annihilates = blend_annihilates_outside(static_cast<u8>(bIdx));
+            const float sMin = min(scaleX, scaleY);
+            const float clipModeF = ((gd.isoFlags & timeline::GRP_ISO_HAS_CLIP) != 0u)
+                                        ? static_cast<float>(static_cast<u8>(gd.clipShape))
+                                        : 0.0f;
+
+            // Theorem E2.2 (Annihilating-at-Zero for Container Divs): Clip / Intersect / SubtractInv MUST zero dst
+            // everywhere src.a == 0 (both discarded interior pixels and pixels outside tight srcW x srcH)!
+            // Render groupCompProgram_ into a cleared dstW x dstH scratch RT with Normal blend, then fullscreen blit
+            // onto dstFbo via copyProgram_ (0 discard!) using hardware kBlendFactors[bIdx].
+            if (annihilates) [[unlikely]]
+            {
+                const u32 scratchIdx = acquire_group_rt(dstW, dstH);
+                const PassRenderTarget &srt = groupRtPool_[scratchIdx];
+                gpuState_.bind_framebuffer(srt.fbo, dstW, dstH);
+                gpuState_.set_scissor<false>();
+                gpuState_.set_depth_test<false>();
+                gpuState_.set_blend<false>();
+                glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+                glClear(GL_COLOR_BUFFER_BIT);
+                gpuState_.set_blend<true>();
+                const BlendFactors &nbf = kBlendFactors[static_cast<usize>(Blend::Normal)];
+                gpuState_.set_blend_func_separate(nbf.srcRGB, nbf.dstRGB, nbf.srcA, nbf.dstA);
+                gpuState_.use_program(groupCompProgram_);
+                gpuState_.bind_texture<0>(srcTex);
+                gpuState_.bind_vao(get_quad_vao());
+                glUniform4f(locGrpSrcRect_, srcOriginX, srcOriginY, static_cast<float>(srcW), static_cast<float>(srcH));
+                glUniform4f(locGrpAff0_, ge.xform.a, ge.xform.b, ge.xform.c, ge.xform.d);
+                glUniform4f(locGrpAff1_, ge.xform.tx, ge.xform.ty,
+                            2.0f / static_cast<float>(dstW), -2.0f / static_cast<float>(dstH));
+                glUniform2f(locGrpDstOrigin_, dstOriginX, dstOriginY);
+                glUniform4f(locGrpClipRect_,
+                            gd.localX * scaleX, gd.localY * scaleY,
+                            (gd.localX + gd.localW) * scaleX, (gd.localY + gd.localH) * scaleY);
+                glUniform4f(locGrpMod_, ge.worldOpacity, gd.borderRadiusPx * sMin, clipModeF, 0.0f);
+                glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+                gpuState_.bind_framebuffer(dstFbo, dstW, dstH);
+                const BlendFactors &bf = kBlendFactors[bIdx];
+                gpuState_.set_blend_func_separate(bf.srcRGB, bf.dstRGB, bf.srcA, bf.dstA);
+                gpuState_.use_program(copyProgram_);
+                gpuState_.bind_texture<0>(srt.tex);
+                glDrawArrays(GL_TRIANGLES, 0, 3);
+                gpuState_.bind_texture<0>(0);
+                gpuState_.set_blend_func_separate(nbf.srcRGB, nbf.dstRGB, nbf.srcA, nbf.dstA);
+                release_group_rt(scratchIdx);
+                return;
+            }
+
             gpuState_.bind_framebuffer(dstFbo, dstW, dstH);
             gpuState_.set_scissor<false>();
             gpuState_.set_depth_test<false>();
             gpuState_.set_blend<true>();
-            const usize bIdx = min<usize>(static_cast<usize>(gd.blendMode), static_cast<usize>(Blend::Nb) - 1u);
             const BlendFactors &bf = kBlendFactors[bIdx];
             gpuState_.set_blend_func_separate(bf.srcRGB, bf.dstRGB, bf.srcA, bf.dstA);
             gpuState_.use_program(groupCompProgram_);
             gpuState_.bind_texture<0>(srcTex);
             gpuState_.bind_vao(get_quad_vao());
 
-            const float sMin = min(scaleX, scaleY);
             glUniform4f(locGrpSrcRect_, srcOriginX, srcOriginY, static_cast<float>(srcW), static_cast<float>(srcH));
             glUniform4f(locGrpAff0_, ge.xform.a, ge.xform.b, ge.xform.c, ge.xform.d);
             glUniform4f(locGrpAff1_, ge.xform.tx, ge.xform.ty,
@@ -4441,9 +4861,6 @@ void main() {
             glUniform4f(locGrpClipRect_,
                         gd.localX * scaleX, gd.localY * scaleY,
                         (gd.localX + gd.localW) * scaleX, (gd.localY + gd.localH) * scaleY);
-            const float clipModeF = ((gd.isoFlags & timeline::GRP_ISO_HAS_CLIP) != 0u)
-                                        ? static_cast<float>(static_cast<u8>(gd.clipShape))
-                                        : 0.0f;
             glUniform4f(locGrpMod_, ge.worldOpacity, gd.borderRadiusPx * sMin, clipModeF, 0.0f);
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
             gpuState_.bind_texture<0>(0);
@@ -4464,19 +4881,19 @@ void main() {
 #if defined(__EMSCRIPTEN__)
             if (gd.ownerSlot == INVALID_U16) return inTex;
             auto& activePos = scene_pos();
-            const Spec *sp = activePos.specs().at(gd.ownerSlot);
-            if (!sp || !sp->has_shader()) return inTex;
+            const Spec &sp = activePos.specs().at<false>(gd.ownerSlot);
+            if (!sp.has_shader()) return inTex;
 
             effect::FxCall calls[effect::FUSION_MAX_INPUT_EFFECTS];
             const u32 callCnt = effect::collect_item_fx_calls<false>(
-                activePos.specs(), *sp, gd.ownerSlot, currentFrameTimeSec_, currentFrameBass_, 1.0f, calls);
+                activePos.specs(), sp, gd.ownerSlot, currentFrameTimeSec_, currentFrameBass_, 1.0f, calls);
             if (callCnt == 0u) return inTex;
 
             if (!itemSpecPlanTT_) [[unlikely]] {
                 itemSpecPlanTT_ = make_unique_aligned<ItemSpecPlanTT>();
             }
             const Key grpKey = hash_mix64(
-                sp->key ^ (static_cast<u64>(gd.ownerSlot) << 40) ^ 0x4752505F504C4E31ULL,
+                sp.key ^ (static_cast<u64>(gd.ownerSlot) << 40) ^ 0x4752505F504C4E31ULL,
                 (static_cast<u64>(rtW) << 16) | static_cast<u64>(rtH)) | 1ULL;
             bool grpHit = false;
             auto* grpEntry = itemSpecPlanTT_->probe_or_allocate(grpKey, grpHit);
@@ -4714,7 +5131,8 @@ void main() {
 
                 const Vec4f xf = qp.xform4[ci];
                 const Vec4f c4 = qp.color4[ci];
-                const Spec *sp = activePos.specs().at(m.slot);
+                const Spec *sp = ((qp.flags[ci] & (QCMD_HAS_SPEC | QCMD_HW_BLEND)) != 0u)
+                    ? &activePos.specs().at<false>(m.slot) : nullptr;
                 const u32 lBlend = (sp && sp->hw_blend()) ? static_cast<u32>(sp->blendVal) : 0u;
                 if (lBlend != 0u && blendSplitIdx == 0xFFFFFFFFu)
                 {
@@ -4754,11 +5172,8 @@ void main() {
                         foundChain = ++itemChainCount;
                     }
                     fxChainId = foundChain;
-                    needsDynSampler2D = (ie.hasSampleStage != 0u);
-                    for (u32 si = ie.stageBegin; si < ie.stageBegin + ie.stageCount; ++si)
-                    {
-                        if (workPlan.stages[si].abiStage == 0u) { hasItemUvStage = true; break; }
-                    }
+                    needsDynSampler2D = ie.has_sample_stage();
+                    hasItemUvStage = ie.has_uv_stage();
                     const u32 itemVec4s = ie.tapeVec4Count;
                     if (tapeCursor + itemVec4s > effect::FUSION_EPOCH_MAX_VEC4) return false;
                     fxTapeOff = tapeCursor;
@@ -4982,12 +5397,12 @@ void main() {
             bool hasGroupUvFx = false;
             if ((gd.isoFlags & timeline::GRP_ISO_HAS_FX) != 0u && gd.ownerSlot != INVALID_U16)
             {
-                const Spec *sp = activePos.specs().at(gd.ownerSlot);
-                if (sp && sp->gpuFxCount > 0u)
+                const Spec &sp = activePos.specs().at<false>(gd.ownerSlot);
+                if (sp.gpuFxCount > 0u)
                 {
                     effect::FxCall calls[effect::FUSION_MAX_INPUT_EFFECTS];
                     const u32 callCnt = effect::collect_item_fx_calls(
-                        activePos.specs(), *sp, gd.ownerSlot, currentFrameTimeSec_, currentFrameBass_, 1.0f, calls);
+                        activePos.specs(), sp, gd.ownerSlot, currentFrameTimeSec_, currentFrameBass_, 1.0f, calls);
                     if (callCnt > 0u)
                     {
                         const u32 nxt = grpPullBank ^ 1u;
@@ -4999,13 +5414,10 @@ void main() {
                         if (gp.epochCount > 0u)
                         {
                             assert(gp.canDirectPull != 0u && gp.epochCount == 1u &&
-                                   gp.epochs[0].isGeomBarrier == 0u && gp.epochs[0].hasSampleStage == 0u);
+                                   gp.epochs[0].isGeomBarrier == 0u && !gp.epochs[0].has_sample_stage());
                             stagePlanPtr  = &gp;
                             stageEpochPtr = &gp.epochs[0];
-                            for (u32 si = stageEpochPtr->stageBegin; si < stageEpochPtr->stageBegin + stageEpochPtr->stageCount; ++si)
-                            {
-                                if (gp.stages[si].abiStage == 0u) { hasGroupUvFx = true; break; }
-                            }
+                            hasGroupUvFx  = stageEpochPtr->has_uv_stage();
                         }
                     }
                 }
@@ -5298,7 +5710,7 @@ void main() {
             vsyncPacer_.on_frame_cost_observed(gpuMs, cpuMs);
         });
 #if defined(__EMSCRIPTEN__)
-        fuseGpu_.poll_async_compiles(gpuState_);
+        if (initialized_) fuseGpu_.poll_async_compiles(gpuState_);
 #endif
         vsyncPacer_.on_vsync_begin(vsyncTs);
         vsyncPacer_.update_target_in_flight(frameJit_.lastPredGpuMs, isInteractive != 0u);
@@ -5323,7 +5735,7 @@ void main() {
     u32 step_jit_lookahead(double nowMs, double horizonMs) noexcept
     {
 #if defined(__EMSCRIPTEN__)
-        if (!rt_) return 0u;
+        if (!initialized_ || !rt_) return 0u;
         const u32 n = fuseGpu_.step_lookahead_precompile(gpuState_, scene_rt().regime_rcu().read(), nowMs, horizonMs, 1u);
         frameJit_.lookaheadCompiled += n;
         return n;
@@ -6387,7 +6799,7 @@ void main() {
                         float padPx = 0.0f;
                         if constexpr (HasSpec) {
                             if (!isOpaque && (fl & QCMD_HAS_SPEC) != 0u) {
-                                if (const Spec *sp = ctx.pos.specs().at(m.slot)) padPx = static_cast<float>(sp->padPx);
+                                padPx = static_cast<float>(ctx.pos.specs().at<false>(m.slot).padPx);
                             }
                         }
                         float ox0 = 0.0f, oy0 = 0.0f, ox1 = 0.0f, oy1 = 0.0f;
@@ -6471,7 +6883,7 @@ void main() {
                         {
                             if (!isOpaque && (fl & QCMD_HAS_SPEC) != 0u)
                             {
-                                if (const Spec *sp = ctx.pos.specs().at(m.slot)) padPx = static_cast<float>(sp->padPx);
+                                padPx = static_cast<float>(ctx.pos.specs().at<false>(m.slot).padPx);
                             }
                         }
                         float ox0 = 0.0f, oy0 = 0.0f, ox1 = 0.0f, oy1 = 0.0f;
@@ -6608,11 +7020,11 @@ void main() {
                 if (m.visible == 0u || r4.z <= 0.0f || r4.w <= 0.0f) continue;
                 const u8 fl = ctx.qp.flags[ci];
                 if ((fl & QCMD_HAS_SPEC) == 0u) continue;
-                const Spec* sp = specs.at(m.slot);
-                if (!sp || !sp->has_project() || (sp->flags & spec_f::CANCEL) != 0u) continue;
+                const Spec& sp = specs.at<false>(m.slot);
+                if (!sp.has_project() || (sp.flags & spec_f::CANCEL) != 0u) continue;
 
                 effect_registry::Proj proj;
-                if (!read_surface_proj(*sp, stageW, stageH, ctx.scaleX, ctx.scaleY, proj)) continue;
+                if (!read_surface_proj(sp, stageW, stageH, ctx.scaleX, ctx.scaleY, proj)) continue;
 
                 if (projCount >= projRecs_.capacity()) [[unlikely]] {
                     projRecs_.ensure_zeroed(projCount + 16u);
@@ -6628,10 +7040,10 @@ void main() {
                 const u32 texId = ctx.qp.texIds[ci];
                 const bool isPlainTex = (m.renderMode == QUAD_MODE_TEXTURE) && (texId != 0u) &&
                                         ((fl & (QCMD_HAS_SURFACE | QCMD_HAS_UNITS)) == 0u) &&
-                                        !sp->has_shader();
+                                        !sp.has_shader();
                 const bool isPlainColor = (m.renderMode == QUAD_MODE_COLOR) &&
                                           ((fl & (QCMD_HAS_SURFACE | QCMD_HAS_UNITS)) == 0u) &&
-                                          !sp->has_shader();
+                                          !sp.has_shader();
                 if (isPlainTex)
                 {
                     rec.bitmapTex    = texId;
@@ -6663,7 +7075,7 @@ void main() {
                 {
                     // Complex object (Text / FlowText / CSS Surface / Mask / Clip-Path / Units / CSS Filter):
                     // Capture its exact 100%-resolution rendered bitmap ONCE and reuse for BOTH projection & real draw!
-                    float padPx = static_cast<float>(sp->padPx);
+                    float padPx = static_cast<float>(sp.padPx);
                     if ((fl & QCMD_HAS_SURFACE) != 0u)
                     {
                         if (const Surface* sf = ctx.pos.find_surface(m.slot))
@@ -6809,12 +7221,11 @@ void main() {
             begin_batch_pass<false>(ctx.width, ctx.height, 0.0f);
 
             auto emitProjectionRec = [&](const ProjRec& rec) noexcept {
-                if (const Spec* sp = specs.at(rec.slot))
-                {
-                    execute_item_proj_spec(
-                        *sp, rec.slot, rec.bitmapTex, rec.proj,
-                        rec.projRect, rec.projXform, rec.srcAlpha, whiteTex_);
-                }
+                // Invariant: ProjRec was pushed only after QCMD_HAS_SPEC proved specs.at<false>(rec.slot) exists.
+                const Spec& sp = specs.at<false>(rec.slot);
+                execute_item_proj_spec(
+                    sp, rec.slot, rec.bitmapTex, rec.proj,
+                    rec.projRect, rec.projXform, rec.srcAlpha, whiteTex_);
             };
 
             u32 projCursor = 0u;
@@ -6852,9 +7263,9 @@ void main() {
                 // Draw real object in exact ascending Z-order (reuse captured bitmap directly -> 0 double-render!)
                 if (curRec && curRec->blitCaptured != 0u)
                 {
-                    const Spec* sp = specs.at(curRec->slot);
-                    const bool hwB = (sp != nullptr) && sp->hw_blend();
-                    if (hwB) apply_blend(sp->blend(), whiteTex_);
+                    const Spec& sp = specs.at<false>(curRec->slot);
+                    const bool hwB = sp.hw_blend();
+                    if (hwB) apply_blend(sp.blend(), whiteTex_);
                     push_batch_quad(
                         curRec->srcRect.x, curRec->srcRect.y, curRec->srcRect.z, curRec->srcRect.w,
                         curRec->srcXform.x, curRec->srcXform.y, curRec->srcXform.z,
@@ -7649,14 +8060,17 @@ void main() {
             const float totalAreaSum     = areaStats.y;
             const bool hasFullCoverOpaque = (areaStats.w > 0.5f);
             const bool hasSpec = (streamCapsMask & QCMD_HAS_SPEC) != 0u;
+            const bool hasBackdropSpec = (streamCapsMask & QCMD_HAS_BACKDROP) != 0u;
             const bool heuristicEarlyZ =
                 hasFullCoverOpaque ||
                 (opaqueAreaSum > screenArea * 1.65f) ||
                 (hasSpec && opaqueAreaSum >= screenArea * 0.75f && totalAreaSum >= screenArea * 2.40f);
             // OffscreenCanvas uses depth:false (saves 8.3 MB/frame D24S8 realloc on transferToImageBitmap),
             // so Hardware Early-Z runs strictly on offscreen sceneFbo_ where sceneDepthRbo_ is lazily attached.
+            // Never reorder opaque layers ahead of backdrop-reading specs (Adjustment Layer / backdrop-filter / Blend::Shader)!
             const bool useEarlyZ = (!directToScreen) &&
                                    (!hasGroupPasses) &&
+                                   (!hasBackdropSpec) &&
                                    (opaqueNonRootCount >= 1u) &&
                                    (staticPrefixCount == 0u) &&
                                    ((activeRegimeSig_ != 0ULL)
@@ -7676,13 +8090,7 @@ void main() {
             {
                 slotCmdBuckets.reset();
                 const u32 minCi = rootFolded ? 1u : 0u;
-                u32 maxSlotSeen = 0u;
-                for (u32 ci = minCi; ci < commandCount; ++ci)
-                {
-                    const u32 s = qp.meta[ci].slot;
-                    if (s != ROOT_SLOT_SENTINEL && s > maxSlotSeen) maxSlotSeen = s;
-                }
-                slotCmdBuckets.reserve(maxSlotSeen + 1u, commandCount);
+                slotCmdBuckets.reserve(qs.stream_max_slot() + 1u, commandCount);
                 for (i32 cIdx = static_cast<i32>(commandCount) - 1; cIdx >= static_cast<i32>(minCi); --cIdx)
                 {
                     const u32 s = qp.meta[cIdx].slot;
@@ -7948,7 +8356,7 @@ void main() {
                     liveSceneTarget    = sf_prev_live(top);
 
                     const GLuint parentDstFbo = active_surface_fbo(liveSceneTarget, execCtx.primaryFbo);
-                    const Spec* grpProjSpec = (gd.ownerSlot != INVALID_U16) ? execCtx.pos.specs().at(gd.ownerSlot) : nullptr;
+                    const Spec* grpProjSpec = (gd.ownerSlot != INVALID_U16) ? &execCtx.pos.specs().at<false>(gd.ownerSlot) : nullptr;
                     const bool grpHasProj = (grpProjSpec != nullptr) && grpProjSpec->has_project() && (groupTex != 0u);
                     effect_registry::Proj grpProj;
                     Vec4f grpProjRect, grpProjXf;
@@ -8888,10 +9296,7 @@ void main() {
                     gd.ownerSlot != INVALID_U16 &&
                     (scopes.memberBB[g] & nextSt.activeBB).any())
                 {
-                    if (const Spec *gsp = pos.specs().at(gd.ownerSlot))
-                    {
-                        groupAuxMask |= gsp->auxMask;
-                    }
+                    groupAuxMask |= pos.specs().template at<false>(gd.ownerSlot).auxMask;
                 }
             }
         }
@@ -8940,7 +9345,7 @@ void main() {
                     float padPx = 0.0f;
                     if ((qpPre.flags[ci] & QCMD_HAS_SPEC) != 0u)
                     {
-                        if (const Spec *sp = pos.specs().at(s)) padPx = static_cast<float>(sp->padPx);
+                        padPx = static_cast<float>(pos.specs().template at<false>(s).padPx);
                     }
                     if (qpPre.meta[ci].opCode == CMD_DRAW_TEXT) padPx += max(16.0f, r4.w * 0.12f);
                     float ox0 = 0.0f, oy0 = 0.0f, ox1 = 0.0f, oy1 = 0.0f;
@@ -9249,7 +9654,7 @@ void main() {
                 float padPx = 2.0f;
                 if ((qp.flags[ci] & QCMD_HAS_SPEC) != 0u)
                 {
-                    if (const Spec* sp = pos.specs().at(m.slot)) padPx += static_cast<float>(sp->padPx);
+                    padPx += static_cast<float>(pos.specs().template at<false>(m.slot).padPx);
                 }
                 if (m.opCode == CMD_DRAW_TEXT) padPx += max(32.0f, r4.w * 0.12f);
                 float ox0 = 0.0f, oy0 = 0.0f, ox1 = 0.0f, oy1 = 0.0f;

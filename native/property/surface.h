@@ -119,6 +119,8 @@ namespace bit {
     constexpr usize HAS_SHADOW  = 10; // 1 bit  (10)
     constexpr usize HAS_CLIP    = 11; // 1 bit  (11)
     constexpr usize HAS_MASK    = 12; // 1 bit  (12): CSS mask-image / -webkit-mask-image
+    constexpr u64 kSdfEdgeBits  = (1ULL << HAS_RADIUS) | (1ULL << HAS_BORDER) | (1ULL << HAS_SHADOW) |
+                                  (1ULL << HAS_CLIP) | (1ULL << HAS_MASK);
 } // namespace bit
 
 // Lerp regs: 0..10 & 13..17 (0x0003E7FF); Color regs: 11..12 (0x00001800); reg[18] MASK_HANDLE never animated

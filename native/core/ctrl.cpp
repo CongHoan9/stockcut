@@ -16,16 +16,13 @@ namespace stockcut {
 namespace {
 
 template <usize N>
-inline void copy_name(MultiArray<char, N>& dst, const char* src) noexcept {
-    u32 n = 0u;
-    while (src && src[n] && n + 1u < dst.size()) {
-        dst[n] = src[n];
-        ++n;
-    }
+inline void copy_name(MultiArray<char, N>& dst, StringSpan src) noexcept {
+    const u32 n = (src.length + 1u < dst.size()) ? src.length : static_cast<u32>(dst.size() - 1u);
+    if (n > 0u) std::memcpy(dst.data(), src.data, n);
     dst[n] = '\0';
 }
 
-inline void init_def(CtrlDef& d, CtrlMeta& m, Kind k, u8 flags, u16 id, u16 baseId, u32 hash, const char* name) noexcept {
+inline void init_def(CtrlDef& d, CtrlMeta& m, Kind k, u8 flags, u16 id, u16 baseId, u32 hash, StringSpan name) noexcept {
     std::memset(&d, 0, sizeof(CtrlDef));
     std::memset(&m, 0, sizeof(CtrlMeta));
     d.idVal   = id;
@@ -34,26 +31,24 @@ inline void init_def(CtrlDef& d, CtrlMeta& m, Kind k, u8 flags, u16 id, u16 base
     d.flagVal = flags;
     m.hash    = hash;
     m.addDef  = CtrlAddDefaults{};
-    if (name) copy_name(m.name, name);
+    if (!name.empty()) copy_name(m.name, name);
 }
 
 } // namespace
 
 static CtrlReg* s_activeCtrlOverride = nullptr;
 
+CtrlReg::CtrlReg() noexcept {
+    init_builtins();
+}
+
 CtrlReg& CtrlReg::live() noexcept {
     static CtrlReg reg;
-    if (!reg.inited_) [[unlikely]] {
-        reg.ensure_init();
-    }
     return reg;
 }
 
 CtrlReg& CtrlReg::get() noexcept {
     if (s_activeCtrlOverride != nullptr) [[unlikely]] {
-        if (!s_activeCtrlOverride->inited_) [[unlikely]] {
-            s_activeCtrlOverride->ensure_init();
-        }
         return *s_activeCtrlOverride;
     }
     return live();
@@ -67,7 +62,6 @@ CtrlReg* CtrlReg::set_active_override(CtrlReg* reg) noexcept {
 
 void CtrlReg::clone_base_from(const CtrlReg& src) noexcept {
     ensure_def_cap(src.count_ + 2u);
-    inited_       = src.inited_;
     builtinCount_ = src.builtinCount_;
     builtinIds_   = src.builtinIds_;
     bcRun_        = src.bcRun_;
@@ -113,7 +107,6 @@ void CtrlReg::swap_with(CtrlReg& o) noexcept {
     std::swap(aliasCount_, o.aliasCount_);
     std::swap(stateUsed_, o.stateUsed_);
     std::swap(gen_, o.gen_);
-    std::swap(inited_, o.inited_);
     std::swap(dirtyBake_, o.dirtyBake_);
 }
 
@@ -124,9 +117,7 @@ void CtrlReg::ensure_def_cap(u32 needed) noexcept {
     }
 }
 
-void CtrlReg::ensure_init() noexcept {
-    if (inited_) return;
-    inited_ = true;
+void CtrlReg::init_builtins() noexcept {
     count_ = 0u;
     builtinCount_ = 0u;
     aliasCount_ = 0u;
@@ -158,22 +149,20 @@ void CtrlReg::ensure_init() noexcept {
     bake();
 }
 
-u16 CtrlReg::add_builtin(const char* name, Kind k, u16 baseId) noexcept {
+u16 CtrlReg::add_builtin(StringSpan name, Kind k, u16 baseId) noexcept {
     ensure_def_cap(count_ + 2u);
     const u16 id = static_cast<u16>(++count_);
-    init_def(defs_[id], metas_[id], k, cd_m::F_BUILTIN, id, baseId, ctrl_hash(name), name);
+    init_def(defs_[id], metas_[id], k, cd_m::F_BUILTIN, id, baseId, ctrl_hash_n(name.data, name.length), name);
     builtinIds_[static_cast<u32>(k)] = id;
     return id;
 }
 
 void CtrlReg::clear_all() noexcept {
-    inited_ = false;
-    ensure_init();
+    init_builtins();
     ++gen_;
 }
 
 void CtrlReg::reset_user() noexcept {
-    ensure_init();
     for (u32 i = builtinCount_ + 1u; i <= count_; ++i) {
         std::memset(&defs_[i], 0, sizeof(CtrlDef));
         std::memset(&metas_[i], 0, sizeof(CtrlMeta));
@@ -192,7 +181,6 @@ void CtrlReg::reset_user() noexcept {
 }
 
 void CtrlReg::reset_json() noexcept {
-    ensure_init();
     u32 newCount = builtinCount_;
     for (u32 i = builtinCount_ + 1u; i <= count_; ++i) {
         if ((defs_[i].flagVal & (cd_m::F_JSON | cd_m::F_INST)) != 0u) {
@@ -218,7 +206,7 @@ u16 CtrlReg::builtin(Kind k) const noexcept {
 }
 
 u16 CtrlReg::find_hash(u32 h) const noexcept {
-    if (!inited_ || h == 0u) return 0u;
+    if (h == 0u) return 0u;
     for (u32 i = 1u; i <= count_; ++i) {
         if (metas_[i].hash == h && !defs_[i].inst()) {
             return static_cast<u16>(i);
@@ -233,14 +221,13 @@ u16 CtrlReg::find_hash(u32 h) const noexcept {
 }
 
 const CtrlDef* CtrlReg::def(u16 id) const noexcept {
-    if (!inited_ || id == 0u || id > count_) return nullptr;
+    if (id == 0u || id > count_) return nullptr;
     return &defs_[id];
 }
 
-u16 CtrlReg::reg_from(const char* name, u16 baseId) noexcept {
-    ensure_init();
-    if (!name || !name[0]) return 0u;
-    const u32 h = ctrl_hash(name);
+u16 CtrlReg::reg_from(StringSpan name, u16 baseId) noexcept {
+    if (name.empty()) return 0u;
+    const u32 h = ctrl_hash_n(name.data, name.length);
     const u16 existing = find_hash(h);
     if (existing != 0u) {
         CtrlDef& ex = defs_[existing];
@@ -262,13 +249,12 @@ u16 CtrlReg::reg_from(const char* name, u16 baseId) noexcept {
     return id;
 }
 
-u16 CtrlReg::reg(const char* name, const char* baseName) noexcept {
-    ensure_init();
-    const u16 bid = (baseName && baseName[0]) ? find(baseName) : builtin(Kind::Panel);
+u16 CtrlReg::reg(StringSpan name, StringSpan baseName) noexcept {
+    const u16 bid = (!baseName.empty()) ? find(baseName) : builtin(Kind::Panel);
     return reg_from(name, bid != 0u ? bid : builtin(Kind::Panel));
 }
 
-u16 CtrlReg::reg_json(const char* name, u16 baseId) noexcept {
+u16 CtrlReg::reg_json(StringSpan name, u16 baseId) noexcept {
     const u16 id = reg_from(name, baseId);
     if (id != 0u && !defs_[id].builtin()) {
         defs_[id].flagVal |= cd_m::F_JSON;
@@ -277,7 +263,6 @@ u16 CtrlReg::reg_json(const char* name, u16 baseId) noexcept {
 }
 
 void CtrlReg::set_base(u16 id, u16 baseId) noexcept {
-    ensure_init();
     if (id == 0u || id > count_ || defs_[id].builtin()) return;
     if (baseId == 0u || baseId > count_ || baseId == id) return;
     defs_[id].baseVal = baseId;
@@ -287,23 +272,23 @@ void CtrlReg::set_base(u16 id, u16 baseId) noexcept {
 }
 
 void CtrlReg::set_prop_node(u16 id, u16 nodeIdx) noexcept {
-    if (!inited_ || id == 0u || id > count_) return;
+    if (id == 0u || id > count_) return;
     metas_[id].propNodeIdx = nodeIdx;
 }
 
 u16 CtrlReg::prop_node(u16 id) const noexcept {
-    if (!inited_ || id == 0u || id > count_) return 0u;
+    if (id == 0u || id > count_) return 0u;
     return metas_[id].propNodeIdx;
 }
 
 void CtrlReg::set_default_fx(u16 id, u32 start, u32 end) noexcept {
-    if (!inited_ || id == 0u || id > count_) return;
+    if (id == 0u || id > count_) return;
     metas_[id].defaultFxStart = start;
     metas_[id].defaultFxEnd   = end;
 }
 
 bool CtrlReg::default_fx(u16 id, u32& outStart, u32& outEnd) const noexcept {
-    if (!inited_ || id == 0u || id > count_ || metas_[id].defaultFxEnd <= metas_[id].defaultFxStart) {
+    if (id == 0u || id > count_ || metas_[id].defaultFxEnd <= metas_[id].defaultFxStart) {
         outStart = outEnd = 0u;
         return false;
     }
@@ -313,14 +298,14 @@ bool CtrlReg::default_fx(u16 id, u32& outStart, u32& outEnd) const noexcept {
 }
 
 void CtrlReg::set_init_json(u16 id, u32 start, u32 end) noexcept {
-    if (!inited_ || id == 0u || id > count_) return;
+    if (id == 0u || id > count_) return;
     metas_[id].initJsonStart = start;
     metas_[id].initJsonEnd   = end;
     dirtyBake_ = true;
 }
 
 bool CtrlReg::init_json(u16 id, u32& outStart, u32& outEnd) const noexcept {
-    if (!inited_ || id == 0u || id > count_ || metas_[id].initJsonEnd <= metas_[id].initJsonStart) {
+    if (id == 0u || id > count_ || metas_[id].initJsonEnd <= metas_[id].initJsonStart) {
         outStart = outEnd = 0u;
         return false;
     }
@@ -330,21 +315,20 @@ bool CtrlReg::init_json(u16 id, u32& outStart, u32& outEnd) const noexcept {
 }
 
 void CtrlReg::set_add_defaults(u16 id, const CtrlAddDefaults& def) noexcept {
-    if (!inited_ || id == 0u || id > count_) return;
+    if (id == 0u || id > count_) return;
     metas_[id].addDef = def;
     dirtyBake_ = true;
 }
 
 CtrlAddDefaults CtrlReg::add_defaults(u16 id) const noexcept {
-    if (!inited_ || id == 0u || id > count_) return CtrlAddDefaults{};
+    if (id == 0u || id > count_) return CtrlAddDefaults{};
     return metas_[id].addDef;
 }
 
-void CtrlReg::alias(u16 id, const char* aliasName) noexcept {
-    ensure_init();
-    if (id == 0u || id > count_ || !aliasName || !aliasName[0]) return;
+void CtrlReg::alias(u16 id, StringSpan aliasName) noexcept {
+    if (id == 0u || id > count_ || aliasName.empty()) return;
     if (aliasCount_ >= aliases_.capacity()) [[unlikely]] aliases_.ensure_zeroed(aliasCount_ + 1u);
-    const u32 h = ctrl_hash(aliasName);
+    const u32 h = ctrl_hash_n(aliasName.data, aliasName.length);
     for (u32 i = 0u; i < aliasCount_; ++i) {
         if (aliases_[i].hash == h) {
             aliases_[i].id = id;
@@ -355,18 +339,16 @@ void CtrlReg::alias(u16 id, const char* aliasName) noexcept {
 }
 
 u16 CtrlReg::clone(u16 baseId) noexcept {
-    ensure_init();
     ensure_def_cap(count_ + 2u);
     if (baseId == 0u || baseId > count_) baseId = builtin(Kind::Panel);
     const u16 id = static_cast<u16>(++count_);
-    init_def(defs_[id], metas_[id], defs_[baseId].kind(), cd_m::F_INST, id, baseId, 0u, nullptr);
+    init_def(defs_[id], metas_[id], defs_[baseId].kind(), cd_m::F_INST, id, baseId, 0u, StringSpan{});
     dirtyBake_ = true;
     ++gen_;
     return id;
 }
 
 bool CtrlReg::hook(u16 id, Hook hk, Op op, HookFn fn, u32 dep) noexcept {
-    ensure_init();
     if (id == 0u || id > count_ || static_cast<u32>(hk) >= static_cast<u32>(HK_NB)) return false;
     CtrlDef&  d = defs_[id];
     CtrlMeta& m = metas_[id];
@@ -406,7 +388,6 @@ bool CtrlReg::hook(u16 id, Hook hk, Op op, HookFn fn, u32 dep) noexcept {
 }
 
 bool CtrlReg::set_bc(u16 id, Hook hk, Op op, u16 bcId, u32 dep) noexcept {
-    ensure_init();
     if (id == 0u || id > count_ || static_cast<u32>(hk) >= static_cast<u32>(HK_NB)) return false;
     CtrlDef&  d = defs_[id];
     CtrlMeta& m = metas_[id];
@@ -447,7 +428,6 @@ bool CtrlReg::set_bc(u16 id, Hook hk, u16 bcId, u32 dep) noexcept {
 }
 
 void CtrlReg::bake() noexcept {
-    ensure_init();
     // Slot 0 (defs_[0]) is the immutable empty Root Sentinel (hookMask=0, depMask=0, chainLen=0).
     // Topological Direct Overwrite ("Ghi De"): parent is baked before child, so child NEVER walks
     // ancestors — it copies immediate parent's flattened CtrlDef directly and overlays ownMask/detachMask!
@@ -570,7 +550,7 @@ void CtrlReg::bake() noexcept {
 }
 
 void CtrlReg::call(u16 id, Hook hk, HookCtx& ctx) const noexcept {
-    if (!inited_ || id == 0u || id > count_) return;
+    if (id == 0u || id > count_) return;
     const CtrlDef& d = defs_[id];
     if ((d.hookMask & hk_bit(hk)) == 0u) return;
     const u32 h = static_cast<u32>(hk);
@@ -583,13 +563,12 @@ void CtrlReg::call(u16 id, Hook hk, HookCtx& ctx) const noexcept {
 }
 
 void CtrlReg::call_base(u16 id, Hook hk, HookCtx& ctx) const noexcept {
-    if (!inited_ || id == 0u || id > count_) return;
+    if (id == 0u || id > count_) return;
     const u16 bid = defs_[id].baseVal;
     if (bid != 0u && bid != id) call(bid, hk, ctx);
 }
 
 u16 CtrlReg::alloc_state(u16 floats) noexcept {
-    ensure_init();
     if (floats == 0u) return INVALID_U16;
     const u32 aligned = (static_cast<u32>(floats) + 3u) & ~3u;
     if (stateUsed_ + aligned > 65535u) return INVALID_U16;
@@ -603,12 +582,12 @@ u16 CtrlReg::alloc_state(u16 floats) noexcept {
 }
 
 float* CtrlReg::state(u16 off) noexcept {
-    if (!inited_ || off == INVALID_U16 || off >= stateUsed_) return nullptr;
+    if (off == INVALID_U16 || off >= stateUsed_) return nullptr;
     return states_.data() + off;
 }
 
 const float* CtrlReg::state(u16 off) const noexcept {
-    if (!inited_ || off == INVALID_U16 || off >= stateUsed_) return nullptr;
+    if (off == INVALID_U16 || off >= stateUsed_) return nullptr;
     return states_.data() + off;
 }
 

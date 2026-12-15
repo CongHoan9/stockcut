@@ -23,6 +23,7 @@
 #include "memory.h"
 #include "ds.h"
 #include "hash.h"
+#include "parse.h"
 #include "../geom/rect.h"
 #include "../property/block.h"
 
@@ -102,62 +103,47 @@ static_assert(static_cast<u32>(MediaType::Background) + 1u == static_cast<u32>(K
     return fnv1a_32_norm_n(s, len);
 }
 
-[[nodiscard]] constexpr u32 ctrl_hash(const char* s) noexcept {
-    return fnv1a_32_norm(s);
+template <usize N>
+[[nodiscard]] consteval u32 ctrl_hash(const char (&lit)[N]) noexcept {
+    return fnv1a_32_norm(lit);
 }
 
-// Single-source O(1) Hook lookup table (0 switch, 0 new structs!)
-consteval MultiArray<u64, 64> build_hook_lut() noexcept {
-    constexpr MultiArray<u64, 24> kEntries = {{
-        (static_cast<u64>(ctrl_hash("onInit"))          << 32) | static_cast<u64>(HK_INIT),
-        (static_cast<u64>(ctrl_hash("onCreate"))        << 32) | static_cast<u64>(HK_INIT),
-        (static_cast<u64>(ctrl_hash("onAdd"))           << 32) | static_cast<u64>(HK_ADD),
-        (static_cast<u64>(ctrl_hash("onAddNext"))       << 32) | static_cast<u64>(HK_ADD),
-        (static_cast<u64>(ctrl_hash("onReady"))         << 32) | static_cast<u64>(HK_READY),
-        (static_cast<u64>(ctrl_hash("onTreeReady"))     << 32) | static_cast<u64>(HK_READY),
-        (static_cast<u64>(ctrl_hash("onGeom"))          << 32) | static_cast<u64>(HK_GEOM),
-        (static_cast<u64>(ctrl_hash("onLayout"))        << 32) | static_cast<u64>(HK_GEOM),
-        (static_cast<u64>(ctrl_hash("onEnter"))         << 32) | static_cast<u64>(HK_ENTER),
-        (static_cast<u64>(ctrl_hash("onExit"))          << 32) | static_cast<u64>(HK_EXIT),
-        (static_cast<u64>(ctrl_hash("onEval"))          << 32) | static_cast<u64>(HK_EVAL),
-        (static_cast<u64>(ctrl_hash("onEvaluate"))      << 32) | static_cast<u64>(HK_EVAL),
-        (static_cast<u64>(ctrl_hash("onChild"))         << 32) | static_cast<u64>(HK_CHILD),
-        (static_cast<u64>(ctrl_hash("onEvalUnit"))      << 32) | static_cast<u64>(HK_UNIT),
-        (static_cast<u64>(ctrl_hash("onUnit"))          << 32) | static_cast<u64>(HK_UNIT),
-        (static_cast<u64>(ctrl_hash("onGlyph"))         << 32) | static_cast<u64>(HK_UNIT),
-        (static_cast<u64>(ctrl_hash("onFxUpdate"))      << 32) | static_cast<u64>(HK_FX_UPD),
-        (static_cast<u64>(ctrl_hash("onEffectUpdate"))  << 32) | static_cast<u64>(HK_FX_UPD),
-        (static_cast<u64>(ctrl_hash("onFxAlgebra"))     << 32) | static_cast<u64>(HK_FX_ALG),
-        (static_cast<u64>(ctrl_hash("onEffectAlgebra")) << 32) | static_cast<u64>(HK_FX_ALG),
-        (static_cast<u64>(ctrl_hash("onRender"))        << 32) | static_cast<u64>(HK_RENDER),
-        (static_cast<u64>(ctrl_hash("onEmit"))          << 32) | static_cast<u64>(HK_EMIT),
-        (static_cast<u64>(ctrl_hash("onSample"))        << 32) | static_cast<u64>(HK_SAMPLE),
-        (static_cast<u64>(ctrl_hash("onComposite"))     << 32) | static_cast<u64>(HK_SAMPLE)
-    }};
-    MultiArray<u64, 64> tbl{};
-    for (usize i = 0u; i < 24u; ++i) {
-        const u32 h = static_cast<u32>(kEntries[i] >> 32);
-        u32 idx = (h ^ (h >> 16)) & 63u;
-        while (tbl[idx] != 0ULL) idx = (idx + 1u) & 63u;
-        tbl[idx] = kEntries[i] | 0x100ULL;
-    }
-    return tbl;
-}
-inline constexpr MultiArray<u64, 64> kHookLut = build_hook_lut();
+// Single-source O(1) Hook lookup table (Axiom H3 shared build_hash_lut!)
+inline constexpr MultiArray<u64, 64> kHookLut = build_hash_lut<64>(MultiArray<u64, 24>{{
+    (static_cast<u64>(ctrl_hash("onInit"))          << 32) | static_cast<u64>(HK_INIT),
+    (static_cast<u64>(ctrl_hash("onCreate"))        << 32) | static_cast<u64>(HK_INIT),
+    (static_cast<u64>(ctrl_hash("onAdd"))           << 32) | static_cast<u64>(HK_ADD),
+    (static_cast<u64>(ctrl_hash("onAddNext"))       << 32) | static_cast<u64>(HK_ADD),
+    (static_cast<u64>(ctrl_hash("onReady"))         << 32) | static_cast<u64>(HK_READY),
+    (static_cast<u64>(ctrl_hash("onTreeReady"))     << 32) | static_cast<u64>(HK_READY),
+    (static_cast<u64>(ctrl_hash("onGeom"))          << 32) | static_cast<u64>(HK_GEOM),
+    (static_cast<u64>(ctrl_hash("onLayout"))        << 32) | static_cast<u64>(HK_GEOM),
+    (static_cast<u64>(ctrl_hash("onEnter"))         << 32) | static_cast<u64>(HK_ENTER),
+    (static_cast<u64>(ctrl_hash("onExit"))          << 32) | static_cast<u64>(HK_EXIT),
+    (static_cast<u64>(ctrl_hash("onEval"))          << 32) | static_cast<u64>(HK_EVAL),
+    (static_cast<u64>(ctrl_hash("onEvaluate"))      << 32) | static_cast<u64>(HK_EVAL),
+    (static_cast<u64>(ctrl_hash("onChild"))         << 32) | static_cast<u64>(HK_CHILD),
+    (static_cast<u64>(ctrl_hash("onEvalUnit"))      << 32) | static_cast<u64>(HK_UNIT),
+    (static_cast<u64>(ctrl_hash("onUnit"))          << 32) | static_cast<u64>(HK_UNIT),
+    (static_cast<u64>(ctrl_hash("onGlyph"))         << 32) | static_cast<u64>(HK_UNIT),
+    (static_cast<u64>(ctrl_hash("onFxUpdate"))      << 32) | static_cast<u64>(HK_FX_UPD),
+    (static_cast<u64>(ctrl_hash("onEffectUpdate"))  << 32) | static_cast<u64>(HK_FX_UPD),
+    (static_cast<u64>(ctrl_hash("onFxAlgebra"))     << 32) | static_cast<u64>(HK_FX_ALG),
+    (static_cast<u64>(ctrl_hash("onEffectAlgebra")) << 32) | static_cast<u64>(HK_FX_ALG),
+    (static_cast<u64>(ctrl_hash("onRender"))        << 32) | static_cast<u64>(HK_RENDER),
+    (static_cast<u64>(ctrl_hash("onEmit"))          << 32) | static_cast<u64>(HK_EMIT),
+    (static_cast<u64>(ctrl_hash("onSample"))        << 32) | static_cast<u64>(HK_SAMPLE),
+    (static_cast<u64>(ctrl_hash("onComposite"))     << 32) | static_cast<u64>(HK_SAMPLE)
+}});
 
-[[nodiscard]] constexpr Hook parse_hook(const char* s) noexcept {
-    if (!s || !s[0]) return HK_NB;
-    const u32 h = ctrl_hash(s);
-    u32 idx = (h ^ (h >> 16)) & 63u;
-    for (;;) {
-        const u64 e = kHookLut[idx];
-        if (e == 0ULL) return HK_NB;
-        if (static_cast<u32>(e >> 32) == h) return static_cast<Hook>(e & 0xFFu);
-        idx = (idx + 1u) & 63u;
-    }
+[[nodiscard]] constexpr Hook hook_from_hash(u32 canonHash) noexcept {
+    return static_cast<Hook>(probe_hash_lut<64>(kHookLut, canonHash, static_cast<u8>(HK_NB)));
 }
-static_assert(parse_hook("onInit") == HK_INIT && parse_hook("onGlyph") == HK_UNIT &&
-              parse_hook("onComposite") == HK_SAMPLE, "kHookLut compile-time verification");
+[[nodiscard]] constexpr Hook hook_from_span(StringSpan s) noexcept {
+    return hook_from_hash(ctrl_hash_n(s.data, s.length));
+}
+static_assert(hook_from_span("onInit") == HK_INIT && hook_from_span("onGlyph") == HK_UNIT &&
+              hook_from_span("onComposite") == HK_SAMPLE, "kHookLut compile-time verification");
 
 // ============================================================================
 // 2. ANONYMOUS BIT & REGISTER ADDRESS TABLES (ZERO PROPERTY ENUMS!)
@@ -672,11 +658,10 @@ static_assert(sizeof(CtrlAlias) == 8u && std::is_standard_layout_v<CtrlAlias>);
 
 class CtrlReg {
 public:
+    CtrlReg() noexcept;
     enum class Op : u8 { Replace = 0u, Before = 1u, After = 2u, Detach = 3u };
 
-    [[nodiscard]] static constexpr Op parse_op(const char* s) noexcept {
-        if (!s || !s[0]) return Op::Replace;
-        const u32 h = ctrl_hash(s);
+    [[nodiscard]] static constexpr Op op_from_hash(u32 h) noexcept {
         return (h == ctrl_hash("before")) ? Op::Before
              : (h == ctrl_hash("after"))  ? Op::After
              : (h == ctrl_hash("detach")) ? Op::Detach
@@ -697,9 +682,9 @@ public:
 
     [[nodiscard]] u16 builtin(Kind k) const noexcept;
 
-    u16  reg(const char* name, const char* baseName) noexcept;
-    u16  reg_from(const char* name, u16 baseId) noexcept;
-    u16  reg_json(const char* name, u16 baseId) noexcept;
+    u16  reg(StringSpan name, StringSpan baseName = StringSpan{}) noexcept;
+    u16  reg_from(StringSpan name, u16 baseId) noexcept;
+    u16  reg_json(StringSpan name, u16 baseId) noexcept;
     void set_base(u16 id, u16 baseId) noexcept;
     void set_prop_node(u16 id, u16 nodeIdx) noexcept;
     [[nodiscard]] u16 prop_node(u16 id) const noexcept;
@@ -709,7 +694,7 @@ public:
     [[nodiscard]] bool init_json(u16 id, u32& outStart, u32& outEnd) const noexcept;
     void set_add_defaults(u16 id, const CtrlAddDefaults& def) noexcept;
     [[nodiscard]] CtrlAddDefaults add_defaults(u16 id) const noexcept;
-    void alias(u16 id, const char* aliasName) noexcept;
+    void alias(u16 id, StringSpan aliasName) noexcept;
     u16  clone(u16 baseId) noexcept;
 
     bool hook(u16 id, Hook hk, HookFn fn, u32 dep = DEP_NONE) noexcept;
@@ -722,7 +707,7 @@ public:
     void bake() noexcept;
 
     [[nodiscard]] u16 find_hash(u32 h) const noexcept;
-    [[nodiscard]] u16 find(const char* name) const noexcept { return find_hash(ctrl_hash(name)); }
+    [[nodiscard]] u16 find(StringSpan name) const noexcept { return find_hash(ctrl_hash_n(name.data, name.length)); }
     [[nodiscard]] const CtrlDef* def(u16 id) const noexcept;
     [[nodiscard]] u32 count() const noexcept { return count_; }
     [[nodiscard]] u32 builtin_count() const noexcept { return builtinCount_; }
@@ -741,9 +726,9 @@ public:
     [[nodiscard]] const float* state(u16 off) const noexcept;
 
 private:
-    void ensure_init() noexcept;
+    void init_builtins() noexcept;
     void ensure_def_cap(u32 needed) noexcept;
-    u16  add_builtin(const char* name, Kind k, u16 baseId = 0u) noexcept;
+    u16  add_builtin(StringSpan name, Kind k, u16 baseId = 0u) noexcept;
 
     // Hot/Cold split dynamic slabs (states_ = 0B unless alloc_state() called!)
     MultiArray<CtrlDef[], 64>   defs_;
@@ -757,7 +742,6 @@ private:
     u32 aliasCount_   = 0u;
     u32 stateUsed_    = 0u;
     u32 gen_          = 1u;
-    bool inited_      = false;
     bool dirtyBake_   = false;
 };
 

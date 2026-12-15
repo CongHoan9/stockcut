@@ -32,56 +32,56 @@ static constexpr VisualPreset kVisualPresets[] = {
     {
         1u, "perfecto", "PERFECTO", "trending",
         "Antonio", 700u, vp_f::UPPERCASE, 2.0f, 150.0f,
-        "#ffffff", nullptr,
+        "#ffffff", StringSpan{},
         "[{\"p\":[6.0,2.0,1.0,0.22,0.34],\"logic\":\"" SC_SPLIT_SHADER_LOGIC "\"}]",
         "#ff4757"
     },
     {
         2u, "super", "SUPER", "trending",
         "Oswald", 700u, vp_f::UPPERCASE, 3.0f, 150.0f,
-        "#ffd32a", nullptr,
+        "#ffd32a", StringSpan{},
         "[{\"p\":[1.0,0.38,0.12,1.15,8.0],\"logic\":\"" SC_GLOW_SHADER_LOGIC "\"}]",
         "#ffd32a"
     },
     {
         3u, "vibes", "VIBES", "trending",
         "NVN-Motherland-Signature", 400u, vp_f::NONE, 1.0f, 160.0f,
-        "#ff4d6d", nullptr,
+        "#ff4d6d", StringSpan{},
         "[{\"p\":[1.0,0.16,0.38,1.05,7.0],\"logic\":\"" SC_GLOW_SHADER_LOGIC "\"}]",
         "#ff4d6d"
     },
     {
         4u, "cinema", "CINEMA", "trending",
         "SVN-Astronout", 400u, vp_f::UPPERCASE, 10.0f, 130.0f,
-        "#00e5ff", nullptr,
+        "#00e5ff", StringSpan{},
         "[{\"p\":[0.0,0.82,1.0,1.15,9.0],\"logic\":\"" SC_GLOW_SHADER_LOGIC "\"}]",
         "#00e5ff"
     },
     {
         5u, "glow", "GLOW", "neon",
         "Region", 400u, vp_f::UPPERCASE, 4.0f, 160.0f,
-        "#ff6b6b", nullptr,
+        "#ff6b6b", StringSpan{},
         "[{\"p\":[1.0,0.22,0.38,1.35,11.0],\"logic\":\"" SC_GLOW_SHADER_LOGIC "\"}]",
         "#ff6b6b"
     },
     {
         6u, "golden", "GOLDEN", "editorial",
         "SVN-Authoritative", 400u, vp_f::UPPERCASE, 4.0f, 145.0f,
-        "#ffb830", nullptr,
+        "#ffb830", StringSpan{},
         "[{\"p\":[1.0,0.62,0.08,0.95,7.5],\"logic\":\"" SC_GLOW_SHADER_LOGIC "\"}]",
         "#ffb830"
     },
     {
         7u, "neon-ice", "NEON ICE", "neon",
         "Oswald", 600u, vp_f::UPPERCASE, 6.0f, 140.0f,
-        "#e8fbff", nullptr,
+        "#e8fbff", StringSpan{},
         "[{\"p\":[0.22,0.74,0.97,1.30,10.0],\"logic\":\"" SC_GLOW_SHADER_LOGIC "\"}]",
         "#38bdf8"
     },
     {
         8u, "cyber-pink", "CYBER PINK", "neon",
         "Antonio", 700u, vp_f::UPPERCASE, 3.0f, 150.0f,
-        "#ff85d0", nullptr,
+        "#ff85d0", StringSpan{},
         "[{\"p\":[1.0,0.08,0.58,1.35,10.5],\"logic\":\"" SC_GLOW_SHADER_LOGIC "\"}]",
         "#ff0080"
     },
@@ -102,14 +102,14 @@ static constexpr VisualPreset kVisualPresets[] = {
     {
         11u, "lyric-clean", "LYRIC CLEAN", "editorial",
         "Roboto Condensed", 400u, vp_f::NONE, 0.5f, 140.0f,
-        "#ffffff", nullptr,
+        "#ffffff", StringSpan{},
         nullptr,
         "#ffffff"
     },
     {
         12u, "retro-split", "RETRO SPLIT", "neon",
         "Region", 400u, vp_f::UPPERCASE, 3.0f, 155.0f,
-        "#fff3b0", nullptr,
+        "#fff3b0", StringSpan{},
         "[{\"p\":[7.0,3.0,1.0,0.55,0.08],\"logic\":\"" SC_SPLIT_SHADER_LOGIC "\"}]",
         "#f59e0b"
     }
@@ -321,24 +321,45 @@ const MotionPreset* motion_preset_by_id(u8 id) noexcept {
     return &kMotionPresets[id - 1u];
 }
 
+consteval MultiArray<u64, 32> build_visual_preset_lut() noexcept {
+    MultiArray<u64, 32> tbl{};
+    for (u32 i = 0u; i < kVisualCount; ++i) {
+        const StringSpan s = StringSpan::from_cstr(kVisualPresets[i].key);
+        const u32 h = fnv1a_32_norm_n(s.data, s.length);
+        u32 idx = (h ^ (h >> 16)) & 31u;
+        while (tbl[idx] != 0ULL) idx = (idx + 1u) & 31u;
+        tbl[idx] = (static_cast<u64>(h) << 32) | (1ULL << 24) | static_cast<u64>(i);
+    }
+    return tbl;
+}
+
+consteval MultiArray<u64, 64> build_motion_preset_lut() noexcept {
+    MultiArray<u64, 64> tbl{};
+    for (u32 i = 0u; i < kMotionCount; ++i) {
+        const StringSpan s = StringSpan::from_cstr(kMotionPresets[i].key);
+        const u32 h = fnv1a_32_norm_n(s.data, s.length);
+        u32 idx = (h ^ (h >> 16)) & 63u;
+        while (tbl[idx] != 0ULL) idx = (idx + 1u) & 63u;
+        tbl[idx] = (static_cast<u64>(h) << 32) | (1ULL << 24) | static_cast<u64>(i);
+    }
+    return tbl;
+}
+
+inline constexpr MultiArray<u64, 32> kVisualPresetLut = build_visual_preset_lut();
+inline constexpr MultiArray<u64, 64> kMotionPresetLut = build_motion_preset_lut();
+
 const VisualPreset* find_visual_preset(StringSpan key) noexcept {
     const StringSpan t = trim_span(key);
     if (t.empty()) return nullptr;
-    const u32 h = fnv1a_32_norm_n(t.data, t.length);
-    for (u32 i = 0u; i < kVisualCount; ++i) {
-        if (fnv1a_32_norm(kVisualPresets[i].key) == h) return &kVisualPresets[i];
-    }
-    return nullptr;
+    const u8 idx = probe_hash_lut<32>(kVisualPresetLut, fnv1a_32_norm_n(t.data, t.length), 0xFFu);
+    return (idx < kVisualCount) ? &kVisualPresets[idx] : nullptr;
 }
 
 const MotionPreset* find_motion_preset(StringSpan key) noexcept {
     const StringSpan t = trim_span(key);
     if (t.empty()) return nullptr;
-    const u32 h = fnv1a_32_norm_n(t.data, t.length);
-    for (u32 i = 0u; i < kMotionCount; ++i) {
-        if (fnv1a_32_norm(kMotionPresets[i].key) == h) return &kMotionPresets[i];
-    }
-    return nullptr;
+    const u8 idx = probe_hash_lut<64>(kMotionPresetLut, fnv1a_32_norm_n(t.data, t.length), 0xFFu);
+    return (idx < kMotionCount) ? &kMotionPresets[idx] : nullptr;
 }
 
 const MotionPreset* find_motion_preset_for_phase(StringSpan key, MotionPhase phase) noexcept {
@@ -468,7 +489,7 @@ const char* preset_catalog_json(u32& outLen) noexcept {
         append_json_lit(cache.buf, cap, p, ",\"category\":");
         append_json_escaped(cache.buf, cap, p, vp.category);
         append_json_lit(cache.buf, cap, p, ",\"fontFamily\":");
-        append_json_escaped(cache.buf, cap, p, vp.fontFamily);
+        append_json_escaped(cache.buf, cap, p, vp.fontFamily.data);
         char num[128]{};
         std::snprintf(num, sizeof(num), ",\"fontWeight\":%u,\"italic\":%s,\"uppercase\":%s,\"letterSpacing\":%.1f,\"fontSize\":%.0f",
                       static_cast<unsigned>(vp.fontWeight),
@@ -477,10 +498,10 @@ const char* preset_catalog_json(u32& outLen) noexcept {
                       vp.letterSpacing, vp.fontSize);
         append_json_lit(cache.buf, cap, p, num);
         append_json_lit(cache.buf, cap, p, ",\"color\":");
-        append_json_escaped(cache.buf, cap, p, vp.colorCss);
-        if (vp.bgColorCss) {
+        append_json_escaped(cache.buf, cap, p, vp.colorCss.data);
+        if (!vp.bgColorCss.empty()) {
             append_json_lit(cache.buf, cap, p, ",\"bg\":");
-            append_json_escaped(cache.buf, cap, p, vp.bgColorCss);
+            append_json_escaped(cache.buf, cap, p, vp.bgColorCss.data);
         }
         append_json_lit(cache.buf, cap, p, ",\"accent\":");
         append_json_escaped(cache.buf, cap, p, vp.accentCss);

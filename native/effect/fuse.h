@@ -99,7 +99,7 @@ struct alignas(64) Epoch {
     u16 cpuFoldedCount;    // 34..35 (Number of effects collapsed purely on CPU)
     u8  inputFbo;          // 36
     u8  outputFbo;         // 37
-    u8  hasSampleStage;    // 38
+    u8  abiStageMask;      // 38 (Axiom H1: bit0=UV, bit1=SAMPLE, bit2=COLOR)
     u8  isGeomBarrier;     // 39
     u8  geomKernelOrdinal; // 40
     u8  isBounded;         // 41 (1 if tileMask64 != ~0ULL -> scissor eligible!)
@@ -110,6 +110,9 @@ struct alignas(64) Epoch {
     float geomTimeSec;     // 56..59
     float geomEnv;         // 60..63
 
+    [[nodiscard]] constexpr bool has_uv_stage() const noexcept     { return (abiStageMask & 1u) != 0u; }
+    [[nodiscard]] constexpr bool has_sample_stage() const noexcept { return (abiStageMask & 2u) != 0u; }
+    [[nodiscard]] constexpr bool has_color_stage() const noexcept  { return (abiStageMask & 4u) != 0u; }
     [[nodiscard]] constexpr u32 active_tile_count() const noexcept {
         return BitOps<u64>::popcount64(tileMask64);
     }
@@ -733,10 +736,19 @@ struct PullItemFxDesc {
     Key          chainKey = 0ULL;
 };
 
-// Fast inner helper when caller already verified alg != 0 and !(IDENTITY_GATE && env <= eps)
-[[nodiscard]] inline u16 compute_effect_halo_px_checked(const FxCall& inv, u64 alg, u32 width, u32 height) noexcept {
+// Compute exact neighborhood halo radius (pixels) from 64-bit algebraWord — 0 => Direct Pull eligible!
+// Checked=true validates alg!=0 & identity gate; Checked=false trusts caller-proven alg!=0 && !identityGate.
+template <bool Checked = true>
+[[nodiscard]] inline u16 compute_effect_halo_px(const FxCall& inv, u32 width, u32 height) noexcept {
     (void)width;
     (void)height;
+    const u64 alg = inv.algebraWord;
+    if constexpr (Checked) {
+        if (alg == 0ULL) return 0u;
+        if ((alg & effect_algebra::TRAIT_IDENTITY_GATE) != 0ULL && inv.env <= IDENTITY_EPSILON) return 0u;
+    } else {
+        assert(alg != 0ULL);
+    }
     if ((alg & (effect_algebra::ABI_SAMPLE | effect_algebra::ABI_GEOM |
                 effect_algebra::DOM_D2_HALO | effect_algebra::DOM_D4_MULTISCALE)) == 0ULL) [[likely]] {
         return 0u;
@@ -753,14 +765,6 @@ struct PullItemFxDesc {
         16u, 16u, 16u, 16u, 16u, 48u, 16u, 48u, 32u
     }};
     return (kOrd < effect_algebra::KERNEL_ORD_COUNT) ? kHaloLut[kOrd] : 16u;
-}
-
-// Compute exact neighborhood halo radius (pixels) from 64-bit algebraWord — 0 => Direct Pull eligible!
-[[nodiscard]] inline u16 compute_effect_halo_px(const FxCall& inv, u32 width, u32 height) noexcept {
-    const u64 alg = inv.algebraWord;
-    if (alg == 0ULL) return 0u;
-    if ((alg & effect_algebra::TRAIT_IDENTITY_GATE) != 0ULL && inv.env <= IDENTITY_EPSILON) return 0u;
-    return compute_effect_halo_px_checked(inv, alg, width, height);
 }
 
 // COLD-PATH ADMISSION GATE (called ONCE at compile/edit/VM-hook):

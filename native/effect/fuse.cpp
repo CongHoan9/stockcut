@@ -48,9 +48,8 @@ struct GlslWriter {
         append_n(lit, static_cast<u32>(N - 1u));
     }
 
-    inline void append(const char* s) noexcept {
-        if (!s) return;
-        append_n(s, static_cast<u32>(std::strlen(s)));
+    [[gnu::always_inline]] inline void append_span(StringSpan s) noexcept {
+        append_n(s.data, s.length);
     }
 
     inline void append_u32(u32 v) noexcept {
@@ -90,14 +89,14 @@ struct GlslWriter {
 // 2. PURE GLSL ES 3.00 HELPER & KERNEL SNIPPETS (ZERO UNIFORM BLOAT)
 // All parameters read from `layout(std140) uniform EffectTape { vec4 u_tape[256]; };`
 // ============================================================================
-constexpr const char* kGlslHeaderPre = R"(#version 300 es
+constexpr StringSpan kGlslHeaderPre = R"(#version 300 es
 precision highp float;
 precision highp int;
 in vec2 v_uv;
 uniform sampler2D u_src;
 )";
 
-constexpr const char* kGlslHeaderPost = R"(uniform vec4 u_chunkXform;
+constexpr StringSpan kGlslHeaderPost = R"(uniform vec4 u_chunkXform;
 uniform vec4 u_srcChunkXform;
 uniform vec4 u_srcChunkClamp;
 uniform sampler2D u_noiseAtlas;
@@ -414,7 +413,7 @@ inline void emit_specialized_sample_bank(GlslWriter& w, u8 tierMask, bool emitDy
 // --- ABI_UV KERNELS (vec2 fx_uv_K(vec2 uv, int o)) ---
 
 // 1: Fused Affine2D (Transform2D: u_tape[o]=(m00,m01,m10,m11), u_tape[o+1]=(tx,ty,tiled,mirror))
-constexpr const char* kSnip_Affine2D = R"(
+constexpr StringSpan kSnip_Affine2D = R"(
 vec2 fx_uv_1(vec2 uv, int o) {
     vec4 m = u_tape[o];
     vec4 t = u_tape[o + 1];
@@ -428,7 +427,7 @@ vec2 fx_uv_1(vec2 uv, int o) {
 )";
 
 // 3 & 4: Intro / Outro (u_tape[o..o+8] packed IntroState — analytical StockCut transition)
-constexpr const char* kSnip_IntroOutro = R"(
+constexpr StringSpan kSnip_IntroOutro = R"(
 #ifndef FX_SAMPLE_SRC
 #define FX_SAMPLE_SRC(s, guv) texture(s, guv)
 #endif
@@ -513,23 +512,23 @@ vec4 fx_smp_4(sampler2D s, vec2 uv, int o) { return fx_smp_io(s, uv, o); }
 // --- ABI_COLOR KERNELS (vec4 fx_col_K(vec4 col, vec2 uv, int o)) ---
 
 // 2: Fused AffineColor (ColorOp: u_tape[o]=gain, u_tape[o+1]=emit)
-constexpr const char* kSnip_AffineColor = R"(
+constexpr StringSpan kSnip_AffineColor = R"(
 vec4 fx_col_2(vec4 col, vec2 uv, int o) {
     return col * u_tape[o] + u_tape[o + 1];
 }
 )";
 
-// O(1) Compile-time table for IRREDUCIBLE ENGINE PRIMITIVES ONLY (0 cloned NodeVideo shaders!)
-constexpr const char* kKernelSnippets[KERNEL_ORD_COUNT] = {
-    nullptr,           // 0: None
+// O(1) Compile-time table for IRREDUCIBLE ENGINE PRIMITIVES ONLY (Axiom H3 constexpr StringSpan — 0 strlen!)
+constexpr StringSpan kKernelSnippets[KERNEL_ORD_COUNT] = {
+    StringSpan{},      // 0: None
     kSnip_Affine2D,    // 1: Affine2D (Tier-1 CPU folded Transform2D)
     kSnip_AffineColor, // 2: AffineColor (Tier-1 CPU folded ColorOp)
     kSnip_IntroOutro,  // 3: Intro (Analytical transition)
     kSnip_IntroOutro,  // 4: Outro (Analytical transition)
-    nullptr,           // 5: Bloom (ABI_GEOM)
-    nullptr,           // 6: GaussBlur (ABI_GEOM)
-    nullptr,           // 7: Glow (ABI_GEOM)
-    nullptr            // 8: External (EffectCenter .zip / .glsl — Fast-Tier Fusion or Graph-Tier!)
+    StringSpan{},      // 5: Bloom (ABI_GEOM)
+    StringSpan{},      // 6: GaussBlur (ABI_GEOM)
+    StringSpan{},      // 7: Glow (ABI_GEOM)
+    StringSpan{}       // 8: External (EffectCenter .zip / .glsl — Fast-Tier Fusion or Graph-Tier!)
 };
 
 constexpr u8 kSnippetDedupGroup[KERNEL_ORD_COUNT] = {
@@ -780,7 +779,7 @@ static inline bool is_valid_fx_call(
     }
     return kOrd < KERNEL_ORD_COUNT &&
            ((alg & (ABI_GEOM | TRAIT_AFFINE_2D | TRAIT_AFFINE_COLOR | TRAIT_GAUSSIAN_CONV)) != 0ULL ||
-            kKernelSnippets[kOrd] != nullptr);
+            !kKernelSnippets[kOrd].empty());
 }
 
 static inline bool is_topo_bypassed_fx_call(
@@ -841,6 +840,7 @@ void Plan::compile_chain(
             stages[stageCount++] = Stage{
                 KERNEL_ORD_AFFINE_2D, 0u, relOff, 2u, 0u, 0xAFF12D01u, 0u, INVALID_U16
             };
+            cur->abiStageMask |= 1u;
             cur->stageCount++;
             cur->pipelineKey = rotl64(cur->pipelineKey, 7u) ^ stage_key(KERNEL_ORD_AFFINE_2D, 0u, posInEpoch);
             cur->aluWeightTotal += 4u;
@@ -873,6 +873,7 @@ void Plan::compile_chain(
             stages[stageCount++] = Stage{
                 KERNEL_ORD_AFFINE_COL, 2u, relOff, 2u, 0u, 0xAFF1C002u, 0u, INVALID_U16
             };
+            cur->abiStageMask |= 4u;
             cur->stageCount++;
             cur->pipelineKey = rotl64(cur->pipelineKey, 7u) ^ stage_key(KERNEL_ORD_AFFINE_COL, 2u, posInEpoch);
             cur->aluWeightTotal += 2u;
@@ -917,7 +918,7 @@ void Plan::compile_chain(
         cur->cpuFoldedCount    = 0u;
         cur->inputFbo          = static_cast<u8>((epochCount - 1u) & 1u);
         cur->outputFbo         = static_cast<u8>(epochCount & 1u);
-        cur->hasSampleStage    = 0u;
+        cur->abiStageMask      = 0u;
         cur->isGeomBarrier     = 0u;
         cur->geomKernelOrdinal = 0u;
         cur->isBounded         = 0u;
@@ -964,7 +965,7 @@ void Plan::compile_chain(
         }
 
         // Accumulate halo radius in-place (eliminates 2nd full loop over inputs)
-        const u16 hPx = compute_effect_halo_px_checked(inv, alg, width, height);
+        const u16 hPx = compute_effect_halo_px<false>(inv, width, height);
         if (hPx > haloAcc) haloAcc = hPx;
 
         // Tier 1b: Consecutive Gaussian Convolution Variance Folding (sigma^2 = sum sigma_i^2)
@@ -1031,7 +1032,7 @@ void Plan::compile_chain(
                     };
                     cur->stageCount++;
                 }
-                const auto& sc = fxReg.schema_unchecked(inv.schemaId);
+                const auto& sc = fxReg.get_schema<false>(inv.schemaId);
                 cur->pipelineKey = stage_key(256u + static_cast<u32>(inv.schemaId), 3u, 0u) ^
                                    splitmix64(static_cast<u64>(sc.sourceHash) ^ 0x4D554C5449504153ULL);
             } else {
@@ -1137,8 +1138,7 @@ void Plan::compile_chain(
             // Discard any collapsed identity-only pending ops before emitting Epoch's leading SAMPLE
             flush_pending_uv();
             flush_pending_col();
-            assert(cur->stageCount == 0u && cur->hasSampleStage == 0u);
-            cur->hasSampleStage = 1u;
+            assert(cur->stageCount == 0u && !cur->has_sample_stage());
         } else {
             flush_pending_uv();
             flush_pending_col();
@@ -1162,6 +1162,7 @@ void Plan::compile_chain(
             kOrd, targetAbiStage, relOff, writtenVec4s,
             stageSchemaId, inv.effectHash, inv.flags, inv.instanceSlot
         };
+        cur->abiStageMask |= static_cast<u8>(1u << targetAbiStage);
         cur->stageCount++;
         cur->fusedInputCount++;
         cur->tileMask64 |= itemTileMask;
@@ -1172,7 +1173,7 @@ void Plan::compile_chain(
             : static_cast<u32>(kOrd);
         Key sk = stage_key(keyTok, targetAbiStage, posInEpoch);
         if (kOrd == KERNEL_ORD_EXTERNAL) {
-            const auto& sc = fxReg.schema_unchecked(stageSchemaId);
+            const auto& sc = fxReg.get_schema<false>(stageSchemaId);
             sk ^= splitmix64(static_cast<u64>(sc.sourceHash) ^ 0xE77EC75C4E4A0001ULL);
         }
         cur->pipelineKey = rotl64(cur->pipelineKey, 7u) ^ sk;
@@ -1201,7 +1202,7 @@ void Plan::compile_chain(
     hasAuxTexture = (planAuxAcc != 0ULL) ? 1u : 0u;
     canDirectPull = (epochCount == 1u &&
                      epochs[0].isGeomBarrier == 0u &&
-                     epochs[0].hasSampleStage == 0u &&
+                     !epochs[0].has_sample_stage() &&
                      (epochs[0].auxMask & (AUX_HISTORY_RING | AUX_MIP_PYRAMID)) == 0ULL &&
                      maxHaloPx == 0u) ? 1u : 0u;
     totalFboSwitches = epochCount;
@@ -1464,7 +1465,7 @@ static inline void emit_stage_chain(
                 w.append_lit("].y, 0.0, 1.0));\n");
             }
         } else {
-            assert(kKernelSnippets[st.kernelOrdinal] != nullptr);
+            assert(!kKernelSnippets[st.kernelOrdinal].empty());
             if constexpr (kIsUv) w.append_lit("    uv = fx_uv_");
             else                 w.append_lit("    col = fx_col_");
             w.append_u32(st.kernelOrdinal);
@@ -1494,20 +1495,9 @@ u32 synth_glsl(
     GlslWriter w{outBuf, outCap, 0u};
     w.buf[0] = '\0';
 
-    static const u32 kGlslHeaderPreLen  = static_cast<u32>(std::strlen(kGlslHeaderPre));
-    static const u32 kGlslHeaderPostLen = static_cast<u32>(std::strlen(kGlslHeaderPost));
-    static const u32 kKernelSnipLens[KERNEL_ORD_COUNT] = {
-        0u,
-        static_cast<u32>(std::strlen(kSnip_Affine2D)),
-        static_cast<u32>(std::strlen(kSnip_AffineColor)),
-        static_cast<u32>(std::strlen(kSnip_IntroOutro)),
-        static_cast<u32>(std::strlen(kSnip_IntroOutro)),
-        0u, 0u, 0u, 0u
-    };
-
-    w.append_n(kGlslHeaderPre, kGlslHeaderPreLen);
+    w.append_span(kGlslHeaderPre);
     emit_res_decl(w, constFoldSpec);
-    w.append_n(kGlslHeaderPost, kGlslHeaderPostLen);
+    w.append_span(kGlslHeaderPost);
     if constexpr (!IsItemQuad) {
         if (chunkedUv) {
             w.append_lit("#define FX_SAMPLE_SRC(s, guv) texture(s, clamp(((guv) - u_srcChunkXform.xy) / max(u_srcChunkXform.zw, vec2(1e-5)), u_srcChunkClamp.xy, u_srcChunkClamp.zw))\n");
@@ -1556,7 +1546,7 @@ u32 synth_glsl(
             const u64 bit = 1ULL << (sid & 63u);
             if ((emittedExtMask[sid >> 6] & bit) == 0ULL) {
                 u32 extLen = 0u;
-                const char* extFn = fxReg.schema_glsl_fn_unchecked(sid, extLen);
+                const char* extFn = fxReg.schema_glsl_fn<false>(sid, &extLen);
                 emittedExtMask[sid >> 6] |= bit;
                 const bool canFold = (constFoldSpec != nullptr) &&
                                      (constFoldSpec->invariantCnt > 0u) &&
@@ -1568,13 +1558,13 @@ u32 synth_glsl(
         }
         const u8 grp = kSnippetDedupGroup[kOrd];
         if (grp == 0u || (emittedGroups & (1u << grp)) != 0u) continue;
-        assert(kKernelSnippets[kOrd] != nullptr);
+        assert(!kKernelSnippets[kOrd].empty());
         emittedGroups |= (1u << grp);
         const bool canFold = (constFoldSpec != nullptr) &&
                              (constFoldSpec->invariantCnt > 0u) &&
                              (grp < 8u && grpUseCount[grp] == 1u);
-        if (canFold) append_folded_snippet(w, kKernelSnippets[kOrd], kKernelSnipLens[kOrd], st.tapeVec4Offset, constFoldSpec);
-        else         w.append_n(kKernelSnippets[kOrd], kKernelSnipLens[kOrd]);
+        if (canFold) append_folded_snippet(w, kKernelSnippets[kOrd].data, kKernelSnippets[kOrd].length, st.tapeVec4Offset, constFoldSpec);
+        else         w.append_span(kKernelSnippets[kOrd]);
     }
 
     // 2. Emit straight-line zero-branch void main() chaining [UV* reverse-Z] -> [SAMPLE] -> [COLOR* @ screenUv]
@@ -1639,7 +1629,7 @@ u32 synth_glsl(
                 }
             }
         } else {
-            assert(kKernelSnippets[st.kernelOrdinal] != nullptr);
+            assert(!kKernelSnippets[st.kernelOrdinal].empty());
             if constexpr (IsItemQuad) {
                 w.append_lit("    vec4 col = fx_smp_");
                 w.append_u32(st.kernelOrdinal);
@@ -1688,13 +1678,13 @@ template u32 synth_glsl<true>(const Plan&, const Epoch&, char*, u32, bool, bool,
 // Chains + Partitioned Blend / Early-Alpha Stop] -> [Stage ABI_COLOR] straight into
 // Default Framebuffer (fbo=0) in 1 SINGLE DRAW CALL (0 intermediate 4K FBOs!).
 // ============================================================================
-constexpr const char* kPullHeaderPre = R"(#version 300 es
+constexpr StringSpan kPullHeaderPre = R"(#version 300 es
 precision highp float;
 precision highp int;
 in vec2 v_uv;
 )";
 
-constexpr const char* kPullHeaderPost = R"(uniform sampler2D u_noiseAtlas;
+constexpr StringSpan kPullHeaderPost = R"(uniform sampler2D u_noiseAtlas;
 uniform vec4 u_chunkXform;
 uniform vec4 u_bgColor;
 uniform int  u_layerCount;
@@ -1711,7 +1701,7 @@ layout(std140) uniform AudioFft {
 out vec4 outColor;
 )";
 
-constexpr const char* kSharedBankGlsl = R"(
+constexpr StringSpan kSharedBankGlsl = R"(
 float fx_fft(float band) {
     int b = clamp(int(band + 0.5), 0, 31);
     vec4 v = u_fft[b >> 2];
@@ -1759,7 +1749,7 @@ mediump float fx_tex_noise(vec2 p) {
 }
 )";
 
-constexpr const char* kItemBatchHeaderPre = R"(#version 300 es
+constexpr StringSpan kItemBatchHeaderPre = R"(#version 300 es
 precision highp float;
 precision highp int;
 in vec2 v_uv;
@@ -1769,7 +1759,7 @@ flat in ivec4 v_info;
 flat in int v_baseOff;
 )";
 
-constexpr const char* kItemBatchHeaderPost = R"(uniform sampler2D u_noiseAtlas;
+constexpr StringSpan kItemBatchHeaderPost = R"(uniform sampler2D u_noiseAtlas;
 uniform vec2 u_res;
 layout(std140) uniform EffectTape {
     vec4 u_tape[1024];
@@ -1792,11 +1782,7 @@ static void emit_item_fx_eval_fns(
     for (u32 c = 0u; c < chainCount; ++c) {
         const Plan& ip = *itemChains[c].plan;
         const Epoch& ie = *itemChains[c].epoch;
-        const u32 isEnd = ie.stageBegin + ie.stageCount;
-        bool chainHasUv = false;
-        for (u32 i = ie.stageBegin; i < isEnd; ++i) {
-            if (ip.stages[i].abiStage == 0u) { chainHasUv = true; break; }
-        }
+        const bool chainHasUv = ie.has_uv_stage();
         const bool needInside = hasPad || chainHasUv;
 
         w.append_lit("\nmediump vec4 eval_item_fx_");
@@ -1826,54 +1812,57 @@ static void emit_item_fx_eval_fns(
             }
         }
         bool emittedSample = false;
-        for (u32 i = ie.stageBegin; i < isEnd; ++i) {
-            const Stage& st = ip.stages[i];
-            if (st.abiStage != 1u) continue;
-            if (st.kernelOrdinal == KERNEL_ORD_EXTERNAL) {
-                assert(st.schemaId > 0u);
-                w.append_lit("        vec2 suvItem = clamp(texUv, 0.001, 0.999);\n"
-                             "        if (slice == 0) col = fx_ext_");
-                w.append_u32(st.schemaId);
-                w.append_lit("(u_dynTex0, suvItem, baseOff + ");
-                w.append_u32(st.tapeVec4Offset);
-                w.append_lit(");\n        else if (slice == 1) col = fx_ext_");
-                w.append_u32(st.schemaId);
-                w.append_lit("(u_dynTex1, suvItem, baseOff + ");
-                w.append_u32(st.tapeVec4Offset);
-                w.append_lit(");\n        else if (slice == 2) col = fx_ext_");
-                w.append_u32(st.schemaId);
-                w.append_lit("(u_dynTex2, suvItem, baseOff + ");
-                w.append_u32(st.tapeVec4Offset);
-                w.append_lit(");\n        else col = fx_ext_");
-                w.append_u32(st.schemaId);
-                w.append_lit("(u_dynTex3, suvItem, baseOff + ");
-                w.append_u32(st.tapeVec4Offset);
-                w.append_lit(");\n");
-                if (needInside) w.append_lit("        col *= inside;\n");
-            } else {
-                assert(kKernelSnippets[st.kernelOrdinal] != nullptr);
-                w.append_lit("        vec2 suvItem = clamp(texUv, 0.001, 0.999);\n"
-                             "        if (slice == 0) col = fx_smp_");
-                w.append_u32(st.kernelOrdinal);
-                w.append_lit("(u_dynTex0, suvItem, baseOff + ");
-                w.append_u32(st.tapeVec4Offset);
-                w.append_lit(");\n        else if (slice == 1) col = fx_smp_");
-                w.append_u32(st.kernelOrdinal);
-                w.append_lit("(u_dynTex1, suvItem, baseOff + ");
-                w.append_u32(st.tapeVec4Offset);
-                w.append_lit(");\n        else if (slice == 2) col = fx_smp_");
-                w.append_u32(st.kernelOrdinal);
-                w.append_lit("(u_dynTex2, suvItem, baseOff + ");
-                w.append_u32(st.tapeVec4Offset);
-                w.append_lit(");\n        else col = fx_smp_");
-                w.append_u32(st.kernelOrdinal);
-                w.append_lit("(u_dynTex3, suvItem, baseOff + ");
-                w.append_u32(st.tapeVec4Offset);
-                w.append_lit(");\n");
-                if (needInside) w.append_lit("        col *= inside;\n");
+        if (ie.has_sample_stage()) {
+            const u32 isEnd = ie.stageBegin + ie.stageCount;
+            for (u32 i = ie.stageBegin; i < isEnd; ++i) {
+                const Stage& st = ip.stages[i];
+                if (st.abiStage != 1u) continue;
+                if (st.kernelOrdinal == KERNEL_ORD_EXTERNAL) {
+                    assert(st.schemaId > 0u);
+                    w.append_lit("        vec2 suvItem = clamp(texUv, 0.001, 0.999);\n"
+                                 "        if (slice == 0) col = fx_ext_");
+                    w.append_u32(st.schemaId);
+                    w.append_lit("(u_dynTex0, suvItem, baseOff + ");
+                    w.append_u32(st.tapeVec4Offset);
+                    w.append_lit(");\n        else if (slice == 1) col = fx_ext_");
+                    w.append_u32(st.schemaId);
+                    w.append_lit("(u_dynTex1, suvItem, baseOff + ");
+                    w.append_u32(st.tapeVec4Offset);
+                    w.append_lit(");\n        else if (slice == 2) col = fx_ext_");
+                    w.append_u32(st.schemaId);
+                    w.append_lit("(u_dynTex2, suvItem, baseOff + ");
+                    w.append_u32(st.tapeVec4Offset);
+                    w.append_lit(");\n        else col = fx_ext_");
+                    w.append_u32(st.schemaId);
+                    w.append_lit("(u_dynTex3, suvItem, baseOff + ");
+                    w.append_u32(st.tapeVec4Offset);
+                    w.append_lit(");\n");
+                    if (needInside) w.append_lit("        col *= inside;\n");
+                } else {
+                    assert(!kKernelSnippets[st.kernelOrdinal].empty());
+                    w.append_lit("        vec2 suvItem = clamp(texUv, 0.001, 0.999);\n"
+                                 "        if (slice == 0) col = fx_smp_");
+                    w.append_u32(st.kernelOrdinal);
+                    w.append_lit("(u_dynTex0, suvItem, baseOff + ");
+                    w.append_u32(st.tapeVec4Offset);
+                    w.append_lit(");\n        else if (slice == 1) col = fx_smp_");
+                    w.append_u32(st.kernelOrdinal);
+                    w.append_lit("(u_dynTex1, suvItem, baseOff + ");
+                    w.append_u32(st.tapeVec4Offset);
+                    w.append_lit(");\n        else if (slice == 2) col = fx_smp_");
+                    w.append_u32(st.kernelOrdinal);
+                    w.append_lit("(u_dynTex2, suvItem, baseOff + ");
+                    w.append_u32(st.tapeVec4Offset);
+                    w.append_lit(");\n        else col = fx_smp_");
+                    w.append_u32(st.kernelOrdinal);
+                    w.append_lit("(u_dynTex3, suvItem, baseOff + ");
+                    w.append_u32(st.tapeVec4Offset);
+                    w.append_lit(");\n");
+                    if (needInside) w.append_lit("        col *= inside;\n");
+                }
+                emittedSample = true;
+                break;
             }
-            emittedSample = true;
-            break;
         }
         if (!emittedSample) {
             if (needInside) {
@@ -1920,22 +1909,15 @@ u32 synth_item_batch_instanced_glsl(
     w.buf[0] = '\0';
 
     const u32 chainCount = static_cast<u32>(itemChains.size());
-    bool anySampleChain = false;
-    for (u32 c = 0u; c < chainCount; ++c) {
-        if (itemChains[c].epoch->hasSampleStage != 0u) { anySampleChain = true; break; }
-    }
     u8 tierMask = static_cast<u8>(batchSpecMask & 0x0Fu);
-    const bool emitDyn   = ((batchSpecMask & ITEM_BATCH_SPEC_DYN_TEX) != 0u) || anySampleChain;
+    const bool emitDyn   = (batchSpecMask & ITEM_BATCH_SPEC_DYN_TEX) != 0u;
     const bool hasMode0  = (batchSpecMask & ITEM_BATCH_SPEC_MODE_SOLID) != 0u;
     const bool opaqueOut = (batchSpecMask & ITEM_BATCH_SPEC_OPAQUE_OUT) != 0u;
     const bool hasPad    = (!opaqueOut) && ((batchSpecMask & ITEM_BATCH_SPEC_HAS_PAD) != 0u);
     const bool hasPlain  = (batchSpecMask & ITEM_BATCH_SPEC_HAS_PLAIN) != 0u || (chainCount == 0u);
     if (tierMask == 0u && !emitDyn) tierMask = 0x01u;
 
-    static const u32 kPreLen  = static_cast<u32>(std::strlen(kItemBatchHeaderPre));
-    static const u32 kPostLen = static_cast<u32>(std::strlen(kItemBatchHeaderPost));
-    static const u32 kHlpLen  = static_cast<u32>(std::strlen(kSharedBankGlsl));
-    w.append_n(kItemBatchHeaderPre, kPreLen);
+    w.append_span(kItemBatchHeaderPre);
     for (u32 t = 0u; t < 4u; ++t) {
         if ((tierMask & (1u << t)) != 0u) {
             w.append_lit("uniform highp sampler2DArray u_texArr");
@@ -1949,8 +1931,8 @@ u32 synth_item_batch_instanced_glsl(
                      "uniform sampler2D u_dynTex2;\n"
                      "uniform sampler2D u_dynTex3;\n");
     }
-    w.append_n(kItemBatchHeaderPost, kPostLen);
-    w.append_n(kSharedBankGlsl, kHlpLen);
+    w.append_span(kItemBatchHeaderPost);
+    w.append_span(kSharedBankGlsl);
 
     // Emit minimal specialized pull_sample_bank (SSOT shared with PullCompositor!)
     emit_specialized_sample_bank(w, tierMask, emitDyn);
@@ -1973,7 +1955,7 @@ u32 synth_item_batch_instanced_glsl(
                 const u64 bit = 1ULL << (sid & 63u);
                 if ((emittedExtMask[sid >> 6] & bit) == 0ULL) {
                     u32 extLen = 0u;
-                    const char* extFn = fxReg.schema_glsl_fn_unchecked(sid, extLen);
+                    const char* extFn = fxReg.schema_glsl_fn<false>(sid, &extLen);
                     emittedExtMask[sid >> 6] |= bit;
                     w.append_n(extFn, extLen);
                 }
@@ -1981,9 +1963,9 @@ u32 synth_item_batch_instanced_glsl(
             }
             const u8 grp = kSnippetDedupGroup[kOrd];
             if (grp == 0u || (emittedGroups & (1u << grp)) != 0u) continue;
-            assert(kKernelSnippets[kOrd] != nullptr);
+            assert(!kKernelSnippets[kOrd].empty());
             emittedGroups |= (1u << grp);
-            w.append(kKernelSnippets[kOrd]);
+            w.append_span(kKernelSnippets[kOrd]);
         }
     }
 
@@ -2037,7 +2019,7 @@ u32 synth_item_batch_instanced_glsl(
     return w.len;
 }
 
-constexpr const char* kPullBlendApplySnippet = R"(
+constexpr StringSpan kPullBlendApplySnippet = R"(
 // Theorem 2.2: Exact premultiplied blend algebra matching hardware kBlendFactors bit-for-bit!
 mediump vec4 fx_blend_apply(int mode, mediump vec4 src, mediump vec4 dst) {
     if (mode == 0) return src + dst * (1.0 - src.a);
@@ -2073,13 +2055,8 @@ u32 synth_pull_compositor_glsl(
     w.buf[0] = '\0';
 
     const u32 chainCount = static_cast<u32>(itemChains.size());
-    bool anySampleChain = false;
-    for (u32 c = 0u; c < chainCount; ++c) {
-        assert(itemChains[c].plan != nullptr && itemChains[c].epoch != nullptr);
-        if (itemChains[c].epoch->hasSampleStage != 0u) { anySampleChain = true; break; }
-    }
     u8 tierMask = static_cast<u8>(pullSpecMask & 0x0Fu);
-    const bool emitDyn      = ((pullSpecMask & PULL_SPEC_DYN_TEX) != 0u) || anySampleChain;
+    const bool emitDyn      = (pullSpecMask & PULL_SPEC_DYN_TEX) != 0u;
     const bool hasMode0     = (pullSpecMask & PULL_SPEC_MODE_SOLID) != 0u;
     const bool stageFullWet = (pullSpecMask & PULL_SPEC_FULL_WET) != 0u;
     const bool capOnly      = (pullSpecMask & PULL_SPEC_CAP_LAYERS) != 0u;
@@ -2088,10 +2065,7 @@ u32 synth_pull_compositor_glsl(
         ? static_cast<u32>(fixedLayerCount) : 32u;
     const bool exactN = (!capOnly) && (fixedLayerCount > 0u && fixedLayerCount <= PULL_MAX_LAYERS);
 
-    static const u32 kPullPreLen  = static_cast<u32>(std::strlen(kPullHeaderPre));
-    static const u32 kPullPostLen = static_cast<u32>(std::strlen(kPullHeaderPost));
-    static const u32 kSharedHlpLen = static_cast<u32>(std::strlen(kSharedBankGlsl));
-    w.append_n(kPullHeaderPre, kPullPreLen);
+    w.append_span(kPullHeaderPre);
     for (u32 t = 0u; t < 4u; ++t) {
         if ((tierMask & (1u << t)) != 0u) {
             w.append_lit("uniform highp sampler2DArray u_texArr");
@@ -2106,16 +2080,15 @@ u32 synth_pull_compositor_glsl(
                      "uniform sampler2D u_dynTex3;\n");
     }
     emit_res_decl(w, stageConstSpec);
-    w.append_n(kPullHeaderPost, kPullPostLen);
+    w.append_span(kPullHeaderPost);
     if constexpr (IsGroupPull) {
         w.append_lit("uniform vec4 u_grpClipRect;\nuniform vec4 u_grpMod;\n");
     }
-    w.append_n(kSharedBankGlsl, kSharedHlpLen);
+    w.append_span(kSharedBankGlsl);
     emit_specialized_sample_bank(w, tierMask, emitDyn);
 
     if constexpr (HasNonOverBlend) {
-        static const u32 kBlendLen = static_cast<u32>(std::strlen(kPullBlendApplySnippet));
-        w.append_n(kPullBlendApplySnippet, kBlendLen);
+        w.append_span(kPullBlendApplySnippet);
     }
 
     const auto& fxReg = effect_registry::EffectRegistry::instance();
@@ -2169,7 +2142,7 @@ u32 synth_pull_compositor_glsl(
                 const u64 bit = 1ULL << (sid & 63u);
                 if ((emittedExtMask[sid >> 6] & bit) == 0ULL) {
                     u32 extLen = 0u;
-                    const char* extFn = fxReg.schema_glsl_fn_unchecked(sid, extLen);
+                    const char* extFn = fxReg.schema_glsl_fn<false>(sid, &extLen);
                     emittedExtMask[sid >> 6] |= bit;
                     const bool canFold = (foldSpec != nullptr) && ((extSeenMulti[sid >> 6] & bit) == 0ULL);
                     if (canFold) append_folded_snippet(w, extFn, extLen, st.tapeVec4Offset, foldSpec);
@@ -2179,12 +2152,11 @@ u32 synth_pull_compositor_glsl(
             }
             const u8 grp = kSnippetDedupGroup[kOrd];
             if (grp == 0u || (emittedGroups & (1u << grp)) != 0u) continue;
-            assert(kKernelSnippets[kOrd] != nullptr);
+            assert(!kKernelSnippets[kOrd].empty());
             emittedGroups |= (1u << grp);
-            const u32 snipLen = static_cast<u32>(std::strlen(kKernelSnippets[kOrd]));
             const bool canFold = (foldSpec != nullptr) && (grp < 8u && grpUseCount[grp] == 1u);
-            if (canFold) append_folded_snippet(w, kKernelSnippets[kOrd], snipLen, st.tapeVec4Offset, foldSpec);
-            else         w.append_n(kKernelSnippets[kOrd], snipLen);
+            if (canFold) append_folded_snippet(w, kKernelSnippets[kOrd].data, kKernelSnippets[kOrd].length, st.tapeVec4Offset, foldSpec);
+            else         w.append_span(kKernelSnippets[kOrd]);
         }
         return true;
     };
@@ -2326,14 +2298,8 @@ mediump vec4 eval_pull_layer(int i, vec2 sp, out int outBlend) {
 )");
     }
 
-    // 5. Stage Radiometric / Procedural Color chain (ABI_COLOR) directly in GPU registers
-    bool hasStageColor = false;
-    if (stagePlan && stageEpoch) {
-        const u32 sEnd = stageEpoch->stageBegin + stageEpoch->stageCount;
-        for (u32 i = stageEpoch->stageBegin; i < sEnd; ++i) {
-            if (stagePlan->stages[i].abiStage == 2u) { hasStageColor = true; break; }
-        }
-    }
+    // 5. Stage Radiometric / Procedural Color chain (ABI_COLOR) directly in GPU registers (O(1) abiStageMask)
+    const bool hasStageColor = (stagePlan != nullptr && stageEpoch != nullptr && stageEpoch->has_color_stage());
     if constexpr (IsGroupPull) {
         w.append_lit("    if (col.a <= 0.0004 && dot(col.rgb, col.rgb) <= 0.00001) discard;\n");
         if (hasStageColor) {
@@ -3067,7 +3033,7 @@ struct alignas(64) FuseGpu::Impl {
     }
 
     u32 poll_async_compiles(render::StateManager& gpuState) noexcept {
-        if (!fusionInited_) return 0u;
+        assert(fusionInited_);
         auto& tt = pipe_tt();
         u32 finished = 0u;
         for (u32 i = 0u; i < MAX_ASYNC_COMPILE_JOBS; ++i) {
@@ -3093,7 +3059,8 @@ struct alignas(64) FuseGpu::Impl {
         double horizonMs,
         u32 maxStarts
     ) noexcept {
-        if (!fusionInited_ || maxStarts == 0u) return 0u;
+        assert(fusionInited_);
+        if (maxStarts == 0u) return 0u;
         poll_async_compiles(gpuState);
 
         u32 activeJobs = 0u;
@@ -3134,7 +3101,8 @@ struct alignas(64) FuseGpu::Impl {
     }
 
     bool request_tier2_async(render::StateManager& gpuState, const Plan& plan, const Epoch& epoch) noexcept {
-        if (!fusionInited_ || epoch.isGeomBarrier != 0u) return false;
+        assert(fusionInited_);
+        if (epoch.isGeomBarrier != 0u) return false;
         poll_async_compiles(gpuState);
         auto& tt = pipe_tt();
         const Key baseKey = epoch.pipelineKey | 1ULL;
@@ -3172,7 +3140,8 @@ struct alignas(64) FuseGpu::Impl {
     }
 
     bool is_tier2_ready(render::StateManager& gpuState, const Epoch& epoch) noexcept {
-        if (!fusionInited_ || epoch.isGeomBarrier != 0u) return false;
+        assert(fusionInited_);
+        if (epoch.isGeomBarrier != 0u) return false;
         poll_async_compiles(gpuState);
         const Key baseKey = epoch.pipelineKey | 1ULL;
         if (auto* tEntry = tapeProfileTT_.probe_direct(baseKey); tEntry && tEntry->payload.state >= 1u) {
@@ -3189,7 +3158,8 @@ struct alignas(64) FuseGpu::Impl {
     }
 
     bool epoch_has_invariant_spec(const Epoch& epoch) const noexcept {
-        if (!fusionInited_ || epoch.isGeomBarrier != 0u) return false;
+        assert(fusionInited_);
+        if (epoch.isGeomBarrier != 0u) return false;
         const Key baseKey = epoch.pipelineKey | 1ULL;
         if (const auto* tEntry = const_cast<TapeProfileTT&>(tapeProfileTT_).probe_direct(baseKey);
             tEntry && tEntry->payload.state >= 1u) {
@@ -3569,7 +3539,7 @@ struct alignas(64) FuseGpu::Impl {
         assert(fusionInited_);
         assert(layersFrontToBack.size() <= PULL_MAX_LAYERS);
         assert(itemChains.size() <= PULL_MAX_ITEM_CHAINS);
-        assert(!stageEpoch || (stageEpoch->isGeomBarrier == 0u && stageEpoch->hasSampleStage == 0u));
+        assert(!stageEpoch || (stageEpoch->isGeomBarrier == 0u && !stageEpoch->has_sample_stage()));
 
         const u32 n = static_cast<u32>(layersFrontToBack.size());
         const u32 splitIdx = min(blendSplitIdx, n);
@@ -3590,7 +3560,7 @@ struct alignas(64) FuseGpu::Impl {
             }
         }
         for (u32 c = 0u; c < chainCount; ++c) {
-            if (itemChains[c].epoch->hasSampleStage != 0u) {
+            if (itemChains[c].epoch->has_sample_stage()) {
                 pullSpecMask |= PULL_SPEC_DYN_TEX;
                 break;
             }

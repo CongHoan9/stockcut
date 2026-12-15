@@ -44,13 +44,13 @@ struct VisualPreset {
     const char* key;            // Canonical slug ("perfecto", "super", ...)
     const char* label;          // Uppercase display title
     const char* category;       // "trending" | "neon" | "editorial"
-    const char* fontFamily;     // Bundled font family in Asset/font/fonts.json
+    StringSpan  fontFamily;     // Bundled font family in Asset/font/fonts.json
     u16         fontWeight;     // 100..900
     u8          flags;          // vp_f::*
     float       letterSpacing;  // px
     float       fontSize;       // Default insertion font-size (px)
-    const char* colorCss;       // CSS4 color string
-    const char* bgColorCss;     // Optional CSS4 background color (nullptr = transparent)
+    StringSpan  colorCss;       // CSS4 color string
+    StringSpan  bgColorCss;     // Optional CSS4 background color (empty = transparent)
     const char* effectsJson;    // Optional JSON array compiled via compileEffectsArrayInto
     const char* accentCss;      // Accent hex for Tab TEXT card preview
 };

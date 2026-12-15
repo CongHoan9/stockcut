@@ -258,4 +258,288 @@ template <MediaType MT>
 }
 
 } // namespace law
+
+// ============================================================================
+// ATOMIC COMPOSITOR ALGEBRA (AXIOMS G1 - G4)
+// Zero new structs (pure Block<24, 1> = 112B aliases), 0 runtime if, 0 loops,
+// 100% Block::get_value / set_value (Law Q11). 1:1 algebraically identical to
+// lazy GLSL laws in native/effect/registry.cpp (`field_transfer`, `chroma_gate`,
+// `affine_blur`).
+// ============================================================================
+using FieldTransferLaw = Block<24, 1>;
+using ChromaGateLaw    = Block<24, 1>;
+static_assert(sizeof(FieldTransferLaw) == 112 && alignof(FieldTransferLaw) == 16 &&
+              std::is_standard_layout_v<FieldTransferLaw> && std::is_trivially_copyable_v<FieldTransferLaw>,
+              "FieldTransferLaw must be exact 112B Block<24, 1>");
+static_assert(sizeof(ChromaGateLaw) == 112 && alignof(ChromaGateLaw) == 16 &&
+              std::is_standard_layout_v<ChromaGateLaw> && std::is_trivially_copyable_v<ChromaGateLaw>,
+              "ChromaGateLaw must be exact 112B Block<24, 1>");
+
+namespace transfer_reg {
+    constexpr usize THRESHOLD    = 0u;  // Level-set threshold t (default 0.5)
+    constexpr usize SOFTNESS     = 1u;  // Transition half-width sigma >= 0 (default 0.5)
+    constexpr usize EDGE_WIDTH   = 2u;  // Boundary distribution half-width delta >= 0 (default 0.0)
+    constexpr usize BIAS         = 3u;  // Scalar projection offset b (default 0.0)
+    constexpr usize PRESERVE_RGB = 4u;  // 0=use [LOW..HIGH] ramp, 1=preserve input RGB (default 0.0)
+    constexpr usize ALPHA_MODE   = 5u;  // 0=keep src alpha, 1=modulate alpha by ramp.a (default 0.0)
+    constexpr usize SMOOTH       = 6u;  // 0=linear ramp, 1=cubic Hermite smoothstep (default 0.0)
+    constexpr usize SRC_ALPHA    = 7u;  // 1=gate output by src alpha, 0=ignore src alpha (default 1.0)
+    constexpr usize WEIGHT_R     = 8u;  // Vec4f projection weights {wr, wg, wb, wa}
+    constexpr usize WEIGHT_G     = 9u;
+    constexpr usize WEIGHT_B     = 10u;
+    constexpr usize WEIGHT_A     = 11u;
+    constexpr usize LOW_R        = 12u; // Vec4f lower state C0 {r, g, b, a}
+    constexpr usize LOW_G        = 13u;
+    constexpr usize LOW_B        = 14u;
+    constexpr usize LOW_A        = 15u;
+    constexpr usize HIGH_R       = 16u; // Vec4f upper state C1 {r, g, b, a}
+    constexpr usize HIGH_G       = 17u;
+    constexpr usize HIGH_B       = 18u;
+    constexpr usize HIGH_A       = 19u;
+    constexpr usize EDGE_R       = 20u; // Vec4f boundary contour Ce {r, g, b, a}
+    constexpr usize EDGE_G       = 21u;
+    constexpr usize EDGE_B       = 22u;
+    constexpr usize EDGE_A       = 23u;
+} // namespace transfer_reg
+
+namespace chroma_reg {
+    constexpr usize TOLERANCE    = 0u;  // Metric acceptance radius tau (default 0.30)
+    constexpr usize SOFTNESS     = 1u;  // Smooth feather half-width sigma (default 0.10)
+    constexpr usize MIN_CHROMA   = 2u;  // Minimum chroma floor S_min (default 0.15)
+    constexpr usize ANGULAR      = 3u;  // 0=Euclidean RGB distance, 1=Angular hue distance (default 1.0)
+    constexpr usize INVERT       = 4u;  // 0=isolate key subspace, 1=complement subspace (default 0.0)
+    constexpr usize MATCH_GAIN   = 5u;  // Scalar gain on matched subspace (default 1.0)
+    constexpr usize MATCH_ALPHA  = 6u;  // Alpha factor on matched subspace (default 1.0; 0=chroma key)
+    constexpr usize OTHER_ALPHA  = 7u;  // Alpha factor on complement (default 1.0; 0=color matte)
+    constexpr usize OTHER_DESAT  = 8u;  // Complement desaturation to BT.709 luma (default 1.0)
+    constexpr usize KEY_R        = 9u;  // Target chromatic vector K {r, g, b}
+    constexpr usize KEY_G        = 10u;
+    constexpr usize KEY_B        = 11u;
+    constexpr usize MATCH_R      = 12u; // Vec4f matched recolor M {r, g, b, mixWeight}
+    constexpr usize MATCH_G      = 13u;
+    constexpr usize MATCH_B      = 14u;
+    constexpr usize MATCH_MIX    = 15u;
+    constexpr usize OTHER_R      = 16u; // Vec4f complement tint F {r, g, b, mixWeight}
+    constexpr usize OTHER_G      = 17u;
+    constexpr usize OTHER_B      = 18u;
+    constexpr usize OTHER_MIX    = 19u;
+} // namespace chroma_reg
+
+namespace law {
+
+[[nodiscard]] [[gnu::always_inline]] inline float clamp01(float x) noexcept {
+    const float lo = x * static_cast<float>(x > 0.0f);
+    return lo + (1.0f - lo) * static_cast<float>(lo > 1.0f);
+}
+
+[[nodiscard]] [[gnu::always_inline]] inline float max_f(float a, float b) noexcept {
+    return a + (b - a) * static_cast<float>(b > a);
+}
+
+[[nodiscard]] [[gnu::always_inline]] inline float min_f(float a, float b) noexcept {
+    return a + (b - a) * static_cast<float>(b < a);
+}
+
+[[nodiscard]] [[gnu::always_inline]] inline float hermite_blend(float q, float smooth) noexcept {
+    const float h = q * q * (3.0f - 2.0f * q);
+    return q + (h - q) * smooth;
+}
+
+[[nodiscard]] [[gnu::always_inline]] inline FieldTransferLaw make_default_field_transfer() noexcept {
+    FieldTransferLaw p{};
+    p.clear();
+    p.template set_value<transfer_reg::THRESHOLD>(Vec4f{ 0.5f, 0.5f, 0.0f, 0.0f });
+    p.template set_value<transfer_reg::PRESERVE_RGB>(Vec4f{ 0.0f, 0.0f, 0.0f, 1.0f });
+    p.template set_value<transfer_reg::WEIGHT_R>(Vec4f{ 0.2126f, 0.7152f, 0.0722f, 0.0f });
+    p.template set_value<transfer_reg::LOW_R>(Vec4f{ 0.0f, 0.0f, 0.0f, 1.0f });
+    p.template set_value<transfer_reg::HIGH_R>(Vec4f{ 1.0f, 1.0f, 1.0f, 1.0f });
+    p.template set_value<transfer_reg::EDGE_R>(Vec4f{ 0.0f, 0.0f, 0.0f, 0.0f });
+    return p;
+}
+
+[[nodiscard]] [[gnu::always_inline]] inline ChromaGateLaw make_default_chroma_gate() noexcept {
+    ChromaGateLaw p{};
+    p.clear();
+    p.template set_value<chroma_reg::TOLERANCE>(Vec4f{ 0.30f, 0.10f, 0.15f, 1.0f });
+    p.template set_value<chroma_reg::INVERT>(Vec4f{ 0.0f, 1.0f, 1.0f, 1.0f });
+    p.template set_value<chroma_reg::OTHER_DESAT>(Vec4f{ 1.0f, 1.0f, 0.0f, 0.0f });
+    p.template set_value<chroma_reg::MATCH_R>(Vec4f{ 0.0f, 0.0f, 0.0f, 0.0f });
+    p.template set_value<chroma_reg::OTHER_R>(Vec4f{ 0.0f, 0.0f, 0.0f, 0.0f });
+    return p;
+}
+
+// AXIOM G1: Linear-Projection Level-Set & Boundary-Distribution Operator (`field_transfer`)
+// 0 runtime if, 0 loops, 100% Block::get_value, premultiplied RGBA in/out.
+[[nodiscard]] [[gnu::always_inline]] inline Vec4f eval_field_transfer(
+    const FieldTransferLaw& p,
+    const Vec4f& premulCol,
+    float spatialNoise = 0.0f
+) noexcept {
+    constexpr float kEps = 1e-5f;
+    const float a    = clamp01(premulCol.w);
+    const float hasA = static_cast<float>(a > kEps);
+    const float invA = hasA / max_f(a, kEps);
+    const float cr   = clamp01(premulCol.x * invA);
+    const float cg   = clamp01(premulCol.y * invA);
+    const float cb   = clamp01(premulCol.z * invA);
+
+    const Vec4f w    = p.template get_value<Vec4f, transfer_reg::WEIGHT_R>();
+    const Vec4f lo   = p.template get_value<Vec4f, transfer_reg::LOW_R>();
+    const Vec4f hi   = p.template get_value<Vec4f, transfer_reg::HIGH_R>();
+    const Vec4f ed   = p.template get_value<Vec4f, transfer_reg::EDGE_R>();
+
+    const float t    = p.template get_value<float, transfer_reg::THRESHOLD>();
+    const float sig  = max_f(p.template get_value<float, transfer_reg::SOFTNESS>(), kEps);
+    const float ew   = p.template get_value<float, transfer_reg::EDGE_WIDTH>();
+    const float bias = p.template get_value<float, transfer_reg::BIAS>();
+    const float pres = clamp01(p.template get_value<float, transfer_reg::PRESERVE_RGB>());
+    const float amod = clamp01(p.template get_value<float, transfer_reg::ALPHA_MODE>());
+    const float sm   = clamp01(p.template get_value<float, transfer_reg::SMOOTH>());
+    const float srcA = clamp01(p.template get_value<float, transfer_reg::SRC_ALPHA>());
+
+    const float s    = clamp01(w.x * cr + w.y * cg + w.z * cb + w.w * a + bias + spatialNoise);
+    const float q    = clamp01((s - (t - sig)) / (2.0f * sig));
+    const float u    = hermite_blend(q, sm);
+
+    const float hasE = static_cast<float>(ew > kEps);
+    const float band = clamp01(1.0f - std::fabs(s - t) / max_f(ew, kEps)) * hasE;
+    const float e    = hermite_blend(band, sm);
+
+    const float rR   = lo.x + (hi.x - lo.x) * u;
+    const float rG   = lo.y + (hi.y - lo.y) * u;
+    const float rB   = lo.z + (hi.z - lo.z) * u;
+    const float rA   = lo.w + (hi.w - lo.w) * u;
+
+    const float bR   = rR + (cr - rR) * pres;
+    const float bG   = rG + (cg - rG) * pres;
+    const float bB   = rB + (cb - rB) * pres;
+
+    const float aGate  = 1.0f + (a - 1.0f) * srcA;
+    const float aOut   = clamp01(aGate * (1.0f + (rA - 1.0f) * amod));
+    const float aEdge  = clamp01(aGate * clamp01(ed.w * e));
+    const float aFinal = max_f(aOut, aEdge);
+
+    return Vec4f{
+        clamp01(bR * aOut + ed.x * aEdge),
+        clamp01(bG * aOut + ed.y * aEdge),
+        clamp01(bB * aOut + ed.z * aEdge),
+        aFinal
+    };
+}
+
+// AXIOM G2: Chromatic Subspace Metric & Selective Partition Operator (`chroma_gate`)
+// 0 runtime if, 0 loops, 100% Block::get_value, premultiplied RGBA in/out.
+[[nodiscard]] [[gnu::always_inline]] inline Vec4f eval_chroma_gate(
+    const ChromaGateLaw& p,
+    const Vec4f& premulCol
+) noexcept {
+    constexpr float kEps = 1e-5f;
+    const float a    = clamp01(premulCol.w);
+    const float hasA = static_cast<float>(a > kEps);
+    const float invA = hasA / max_f(a, kEps);
+    const float cr   = clamp01(premulCol.x * invA);
+    const float cg   = clamp01(premulCol.y * invA);
+    const float cb   = clamp01(premulCol.z * invA);
+
+    const float tol     = p.template get_value<float, chroma_reg::TOLERANCE>();
+    const float sig     = max_f(p.template get_value<float, chroma_reg::SOFTNESS>(), kEps);
+    const float minC    = p.template get_value<float, chroma_reg::MIN_CHROMA>();
+    const float angMix  = clamp01(p.template get_value<float, chroma_reg::ANGULAR>());
+    const float invGate = clamp01(p.template get_value<float, chroma_reg::INVERT>());
+    const float mGain   = max_f(p.template get_value<float, chroma_reg::MATCH_GAIN>(), 0.0f);
+    const float mAlpha  = clamp01(p.template get_value<float, chroma_reg::MATCH_ALPHA>());
+    const float oAlpha  = clamp01(p.template get_value<float, chroma_reg::OTHER_ALPHA>());
+    const float oDesat  = clamp01(p.template get_value<float, chroma_reg::OTHER_DESAT>());
+
+    const float kr   = p.template get_value<float, chroma_reg::KEY_R>();
+    const float kg   = p.template get_value<float, chroma_reg::KEY_G>();
+    const float kb   = p.template get_value<float, chroma_reg::KEY_B>();
+    const Vec4f mc   = p.template get_value<Vec4f, chroma_reg::MATCH_R>();
+    const Vec4f oc   = p.template get_value<Vec4f, chroma_reg::OTHER_R>();
+
+    const float dr   = cr - kr;
+    const float dg   = cg - kg;
+    const float db   = cb - kb;
+    const float dEuc = std::sqrt(dr * dr + dg * dg + db * db);
+    const float lenC = std::sqrt(cr * cr + cg * cg + cb * cb);
+    const float lenK = std::sqrt(kr * kr + kg * kg + kb * kb);
+    const float cosA = (cr * kr + cg * kg + cb * kb) / max_f(lenC * lenK, kEps);
+    const float dAng = clamp01(1.0f - cosA);
+    const float dist = dEuc + (dAng - dEuc) * angMix;
+
+    const float cMax   = max_f(cr, max_f(cg, cb));
+    const float cMin   = min_f(cr, min_f(cg, cb));
+    const float chroma = cMax - cMin;
+
+    const float qd   = clamp01((dist - (tol - sig)) / (2.0f * sig));
+    const float qs   = clamp01((chroma - (minC - sig)) / (2.0f * sig));
+    const float gd   = 1.0f - hermite_blend(qd, 1.0f);
+    const float gs   = hermite_blend(qs, 1.0f);
+    const float mu0  = gd * gs;
+    const float mu   = mu0 + ((1.0f - mu0) - mu0) * invGate;
+
+    const float mW   = clamp01(mc.w);
+    const float gR   = clamp01(cr * mGain);
+    const float gG   = clamp01(cg * mGain);
+    const float gB   = clamp01(cb * mGain);
+    const float inR  = gR + (mc.x - gR) * mW;
+    const float inG  = gG + (mc.y - gG) * mW;
+    const float inB  = gB + (mc.z - gB) * mW;
+
+    const float luma = 0.2126f * cr + 0.7152f * cg + 0.0722f * cb;
+    const float dR   = cr + (luma - cr) * oDesat;
+    const float dG   = cg + (luma - cg) * oDesat;
+    const float dB   = cb + (luma - cb) * oDesat;
+    const float oW   = clamp01(oc.w);
+    const float outR = dR + (oc.x - dR) * oW;
+    const float outG = dG + (oc.y - dG) * oW;
+    const float outB = dB + (oc.z - dB) * oW;
+
+    const float fR   = clamp01(outR + (inR - outR) * mu);
+    const float fG   = clamp01(outG + (inG - outG) * mu);
+    const float fB   = clamp01(outB + (inB - outB) * mu);
+    const float fA   = a * clamp01(oAlpha + (mAlpha - oAlpha) * mu);
+    return Vec4f{ fR * fA, fG * fA, fB * fA, fA };
+}
+
+// AXIOM G3: Affine Vector-Field Directional Convolution Velocity v(p) = d + k_rad*(p-C) + k_spin*(p-C)^perp
+// 0 runtime if, 0 loops. Returns { vx, vy, rx, ry }.
+[[nodiscard]] [[gnu::always_inline]] inline Vec4f eval_affine_field(
+    const Vec4f& pCenter,    // { px, py, cx, cy }
+    const Vec4f& dirRadSpin  // { dx, dy, kRad, kSpin }
+) noexcept {
+    const float rx = pCenter.x - pCenter.z;
+    const float ry = pCenter.y - pCenter.w;
+    const float vx = dirRadSpin.x + dirRadSpin.z * rx - dirRadSpin.w * ry;
+    const float vy = dirRadSpin.y + dirRadSpin.z * ry + dirRadSpin.w * rx;
+    return Vec4f{ vx, vy, rx, ry };
+}
+
+// AXIOM G3: Normalized Gaussian Kernel Weight w(s) = exp(-s^2 / (2 * sigma^2))
+// 0 runtime if, 0 loops.
+[[nodiscard]] [[gnu::always_inline]] inline float eval_gaussian_weight(
+    float normDist,
+    float sigma
+) noexcept {
+    const float s = max_f(sigma, 0.05f);
+    return std::exp(-(normDist * normDist) / (2.0f * s * s));
+}
+
+// AXIOM G4: Scoped Backdrop Adjustment Interpolation I_after = mix(B, F(B), alpha_M)
+// 0 runtime if, 0 loops. Exact algebraic counterpart of hardware GL_CONSTANT_ALPHA / GL_ONE_MINUS_CONSTANT_ALPHA.
+[[nodiscard]] [[gnu::always_inline]] inline Vec4f eval_adjustment_mix(
+    const Vec4f& backdrop,
+    const Vec4f& filtered,
+    float maskAlpha
+) noexcept {
+    const float a = clamp01(maskAlpha);
+    return Vec4f{
+        backdrop.x + (filtered.x - backdrop.x) * a,
+        backdrop.y + (filtered.y - backdrop.y) * a,
+        backdrop.z + (filtered.z - backdrop.z) * a,
+        backdrop.w + (filtered.w - backdrop.w) * a
+    };
+}
+
+} // namespace law
 } // namespace stockcut

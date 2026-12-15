@@ -4,6 +4,7 @@
 // ============================================================================
 #include "registry.h"
 #include "algebra.h"
+#include "../core/hash.h"
 #include "../core/zip.h"
 #include "../core/vm.h"
 #include "../property/color.h"
@@ -38,10 +39,11 @@ inline bool str_eq_n(const char* a, u32 aLen, const char* b) noexcept {
     return (i == aLen && b[i] == '\0');
 }
 
-inline bool str_ieq_contains(const char* s, u32 len, const char* sub) noexcept {
-    u32 subLen = 0u;
-    while (sub[subLen]) ++subLen;
-    if (subLen == 0u || subLen > len) return false;
+template <usize N>
+inline bool str_ieq_contains(const char* s, u32 len, const char (&sub)[N]) noexcept {
+    constexpr u32 subLen = static_cast<u32>(N - 1u);
+    if constexpr (subLen == 0u) return false;
+    if (subLen > len) return false;
     for (u32 i = 0u; i + subLen <= len; ++i) {
         bool ok = true;
         for (u32 j = 0u; j < subLen; ++j) {
@@ -84,11 +86,8 @@ struct StrBuf {
         len += cp;
         dst[len] = '\0';
     }
-    inline void push(const char* s) noexcept {
-        if (!s) return;
-        u32 n = 0u;
-        while (s[n]) ++n;
-        push_n(s, n);
+    inline void push(StringSpan s) noexcept {
+        push_n(s.data, s.length);
     }
     inline void push_u32(u32 v) noexcept {
         char tmp[16];
@@ -653,34 +652,38 @@ inline void assign_smart_default(const ParsedUniform& u, float* dst) noexcept {
 // ============================================================================
 // EffectRegistry METHODS
 // ============================================================================
+EffectRegistry::EffectRegistry() noexcept {
+    dir_ = make_unique_aligned<Dir>();
+    dir_->fill(0ULL);
+    paramDirKeys_.ensure_zeroed(256u);
+    paramDirVals_.ensure_zeroed(256u);
+    paramDirMask_  = 255u;
+    paramDirCount_ = 0u;
+    schemas_.ensure_zeroed(64u);
+    namePool_.ensure_zeroed(4096u);
+    namePool_[0] = '\0';
+    nameUsed_ = 1u;
+}
+
 EffectRegistry& EffectRegistry::instance() noexcept {
     static EffectRegistry reg;
     return reg;
 }
 
-void EffectRegistry::ensure_storage() noexcept {
-    if (!dir_) [[unlikely]] {
-        dir_ = make_unique_aligned<Dir>();
-        dir_->fill(0ULL);
-        schemas_.ensure_zeroed(64u);
-        namePool_.ensure_zeroed(4096u);
-        namePool_[0] = '\0';
-        nameUsed_ = 1u;
-    }
-}
-
 void EffectRegistry::clear() noexcept {
-    if (dir_) {
-        dir_->fill(0ULL);
-    }
-    schemaCount_  = 0u;
-    paramUsed_    = 0u;
-    defaultUsed_  = 0u;
-    nameUsed_     = namePool_.data() ? 1u : 0u;
-    if (namePool_.data()) namePool_[0] = '\0';
+    assert(dir_ != nullptr);
+    dir_->fill(0ULL);
+    const u32 pdCap = paramDirMask_ + 1u;
+    std::memset(paramDirKeys_.data(), 0, static_cast<usize>(pdCap) * sizeof(u64));
+    std::memset(paramDirVals_.data(), 0, static_cast<usize>(pdCap) * sizeof(u16));
+    paramDirCount_  = 0u;
+    schemaCount_    = 0u;
+    paramUsed_      = 0u;
+    defaultUsed_    = 0u;
+    nameUsed_       = 1u;
+    namePool_[0]    = '\0';
     glslUsed_       = 0u;
     passUsed_       = 0u;
-    paramAliasUsed_ = 0u;
     enumUsed_       = 0u;
     graphCount_     = 0u;
     prepassUsed_    = 0u;
@@ -699,9 +702,131 @@ void EffectRegistry::clear() noexcept {
     ++generation_;
 }
 
+namespace {
+[[nodiscard]] [[gnu::always_inline]] inline u64 param_dir_tag(u16 schemaId, u8 bucket, u32 keyHash) noexcept {
+    return (static_cast<u64>(schemaId) << 40) | (static_cast<u64>(bucket) << 32) | static_cast<u64>(keyHash);
+}
+[[nodiscard]] [[gnu::always_inline]] inline u32 param_dir_slot(u64 tag, u32 mask) noexcept {
+    u64 x = tag ^ (tag >> 30);
+    x *= 0xBF58476D1CE4E5B9ULL;
+    x ^= (x >> 27);
+    return static_cast<u32>(x) & mask;
+}
+} // namespace
+
+void EffectRegistry::param_dir_grow() noexcept {
+    const u32 oldCap  = paramDirMask_ + 1u;
+    const u32 newCap  = oldCap * 2u;
+    const u32 newMask = newCap - 1u;
+    MultiArray<u64[], 256> nextK;
+    MultiArray<u16[], 256> nextV;
+    nextK.ensure_zeroed(newCap);
+    nextV.ensure_zeroed(newCap);
+    for (u32 i = 0u; i < oldCap; ++i) {
+        const u64 k = paramDirKeys_[i];
+        if (k == 0ULL) continue;
+        u32 idx = param_dir_slot(k, newMask);
+        while (nextK[idx] != 0ULL) idx = (idx + 1u) & newMask;
+        nextK[idx] = k;
+        nextV[idx] = paramDirVals_[i];
+    }
+    paramDirKeys_ = std::move(nextK);
+    paramDirVals_ = std::move(nextV);
+    paramDirMask_ = newMask;
+}
+
+void EffectRegistry::param_dir_insert(
+    u16 schemaId, u8 bucket, u32 keyHash, u16 paramIdx, bool isAlias, u16 minValidIdx
+) noexcept {
+    if (schemaId == 0u || keyHash == 0u) return;
+    if ((paramDirCount_ + 1u) * 2u > (paramDirMask_ + 1u)) [[unlikely]] {
+        param_dir_grow();
+    }
+    const u64 tag    = param_dir_tag(schemaId, bucket, keyHash);
+    const u16 packed = static_cast<u16>(((paramIdx + 1u) & 0x3FFFu) | (isAlias ? 0x4000u : 0u));
+    const u32 mask   = paramDirMask_;
+    u32 idx = param_dir_slot(tag, mask);
+    for (u32 p = 0u; p <= mask; ++p) {
+        const u64 cur = paramDirKeys_[idx];
+        if (cur == 0ULL) {
+            paramDirKeys_[idx] = tag;
+            paramDirVals_[idx] = packed;
+            ++paramDirCount_;
+            return;
+        }
+        if (cur == tag) {
+            const u16 oldV       = paramDirVals_[idx];
+            const u16 oldIdx     = static_cast<u16>((oldV & 0x3FFFu) - 1u);
+            const bool oldAlias  = (oldV & 0x4000u) != 0u;
+            if (oldIdx < minValidIdx || (oldAlias && !isAlias)) {
+                paramDirVals_[idx] = packed;
+            }
+            return;
+        }
+        idx = (idx + 1u) & mask;
+    }
+}
+
+void EffectRegistry::param_dir_index_option(u16 schemaId, u16 paramIdx, u16 paramBegin) noexcept {
+    const EffectOption& o = params_[paramIdx];
+    if (o.kind == static_cast<u8>(ParamKind::Group)) {
+        param_dir_insert(schemaId, 0xFEu, o.nameHash, paramIdx, false, paramBegin);
+        if (o.uniformHash != o.nameHash) {
+            param_dir_insert(schemaId, 0xFEu, o.uniformHash, paramIdx, false, paramBegin);
+        }
+        return;
+    }
+    param_dir_insert(schemaId, o.groupId, o.nameHash, paramIdx, false, paramBegin);
+    if (o.uniformHash != o.nameHash) {
+        param_dir_insert(schemaId, o.groupId, o.uniformHash, paramIdx, false, paramBegin);
+    }
+    if (o.groupId != 0xFFu) {
+        param_dir_insert(schemaId, 0xFDu, o.uniformHash, paramIdx, false, paramBegin);
+    }
+}
+
+void EffectRegistry::param_dir_index_alias(u16 schemaId, u32 aliasHash, u16 paramIdx, u16 paramBegin) noexcept {
+    if (aliasHash == 0u || paramIdx >= paramUsed_) return;
+    const EffectOption& o = params_[paramIdx];
+    if (o.kind == static_cast<u8>(ParamKind::Group)) {
+        param_dir_insert(schemaId, 0xFEu, aliasHash, paramIdx, true, paramBegin);
+        return;
+    }
+    param_dir_insert(schemaId, o.groupId, aliasHash, paramIdx, true, paramBegin);
+    if (o.groupId != 0xFFu) {
+        param_dir_insert(schemaId, 0xFDu, aliasHash, paramIdx, true, paramBegin);
+    }
+}
+
+const EffectOption* EffectRegistry::param_dir_find(
+    u16 schemaId, u8 bucket, u32 keyHash, u16 paramBegin, u16 paramEnd
+) const noexcept {
+    const u64 tag  = param_dir_tag(schemaId, bucket, keyHash);
+    const u32 mask = paramDirMask_;
+    u32 idx = param_dir_slot(tag, mask);
+    for (u32 p = 0u; p <= mask; ++p) {
+        const u64 cur = paramDirKeys_[idx];
+        if (cur == 0ULL) return nullptr;
+        if (cur == tag) {
+            const u16 pIdx = static_cast<u16>((paramDirVals_[idx] & 0x3FFFu) - 1u);
+            return (pIdx >= paramBegin && pIdx < paramEnd) ? &params_[pIdx] : nullptr;
+        }
+        idx = (idx + 1u) & mask;
+    }
+    return nullptr;
+}
+
+void EffectRegistry::bind_param_alias(u16 schemaId, u32 canonKeyHash, u32 aliasHash) noexcept {
+    if (schemaId == 0u || schemaId > schemaCount_ || canonKeyHash == 0u || aliasHash == 0u) return;
+    const EffectOption* o = find_option(schemaId, canonKeyHash);
+    if (!o) o = find_group(schemaId, canonKeyHash);
+    if (!o) return;
+    const u16 pIdx = static_cast<u16>(o - params_.data());
+    param_dir_index_alias(schemaId, aliasHash, pIdx, schemas_[schemaId].paramBegin);
+}
+
 void EffectRegistry::dir_insert(u32 hash, u16 schemaId) noexcept {
     if (hash == 0u || schemaId == 0u) return;
-    ensure_storage();
     u32 idx = hash & 1023u;
     for (u32 p = 0u; p < 1024u; ++p) {
         const u32 cur = static_cast<u32>((*dir_)[idx]);
@@ -722,7 +847,7 @@ void EffectRegistry::bind_alias(u16 schemaId, u32 aliasHash) noexcept {
 }
 
 u16 EffectRegistry::find_by_hash(u32 canonHash) const noexcept {
-    if (!dir_ || canonHash == 0u) return 0u;
+    if (canonHash == 0u) return 0u;
     u32 idx = canonHash & 1023u;
     for (u32 p = 0u; p < 1024u; ++p) {
         const u64 word = (*dir_)[idx];
@@ -747,17 +872,16 @@ u32 EffectRegistry::alloc_name(const char* s, u32 len) noexcept {
 }
 
 u16 EffectRegistry::register_glsl(
-    const char* canonicalName,
+    StringSpan canonicalName,
     u32 aliasHash,
     const char* glslSource,
     u32 glslLen,
     const DefaultOverride* defaults,
     u32 defaultCount
 ) noexcept {
-    if (!canonicalName || !canonicalName[0] || !glslSource || glslLen == 0u) return 0u;
-    ensure_storage();
+    if (canonicalName.empty() || !glslSource || glslLen == 0u) return 0u;
 
-    const u32 effectHash = fnv1a_canon(canonicalName);
+    const u32 effectHash = fnv1a_canon_span(canonicalName);
     const u32 srcHash    = fnv1a_lower_n(glslSource, glslLen);
 
     // Load-Once Fast Hit: if exact same effect & source is already registered, return immediately!
@@ -780,6 +904,7 @@ u16 EffectRegistry::register_glsl(
     u8  explicitShape = effect_algebra::SHAPE_FULL;
     bool explicitProjective = false;
     bool explicitParallel   = false;
+    bool explicitScalarsFirst = false;
     u32 headerAliasHash = 0u;
     MultiArray<ParsedMetaParam, 64> metaParams{};
     u32 metaParamCount = 0u;
@@ -824,6 +949,7 @@ u16 EffectRegistry::register_glsl(
                 else if (str_ieq_contains(d, rem, "shape=BORDER")) explicitShape = effect_algebra::SHAPE_BORDER_RING;
                 if (str_ieq_contains(d, rem, "projective"))      explicitProjective = true;
                 if (str_ieq_contains(d, rem, "parallel"))        explicitParallel   = true;
+                if (str_ieq_contains(d, rem, "scalars_first"))   explicitScalarsFirst = true;
 
                 // Optional `alias=<name>`
                 for (u32 k = 5u; k + 6u < rem; ++k) {
@@ -1010,6 +1136,7 @@ u16 EffectRegistry::register_glsl(
                 pHash, pHash, nOff, pu.regOff, 0u, -1e30f, 1e30f,
                 static_cast<u8>(pu.kind), pu.compCount, 0xFFu, 0xFFu, 0u, 0u, static_cast<u8>(storedParams)
             };
+            param_dir_index_option(schemaId, pSlotIdx, paramBegin);
             ++storedParams;
 
             if (pu.regOff + pu.compCount <= floatCount) {
@@ -1031,10 +1158,7 @@ u16 EffectRegistry::register_glsl(
                 }
             }
             if (metaParams[i].aliasHash != 0u && metaParams[i].aliasHash != pHash) {
-                if (paramAliasUsed_ + 1u > paramAliases_.capacity()) [[unlikely]] {
-                    paramAliases_.ensure_zeroed(paramAliasUsed_ + 1u);
-                }
-                paramAliases_[paramAliasUsed_++] = {{ metaParams[i].aliasHash, (static_cast<u32>(schemaId) << 16) | pSlotIdx }};
+                param_dir_index_alias(schemaId, metaParams[i].aliasHash, pSlotIdx, paramBegin);
             }
             if (gateRegIdx == 0xFFu && pu.compCount == 1u && pu.kind == ParamKind::Float &&
                 (str_ieq_contains(pu.name, pu.nameLen, "intensity") ||
@@ -1111,9 +1235,7 @@ u16 EffectRegistry::register_glsl(
             effect_algebra::KERNEL_ORD_EXTERNAL
         );
 
-        u32 nameLen = 0u;
-        while (canonicalName[nameLen]) ++nameLen;
-        const u32 schemaNameOff = alloc_name(canonicalName, nameLen);
+        const u32 schemaNameOff = alloc_name(canonicalName.data, canonicalName.length);
 
         EffectSchema& sc = schemas_[schemaId];
         sc = EffectSchema{};
@@ -1459,12 +1581,47 @@ u16 EffectRegistry::register_glsl(
         return 0xFFFFu;
     };
 
-    // Pack descending by alignment size (vec4 -> vec3 -> vec2 -> scalar) for optimal density!
-    for (u8 targetC = 4u; targetC >= 1u; --targetC) {
+    if (explicitScalarsFirst) {
+        // Zero-waste scalar-quartet-first packing (opt-in via `//@fx ... scalars_first`) so
+        // shaders with >16 total floats keep ALL keyframable scalar controls inside regOff 0..15.
+        u32 scalarTotal = 0u;
         for (u32 i = 0u; i < uniformCount; ++i) {
-            if (uniforms[i].arrayLen > 0u) continue;
-            if (uniforms[i].compCount == targetC) {
-                uniforms[i].regOff = alloc_lanes(targetC);
+            if (uniforms[i].arrayLen == 0u && uniforms[i].compCount == 1u) ++scalarTotal;
+        }
+        const u32 scalarQuartetLimit = scalarTotal & ~3u;
+        u32 scalarPacked = 0u;
+        for (u32 i = 0u; i < uniformCount && scalarPacked < scalarQuartetLimit; ++i) {
+            if (uniforms[i].arrayLen == 0u && uniforms[i].compCount == 1u) {
+                uniforms[i].regOff = alloc_lanes(1u);
+                ++scalarPacked;
+            }
+        }
+        for (u8 targetC = 3u; targetC >= 2u; --targetC) {
+            for (u32 i = 0u; i < uniformCount; ++i) {
+                if (uniforms[i].arrayLen > 0u) continue;
+                if (uniforms[i].compCount == targetC) {
+                    uniforms[i].regOff = alloc_lanes(targetC);
+                }
+            }
+        }
+        for (u32 i = 0u; i < uniformCount; ++i) {
+            if (uniforms[i].arrayLen == 0u && uniforms[i].compCount == 1u && uniforms[i].regOff == 0xFFFFu) {
+                uniforms[i].regOff = alloc_lanes(1u);
+            }
+        }
+        for (u32 i = 0u; i < uniformCount; ++i) {
+            if (uniforms[i].arrayLen == 0u && uniforms[i].compCount == 4u) {
+                uniforms[i].regOff = alloc_lanes(4u);
+            }
+        }
+    } else {
+        // Default: Pack descending by alignment size (vec4 -> vec3 -> vec2 -> scalar) for optimal density!
+        for (u8 targetC = 4u; targetC >= 1u; --targetC) {
+            for (u32 i = 0u; i < uniformCount; ++i) {
+                if (uniforms[i].arrayLen > 0u) continue;
+                if (uniforms[i].compCount == targetC) {
+                    uniforms[i].regOff = alloc_lanes(targetC);
+                }
             }
         }
     }
@@ -1508,6 +1665,7 @@ u16 EffectRegistry::register_glsl(
             pHash, pHash, nOff, pu.regOff, 0u, -1e30f, 1e30f,
             static_cast<u8>(pu.kind), pu.compCount, 0xFFu, 0xFFu, 0u, 0u, static_cast<u8>(storedParams)
         };
+        param_dir_index_option(schemaId, pSlotIdx, paramBegin);
         ++storedParams;
 
         // Assign smart default -> //@param default -> caller-supplied catalog defaults
@@ -1526,10 +1684,7 @@ u16 EffectRegistry::register_glsl(
                 }
             }
             if (matchedAlias != 0u && matchedAlias != pHash) {
-                if (paramAliasUsed_ + 1u > paramAliases_.capacity()) [[unlikely]] {
-                    paramAliases_.ensure_zeroed(paramAliasUsed_ + 1u);
-                }
-                paramAliases_[paramAliasUsed_++] = {{ matchedAlias, (static_cast<u32>(schemaId) << 16) | pSlotIdx }};
+                param_dir_index_alias(schemaId, matchedAlias, pSlotIdx, paramBegin);
             }
             // Apply caller-supplied catalog defaults if matched
             for (u32 d = 0u; d < defaultCount; ++d) {
@@ -1622,7 +1777,7 @@ u16 EffectRegistry::register_glsl(
     w.push("\n// === LOAD-ONCE EXTERNAL EFFECT #");
     w.push_u32(schemaId);
     w.push(": ");
-    w.push(canonicalName);
+    w.push_n(canonicalName.data, canonicalName.length);
     w.push(" ===\n");
 
     // Scoped system #defines
@@ -1645,7 +1800,7 @@ u16 EffectRegistry::register_glsl(
         w.push("#define ");
         w.push_n(sm.name, sm.nameLen);
         if (sm.isPrimarySrc || sm.isMask) {
-            w.push((abiStage == 1u) ? " _fx_src\n" : " u_noiseAtlas\n");
+            if (abiStage == 1u) w.push(" _fx_src\n"); else w.push(" u_noiseAtlas\n");
         } else {
             w.push(" u_noiseAtlas\n");
         }
@@ -1700,11 +1855,11 @@ u16 EffectRegistry::register_glsl(
         } else if (pv.compCount == 3u) {
             w.push("    vec3 ");
             w.push_n(pv.name, pv.nameLen);
-            w.push(pv.isColor ? " = vec3(1.0);\n" : " = vec3(_fx_uv, 0.0);\n");
+            if (pv.isColor) w.push(" = vec3(1.0);\n"); else w.push(" = vec3(_fx_uv, 0.0);\n");
         } else {
             w.push("    vec4 ");
             w.push_n(pv.name, pv.nameLen);
-            w.push(pv.isColor ? " = vec4(1.0);\n" : " = vec4(_fx_uv, 0.0, 1.0);\n");
+            if (pv.isColor) w.push(" = vec4(1.0);\n"); else w.push(" = vec4(_fx_uv, 0.0, 1.0);\n");
         }
     }
 
@@ -1762,9 +1917,7 @@ u16 EffectRegistry::register_glsl(
     glslUsed_ += w.len + 1u; // include NUL terminator
 
     // 9. Commit EffectSchema record & hash directory bindings
-    u32 nameLen = 0u;
-    while (canonicalName[nameLen]) ++nameLen;
-    const u32 schemaNameOff = alloc_name(canonicalName, nameLen);
+    const u32 schemaNameOff = alloc_name(canonicalName.data, canonicalName.length);
 
     EffectSchema& sc = schemas_[schemaId];
     sc = EffectSchema{};
@@ -1799,18 +1952,9 @@ u16 EffectRegistry::register_glsl(
     sc.stageMeta      = 0xFFFFFFFFu;
     if (explicitProjective) {
         auto findReg = [&](u32 h0, u32 h1 = 0u, u32 h2 = 0u) noexcept -> u8 {
-            const u32 b = sc.paramBegin;
-            const u32 e = b + sc.paramCount;
-            for (u32 pi = b; pi < e; ++pi) {
-                const EffectOption& o = params_[pi];
-                if (o.regOff >= 255u) continue;
-                const u32 nh = o.nameHash, uh = o.uniformHash;
-                if (nh == h0 || uh == h0 ||
-                    (h1 != 0u && (nh == h1 || uh == h1)) ||
-                    (h2 != 0u && (nh == h2 || uh == h2))) {
-                    return static_cast<u8>(o.regOff);
-                }
-            }
+            if (const EffectOption* o = find_option(schemaId, h0); o && o->regOff < 255u) return static_cast<u8>(o->regOff);
+            if (h1 != 0u) if (const EffectOption* o = find_option(schemaId, h1); o && o->regOff < 255u) return static_cast<u8>(o->regOff);
+            if (h2 != 0u) if (const EffectOption* o = find_option(schemaId, h2); o && o->regOff < 255u) return static_cast<u8>(o->regOff);
             return 0xFFu;
         };
         const u8 rC   = findReg(fnv1a_canon("center"),     fnv1a_canon("origin"));
@@ -1833,79 +1977,23 @@ u16 EffectRegistry::register_glsl(
 }
 
 const EffectOption* EffectRegistry::find_option(u16 schemaId, u32 keyCanonHash, u8 groupId) const noexcept {
-    if (!dir_ || schemaId == 0u || schemaId > schemaCount_ || keyCanonHash == 0u) return nullptr;
+    if (schemaId == 0u || schemaId > schemaCount_ || keyCanonHash == 0u) return nullptr;
     const EffectSchema& sc = schemas_[schemaId];
-    if (sc.paramCount == 0u || !params_.data()) return nullptr;
-    const u32 begin = sc.paramBegin;
-    const u32 end   = begin + sc.paramCount;
-    for (u32 i = begin; i < end; ++i) {
-        const EffectOption& o = params_[i];
-        if (o.groupId == groupId && o.kind != static_cast<u8>(ParamKind::Group) &&
-            (o.nameHash == keyCanonHash || o.uniformHash == keyCanonHash)) {
-            return &o;
-        }
-    }
-    if (paramAliases_.data()) {
-        for (u32 i = 0u; i < paramAliasUsed_; ++i) {
-            const ParamAlias& pa = paramAliases_[i];
-            const u16 paSid = static_cast<u16>(pa[1] >> 16);
-            const u16 paIdx = static_cast<u16>(pa[1] & 0xFFFFu);
-            if (paSid == schemaId && pa[0] == keyCanonHash && paIdx < paramUsed_) {
-                const EffectOption& o = params_[paIdx];
-                if (o.groupId == groupId && o.kind != static_cast<u8>(ParamKind::Group)) {
-                    return &o;
-                }
-            }
-        }
-    }
-    // Fallback when looking up root options by flat legacy uniform name (e.g. "_strength2" on root)
-    if (groupId == 0xFFu) {
-        for (u32 i = begin; i < end; ++i) {
-            const EffectOption& o = params_[i];
-            if (o.kind != static_cast<u8>(ParamKind::Group) && o.uniformHash == keyCanonHash) {
-                return &o;
-            }
-        }
-        if (paramAliases_.data()) {
-            for (u32 i = 0u; i < paramAliasUsed_; ++i) {
-                const ParamAlias& pa = paramAliases_[i];
-                const u16 paSid = static_cast<u16>(pa[1] >> 16);
-                const u16 paIdx = static_cast<u16>(pa[1] & 0xFFFFu);
-                if (paSid == schemaId && pa[0] == keyCanonHash && paIdx < paramUsed_) {
-                    const EffectOption& o = params_[paIdx];
-                    if (o.kind != static_cast<u8>(ParamKind::Group)) return &o;
-                }
-            }
-        }
-    }
+    if (sc.paramCount == 0u) return nullptr;
+    const u16 b = sc.paramBegin;
+    const u16 e = static_cast<u16>(b + sc.paramCount);
+    if (const EffectOption* o = param_dir_find(schemaId, groupId, keyCanonHash, b, e)) return o;
+    if (groupId == 0xFFu) return param_dir_find(schemaId, 0xFDu, keyCanonHash, b, e);
     return nullptr;
 }
 
 const EffectOption* EffectRegistry::find_group(u16 schemaId, u32 keyCanonHash) const noexcept {
-    if (!dir_ || schemaId == 0u || schemaId > schemaCount_ || keyCanonHash == 0u) return nullptr;
+    if (schemaId == 0u || schemaId > schemaCount_ || keyCanonHash == 0u) return nullptr;
     const EffectSchema& sc = schemas_[schemaId];
-    if (sc.paramCount == 0u || !params_.data()) return nullptr;
-    const u32 begin = sc.paramBegin;
-    const u32 end   = begin + sc.paramCount;
-    for (u32 i = begin; i < end; ++i) {
-        const EffectOption& o = params_[i];
-        if (o.kind == static_cast<u8>(ParamKind::Group) &&
-            (o.nameHash == keyCanonHash || o.uniformHash == keyCanonHash)) {
-            return &o;
-        }
-    }
-    if (paramAliases_.data()) {
-        for (u32 i = 0u; i < paramAliasUsed_; ++i) {
-            const ParamAlias& pa = paramAliases_[i];
-            const u16 paSid = static_cast<u16>(pa[1] >> 16);
-            const u16 paIdx = static_cast<u16>(pa[1] & 0xFFFFu);
-            if (paSid == schemaId && pa[0] == keyCanonHash && paIdx < paramUsed_) {
-                const EffectOption& o = params_[paIdx];
-                if (o.kind == static_cast<u8>(ParamKind::Group)) return &o;
-            }
-        }
-    }
-    return nullptr;
+    if (sc.paramCount == 0u) return nullptr;
+    const u16 b = sc.paramBegin;
+    const u16 e = static_cast<u16>(b + sc.paramCount);
+    return param_dir_find(schemaId, 0xFEu, keyCanonHash, b, e);
 }
 
 bool EffectRegistry::resolve_enum(const EffectOption& opt, u32 labelCanonHash, float& outVal) const noexcept {
@@ -1932,7 +2020,7 @@ Span<const char> EffectRegistry::pass_source_by_index(u16 passIdx) const noexcep
 }
 
 Span<const char> EffectRegistry::find_pass_source(u16 schemaId, u32 passNameHash) const noexcept {
-    if (!dir_ || schemaId == 0u || schemaId > schemaCount_ || passNameHash == 0u ||
+    if (schemaId == 0u || schemaId > schemaCount_ || passNameHash == 0u ||
         !passes_.data() || !glslPool_.data()) {
         return {};
     }
@@ -1949,7 +2037,7 @@ Span<const char> EffectRegistry::find_pass_source(u16 schemaId, u32 passNameHash
 }
 
 const EffectOption* EffectRegistry::schema_params(u16 schemaId, u32& outCount) const noexcept {
-    if (!dir_ || schemaId == 0u || schemaId > schemaCount_) {
+    if (schemaId == 0u || schemaId > schemaCount_) {
         outCount = 0u;
         return nullptr;
     }
@@ -1959,14 +2047,14 @@ const EffectOption* EffectRegistry::schema_params(u16 schemaId, u32& outCount) c
 }
 
 const float* EffectRegistry::schema_default_regs(u16 schemaId) const noexcept {
-    if (!dir_ || schemaId == 0u || schemaId > schemaCount_) return nullptr;
+    if (schemaId == 0u || schemaId > schemaCount_) return nullptr;
     const EffectSchema& sc = schemas_[schemaId];
     if (sc.floatCount == 0u || !defaultRegs_.data()) return nullptr;
     return defaultRegs_.data() + sc.defaultRegOff;
 }
 
 u64 EffectRegistry::schema_default_bits(u16 schemaId) const noexcept {
-    if (!dir_ || schemaId == 0u || schemaId > schemaCount_) return 0ULL;
+    if (schemaId == 0u || schemaId > schemaCount_) return 0ULL;
     const EffectSchema& sc = schemas_[schemaId];
     if (sc.graphId != 0u && sc.graphId <= graphCount_ && graphs_.data()) {
         return graphs_[sc.graphId].defaultBits;
@@ -1974,23 +2062,12 @@ u64 EffectRegistry::schema_default_bits(u16 schemaId) const noexcept {
     return 0ULL;
 }
 
-const char* EffectRegistry::schema_glsl_fn(u16 schemaId, u32* outLen) const noexcept {
-    if (!dir_ || schemaId == 0u || schemaId > schemaCount_ || !glslPool_.data()) {
-        if (outLen) *outLen = 0u;
-        return nullptr;
-    }
-    const EffectSchema& sc = schemas_[schemaId];
-    if (outLen) *outLen = sc.glslFnLen;
-    return glslPool_.data() + sc.glslFnOff;
-}
-
 const char* EffectRegistry::schema_name(u16 schemaId) const noexcept {
-    if (!dir_ || schemaId == 0u || schemaId > schemaCount_ || !namePool_.data()) return "";
+    if (schemaId == 0u || schemaId > schemaCount_) return "";
     return namePool_.data() + schemas_[schemaId].nameOff;
 }
 
 const char* EffectRegistry::param_name(const EffectOption& p) const noexcept {
-    if (!namePool_.data()) return "";
     return namePool_.data() + p.nameOff;
 }
 
@@ -2082,10 +2159,10 @@ void EffectRegistry::release_zip_upload_scratch() noexcept {
 // ============================================================================
 namespace {
 
-inline bool parse_hex_color(const char* s, float out[4], bool toLinear) noexcept {
-    if (!s || !s[0]) return false;
+inline bool parse_hex_color(StringSpan s, float out[4], bool toLinear) noexcept {
+    if (s.empty()) return false;
     ColorRGBA c;
-    if (!rgba::parse_hex(StringSpan::from_cstr(s), c)) return false;
+    if (!rgba::parse_hex(s, c)) return false;
     auto srgb2lin = [](float v) noexcept -> float {
         return (v <= 0.04045f) ? (v / 12.92f) : std::pow((v + 0.055f) / 1.055f, 2.4f);
     };
@@ -2111,17 +2188,102 @@ inline bool read_json_bool(const timeline::project::JsonReader& jr, u32 objStart
     return defVal;
 }
 
-inline u8 parse_rt_ref(const char* s, const MultiArray<u32, 16>& rtHashes, u32 rtCnt) noexcept {
-    if (!s || !s[0]) return 0xFFu;
-    if (std::strcmp(s, "full") == 0)     return 0xFEu;
-    if (std::strcmp(s, "mip_prev") == 0) return 0xFDu;
-    if (std::strcmp(s, "mip_cur") == 0)  return 0xFCu;
-    if (std::strcmp(s, "mip_0") == 0)    return 0xFBu;
-    const u32 h = fnv1a_canon(s);
+// Unified consteval Manifest Hash LUTs (Axioms H3 & H4 — replaces 78 strcmp/strncmp ladders!)
+static constexpr auto kRtRefLut = build_hash_lut<16>(MultiArray<u64, 4>{{
+    (static_cast<u64>(fnv1a_32_norm("full"))     << 32) | 0xFEULL,
+    (static_cast<u64>(fnv1a_32_norm("mip_prev")) << 32) | 0xFDULL,
+    (static_cast<u64>(fnv1a_32_norm("mip_cur"))  << 32) | 0xFCULL,
+    (static_cast<u64>(fnv1a_32_norm("mip_0"))    << 32) | 0xFBULL
+}});
+
+static constexpr auto kParamTypeLut = build_hash_lut<32>(MultiArray<u64, 8>{{
+    (static_cast<u64>(fnv1a_32_norm("int"))   << 32) | (1ULL << 8) | static_cast<u64>(ParamKind::Int),
+    (static_cast<u64>(fnv1a_32_norm("bool"))  << 32) | (1ULL << 8) | static_cast<u64>(ParamKind::Bool),
+    (static_cast<u64>(fnv1a_32_norm("vec2"))  << 32) | (2ULL << 8) | static_cast<u64>(ParamKind::Vec2),
+    (static_cast<u64>(fnv1a_32_norm("vec3"))  << 32) | (3ULL << 8) | static_cast<u64>(ParamKind::Vec3),
+    (static_cast<u64>(fnv1a_32_norm("vec4"))  << 32) | (4ULL << 8) | static_cast<u64>(ParamKind::Vec4),
+    (static_cast<u64>(fnv1a_32_norm("color")) << 32) | (4ULL << 8) | static_cast<u64>(ParamKind::Color),
+    (static_cast<u64>(fnv1a_32_norm("enum"))  << 32) | (1ULL << 8) | static_cast<u64>(ParamKind::Enum),
+    (static_cast<u64>(fnv1a_32_norm("group")) << 32) | (0ULL << 8) | static_cast<u64>(ParamKind::Group)
+}});
+
+static constexpr auto kRtSizeLut = build_hash_lut<16>(MultiArray<u64, 5>{{
+    (static_cast<u64>(fnv1a_32_norm("half"))      << 32) | static_cast<u64>(RtSizeMode::Half),
+    (static_cast<u64>(fnv1a_32_norm("quarter"))   << 32) | static_cast<u64>(RtSizeMode::Quarter),
+    (static_cast<u64>(fnv1a_32_norm("mip_chain")) << 32) | static_cast<u64>(RtSizeMode::MipChain),
+    (static_cast<u64>(fnv1a_32_norm("mixed_wh"))  << 32) | static_cast<u64>(RtSizeMode::MixedWH),
+    (static_cast<u64>(fnv1a_32_norm("fixed"))     << 32) | static_cast<u64>(RtSizeMode::Fixed)
+}});
+
+static constexpr auto kRtFmtLut = build_hash_lut<8>(MultiArray<u64, 2>{{
+    (static_cast<u64>(fnv1a_32_norm("rgba16f")) << 32) | static_cast<u64>(RtFormat::RGBA16F),
+    (static_cast<u64>(fnv1a_32_norm("r8"))      << 32) | static_cast<u64>(RtFormat::R8)
+}});
+
+static constexpr auto kEmModeLut = build_hash_lut<8>(MultiArray<u64, 2>{{
+    (static_cast<u64>(fnv1a_32_norm("billboard")) << 32) | static_cast<u64>(EmitterGeomMode::BillboardQuad),
+    (static_cast<u64>(fnv1a_32_norm("grid"))      << 32) | static_cast<u64>(EmitterGeomMode::GridMesh)
+}});
+
+static constexpr auto kPassBlendLut = build_hash_lut<16>(MultiArray<u64, 4>{{
+    (static_cast<u64>(fnv1a_32_norm("alpha"))    << 32) | static_cast<u64>(PassBlendMode::Alpha),
+    (static_cast<u64>(fnv1a_32_norm("premul"))   << 32) | static_cast<u64>(PassBlendMode::PremulOver),
+    (static_cast<u64>(fnv1a_32_norm("additive")) << 32) | static_cast<u64>(PassBlendMode::Additive),
+    (static_cast<u64>(fnv1a_32_norm("max"))      << 32) | static_cast<u64>(PassBlendMode::Max)
+}});
+
+static constexpr auto kPassClearLut = build_hash_lut<8>(MultiArray<u64, 2>{{
+    (static_cast<u64>(fnv1a_32_norm("zero"))     << 32) | static_cast<u64>(PassClearMode::ClearZero),
+    (static_cast<u64>(fnv1a_32_norm("preserve")) << 32) | static_cast<u64>(PassClearMode::Preserve)
+}});
+
+static constexpr auto kDomainLut = build_hash_lut<16>(MultiArray<u64, 5>{{
+    (static_cast<u64>(fnv1a_32_norm("d1")) << 32) | 0ULL,
+    (static_cast<u64>(fnv1a_32_norm("d2")) << 32) | 1ULL,
+    (static_cast<u64>(fnv1a_32_norm("d3")) << 32) | 2ULL,
+    (static_cast<u64>(fnv1a_32_norm("d4")) << 32) | 3ULL,
+    (static_cast<u64>(fnv1a_32_norm("d5")) << 32) | 4ULL
+}});
+static constexpr MultiArray<u64, 5> kDomainMasks = {{
+    effect_algebra::DOM_D1_BOUNDED,
+    effect_algebra::DOM_D2_HALO,
+    effect_algebra::DOM_D3_SPARSE,
+    effect_algebra::DOM_D4_MULTISCALE,
+    effect_algebra::DOM_D5_TEMPORAL
+}};
+
+static constexpr auto kBuiltinUniformLut = build_hash_lut<32>(MultiArray<u64, 11>{{
+    (static_cast<u64>(fnv1a_32_norm("inv_res"))        << 32) | (static_cast<u64>(UniformComp::Vec2)  << 8) | static_cast<u64>(BuiltinUniform::InvRes),
+    (static_cast<u64>(fnv1a_32_norm("res"))            << 32) | (static_cast<u64>(UniformComp::Vec2)  << 8) | static_cast<u64>(BuiltinUniform::Res),
+    (static_cast<u64>(fnv1a_32_norm("vp_ratio"))       << 32) | (static_cast<u64>(UniformComp::Vec2)  << 8) | static_cast<u64>(BuiltinUniform::VpRatio),
+    (static_cast<u64>(fnv1a_32_norm("in0_texel"))      << 32) | (static_cast<u64>(UniformComp::Vec2)  << 8) | static_cast<u64>(BuiltinUniform::In0Texel),
+    (static_cast<u64>(fnv1a_32_norm("axis_h"))         << 32) | (static_cast<u64>(UniformComp::Vec2)  << 8) | static_cast<u64>(BuiltinUniform::AxisStepH),
+    (static_cast<u64>(fnv1a_32_norm("axis_v"))         << 32) | (static_cast<u64>(UniformComp::Vec2)  << 8) | static_cast<u64>(BuiltinUniform::AxisStepV),
+    (static_cast<u64>(fnv1a_32_norm("ortho_half"))     << 32) | (static_cast<u64>(UniformComp::Vec2)  << 8) | static_cast<u64>(BuiltinUniform::OrthoHalf),
+    (static_cast<u64>(fnv1a_32_norm("inv_ortho_half")) << 32) | (static_cast<u64>(UniformComp::Vec2)  << 8) | static_cast<u64>(BuiltinUniform::InvOrthoHalf),
+    (static_cast<u64>(fnv1a_32_norm("const_white"))    << 32) | (static_cast<u64>(UniformComp::Vec4)  << 8) | static_cast<u64>(BuiltinUniform::ConstWhite),
+    (static_cast<u64>(fnv1a_32_norm("time"))           << 32) | (static_cast<u64>(UniformComp::Float) << 8) | static_cast<u64>(BuiltinUniform::TimeSec),
+    (static_cast<u64>(fnv1a_32_norm("env"))            << 32) | (static_cast<u64>(UniformComp::Float) << 8) | static_cast<u64>(BuiltinUniform::Env)
+}});
+
+inline u8 parse_rt_ref(StringSpan s, const MultiArray<u32, 16>& rtHashes, u32 rtCnt) noexcept {
+    if (s.empty()) return 0xFFu;
+    const u8 builtIn = probe_hash_lut<16>(kRtRefLut, fnv1a_32_norm_n(s.data, s.length), 0xFFu);
+    if (builtIn != 0xFFu) return builtIn;
+    const u32 h = fnv1a_canon_span(s);
     for (u32 i = 0u; i < rtCnt; ++i) {
         if (rtHashes[i] == h) return static_cast<u8>(i);
     }
     return 0xFFu;
+}
+
+inline i8 parse_mip_bracket_delta(StringSpan br) noexcept {
+    if (br.length >= 3u && br.data[0] == 'i') {
+        if (br.data[1] == '+' && br.data[2] == '1') return 1;
+        if (br.data[1] == '-' && br.data[2] == '1') return -1;
+    }
+    if (br.length >= 1u && br.data[0] == '0') return -127;
+    return 0;
 }
 
 } // namespace
@@ -2148,13 +2310,13 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
     if (rootPos >= manLen || manBuf[rootPos] != '{') return 0u;
 
     MultiArray<char, 64> idBuf{};
+    u32 idLen = 0u;
     u32 fs = 0u, fe = 0u;
-    if (!jr.field(rootPos, "id", fs, fe) || !jr.readStringValue(fs, fe, idBuf.data(), 64u) || !idBuf[0]) {
+    if (!jr.field(rootPos, "id", fs, fe) || !jr.readStringValue(fs, fe, idBuf.data(), 64u, idLen) || idLen == 0u) {
         return 0u;
     }
 
-    ensure_storage();
-    const u32 effectHash = fnv1a_canon(idBuf.data());
+    const u32 effectHash = fnv1a_canon_n(idBuf.data(), idLen);
     const u32 srcHash    = fnv1a_32_bytes(reinterpret_cast<const char*>(zipBytes.data()), static_cast<u32>(zipBytes.size()));
 
     // Collect aliases from manifest
@@ -2165,8 +2327,9 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
         u32 ap = fs + 1u, es = 0u, ee = 0u;
         MultiArray<char, 64> ab{};
         while (aliasCnt < 16u && jr.nextArrayValue(ap, fe, es, ee)) {
-            if (jr.readStringValue(es, ee, ab.data(), 64u) && ab[0]) {
-                aliasHashes[aliasCnt++] = fnv1a_canon(ab.data());
+            u32 abLen = 0u;
+            if (jr.readStringValue(es, ee, ab.data(), 64u, abLen) && abLen > 0u) {
+                aliasHashes[aliasCnt++] = fnv1a_canon_n(ab.data(), abLen);
             }
         }
     }
@@ -2196,7 +2359,7 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
         if (!zv.extract(shEntry, reinterpret_cast<u8*>(shBuf.get()), shEntry.uncompSize, shLen)) return 0u;
         shBuf[shLen] = '\0';
 
-        const u16 sid = register_glsl(idBuf.data(), (aliasCnt > 0u) ? aliasHashes[0] : 0u, shBuf.get(), static_cast<u32>(shLen));
+        const u16 sid = register_glsl(StringSpan{idBuf.data(), idLen}, (aliasCnt > 0u) ? aliasHashes[0] : 0u, shBuf.get(), static_cast<u32>(shLen));
         if (sid == 0u) return 0u;
         for (u32 i = 0u; i < aliasCnt; ++i) bind_alias(sid, aliasHashes[i]);
         schemas_[sid].sourceHash = srcHash;
@@ -2206,44 +2369,42 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
         u32 optS = 0u, optE = 0u;
         if (jr.field(rootPos, "options", optS, optE) && jr.isArray(optS, optE)) {
             u32 op = optS + 1u, os = 0u, oe = 0u;
+            const EffectSchema& sc = schemas_[sid];
             while (jr.nextArrayValue(op, optE, os, oe)) {
                 if (!jr.isObject(os, oe)) continue;
                 MultiArray<char, 64> keyB{}, uniB{};
-                u32 ks = 0u, ke = 0u;
-                if (!jr.field(os, "key", ks, ke) || !jr.readStringValue(ks, ke, keyB.data(), 64u)) continue;
-                const u32 kHash = fnv1a_canon(keyB.data());
+                u32 ks = 0u, ke = 0u, kLen = 0u, uLen = 0u;
+                if (!jr.field(os, "key", ks, ke) || !jr.readStringValue(ks, ke, keyB.data(), 64u, kLen)) continue;
+                const u32 kHash = fnv1a_canon_n(keyB.data(), kLen);
                 u32 uHash = kHash;
-                if (jr.field(os, "uniform", ks, ke) && jr.readStringValue(ks, ke, uniB.data(), 64u) && uniB[0]) {
-                    uHash = fnv1a_canon(uniB.data());
+                if (jr.field(os, "uniform", ks, ke) && jr.readStringValue(ks, ke, uniB.data(), 64u, uLen) && uLen > 0u) {
+                    uHash = fnv1a_canon_n(uniB.data(), uLen);
                 }
-                const EffectSchema& sc = schemas_[sid];
-                for (u32 pi = sc.paramBegin; pi < static_cast<u32>(sc.paramBegin) + sc.paramCount; ++pi) {
-                    if (params_[pi].nameHash == uHash || params_[pi].nameHash == kHash) {
-                        if (kHash != params_[pi].nameHash) {
-                            if (paramAliasUsed_ + 1u > paramAliases_.capacity()) paramAliases_.ensure_zeroed(paramAliasUsed_ + 1u);
-                            paramAliases_[paramAliasUsed_++] = {{ kHash, (static_cast<u32>(sid) << 16) | static_cast<u16>(pi) }};
+                const EffectOption* foundOpt = find_option(sid, uHash);
+                if (!foundOpt && kHash != uHash) foundOpt = find_option(sid, kHash);
+                if (!foundOpt) continue;
+                const u16 pi = static_cast<u16>(foundOpt - params_.data());
+                if (kHash != params_[pi].nameHash) {
+                    param_dir_index_alias(sid, kHash, pi, sc.paramBegin);
+                }
+                if (jr.field(os, "range", ks, ke) && jr.isArray(ks, ke)) {
+                    u32 rp = ks + 1u, rs = 0u, re = 0u;
+                    double mn = 0.0, mx = 1.0;
+                    if (jr.nextArrayValue(rp, ke, rs, re) && jr.valueNumber(rs, re, mn) &&
+                        jr.nextArrayValue(rp, ke, rs, re) && jr.valueNumber(rs, re, mx)) {
+                        params_[pi].minVal = static_cast<float>(mn);
+                        params_[pi].maxVal = static_cast<float>(mx);
+                        params_[pi].flags |= opt_f::CLAMP_RANGE;
+                    }
+                }
+                if (jr.field(os, "aliases", ks, ke) && jr.isArray(ks, ke)) {
+                    u32 ap2 = ks + 1u, as2 = 0u, ae2 = 0u;
+                    MultiArray<char, 64> ab2{};
+                    while (jr.nextArrayValue(ap2, ke, as2, ae2)) {
+                        u32 al2 = 0u;
+                        if (jr.readStringValue(as2, ae2, ab2.data(), 64u, al2) && al2 > 0u) {
+                            param_dir_index_alias(sid, fnv1a_canon_n(ab2.data(), al2), pi, sc.paramBegin);
                         }
-                        if (jr.field(os, "range", ks, ke) && jr.isArray(ks, ke)) {
-                            u32 rp = ks + 1u, rs = 0u, re = 0u;
-                            double mn = 0.0, mx = 1.0;
-                            if (jr.nextArrayValue(rp, ke, rs, re) && jr.valueNumber(rs, re, mn) &&
-                                jr.nextArrayValue(rp, ke, rs, re) && jr.valueNumber(rs, re, mx)) {
-                                params_[pi].minVal = static_cast<float>(mn);
-                                params_[pi].maxVal = static_cast<float>(mx);
-                                params_[pi].flags |= opt_f::CLAMP_RANGE;
-                            }
-                        }
-                        if (jr.field(os, "aliases", ks, ke) && jr.isArray(ks, ke)) {
-                            u32 ap2 = ks + 1u, as2 = 0u, ae2 = 0u;
-                            MultiArray<char, 64> ab2{};
-                            while (jr.nextArrayValue(ap2, ke, as2, ae2)) {
-                                if (jr.readStringValue(as2, ae2, ab2.data(), 64u) && ab2[0]) {
-                                    if (paramAliasUsed_ + 1u > paramAliases_.capacity()) paramAliases_.ensure_zeroed(paramAliasUsed_ + 1u);
-                                    paramAliases_[paramAliasUsed_++] = {{ fnv1a_canon(ab2.data()), (static_cast<u32>(sid) << 16) | static_cast<u16>(pi) }};
-                                }
-                            }
-                        }
-                        break;
                     }
                 }
             }
@@ -2313,9 +2474,10 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
         if (jr.field(rootPos, "assets", asS, asE) && jr.isObject(asS, asE)) {
             u32 cur = asS + 1u, ks = 0u, ke = 0u, vs = 0u, ve = 0u;
             MultiArray<char, 64> keyB{};
-            MultiArray<char, 128> fileB{}, strB{};
+            MultiArray<char, 128> fileB{};
             while (localAssetCnt < 16u && jr.nextObjectField(cur, asE, ks, ke, vs, ve)) {
-                if (!jr.readStringValue(ks, ke, keyB.data(), 64u) || !jr.isObject(vs, ve)) continue;
+                u32 keyLen = 0u;
+                if (!jr.readStringValue(ks, ke, keyB.data(), 64u, keyLen) || !jr.isObject(vs, ve)) continue;
                 u32 fS = 0u, fE = 0u;
                 if (!jr.field(vs, "file", fS, fE) || !jr.readStringValue(fS, fE, fileB.data(), 128u)) continue;
                 zip::ZipEntry imgE{};
@@ -2350,17 +2512,13 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
                 assetPixels_[pIdx].pngLen = static_cast<u32>(pngLen);
 
                 u8 wrapMode = 0u;
-                if (jr.field(vs, "wrap", fS, fE) && jr.readStringValue(fS, fE, strB.data(), 32u)) {
-                    if (std::strcmp(strB.data(), "repeat") == 0) wrapMode = 1u;
-                }
+                if (jr.field(vs, "wrap", fS, fE) && jr.hash_canon_value(fS, fE) == fnv1a_32_norm("repeat")) wrapMode = 1u;
                 u8 filtMode = 0u;
-                if (jr.field(vs, "filter", fS, fE) && jr.readStringValue(fS, fE, strB.data(), 32u)) {
-                    if (std::strcmp(strB.data(), "nearest") == 0) filtMode = 1u;
-                }
+                if (jr.field(vs, "filter", fS, fE) && jr.hash_canon_value(fS, fE) == fnv1a_32_norm("nearest")) filtMode = 1u;
                 const bool flipY = read_json_bool(jr, vs, "flip_y", true);
 
                 if (assetUsed_ + 1u > assets_.capacity()) assets_.ensure_zeroed(assetUsed_ + 1u);
-                const u32 aHash = fnv1a_canon(keyB.data());
+                const u32 aHash = fnv1a_canon_n(keyB.data(), keyLen);
                 assets_[assetUsed_++] = BundleAsset{
                     aHash, 0u, iw, ih, pIdx, wrapMode, filtMode,
                     static_cast<u8>(1u | (flipY ? 4u : 0u)), 0u, schemaId, 0u, 0u
@@ -2388,28 +2546,28 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
     u32 optSymCnt = 0u;
     MultiArray<u32, 32> groupNameHashes{};
     MultiArray<u8, 32>  groupBitIdxs{};
+    MultiArray<u32, 128> pendingAliasHash{};
+    MultiArray<u16, 128> pendingAliasSlot{};
+    u32 pendingAliasCnt = 0u;
 
     auto parse_one_option = [&](u32 oStart, u8 parentGrpId, const char* parentGrpName) noexcept {
         if (storedParams >= 96u || paramUsed_ + 1u >= MAX_TOTAL_PARAMS) return;
-        MultiArray<char, 64> keyB{}, uniB{}, typeB{}, strB{};
-        u32 fS = 0u, fE = 0u;
-        if (!jr.field(oStart, "key", fS, fE) || !jr.readStringValue(fS, fE, keyB.data(), 64u) || !keyB[0]) return;
-        const u32 keyHash = fnv1a_canon(keyB.data());
+        MultiArray<char, 64> keyB{}, uniB{}, strB{};
+        u32 fS = 0u, fE = 0u, keyLen = 0u, uniLen = 0u;
+        if (!jr.field(oStart, "key", fS, fE) || !jr.readStringValue(fS, fE, keyB.data(), 64u, keyLen) || keyLen == 0u) return;
+        const u32 keyHash = fnv1a_canon_n(keyB.data(), keyLen);
         u32 uniHash = keyHash;
-        if (jr.field(oStart, "uniform", fS, fE) && jr.readStringValue(fS, fE, uniB.data(), 64u) && uniB[0]) {
-            uniHash = fnv1a_canon(uniB.data());
+        if (jr.field(oStart, "uniform", fS, fE) && jr.readStringValue(fS, fE, uniB.data(), 64u, uniLen) && uniLen > 0u) {
+            uniHash = fnv1a_canon_n(uniB.data(), uniLen);
         }
         ParamKind pk = ParamKind::Float;
         u8 comps = 1u;
-        if (jr.field(oStart, "type", fS, fE) && jr.readStringValue(fS, fE, typeB.data(), 32u)) {
-            if (std::strcmp(typeB.data(), "int") == 0)        { pk = ParamKind::Int;   comps = 1u; }
-            else if (std::strcmp(typeB.data(), "bool") == 0)  { pk = ParamKind::Bool;  comps = 1u; }
-            else if (std::strcmp(typeB.data(), "vec2") == 0)  { pk = ParamKind::Vec2;  comps = 2u; }
-            else if (std::strcmp(typeB.data(), "vec3") == 0)  { pk = ParamKind::Vec3;  comps = 3u; }
-            else if (std::strcmp(typeB.data(), "vec4") == 0)  { pk = ParamKind::Vec4;  comps = 4u; }
-            else if (std::strcmp(typeB.data(), "color") == 0) { pk = ParamKind::Color; comps = 4u; }
-            else if (std::strcmp(typeB.data(), "enum") == 0)  { pk = ParamKind::Enum;  comps = 1u; }
-            else if (std::strcmp(typeB.data(), "group") == 0) { pk = ParamKind::Group; comps = 0u; }
+        if (jr.field(oStart, "type", fS, fE)) {
+            const u64 e = probe_hash_lut_raw<32>(kParamTypeLut, jr.hash_canon_value(fS, fE));
+            if (e != 0ULL) {
+                pk    = static_cast<ParamKind>(e & 0xFFu);
+                comps = static_cast<u8>((e >> 8) & 0xFFu);
+            }
         }
 
         u16 oFlags = 0u;
@@ -2436,13 +2594,13 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
             u32 vp = fS + 1u, vs = 0u, ve = 0u;
             while (jr.nextArrayValue(vp, fE, vs, ve)) {
                 if (!jr.isArray(vs, ve)) continue;
-                u32 ip = vs + 1u, ls = 0u, le = 0u, ns = 0u, ne = 0u;
+                u32 ip = vs + 1u, ls = 0u, le = 0u, ns = 0u, ne = 0u, strLen = 0u;
                 double nv = 0.0;
-                if (jr.nextArrayValue(ip, ve, ls, le) && jr.readStringValue(ls, le, strB.data(), 64u) &&
+                if (jr.nextArrayValue(ip, ve, ls, le) && jr.readStringValue(ls, le, strB.data(), 64u, strLen) &&
                     jr.nextArrayValue(ip, ve, ns, ne) && jr.valueNumber(ns, ne, nv)) {
                     if (enumUsed_ + 1u > enumEntries_.capacity()) enumEntries_.ensure_zeroed(enumUsed_ + 1u);
-                    const u32 lOff = alloc_name(strB.data(), static_cast<u32>(std::strlen(strB.data())));
-                    enumEntries_[enumUsed_++] = OptionEnumEntry{ fnv1a_canon(strB.data()), lOff, static_cast<float>(nv), 0u };
+                    const u32 lOff = alloc_name(strB.data(), strLen);
+                    enumEntries_[enumUsed_++] = OptionEnumEntry{ fnv1a_canon_n(strB.data(), strLen), lOff, static_cast<float>(nv), 0u };
                     ++enumCnt;
                 }
             }
@@ -2468,6 +2626,7 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
             }
             // Parse default value
             if (jr.field(oStart, "default", fS, fE)) {
+                u32 strLen = 0u;
                 if (pk == ParamKind::Bool) {
                     const bool bv = read_json_bool(jr, oStart, "default", false);
                     tempDefs[myRegOff] = bv ? 1.0f : 0.0f;
@@ -2476,8 +2635,8 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
                     double dv = 0.0;
                     if (jr.valueNumber(fS, fE, dv)) {
                         tempDefs[myRegOff] = static_cast<float>(dv);
-                    } else if (jr.readStringValue(fS, fE, strB.data(), 64u)) {
-                        const u32 lh = fnv1a_canon(strB.data());
+                    } else if (jr.readStringValue(fS, fE, strB.data(), 64u, strLen)) {
+                        const u32 lh = fnv1a_canon_n(strB.data(), strLen);
                         for (u32 ei = enumBegin; ei < static_cast<u32>(enumBegin) + enumCnt; ++ei) {
                             if (enumEntries_[ei].labelHash == lh) { tempDefs[myRegOff] = enumEntries_[ei].value; break; }
                         }
@@ -2490,9 +2649,9 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
                         if (jr.valueNumber(es, ee, dv)) tempDefs[myRegOff + c] = static_cast<float>(dv);
                         ++c;
                     }
-                } else if (pk == ParamKind::Color && jr.readStringValue(fS, fE, strB.data(), 32u)) {
+                } else if (pk == ParamKind::Color && jr.readStringValue(fS, fE, strB.data(), 32u, strLen)) {
                     float rgba[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-                    if (parse_hex_color(strB.data(), rgba, (oFlags & opt_f::SRGB_TO_LIN) != 0u)) {
+                    if (parse_hex_color(StringSpan{strB.data(), strLen}, rgba, (oFlags & opt_f::SRGB_TO_LIN) != 0u)) {
                         for (u8 c = 0u; c < comps; ++c) tempDefs[myRegOff + c] = rgba[c];
                     }
                 } else {
@@ -2508,7 +2667,7 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
         }
 
         if (paramUsed_ + 1u > params_.capacity()) params_.ensure_zeroed(paramUsed_ + 1u);
-        const u32 nOff = alloc_name(keyB.data(), static_cast<u32>(std::strlen(keyB.data())));
+        const u32 nOff = alloc_name(keyB.data(), keyLen);
         const u16 pSlotIdx = static_cast<u16>(paramUsed_);
         params_[paramUsed_++] = EffectOption{
             keyHash, uniHash, nOff, myRegOff, oFlags, mnV, mxV,
@@ -2516,13 +2675,15 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
         };
         ++storedParams;
 
-        // Register option aliases
+        // Defer option & alias indexing until Step 7 commit (atomic hot-reload on malformed .zip!)
         if (jr.field(oStart, "aliases", fS, fE) && jr.isArray(fS, fE)) {
             u32 ap2 = fS + 1u, es = 0u, ee = 0u;
             while (jr.nextArrayValue(ap2, fE, es, ee)) {
-                if (jr.readStringValue(es, ee, strB.data(), 64u) && strB[0]) {
-                    if (paramAliasUsed_ + 1u > paramAliases_.capacity()) paramAliases_.ensure_zeroed(paramAliasUsed_ + 1u);
-                    paramAliases_[paramAliasUsed_++] = {{ fnv1a_canon(strB.data()), (static_cast<u32>(schemaId) << 16) | pSlotIdx }};
+                u32 al = 0u;
+                if (jr.readStringValue(es, ee, strB.data(), 64u, al) && al > 0u && pendingAliasCnt < 128u) {
+                    pendingAliasHash[pendingAliasCnt] = fnv1a_canon_n(strB.data(), al);
+                    pendingAliasSlot[pendingAliasCnt] = pSlotIdx;
+                    ++pendingAliasCnt;
                 }
             }
         }
@@ -2530,12 +2691,16 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
         // Record local symbol ("key" or "group.key") for manifest resolution
         if (optSymCnt < 96u) {
             MultiArray<char, 96> fullName{};
+            u32 fullLen = 0u;
             if (parentGrpName && parentGrpName[0]) {
-                std::snprintf(fullName.data(), 96u, "%s.%s", parentGrpName, keyB.data());
+                const int fn = std::snprintf(fullName.data(), 96u, "%s.%.*s", parentGrpName, static_cast<int>(keyLen), keyB.data());
+                fullLen = (fn > 0) ? min<u32>(static_cast<u32>(fn), 95u) : 0u;
             } else {
-                std::snprintf(fullName.data(), 96u, "%s", keyB.data());
+                fullLen = min<u32>(keyLen, 95u);
+                std::memcpy(fullName.data(), keyB.data(), fullLen);
+                fullName[fullLen] = '\0';
             }
-            optSyms[optSymCnt++] = OptSym{ fnv1a_lower(fullName.data()), myRegOff, comps, myBitIdx, static_cast<u8>(pk), parentGrpId };
+            optSyms[optSymCnt++] = OptSym{ fnv1a_lower_n(fullName.data(), fullLen), myRegOff, comps, myBitIdx, static_cast<u8>(pk), parentGrpId };
         }
     };
 
@@ -2574,21 +2739,21 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
     }
     gDesc.defaultBits = defaultBits;
 
-    auto find_opt_sym = [&](const char* path, u8& outLane) noexcept -> const OptSym* {
+    auto find_opt_sym = [&](StringSpan path, u8& outLane) noexcept -> const OptSym* {
         outLane = 0u;
-        if (!path || !path[0]) return nullptr;
-        usize len = std::strlen(path);
-        const u32 h0 = fnv1a_lower_n(path, static_cast<u32>(len));
+        if (path.empty()) return nullptr;
+        const u32 len = path.length;
+        const u32 h0 = fnv1a_lower_n(path.data, len);
         for (u32 i = 0u; i < optSymCnt; ++i) if (optSyms[i].fullHash == h0) return &optSyms[i];
         // Check trailing .x / .y / .z / .w
-        if (len > 2u && path[len - 2u] == '.') {
-            const char lc = path[len - 1u];
+        if (len > 2u && path.data[len - 2u] == '.') {
+            const char lc = path.data[len - 1u];
             if (lc == 'x' || lc == 'r') outLane = 0u;
             else if (lc == 'y' || lc == 'g') outLane = 1u;
             else if (lc == 'z' || lc == 'b') outLane = 2u;
             else if (lc == 'w' || lc == 'a') outLane = 3u;
             else return nullptr;
-            const u32 h1 = fnv1a_lower_n(path, static_cast<u32>(len - 2u));
+            const u32 h1 = fnv1a_lower_n(path.data, len - 2u);
             for (u32 i = 0u; i < optSymCnt; ++i) if (optSyms[i].fullHash == h1) return &optSyms[i];
         }
         return nullptr;
@@ -2599,8 +2764,8 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
     MultiArray<ScrSym, 64> scrSyms{};
     u32 scrSymCnt = 0u;
     u16 scrCursor = 0u;
-    auto find_scr_sym = [&](const char* name) noexcept -> const ScrSym* {
-        const u32 h = fnv1a_lower(name);
+    auto find_scr_sym = [&](StringSpan name) noexcept -> const ScrSym* {
+        const u32 h = fnv1a_lower_n(name.data, name.length);
         for (u32 i = 0u; i < scrSymCnt; ++i) if (scrSyms[i].nameHash == h) return &scrSyms[i];
         return nullptr;
     };
@@ -2622,17 +2787,21 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
                     u32 op = fS + 1u, os = 0u, oe = 0u;
                     MultiArray<char, 64> oname{};
                     while (jr.nextArrayValue(op, fE, os, oe)) {
-                        if (!jr.readStringValue(os, oe, oname.data(), 64u) || !oname[0]) continue;
+                        u32 oLen = 0u;
+                        if (!jr.readStringValue(os, oe, oname.data(), 64u, oLen) || oLen == 0u) continue;
                         u16 allocF = 1u;
-                        char* lb = std::strchr(oname.data(), '[');
-                        if (lb) {
-                            *lb = '\0';
-                            const int vec4s = std::atoi(lb + 1);
-                            if (vec4s > 0) allocF = static_cast<u16>(vec4s * 4);
+                        u32 nameLen = oLen;
+                        for (u32 ci = 0u; ci < oLen; ++ci) {
+                            if (oname[ci] == '[') {
+                                nameLen = ci;
+                                const int vec4s = std::atoi(oname.data() + ci + 1u);
+                                if (vec4s > 0) allocF = static_cast<u16>(vec4s * 4);
+                                break;
+                            }
                         }
                         if (scrCursor + allocF > GRAPH_FRAME_SCRATCH_FLOATS) break;
                         if (scrSymCnt < 64u) {
-                            scrSyms[scrSymCnt++] = ScrSym{ fnv1a_lower(oname.data()), scrCursor, allocF };
+                            scrSyms[scrSymCnt++] = ScrSym{ fnv1a_lower_n(oname.data(), nameLen), scrCursor, allocF };
                         }
                         scrCursor += allocF;
                     }
@@ -2651,60 +2820,62 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
                 }
                 if (jr.field(ps, "cond_bit", fS, fE)) {
                     MultiArray<char, 64> cb{};
-                    if (jr.readStringValue(fS, fE, cb.data(), 64u)) {
+                    u32 cbLen = 0u;
+                    if (jr.readStringValue(fS, fE, cb.data(), 64u, cbLen)) {
                         u8 lane = 0u;
-                        if (const OptSym* osym = find_opt_sym(cb.data(), lane)) condBit = osym->bitIdx;
+                        if (const OptSym* osym = find_opt_sym(StringSpan{cb.data(), cbLen}, lane)) condBit = osym->bitIdx;
                     }
                 }
 
-                if (!jr.field(ps, "expr", fS, fE) || !jr.readStringValue(fS, fE, rawExpr.get(), 8192u)) continue;
+                u32 rawLen = 0u;
+                if (!jr.field(ps, "expr", fS, fE) || !jr.readStringValue(fS, fE, rawExpr.get(), 8192u, rawLen)) continue;
 
                 // Expand @opt.<sym>, @bit.<sym>, @scr.<sym>[k], @out.<sym>[k] -> p[N], b[N], s[N], arr[N]
                 u32 w = 0u;
                 const char* q = rawExpr.get();
-                auto emit_str = [&](const char* s) noexcept {
-                    while (*s && w + 1u < 16384u) expExpr[w++] = *s++;
-                };
-                while (*q && w + 32u < 16384u) {
-                    if (*q == '@') {
-                        const char* tag = q + 1;
-                        if (std::strncmp(tag, "opt.", 4) == 0 || std::strncmp(tag, "bit.", 4) == 0 ||
-                            std::strncmp(tag, "scr.", 4) == 0 || std::strncmp(tag, "out.", 4) == 0) {
-                            const char kindC = tag[0];
-                            const char* ns = tag + 4;
+                const char* const qEnd = q + rawLen;
+                while (q < qEnd && w + 32u < 16384u) {
+                    if (*q == '@' && (qEnd - q) >= 5 && q[4] == '.') {
+                        const u32 tagH = fnv1a_32_norm_n(q + 1, 3u);
+                        if (tagH == fnv1a_32_norm("opt") || tagH == fnv1a_32_norm("bit") ||
+                            tagH == fnv1a_32_norm("scr") || tagH == fnv1a_32_norm("out")) {
+                            const char* ns = q + 5;
                             const char* ne = ns;
-                            while (*ne && (is_ident_char(*ne) || *ne == '.')) ++ne;
-                            MultiArray<char, 96> sym{};
-                            const usize sl = min<usize>(static_cast<usize>(ne - ns), 95u);
-                            std::memcpy(sym.data(), ns, sl); sym[sl] = '\0';
+                            while (ne < qEnd && (is_ident_char(*ne) || *ne == '.')) ++ne;
+                            const StringSpan symSp{ns, static_cast<u32>(ne - ns)};
                             u32 elemOff = 0u;
-                            if (*ne == '[') {
+                            if (ne < qEnd && *ne == '[') {
                                 ++ne;
                                 elemOff = static_cast<u32>(std::atoi(ne));
-                                while (*ne && *ne != ']') ++ne;
-                                if (*ne == ']') ++ne;
+                                while (ne < qEnd && *ne != ']') ++ne;
+                                if (ne < qEnd && *ne == ']') ++ne;
                             }
                             char rep[32]{};
-                            if (kindC == 'o' && tag[1] == 'p') {
+                            int rLen = 0;
+                            if (tagH == fnv1a_32_norm("opt")) {
                                 u8 lane = 0u;
-                                const OptSym* osym = find_opt_sym(sym.data(), lane);
+                                const OptSym* osym = find_opt_sym(symSp, lane);
                                 const u32 idx = osym ? (static_cast<u32>(osym->regOff) + lane + elemOff) : 0u;
-                                std::snprintf(rep, sizeof(rep), "p[%u]", idx);
-                            } else if (kindC == 'b') {
+                                rLen = std::snprintf(rep, sizeof(rep), "p[%u]", idx);
+                            } else if (tagH == fnv1a_32_norm("bit")) {
                                 u8 lane = 0u;
-                                const OptSym* osym = find_opt_sym(sym.data(), lane);
+                                const OptSym* osym = find_opt_sym(symSp, lane);
                                 const u32 idx = (osym && osym->bitIdx < 64u) ? osym->bitIdx : 0u;
-                                std::snprintf(rep, sizeof(rep), "b[%u]", idx);
-                            } else if (kindC == 's') {
-                                const ScrSym* ssym = find_scr_sym(sym.data());
+                                rLen = std::snprintf(rep, sizeof(rep), "b[%u]", idx);
+                            } else if (tagH == fnv1a_32_norm("scr")) {
+                                const ScrSym* ssym = find_scr_sym(symSp);
                                 const u32 idx = ssym ? (static_cast<u32>(ssym->base) + elemOff) : 0u;
-                                std::snprintf(rep, sizeof(rep), "s[%u]", idx);
+                                rLen = std::snprintf(rep, sizeof(rep), "s[%u]", idx);
                             } else { // @out.
-                                const ScrSym* ssym = find_scr_sym(sym.data());
+                                const ScrSym* ssym = find_scr_sym(symSp);
                                 const u32 rel = ssym ? (static_cast<u32>(ssym->base - myScrBase) + elemOff) : elemOff;
-                                std::snprintf(rep, sizeof(rep), "arr[%u]", rel);
+                                rLen = std::snprintf(rep, sizeof(rep), "arr[%u]", rel);
                             }
-                            emit_str(rep);
+                            if (rLen > 0) {
+                                const u32 cpy = min<u32>(static_cast<u32>(rLen), 16383u - w);
+                                std::memcpy(expExpr.get() + w, rep, cpy);
+                                w += cpy;
+                            }
                             q = ne;
                             continue;
                         }
@@ -2713,7 +2884,7 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
                 }
                 expExpr[w] = '\0';
 
-                const u16 tapeId = vm::VM::get().compile(expExpr.get(), w, static_cast<u8>(HK_FX_UPD));
+                const u16 tapeId = vm::VM::get().compile(StringSpan{expExpr.get(), w}, static_cast<u8>(HK_FX_UPD));
                 if (tapeId == 0u) continue;
                 if (prepassUsed_ + 1u > prepasses_.capacity()) prepasses_.ensure_zeroed(prepassUsed_ + 1u);
                 prepasses_[prepassUsed_++] = PrePassDesc{
@@ -2736,36 +2907,35 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
             MultiArray<char, 64> sB{};
             while (localRtCnt < 16u && jr.nextArrayValue(rp, rtE, rs, re)) {
                 if (!jr.isObject(rs, re)) continue;
-                u32 fS = 0u, fE = 0u;
-                if (!jr.field(rs, "id", fS, fE) || !jr.readStringValue(fS, fE, sB.data(), 64u)) continue;
+                u32 fS = 0u, fE = 0u, sLen = 0u;
+                if (!jr.field(rs, "id", fS, fE) || !jr.readStringValue(fS, fE, sB.data(), 64u, sLen)) continue;
                 RtDecl rd{};
                 rd.rtId = static_cast<u8>(localRtCnt);
-                rd.nameHash = fnv1a_canon(sB.data());
+                rd.nameHash = fnv1a_canon_n(sB.data(), sLen);
                 rd.refRtW = 0xFFu; rd.refRtH = 0xFFu;
                 rd.mipCountMax = 1u;
-                if (jr.field(rs, "size", fS, fE) && jr.readStringValue(fS, fE, sB.data(), 32u)) {
-                    if (std::strcmp(sB.data(), "half") == 0)           rd.sizeMode = static_cast<u8>(RtSizeMode::Half);
-                    else if (std::strcmp(sB.data(), "quarter") == 0)   rd.sizeMode = static_cast<u8>(RtSizeMode::Quarter);
-                    else if (std::strcmp(sB.data(), "mip_chain") == 0) { rd.sizeMode = static_cast<u8>(RtSizeMode::MipChain); rd.mipCountMax = 8u; }
-                    else if (std::strcmp(sB.data(), "mixed_wh") == 0)  rd.sizeMode = static_cast<u8>(RtSizeMode::MixedWH);
-                    else if (std::strcmp(sB.data(), "fixed") == 0)     rd.sizeMode = static_cast<u8>(RtSizeMode::Fixed);
+                if (jr.field(rs, "size", fS, fE)) {
+                    const u8 sm = probe_hash_lut<16>(kRtSizeLut, jr.hash_canon_value(fS, fE), 0xFFu);
+                    if (sm != 0xFFu) {
+                        rd.sizeMode = sm;
+                        if (sm == static_cast<u8>(RtSizeMode::MipChain)) rd.mipCountMax = 8u;
+                    }
                 }
-                if (jr.field(rs, "format", fS, fE) && jr.readStringValue(fS, fE, sB.data(), 32u)) {
-                    if (std::strcmp(sB.data(), "rgba16f") == 0)   rd.format = static_cast<u8>(RtFormat::RGBA16F);
-                    else if (std::strcmp(sB.data(), "r8") == 0)   rd.format = static_cast<u8>(RtFormat::R8);
+                if (jr.field(rs, "format", fS, fE)) {
+                    rd.format = probe_hash_lut<8>(kRtFmtLut, jr.hash_canon_value(fS, fE), rd.format);
                 }
-                if (jr.field(rs, "filter", fS, fE) && jr.readStringValue(fS, fE, sB.data(), 32u)) {
-                    if (std::strcmp(sB.data(), "nearest") == 0) rd.filterWrap |= 1u;
+                if (jr.field(rs, "filter", fS, fE) && jr.hash_canon_value(fS, fE) == fnv1a_32_norm("nearest")) {
+                    rd.filterWrap |= 1u;
                 }
-                if (jr.field(rs, "wrap", fS, fE) && jr.readStringValue(fS, fE, sB.data(), 32u)) {
-                    if (std::strcmp(sB.data(), "repeat") == 0) rd.filterWrap |= 2u;
+                if (jr.field(rs, "wrap", fS, fE) && jr.hash_canon_value(fS, fE) == fnv1a_32_norm("repeat")) {
+                    rd.filterWrap |= 2u;
                 }
                 double dv = 0.0;
                 if (jr.field(rs, "max_levels", fS, fE) && jr.valueNumber(fS, fE, dv)) rd.mipCountMax = static_cast<u8>(clamp<i32>(static_cast<i32>(dv), 1, 8));
                 if (jr.field(rs, "w", fS, fE) && jr.valueNumber(fS, fE, dv)) rd.fixedW = static_cast<u16>(dv);
                 if (jr.field(rs, "h", fS, fE) && jr.valueNumber(fS, fE, dv)) rd.fixedH = static_cast<u16>(dv);
-                if (jr.field(rs, "ref_w", fS, fE) && jr.readStringValue(fS, fE, sB.data(), 64u)) rd.refRtW = parse_rt_ref(sB.data(), rtHashes, localRtCnt);
-                if (jr.field(rs, "ref_h", fS, fE) && jr.readStringValue(fS, fE, sB.data(), 64u)) rd.refRtH = parse_rt_ref(sB.data(), rtHashes, localRtCnt);
+                if (jr.field(rs, "ref_w", fS, fE) && jr.readStringValue(fS, fE, sB.data(), 64u, sLen)) rd.refRtW = parse_rt_ref(StringSpan{sB.data(), sLen}, rtHashes, localRtCnt);
+                if (jr.field(rs, "ref_h", fS, fE) && jr.readStringValue(fS, fE, sB.data(), 64u, sLen)) rd.refRtH = parse_rt_ref(StringSpan{sB.data(), sLen}, rtHashes, localRtCnt);
 
                 if (rtUsed_ + 1u > rts_.capacity()) rts_.ensure_zeroed(rtUsed_ + 1u);
                 rts_[rtUsed_++] = rd;
@@ -2785,17 +2955,17 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
             u32 ep = emS + 1u, es = 0u, ee = 0u;
             MultiArray<char, 64> sB{};
             auto opt_reg = [&](u32 objS, const char* fld, u8 extraLane = 0u) noexcept -> u16 {
-                u32 fS = 0u, fE = 0u;
-                if (!jr.field(objS, fld, fS, fE) || !jr.readStringValue(fS, fE, sB.data(), 64u)) return 0xFFFFu;
+                u32 fS = 0u, fE = 0u, sLen = 0u;
+                if (!jr.field(objS, fld, fS, fE) || !jr.readStringValue(fS, fE, sB.data(), 64u, sLen)) return 0xFFFFu;
                 u8 lane = 0u;
-                const OptSym* osym = find_opt_sym(sB.data(), lane);
+                const OptSym* osym = find_opt_sym(StringSpan{sB.data(), sLen}, lane);
                 return (osym && osym->regOff != 0xFFFFu) ? static_cast<u16>(osym->regOff + lane + extraLane) : 0xFFFFu;
             };
             while (localEmCnt < 8u && jr.nextArrayValue(ep, emE, es, ee)) {
                 if (!jr.isObject(es, ee)) continue;
-                u32 fS = 0u, fE = 0u;
-                if (!jr.field(es, "id", fS, fE) || !jr.readStringValue(fS, fE, sB.data(), 64u)) continue;
-                emitterHashes[localEmCnt] = fnv1a_canon(sB.data());
+                u32 fS = 0u, fE = 0u, sLen = 0u;
+                if (!jr.field(es, "id", fS, fE) || !jr.readStringValue(fS, fE, sB.data(), 64u, sLen)) continue;
+                emitterHashes[localEmCnt] = fnv1a_canon_n(sB.data(), sLen);
 
                 EmitterDesc ed{};
                 ed.geomMode = static_cast<u8>(EmitterGeomMode::MotionRibbon);
@@ -2809,9 +2979,8 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
                 ed.sizeSlope0 = 0.0f; ed.sizeSlope1 = 0.0f;
                 ed.noiseScroll = 0.0f; ed.noisePosAmt = 1.0f; ed.sizeCapFrac = 0.32f;
                 ed.simDt = 1.0f / 60.0f; ed.curlGain = 3.5f;
-                if (jr.field(es, "mode", fS, fE) && jr.readStringValue(fS, fE, sB.data(), 32u)) {
-                    if (std::strcmp(sB.data(), "billboard") == 0) ed.geomMode = static_cast<u8>(EmitterGeomMode::BillboardQuad);
-                    else if (std::strcmp(sB.data(), "grid") == 0) ed.geomMode = static_cast<u8>(EmitterGeomMode::GridMesh);
+                if (jr.field(es, "mode", fS, fE)) {
+                    ed.geomMode = probe_hash_lut<8>(kEmModeLut, jr.hash_canon_value(fS, fE), ed.geomMode);
                 }
                 double dv = 0.0;
                 if (jr.field(es, "hist_samples", fS, fE) && jr.valueNumber(fS, fE, dv)) ed.histSamples = static_cast<u8>(clamp<i32>(static_cast<i32>(dv), 2, 192));
@@ -2829,9 +2998,9 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
                 if (read_json_bool(jr, es, "arc_len_uv", false))          ed.extraFlags |= 16u;
                 if (read_json_bool(jr, es, "uniform_trail_width", false)) ed.extraFlags |= 32u;
                 if (read_json_bool(jr, es, "sort_oldest_first", false))   ed.extraFlags |= 64u;
-                if (jr.field(es, "prewarm", fS, fE) && jr.readStringValue(fS, fE, sB.data(), 64u)) {
+                if (jr.field(es, "prewarm", fS, fE) && jr.readStringValue(fS, fE, sB.data(), 64u, sLen)) {
                     u8 ln = 0u;
-                    if (const OptSym* osym = find_opt_sym(sB.data(), ln); osym && osym->bitIdx < 64u) {
+                    if (const OptSym* osym = find_opt_sym(StringSpan{sB.data(), sLen}, ln); osym && osym->bitIdx < 64u) {
                         ed.prewarmBitIdx = osym->bitIdx;
                         ed.flags |= 1u;
                     }
@@ -2900,20 +3069,20 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
     MultiArray<MultiArray<u32, 2>, 32> loadedShaders{}; // [0]=pathHash, [1]=passIdx
     u32 loadedShaderCnt = 0u;
 
-    auto load_zip_shader = [&](const char* relPath) noexcept -> u16 {
-        if (!relPath || !relPath[0]) return 0xFFFFu;
-        const u32 ph = fnv1a_lower(relPath);
+    auto load_zip_shader = [&](StringSpan relPath) noexcept -> u16 {
+        if (relPath.empty()) return 0xFFFFu;
+        const u32 ph = fnv1a_lower_n(relPath.data, relPath.length);
         for (u32 i = 0u; i < loadedShaderCnt; ++i) {
             if (loadedShaders[i][0] == ph) return static_cast<u16>(loadedShaders[i][1]);
         }
         zip::ZipEntry se{};
-        if (!zv.find(relPath, se) || se.uncompSize == 0u || se.uncompSize > SHADER_SCRATCH_CAP) return 0xFFFFu;
+        if (!zv.find(relPath.data, se) || se.uncompSize == 0u || se.uncompSize > SHADER_SCRATCH_CAP) return 0xFFFFu;
         AlignedPtr<char[]> buf = make_unique_aligned_uninit<char[]>(se.uncompSize + 1u);
         if (!buf) return 0xFFFFu;
         usize outL = 0u;
         if (!zv.extract(se, reinterpret_cast<u8*>(buf.get()), se.uncompSize, outL)) return 0xFFFFu;
         buf[outL] = '\0';
-        const u16 pidx = store_pass_source(schemaId, fnv1a_canon(relPath), buf.get(), static_cast<u32>(outL));
+        const u16 pidx = store_pass_source(schemaId, fnv1a_canon_span(relPath), buf.get(), static_cast<u32>(outL));
         if (pidx != 0xFFFFu) {
             ++storedPassSlices;
             if (loadedShaderCnt < 32u) loadedShaders[loadedShaderCnt++] = {{ ph, pidx }};
@@ -2928,89 +3097,86 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
         pn.outRefW   = 0xFFu;
         pn.outRefH   = 0xFFu;
         pn.altCondBit = 0xFFu;
-        u32 fS = 0u, fE = 0u;
+        u32 fS = 0u, fE = 0u, sLen = 0u;
         MultiArray<char, 128> sB{};
 
-        if (jr.field(pStart, "vs", fS, fE) && jr.readStringValue(fS, fE, sB.data(), 128u)) {
-            pn.vsPassIdx = load_zip_shader(sB.data());
+        if (jr.field(pStart, "vs", fS, fE) && jr.readStringValue(fS, fE, sB.data(), 128u, sLen)) {
+            pn.vsPassIdx = load_zip_shader(StringSpan{sB.data(), sLen});
         }
-        if (jr.field(pStart, "fs", fS, fE) && jr.readStringValue(fS, fE, sB.data(), 128u)) {
-            pn.fsPassIdx = load_zip_shader(sB.data());
+        if (jr.field(pStart, "fs", fS, fE) && jr.readStringValue(fS, fE, sB.data(), 128u, sLen)) {
+            pn.fsPassIdx = load_zip_shader(StringSpan{sB.data(), sLen});
         }
         if (pn.fsPassIdx == 0xFFFFu) return false;
 
-        if (jr.field(pStart, "exec", fS, fE) && jr.readStringValue(fS, fE, sB.data(), 32u)) {
-            if (std::strcmp(sB.data(), "emitter") == 0) pn.execKind = static_cast<u8>(PassExecKind::EmitterMesh);
+        if (jr.field(pStart, "exec", fS, fE) && jr.hash_canon_value(fS, fE) == fnv1a_32_norm("emitter")) {
+            pn.execKind = static_cast<u8>(PassExecKind::EmitterMesh);
         }
-        if (jr.field(pStart, "emitter", fS, fE) && jr.readStringValue(fS, fE, sB.data(), 64u)) {
-            const u32 eh = fnv1a_canon(sB.data());
+        if (jr.field(pStart, "emitter", fS, fE) && jr.readStringValue(fS, fE, sB.data(), 64u, sLen)) {
+            const u32 eh = fnv1a_canon_n(sB.data(), sLen);
             for (u32 i = 0u; i < localEmCnt; ++i) if (emitterHashes[i] == eh) { pn.emitterIdx = static_cast<u8>(i); break; }
         }
         if (read_json_bool(jr, pStart, "reuse_mesh", false)) pn.flags |= 1u;
         if (read_json_bool(jr, pStart, "clear_empty", false)) pn.flags |= 2u;
 
-        if (jr.field(pStart, "blend", fS, fE) && jr.readStringValue(fS, fE, sB.data(), 32u)) {
-            if (std::strcmp(sB.data(), "alpha") == 0)         pn.blendMode = static_cast<u8>(PassBlendMode::Alpha);
-            else if (std::strcmp(sB.data(), "premul") == 0)   pn.blendMode = static_cast<u8>(PassBlendMode::PremulOver);
-            else if (std::strcmp(sB.data(), "additive") == 0) pn.blendMode = static_cast<u8>(PassBlendMode::Additive);
-            else if (std::strcmp(sB.data(), "max") == 0)      pn.blendMode = static_cast<u8>(PassBlendMode::Max);
+        if (jr.field(pStart, "blend", fS, fE)) {
+            pn.blendMode = probe_hash_lut<16>(kPassBlendLut, jr.hash_canon_value(fS, fE), pn.blendMode);
         }
-        if (jr.field(pStart, "clear", fS, fE) && jr.readStringValue(fS, fE, sB.data(), 32u)) {
-            if (std::strcmp(sB.data(), "zero") == 0)          pn.clearMode = static_cast<u8>(PassClearMode::ClearZero);
-            else if (std::strcmp(sB.data(), "preserve") == 0) pn.clearMode = static_cast<u8>(PassClearMode::Preserve);
+        if (jr.field(pStart, "clear", fS, fE)) {
+            pn.clearMode = probe_hash_lut<8>(kPassClearLut, jr.hash_canon_value(fS, fE), pn.clearMode);
         }
 
         // Condition ("bit:trail", "bit_clear:trail2", "scratch_gt:spread", "any_or_reg:static1,static2,dynamic,trail|blur|!trail2")
-        if (jr.field(pStart, "cond", fS, fE) && jr.readStringValue(fS, fE, sB.data(), 128u)) {
-            if (std::strncmp(sB.data(), "bit:", 4) == 0) {
-                u8 ln = 0u;
-                if (const OptSym* osym = find_opt_sym(sB.data() + 4, ln); osym && osym->bitIdx < 64u) {
-                    pn.condKind = static_cast<u8>(PassCondKind::BitSet);
-                    pn.condSrc  = osym->bitIdx;
-                }
-            } else if (std::strncmp(sB.data(), "bit_clear:", 10) == 0) {
-                u8 ln = 0u;
-                if (const OptSym* osym = find_opt_sym(sB.data() + 10, ln); osym && osym->bitIdx < 64u) {
-                    pn.condKind = static_cast<u8>(PassCondKind::BitClear);
-                    pn.condSrc  = osym->bitIdx;
-                }
-            } else if (std::strncmp(sB.data(), "scratch_gt:", 11) == 0) {
-                if (const ScrSym* ssym = find_scr_sym(sB.data() + 11)) {
-                    pn.condKind = static_cast<u8>(PassCondKind::ScratchGtEps);
-                    pn.condSrc  = static_cast<u8>(ssym->base);
-                }
-            } else if (std::strncmp(sB.data(), "any_or_reg:", 11) == 0) {
-                pn.condKind = static_cast<u8>(PassCondKind::AnyBitsOrRegGtOrBitClear);
-                pn.condSrc  = 0xFFu;
-                pn.altCondBit = 0xFFu;
-                const char* p = sB.data() + 11;
-                const char* bar1 = std::strchr(p, '|');
-                const char* bitEnd = bar1 ? bar1 : (p + std::strlen(p));
-                while (p < bitEnd) {
-                    const char* cm = p;
-                    while (cm < bitEnd && *cm != ',') ++cm;
-                    MultiArray<char, 64> tok{};
-                    const usize tl = min<usize>(static_cast<usize>(cm - p), 63u);
-                    std::memcpy(tok.data(), p, tl); tok[tl] = '\0';
+        if (jr.field(pStart, "cond", fS, fE) && jr.readStringValue(fS, fE, sB.data(), 128u, sLen)) {
+            u32 col = 0u;
+            while (col < sLen && sB[col] != ':') ++col;
+            if (col < sLen) {
+                const u32 pfxH = fnv1a_32_norm_n(sB.data(), col);
+                const StringSpan arg{sB.data() + col + 1u, sLen - col - 1u};
+                if (pfxH == fnv1a_32_norm("bit")) {
                     u8 ln = 0u;
-                    if (const OptSym* osym = find_opt_sym(tok.data(), ln); osym && osym->bitIdx < 32u) {
-                        pn.condMask |= (1u << osym->bitIdx);
+                    if (const OptSym* osym = find_opt_sym(arg, ln); osym && osym->bitIdx < 64u) {
+                        pn.condKind = static_cast<u8>(PassCondKind::BitSet);
+                        pn.condSrc  = osym->bitIdx;
                     }
-                    p = (cm < bitEnd) ? (cm + 1) : bitEnd;
-                }
-                if (bar1) {
-                    const char* p2 = bar1 + 1;
-                    const char* bar2 = std::strchr(p2, '|');
-                    MultiArray<char, 64> rTok{};
-                    const usize rl = min<usize>(bar2 ? static_cast<usize>(bar2 - p2) : std::strlen(p2), 63u);
-                    std::memcpy(rTok.data(), p2, rl); rTok[rl] = '\0';
+                } else if (pfxH == fnv1a_32_norm("bit_clear")) {
                     u8 ln = 0u;
-                    if (const OptSym* osym = find_opt_sym(rTok.data(), ln); osym && osym->regOff != 0xFFFFu) {
-                        pn.condSrc = static_cast<u8>(osym->regOff);
+                    if (const OptSym* osym = find_opt_sym(arg, ln); osym && osym->bitIdx < 64u) {
+                        pn.condKind = static_cast<u8>(PassCondKind::BitClear);
+                        pn.condSrc  = osym->bitIdx;
                     }
-                    if (bar2 && bar2[1] == '!') {
-                        if (const OptSym* osym = find_opt_sym(bar2 + 2, ln); osym && osym->bitIdx < 64u) {
-                            pn.altCondBit = osym->bitIdx;
+                } else if (pfxH == fnv1a_32_norm("scratch_gt")) {
+                    if (const ScrSym* ssym = find_scr_sym(arg)) {
+                        pn.condKind = static_cast<u8>(PassCondKind::ScratchGtEps);
+                        pn.condSrc  = static_cast<u8>(ssym->base);
+                    }
+                } else if (pfxH == fnv1a_32_norm("any_or_reg")) {
+                    pn.condKind = static_cast<u8>(PassCondKind::AnyBitsOrRegGtOrBitClear);
+                    pn.condSrc  = 0xFFu;
+                    pn.altCondBit = 0xFFu;
+                    u32 b1 = 0u;
+                    while (b1 < arg.length && arg.data[b1] != '|') ++b1;
+                    u32 p = 0u;
+                    while (p < b1) {
+                        u32 cm = p;
+                        while (cm < b1 && arg.data[cm] != ',') ++cm;
+                        u8 ln = 0u;
+                        if (const OptSym* osym = find_opt_sym(StringSpan{arg.data + p, cm - p}, ln); osym && osym->bitIdx < 32u) {
+                            pn.condMask |= (1u << osym->bitIdx);
+                        }
+                        p = (cm < b1) ? (cm + 1u) : b1;
+                    }
+                    if (b1 < arg.length) {
+                        const u32 rStart = b1 + 1u;
+                        u32 b2 = rStart;
+                        while (b2 < arg.length && arg.data[b2] != '|') ++b2;
+                        u8 ln = 0u;
+                        if (const OptSym* osym = find_opt_sym(StringSpan{arg.data + rStart, b2 - rStart}, ln); osym && osym->regOff != 0xFFFFu) {
+                            pn.condSrc = static_cast<u8>(osym->regOff);
+                        }
+                        if (b2 + 1u < arg.length && arg.data[b2 + 1u] == '!') {
+                            if (const OptSym* osym = find_opt_sym(StringSpan{arg.data + b2 + 2u, arg.length - (b2 + 2u)}, ln); osym && osym->bitIdx < 64u) {
+                                pn.altCondBit = osym->bitIdx;
+                            }
                         }
                     }
                 }
@@ -3023,78 +3189,84 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
             u32 unit = 0u;
             MultiArray<char, 64> sampB{}, srcB{};
             while (unit < 4u && jr.nextObjectField(ic, fE, ks, ke, vs, ve)) {
-                if (!jr.readStringValue(ks, ke, sampB.data(), 64u) || !jr.readStringValue(vs, ve, srcB.data(), 64u)) continue;
-                pn.samplerNames[unit] = alloc_name(sampB.data(), static_cast<u32>(std::strlen(sampB.data())));
-                if (std::strcmp(srcB.data(), "scene") == 0) {
-                    pn.inKind[unit] = static_cast<u8>(TexSourceKind::SceneInput);
-                } else if (std::strcmp(srcB.data(), "prev_or_scene") == 0) {
-                    pn.inKind[unit] = static_cast<u8>(TexSourceKind::PrevOrScene);
-                } else if (std::strncmp(srcB.data(), "asset:", 6) == 0) {
-                    pn.inKind[unit] = static_cast<u8>(TexSourceKind::BundleAsset);
-                    const u32 ah = fnv1a_canon(srcB.data() + 6);
-                    for (u32 ai = 0u; ai < localAssetCnt; ++ai) if (assetHashes[ai] == ah) { pn.inIdx[unit] = static_cast<u8>(ai); break; }
-                } else if (std::strncmp(srcB.data(), "rt:", 3) == 0) {
-                    pn.inKind[unit] = static_cast<u8>(TexSourceKind::VirtualRt);
-                    char* lb = std::strchr(srcB.data() + 3, '[');
-                    i8 delta = 0;
-                    if (lb) {
-                        *lb = '\0';
-                        if (std::strncmp(lb + 1, "i+1", 3) == 0) delta = 1;
-                        else if (std::strncmp(lb + 1, "i-1", 3) == 0) delta = -1;
-                        else if (lb[1] == '0') delta = -127; // Sentinel for fixed mip[0]!
+                u32 sampLen = 0u, srcLen = 0u;
+                if (!jr.readStringValue(ks, ke, sampB.data(), 64u, sampLen) ||
+                    !jr.readStringValue(vs, ve, srcB.data(), 64u, srcLen)) continue;
+                pn.samplerNames[unit] = alloc_name(sampB.data(), sampLen);
+                u32 col = 0u;
+                while (col < srcLen && srcB[col] != ':') ++col;
+                if (col == srcLen) {
+                    const u32 sh = fnv1a_32_norm_n(srcB.data(), srcLen);
+                    if (sh == fnv1a_32_norm("scene")) pn.inKind[unit] = static_cast<u8>(TexSourceKind::SceneInput);
+                    else if (sh == fnv1a_32_norm("prev_or_scene")) pn.inKind[unit] = static_cast<u8>(TexSourceKind::PrevOrScene);
+                } else {
+                    const u32 pfxH = fnv1a_32_norm_n(srcB.data(), col);
+                    const StringSpan rest{srcB.data() + col + 1u, srcLen - col - 1u};
+                    if (pfxH == fnv1a_32_norm("asset")) {
+                        pn.inKind[unit] = static_cast<u8>(TexSourceKind::BundleAsset);
+                        const u32 ah = fnv1a_canon_span(rest);
+                        for (u32 ai = 0u; ai < localAssetCnt; ++ai) if (assetHashes[ai] == ah) { pn.inIdx[unit] = static_cast<u8>(ai); break; }
+                    } else if (pfxH == fnv1a_32_norm("rt")) {
+                        pn.inKind[unit] = static_cast<u8>(TexSourceKind::VirtualRt);
+                        u32 lb = 0u;
+                        while (lb < rest.length && rest.data[lb] != '[') ++lb;
+                        const i8 delta = (lb < rest.length) ? parse_mip_bracket_delta(StringSpan{rest.data + lb + 1u, rest.length - lb - 1u}) : 0;
+                        const u32 rh = fnv1a_canon_n(rest.data, lb);
+                        for (u32 ri = 0u; ri < localRtCnt; ++ri) if (rtHashes[ri] == rh) { pn.inIdx[unit] = static_cast<u8>(ri); break; }
+                        pn.inMipDelta[unit] = delta;
                     }
-                    const u32 rh = fnv1a_canon(srcB.data() + 3);
-                    for (u32 ri = 0u; ri < localRtCnt; ++ri) if (rtHashes[ri] == rh) { pn.inIdx[unit] = static_cast<u8>(ri); break; }
-                    pn.inMipDelta[unit] = delta;
                 }
                 ++unit;
             }
         }
 
         // Output: "final" | "rt:<id>" | "rt:<id>[0|i+1|i-1]" | "select:<bit>?rt:<id>:final"
-        if (jr.field(pStart, "out", fS, fE) && jr.readStringValue(fS, fE, sB.data(), 128u)) {
-            if (std::strcmp(sB.data(), "final") == 0) {
-                pn.outKind = static_cast<u8>(PassOutKind::FinalOutput);
-            } else if (std::strncmp(sB.data(), "select:", 7) == 0) {
-                pn.outKind = static_cast<u8>(PassOutKind::SelectRtOrFinal);
-                char* qm = std::strchr(sB.data() + 7, '?');
-                if (qm) {
-                    *qm = '\0';
-                    u8 ln = 0u;
-                    if (const OptSym* osym = find_opt_sym(sB.data() + 7, ln); osym && osym->bitIdx < 64u) {
-                        pn.altCondBit = osym->bitIdx;
-                    }
-                    char* rtSpec = qm + 1;
-                    char* col = std::strchr(rtSpec, ':');
-                    if (std::strncmp(rtSpec, "rt:", 3) == 0) {
-                        rtSpec += 3;
-                        col = std::strchr(rtSpec, ':');
-                        if (col) *col = '\0';
-                        const u32 rh = fnv1a_canon(rtSpec);
-                        for (u32 ri = 0u; ri < localRtCnt; ++ri) if (rtHashes[ri] == rh) { pn.outRtId = static_cast<u8>(ri); break; }
-                    }
+        if (jr.field(pStart, "out", fS, fE) && jr.readStringValue(fS, fE, sB.data(), 128u, sLen)) {
+            u32 col = 0u;
+            while (col < sLen && sB[col] != ':') ++col;
+            if (col == sLen) {
+                if (fnv1a_32_norm_n(sB.data(), sLen) == fnv1a_32_norm("final")) {
+                    pn.outKind = static_cast<u8>(PassOutKind::FinalOutput);
                 }
-            } else if (std::strncmp(sB.data(), "rt:", 3) == 0) {
-                char* lb = std::strchr(sB.data() + 3, '[');
-                if (lb) {
-                    *lb = '\0';
-                    pn.outKind = static_cast<u8>(PassOutKind::MipChain);
-                    if (std::strncmp(lb + 1, "i+1", 3) == 0) pn.outMipDelta = 1;
-                    else if (std::strncmp(lb + 1, "i-1", 3) == 0) pn.outMipDelta = -1;
-                    else if (lb[1] == '0') pn.outMipDelta = -127; // Fixed mip[0]
-                    else pn.outMipDelta = 0;
-                } else {
-                    pn.outKind = static_cast<u8>(PassOutKind::VirtualRt);
+            } else {
+                const u32 pfxH = fnv1a_32_norm_n(sB.data(), col);
+                const StringSpan rest{sB.data() + col + 1u, sLen - col - 1u};
+                if (pfxH == fnv1a_32_norm("select")) {
+                    pn.outKind = static_cast<u8>(PassOutKind::SelectRtOrFinal);
+                    u32 qm = 0u;
+                    while (qm < rest.length && rest.data[qm] != '?') ++qm;
+                    if (qm < rest.length) {
+                        u8 ln = 0u;
+                        if (const OptSym* osym = find_opt_sym(StringSpan{rest.data, qm}, ln); osym && osym->bitIdx < 64u) {
+                            pn.altCondBit = osym->bitIdx;
+                        }
+                        const StringSpan rhs{rest.data + qm + 1u, rest.length - qm - 1u};
+                        if (rhs.length >= 3u && rhs.data[0] == 'r' && rhs.data[1] == 't' && rhs.data[2] == ':') {
+                            u32 c2 = 3u;
+                            while (c2 < rhs.length && rhs.data[c2] != ':') ++c2;
+                            const u32 rh = fnv1a_canon_n(rhs.data + 3u, c2 - 3u);
+                            for (u32 ri = 0u; ri < localRtCnt; ++ri) if (rtHashes[ri] == rh) { pn.outRtId = static_cast<u8>(ri); break; }
+                        }
+                    }
+                } else if (pfxH == fnv1a_32_norm("rt")) {
+                    u32 lb = 0u;
+                    while (lb < rest.length && rest.data[lb] != '[') ++lb;
+                    if (lb < rest.length) {
+                        pn.outKind = static_cast<u8>(PassOutKind::MipChain);
+                        pn.outMipDelta = parse_mip_bracket_delta(StringSpan{rest.data + lb + 1u, rest.length - lb - 1u});
+                    } else {
+                        pn.outKind = static_cast<u8>(PassOutKind::VirtualRt);
+                    }
+                    const u32 rh = fnv1a_canon_n(rest.data, lb);
+                    for (u32 ri = 0u; ri < localRtCnt; ++ri) if (rtHashes[ri] == rh) { pn.outRtId = static_cast<u8>(ri); break; }
                 }
-                const u32 rh = fnv1a_canon(sB.data() + 3);
-                for (u32 ri = 0u; ri < localRtCnt; ++ri) if (rtHashes[ri] == rh) { pn.outRtId = static_cast<u8>(ri); break; }
             }
         }
-        if (jr.field(pStart, "out_ref_w", fS, fE) && jr.readStringValue(fS, fE, sB.data(), 64u)) {
-            pn.outRefW = parse_rt_ref(sB.data(), rtHashes, localRtCnt);
+        if (jr.field(pStart, "out_ref_w", fS, fE) && jr.readStringValue(fS, fE, sB.data(), 64u, sLen)) {
+            pn.outRefW = parse_rt_ref(StringSpan{sB.data(), sLen}, rtHashes, localRtCnt);
         }
-        if (jr.field(pStart, "out_ref_h", fS, fE) && jr.readStringValue(fS, fE, sB.data(), 64u)) {
-            pn.outRefH = parse_rt_ref(sB.data(), rtHashes, localRtCnt);
+        if (jr.field(pStart, "out_ref_h", fS, fE) && jr.readStringValue(fS, fE, sB.data(), 64u, sLen)) {
+            pn.outRefH = parse_rt_ref(StringSpan{sB.data(), sLen}, rtHashes, localRtCnt);
         }
 
         // Spec rules ("spec": [ { "define": "SPEC_STATIC1", "bit": "static1" }, ... ])
@@ -3104,25 +3276,25 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
             u32 sp = fS + 1u, ss = 0u, se = 0u;
             while (localSpecCnt < 8u && jr.nextArrayValue(sp, fE, ss, se)) {
                 if (!jr.isObject(ss, se)) continue;
-                u32 ds = 0u, de = 0u;
-                if (!jr.field(ss, "define", ds, de) || !jr.readStringValue(ds, de, sB.data(), 64u)) continue;
+                u32 ds = 0u, de = 0u, dLen = 0u;
+                if (!jr.field(ss, "define", ds, de) || !jr.readStringValue(ds, de, sB.data(), 64u, dLen)) continue;
                 SpecRule sr{};
-                sr.defineNameOff = alloc_name(sB.data(), static_cast<u32>(std::strlen(sB.data())));
+                sr.defineNameOff = alloc_name(sB.data(), dLen);
                 sr.bitPos = localSpecCnt;
-                if (jr.field(ss, "bit", ds, de) && jr.readStringValue(ds, de, sB.data(), 64u)) {
+                if (jr.field(ss, "bit", ds, de) && jr.readStringValue(ds, de, sB.data(), 64u, dLen)) {
                     u8 ln = 0u;
-                    if (const OptSym* osym = find_opt_sym(sB.data(), ln); osym && osym->bitIdx < 64u) {
+                    if (const OptSym* osym = find_opt_sym(StringSpan{sB.data(), dLen}, ln); osym && osym->bitIdx < 64u) {
                         sr.condKind = static_cast<u8>(SpecCondKind::BitSet);
                         sr.srcIdx   = osym->bitIdx;
                     }
-                } else if (jr.field(ss, "reg_gt", ds, de) && jr.readStringValue(ds, de, sB.data(), 64u)) {
+                } else if (jr.field(ss, "reg_gt", ds, de) && jr.readStringValue(ds, de, sB.data(), 64u, dLen)) {
                     u8 ln = 0u;
-                    if (const OptSym* osym = find_opt_sym(sB.data(), ln); osym && osym->regOff != 0xFFFFu) {
+                    if (const OptSym* osym = find_opt_sym(StringSpan{sB.data(), dLen}, ln); osym && osym->regOff != 0xFFFFu) {
                         sr.srcIdx = static_cast<u8>(osym->regOff);
                         double cv = 0.0;
                         if (jr.field(ss, "val", ds, de) && jr.valueNumber(ds, de, cv)) sr.cmpVal = static_cast<float>(cv);
-                        if (jr.field(ss, "reg_eq0", ds, de) && jr.readStringValue(ds, de, sB.data(), 64u)) {
-                            if (const OptSym* os2 = find_opt_sym(sB.data(), ln); os2 && os2->regOff != 0xFFFFu) {
+                        if (jr.field(ss, "reg_eq0", ds, de) && jr.readStringValue(ds, de, sB.data(), 64u, dLen)) {
+                            if (const OptSym* os2 = find_opt_sym(StringSpan{sB.data(), dLen}, ln); os2 && os2->regOff != 0xFFFFu) {
                                 sr.condKind = static_cast<u8>(SpecCondKind::RegGtAndRegEq);
                                 sr.auxIdx   = static_cast<u8>(os2->regOff);
                             }
@@ -3145,18 +3317,23 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
             u32 uc = fS + 1u, ks = 0u, ke = 0u, vs = 0u, ve = 0u;
             MultiArray<char, 64> uNameB{}, valB{};
             while (jr.nextObjectField(uc, fE, ks, ke, vs, ve)) {
-                if (!jr.readStringValue(ks, ke, uNameB.data(), 64u) || !jr.readStringValue(vs, ve, valB.data(), 64u)) continue;
+                u32 uNameLen = 0u, valLen = 0u;
+                if (!jr.readStringValue(ks, ke, uNameB.data(), 64u, uNameLen) ||
+                    !jr.readStringValue(vs, ve, valB.data(), 64u, valLen)) continue;
                 UniformBind ub{};
-                ub.nameHash = fnv1a_lower(uNameB.data());
-                ub.nameOff  = alloc_name(uNameB.data(), static_cast<u32>(std::strlen(uNameB.data())));
+                ub.nameHash = fnv1a_lower_n(uNameB.data(), uNameLen);
+                ub.nameOff  = alloc_name(uNameB.data(), uNameLen);
                 ub.count    = 1u;
-                const char* v = valB.data();
-                if (std::strncmp(v, "opt:", 4) == 0 || std::strncmp(v, "opt_bool:", 9) == 0 || std::strncmp(v, "opt_int:", 8) == 0) {
-                    const bool isBool = (v[3] == '_' && v[4] == 'b');
-                    const bool isInt  = (v[3] == '_' && v[4] == 'i');
-                    const char* nm = isBool ? (v + 9) : (isInt ? (v + 8) : (v + 4));
+                u32 col = 0u;
+                while (col < valLen && valB[col] != ':') ++col;
+                if (col >= valLen) continue;
+                const u32 pfxH = fnv1a_32_norm_n(valB.data(), col);
+                const StringSpan rest{valB.data() + col + 1u, valLen - col - 1u};
+                if (pfxH == fnv1a_32_norm("opt") || pfxH == fnv1a_32_norm("opt_bool") || pfxH == fnv1a_32_norm("opt_int")) {
+                    const bool isBool = (pfxH == fnv1a_32_norm("opt_bool"));
+                    const bool isInt  = (pfxH == fnv1a_32_norm("opt_int"));
                     u8 ln = 0u;
-                    const OptSym* osym = find_opt_sym(nm, ln);
+                    const OptSym* osym = find_opt_sym(rest, ln);
                     if (!osym || osym->regOff == 0xFFFFu) continue;
                     ub.srcSpace = static_cast<u8>(UniformSpace::RegSlab);
                     ub.srcOff   = static_cast<u16>(osym->regOff + ln);
@@ -3165,70 +3342,53 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
                     else if (osym->compCount == 4u) ub.compType = static_cast<u8>(UniformComp::Vec4);
                     else if (osym->compCount == 2u) ub.compType = static_cast<u8>(UniformComp::Vec2);
                     else ub.compType = static_cast<u8>(UniformComp::Float);
-                } else if (std::strncmp(v, "scr:", 4) == 0 || std::strncmp(v, "scr_vec2:", 9) == 0 ||
-                           std::strncmp(v, "scr_vec4:", 9) == 0 || std::strncmp(v, "scr_vec4_arr:", 13) == 0) {
+                } else if (pfxH == fnv1a_32_norm("scr") || pfxH == fnv1a_32_norm("scr_vec2") ||
+                           pfxH == fnv1a_32_norm("scr_vec4") || pfxH == fnv1a_32_norm("scr_vec4_arr")) {
                     ub.srcSpace = static_cast<u8>(UniformSpace::FrameScratch);
-                    const char* nm = v + 4;
-                    if (std::strncmp(v, "scr_vec4_arr:", 13) == 0) {
+                    if (pfxH == fnv1a_32_norm("scr_vec4_arr")) {
                         ub.compType = static_cast<u8>(UniformComp::Vec4Array);
-                        nm = v + 13;
-                        MultiArray<char, 64> sn{};
-                        const char* col = std::strchr(nm, ':');
-                        if (col) {
-                            const usize nl = min<usize>(static_cast<usize>(col - nm), 63u);
-                            std::memcpy(sn.data(), nm, nl); sn[nl] = '\0';
-                            ub.count = static_cast<u16>(max(1, std::atoi(col + 1)));
-                        } else {
-                            std::snprintf(sn.data(), 64u, "%s", nm);
+                        u32 c2 = 0u;
+                        while (c2 < rest.length && rest.data[c2] != ':') ++c2;
+                        if (c2 < rest.length) {
+                            ub.count = static_cast<u16>(max(1, std::atoi(rest.data + c2 + 1u)));
                         }
-                        const ScrSym* ssym = find_scr_sym(sn.data());
+                        const ScrSym* ssym = find_scr_sym(StringSpan{rest.data, c2});
                         if (!ssym) continue;
                         ub.srcOff = ssym->base;
                     } else {
-                        if (std::strncmp(v, "scr_vec2:", 9) == 0) { ub.compType = static_cast<u8>(UniformComp::Vec2); nm = v + 9; }
-                        else if (std::strncmp(v, "scr_vec4:", 9) == 0) { ub.compType = static_cast<u8>(UniformComp::Vec4); nm = v + 9; }
-                        else { ub.compType = static_cast<u8>(UniformComp::Float); nm = v + 4; }
-                        const ScrSym* ssym = find_scr_sym(nm);
+                        if (pfxH == fnv1a_32_norm("scr_vec2")) ub.compType = static_cast<u8>(UniformComp::Vec2);
+                        else if (pfxH == fnv1a_32_norm("scr_vec4")) ub.compType = static_cast<u8>(UniformComp::Vec4);
+                        else ub.compType = static_cast<u8>(UniformComp::Float);
+                        const ScrSym* ssym = find_scr_sym(rest);
                         if (!ssym) continue;
                         ub.srcOff = ssym->base;
                     }
-                } else if (std::strncmp(v, "builtin:", 8) == 0) {
+                } else if (pfxH == fnv1a_32_norm("builtin")) {
                     ub.srcSpace = static_cast<u8>(UniformSpace::Builtin);
-                    const char* bn = v + 8;
-                    if (std::strcmp(bn, "inv_res") == 0)             { ub.srcOff = static_cast<u16>(BuiltinUniform::InvRes);       ub.compType = static_cast<u8>(UniformComp::Vec2); }
-                    else if (std::strcmp(bn, "res") == 0)            { ub.srcOff = static_cast<u16>(BuiltinUniform::Res);          ub.compType = static_cast<u8>(UniformComp::Vec2); }
-                    else if (std::strcmp(bn, "vp_ratio") == 0)       { ub.srcOff = static_cast<u16>(BuiltinUniform::VpRatio);      ub.compType = static_cast<u8>(UniformComp::Vec2); }
-                    else if (std::strcmp(bn, "in0_texel") == 0)      { ub.srcOff = static_cast<u16>(BuiltinUniform::In0Texel);     ub.compType = static_cast<u8>(UniformComp::Vec2); }
-                    else if (std::strcmp(bn, "axis_h") == 0)         { ub.srcOff = static_cast<u16>(BuiltinUniform::AxisStepH);    ub.compType = static_cast<u8>(UniformComp::Vec2); }
-                    else if (std::strcmp(bn, "axis_v") == 0)         { ub.srcOff = static_cast<u16>(BuiltinUniform::AxisStepV);    ub.compType = static_cast<u8>(UniformComp::Vec2); }
-                    else if (std::strcmp(bn, "ortho_half") == 0)     { ub.srcOff = static_cast<u16>(BuiltinUniform::OrthoHalf);    ub.compType = static_cast<u8>(UniformComp::Vec2); }
-                    else if (std::strcmp(bn, "inv_ortho_half") == 0) { ub.srcOff = static_cast<u16>(BuiltinUniform::InvOrthoHalf); ub.compType = static_cast<u8>(UniformComp::Vec2); }
-                    else if (std::strcmp(bn, "const_white") == 0)    { ub.srcOff = static_cast<u16>(BuiltinUniform::ConstWhite);   ub.compType = static_cast<u8>(UniformComp::Vec4); }
-                    else if (std::strcmp(bn, "time") == 0)           { ub.srcOff = static_cast<u16>(BuiltinUniform::TimeSec);      ub.compType = static_cast<u8>(UniformComp::Float); }
-                    else if (std::strcmp(bn, "env") == 0)            { ub.srcOff = static_cast<u16>(BuiltinUniform::Env);          ub.compType = static_cast<u8>(UniformComp::Float); }
-                    else if (std::strncmp(bn, "const_int:", 10) == 0) {
-                        ub.srcOff = static_cast<u16>(BuiltinUniform::ConstInt);
-                        ub.compType = static_cast<u8>(UniformComp::Int);
-                        ub.extra = static_cast<u16>(std::atoi(bn + 10));
-                    } else if (std::strncmp(bn, "step_x:", 7) == 0) {
-                        const ScrSym* ssym = find_scr_sym(bn + 7);
-                        if (!ssym) continue;
-                        ub.srcOff = static_cast<u16>(BuiltinUniform::In0TexelX_MulScratch);
-                        ub.compType = static_cast<u8>(UniformComp::Float);
-                        ub.extra = ssym->base;
-                    } else if (std::strncmp(bn, "loop_step_y:", 12) == 0) {
-                        const ScrSym* ssym = find_scr_sym(bn + 12);
-                        if (!ssym) continue;
-                        ub.srcOff = static_cast<u16>(BuiltinUniform::LoopSrcTexelY_MulScr);
-                        ub.compType = static_cast<u8>(UniformComp::Float);
-                        ub.extra = ssym->base;
-                    } else if (std::strncmp(bn, "mip0_step_y:", 12) == 0) {
-                        const ScrSym* ssym = find_scr_sym(bn + 12);
-                        if (!ssym) continue;
-                        ub.srcOff = static_cast<u16>(BuiltinUniform::Mip0TexelY_MulScratch);
-                        ub.compType = static_cast<u8>(UniformComp::Float);
-                        ub.extra = ssym->base;
-                    } else continue;
+                    u32 c2 = 0u;
+                    while (c2 < rest.length && rest.data[c2] != ':') ++c2;
+                    if (c2 == rest.length) {
+                        const u64 be = probe_hash_lut_raw<32>(kBuiltinUniformLut, fnv1a_32_norm_n(rest.data, rest.length));
+                        if (be == 0ULL) continue;
+                        ub.srcOff   = static_cast<u16>(be & 0xFFu);
+                        ub.compType = static_cast<u8>((be >> 8) & 0xFFu);
+                    } else {
+                        const u32 bPfx = fnv1a_32_norm_n(rest.data, c2);
+                        const StringSpan bArg{rest.data + c2 + 1u, rest.length - c2 - 1u};
+                        if (bPfx == fnv1a_32_norm("const_int")) {
+                            ub.srcOff   = static_cast<u16>(BuiltinUniform::ConstInt);
+                            ub.compType = static_cast<u8>(UniformComp::Int);
+                            ub.extra    = static_cast<u16>(std::atoi(bArg.data));
+                        } else if (bPfx == fnv1a_32_norm("step_x") || bPfx == fnv1a_32_norm("loop_step_y") || bPfx == fnv1a_32_norm("mip0_step_y")) {
+                            const ScrSym* ssym = find_scr_sym(bArg);
+                            if (!ssym) continue;
+                            ub.srcOff = (bPfx == fnv1a_32_norm("step_x")) ? static_cast<u16>(BuiltinUniform::In0TexelX_MulScratch)
+                                      : (bPfx == fnv1a_32_norm("loop_step_y")) ? static_cast<u16>(BuiltinUniform::LoopSrcTexelY_MulScr)
+                                      : static_cast<u16>(BuiltinUniform::Mip0TexelY_MulScratch);
+                            ub.compType = static_cast<u8>(UniformComp::Float);
+                            ub.extra    = ssym->base;
+                        } else continue;
+                    }
                 } else continue;
 
                 if (uniformBindUsed_ + 1u > uniformBinds_.capacity()) uniformBinds_.ensure_zeroed(uniformBindUsed_ + 1u);
@@ -3254,14 +3414,14 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
                 PassNode hdr{};
                 hdr.vsPassIdx = 0xFFFFu; hdr.fsPassIdx = 0xFFFFu;
                 hdr.outRefW = 0xFFu; hdr.outRefH = 0xFFu; hdr.altCondBit = 0xFFu;
-                MultiArray<char, 64> dirB{}, cntB{};
-                u32 dS = 0u, dE = 0u;
+                MultiArray<char, 64> cntB{};
+                u32 dS = 0u, dE = 0u, cntLen = 0u;
                 hdr.execKind = static_cast<u8>(PassExecKind::LoopUp);
-                if (jr.field(lS, "dir", dS, dE) && jr.readStringValue(dS, dE, dirB.data(), 32u) && std::strcmp(dirB.data(), "down") == 0) {
+                if (jr.field(lS, "dir", dS, dE) && jr.hash_canon_value(dS, dE) == fnv1a_32_norm("down")) {
                     hdr.execKind = static_cast<u8>(PassExecKind::LoopDown);
                 }
-                if (jr.field(lS, "count", dS, dE) && jr.readStringValue(dS, dE, cntB.data(), 64u)) {
-                    if (const ScrSym* ssym = find_scr_sym(cntB.data())) hdr.loopRegIdx = static_cast<u8>(ssym->base);
+                if (jr.field(lS, "count", dS, dE) && jr.readStringValue(dS, dE, cntB.data(), 64u, cntLen)) {
+                    if (const ScrSym* ssym = find_scr_sym(StringSpan{cntB.data(), cntLen})) hdr.loopRegIdx = static_cast<u8>(ssym->base);
                 }
                 const u32 hdrIdx = passNodeUsed_;
                 if (passNodeUsed_ + 1u > passNodes_.capacity()) passNodes_.ensure_zeroed(passNodeUsed_ + 1u);
@@ -3294,14 +3454,9 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
     u32 dS = 0u, dE = 0u;
     if (jr.field(rootPos, "domains", dS, dE) && jr.isArray(dS, dE)) {
         u32 dp = dS + 1u, ds = 0u, de = 0u;
-        MultiArray<char, 16> db{};
         while (jr.nextArrayValue(dp, dE, ds, de)) {
-            if (!jr.readStringValue(ds, de, db.data(), 16u)) continue;
-            if (std::strcmp(db.data(), "D1") == 0) domBits |= effect_algebra::DOM_D1_BOUNDED;
-            else if (std::strcmp(db.data(), "D2") == 0) domBits |= effect_algebra::DOM_D2_HALO;
-            else if (std::strcmp(db.data(), "D3") == 0) domBits |= effect_algebra::DOM_D3_SPARSE;
-            else if (std::strcmp(db.data(), "D4") == 0) domBits |= effect_algebra::DOM_D4_MULTISCALE;
-            else if (std::strcmp(db.data(), "D5") == 0) domBits |= effect_algebra::DOM_D5_TEMPORAL;
+            const u8 dIdx = probe_hash_lut<16>(kDomainLut, jr.hash_canon_value(ds, de), 0xFFu);
+            if (dIdx < 5u) domBits |= kDomainMasks[dIdx];
         }
     }
     if (domBits == 0ULL) domBits = effect_algebra::DOM_D2_HALO | effect_algebra::DOM_D4_MULTISCALE;
@@ -3312,7 +3467,7 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
         effect_algebra::KERNEL_ORD_EXTERNAL
     );
 
-    const u32 schemaNameOff = alloc_name(idBuf.data(), static_cast<u32>(std::strlen(idBuf.data())));
+    const u32 schemaNameOff = alloc_name(idBuf.data(), idLen);
     EffectSchema& sc = schemas_[schemaId];
     sc = EffectSchema{};
     sc.algebraWord    = algWord;
@@ -3342,6 +3497,12 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
     sc.stageMeta      = 0xFFFFFFFFu;
     sc.schemaRevision = generation_ + 1u;
 
+    for (u16 pi = 0u; pi < storedParams; ++pi) {
+        param_dir_index_option(schemaId, static_cast<u16>(paramBegin + pi), paramBegin);
+    }
+    for (u32 ai = 0u; ai < pendingAliasCnt; ++ai) {
+        param_dir_index_alias(schemaId, pendingAliasHash[ai], pendingAliasSlot[ai], paramBegin);
+    }
     dir_insert(effectHash, schemaId);
     for (u32 i = 0u; i < aliasCnt; ++i) dir_insert(aliasHashes[i], schemaId);
     ++generation_;
@@ -3351,18 +3512,6 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
 u16 EffectRegistry::ensure_builtin(u32 canonHash) noexcept {
     if (canonHash == 0u) return 0u;
     if (const u16 existing = find_by_hash(canonHash); existing != 0u) return existing;
-
-    auto addParamAlias = [&](u16 sid, const char* canonKey, const char* aliasKey) noexcept {
-        const EffectSchema& sc = schemas_[sid];
-        const u32 kh = fnv1a_canon(canonKey);
-        for (u32 pi = sc.paramBegin; pi < static_cast<u32>(sc.paramBegin) + sc.paramCount; ++pi) {
-            if (params_[pi].nameHash == kh || params_[pi].uniformHash == kh) {
-                if (paramAliasUsed_ + 1u > paramAliases_.capacity()) paramAliases_.ensure_zeroed(paramAliasUsed_ + 1u);
-                paramAliases_[paramAliasUsed_++] = {{ fnv1a_canon(aliasKey), (static_cast<u32>(sid) << 16) | static_cast<u16>(pi) }};
-                break;
-            }
-        }
-    };
 
     // 1. Unified Surface Projection Built-in — Central Projection (Phép Chiếu Xuyên Tâm):
     //    Law: P'(P) = C + ((A + B) / A) * (P - C) + offset (invisible math center C; crisp 1:1 solid projection, NEVER blurred!)
@@ -3408,14 +3557,14 @@ u16 EffectRegistry::ensure_builtin(u32 canonHash) noexcept {
             static_cast<u32>(sizeof(kBuiltinProjectionGlsl) - 1u));
         if (sid != 0u) {
             bind_alias(sid, kProjH2);
-            addParamAlias(sid, "a",          "distance_a");
-            addParamAlias(sid, "a",          "dist_a");
-            addParamAlias(sid, "b",          "distance_b");
-            addParamAlias(sid, "b",          "dist_b");
-            addParamAlias(sid, "offset",     "off");
-            addParamAlias(sid, "offset",     "shift");
-            addParamAlias(sid, "color",      "tint");
-            addParamAlias(sid, "layer_mode", "mode");
+            bind_param_alias(sid, fnv1a_canon("a"),          fnv1a_canon("distance_a"));
+            bind_param_alias(sid, fnv1a_canon("a"),          fnv1a_canon("dist_a"));
+            bind_param_alias(sid, fnv1a_canon("b"),          fnv1a_canon("distance_b"));
+            bind_param_alias(sid, fnv1a_canon("b"),          fnv1a_canon("dist_b"));
+            bind_param_alias(sid, fnv1a_canon("offset"),     fnv1a_canon("off"));
+            bind_param_alias(sid, fnv1a_canon("offset"),     fnv1a_canon("shift"));
+            bind_param_alias(sid, fnv1a_canon("color"),      fnv1a_canon("tint"));
+            bind_param_alias(sid, fnv1a_canon("layer_mode"), fnv1a_canon("mode"));
         }
         return sid;
     }
@@ -3462,13 +3611,13 @@ u16 EffectRegistry::ensure_builtin(u32 canonHash) noexcept {
         if (sid != 0u) {
             bind_alias(sid, kShadH2);
             bind_alias(sid, kShadH3);
-            addParamAlias(sid, "offset",     "off");
-            addParamAlias(sid, "offset",     "shift");
-            addParamAlias(sid, "blur",       "radius");
-            addParamAlias(sid, "blur",       "softness");
-            addParamAlias(sid, "color",      "tint");
-            addParamAlias(sid, "color",      "shadCol");
-            addParamAlias(sid, "layer_mode", "mode");
+            bind_param_alias(sid, fnv1a_canon("offset"),     fnv1a_canon("off"));
+            bind_param_alias(sid, fnv1a_canon("offset"),     fnv1a_canon("shift"));
+            bind_param_alias(sid, fnv1a_canon("blur"),       fnv1a_canon("radius"));
+            bind_param_alias(sid, fnv1a_canon("blur"),       fnv1a_canon("softness"));
+            bind_param_alias(sid, fnv1a_canon("color"),      fnv1a_canon("tint"));
+            bind_param_alias(sid, fnv1a_canon("color"),      fnv1a_canon("shadCol"));
+            bind_param_alias(sid, fnv1a_canon("layer_mode"), fnv1a_canon("mode"));
         }
         return sid;
     }
@@ -3512,6 +3661,267 @@ u16 EffectRegistry::ensure_builtin(u32 canonHash) noexcept {
         return register_glsl(
             "css_blur_1d", 0u, kBuiltinBlur1DGlsl,
             static_cast<u32>(sizeof(kBuiltinBlur1DGlsl) - 1u));
+    }
+
+    // 4. Axiom G1: Linear-Projection Level-Set & Boundary-Distribution Operator (`field_transfer`)
+    //    1:1 algebraic mirror of law::eval_field_transfer in native/property/law.h.
+    //    Unifies: Threshold/Ink Stamp, Duotone, Levels, Luma-to-Alpha, Inv-Luma-to-Alpha,
+    //    Alpha Erosion, Burning/Glowing Edge Dissolve, and Contour Rim with ZERO hardcode!
+    static constexpr u32 kTrH0 = fnv1a_canon("field_transfer");
+    static constexpr u32 kTrH1 = fnv1a_canon("transfer");
+    static constexpr u32 kTrH2 = fnv1a_canon("luma_transfer");
+    static constexpr u32 kTrH3 = fnv1a_canon("level_set");
+    if (canonHash == kTrH0 || canonHash == kTrH1 || canonHash == kTrH2 || canonHash == kTrH3) {
+        static constexpr const char kBuiltinFieldTransferGlsl[] =
+            "//@fx name=field_transfer abi=COLOR scalars_first alias=transfer\n"
+            "//@param _threshold    float default=0.5                 alias=threshold\n"
+            "//@param _softness     float default=0.5                 alias=softness\n"
+            "//@param _edge_width   float default=0.0                 alias=edge_width\n"
+            "//@param _bias         float default=0.0                 alias=bias\n"
+            "//@param _preserve_rgb float default=0.0                 alias=preserve_rgb\n"
+            "//@param _alpha_mode   float default=0.0                 alias=alpha_mode\n"
+            "//@param _smooth       float default=0.0                 alias=smooth\n"
+            "//@param _src_alpha    float default=1.0                 alias=src_alpha\n"
+            "//@param _noise_amp    float default=0.0                 alias=noise_amp\n"
+            "//@param _noise_scale  float default=12.0                alias=noise_scale\n"
+            "//@param _noise_seed   float default=0.0                 alias=noise_seed\n"
+            "//@param _edge_gain    float default=1.0                 alias=edge_gain\n"
+            "//@param _weights      vec4  default=0.2126,0.7152,0.0722,0.0 alias=weights\n"
+            "//@param _low_color    vec4  default=0.0,0.0,0.0,1.0     alias=low_color\n"
+            "//@param _high_color   vec4  default=1.0,1.0,1.0,1.0     alias=high_color\n"
+            "//@param _edge_color   vec4  default=0.0,0.0,0.0,0.0     alias=edge_color\n"
+            "#ifdef FRAGMENT\n"
+            "#version 300 es\n"
+            "precision highp float;\n"
+            "uniform float _threshold;\n"
+            "uniform float _softness;\n"
+            "uniform float _edge_width;\n"
+            "uniform float _bias;\n"
+            "uniform float _preserve_rgb;\n"
+            "uniform float _alpha_mode;\n"
+            "uniform float _smooth;\n"
+            "uniform float _src_alpha;\n"
+            "uniform float _noise_amp;\n"
+            "uniform float _noise_scale;\n"
+            "uniform float _noise_seed;\n"
+            "uniform float _edge_gain;\n"
+            "uniform vec4  _weights;\n"
+            "uniform vec4  _low_color;\n"
+            "uniform vec4  _high_color;\n"
+            "uniform vec4  _edge_color;\n"
+            "in highp vec2 vs_TEXCOORD0;\n"
+            "layout(location = 0) out highp vec4 SV_Target0;\n"
+            "void main() {\n"
+            "    vec4 col = SV_Target0;\n"
+            "    float a = clamp(col.a, 0.0, 1.0);\n"
+            "    float hasA = step(1e-5, a);\n"
+            "    vec3 c = clamp(col.rgb * (hasA / max(a, 1e-5)), vec3(0.0), vec3(1.0));\n"
+            "    float nOff = 0.0;\n"
+            "    if (abs(_noise_amp) > 1e-5) {\n"
+            "        vec2 np = vs_TEXCOORD0 * max(_noise_scale, 0.01);\n"
+            "        float n0 = fx_tex_noise(np + vec2(_noise_seed, _noise_seed * 0.71));\n"
+            "        float n1 = fx_tex_noise(np * 2.13 - vec2(_noise_seed * 1.37, _noise_seed * 0.53));\n"
+            "        nOff = _noise_amp * ((n0 * 0.67 + n1 * 0.33) - 0.5);\n"
+            "    }\n"
+            "    float s = clamp(dot(_weights.xyz, c) + _weights.w * a + _bias + nOff, 0.0, 1.0);\n"
+            "    float sig = max(_softness, 1e-5);\n"
+            "    float sm = clamp(_smooth, 0.0, 1.0);\n"
+            "    float q = clamp((s - (_threshold - sig)) / (2.0 * sig), 0.0, 1.0);\n"
+            "    float u = mix(q, q * q * (3.0 - 2.0 * q), sm);\n"
+            "    float hasE = step(1e-5, _edge_width);\n"
+            "    float band = clamp(1.0 - abs(s - _threshold) / max(_edge_width, 1e-5), 0.0, 1.0) * hasE;\n"
+            "    float e = mix(band, band * band * (3.0 - 2.0 * band), sm);\n"
+            "    vec4 ramp = mix(_low_color, _high_color, u);\n"
+            "    vec3 baseRgb = mix(ramp.rgb, c, clamp(_preserve_rgb, 0.0, 1.0));\n"
+            "    float aGate = mix(1.0, a, clamp(_src_alpha, 0.0, 1.0));\n"
+            "    float aOut = clamp(aGate * mix(1.0, ramp.a, clamp(_alpha_mode, 0.0, 1.0)), 0.0, 1.0);\n"
+            "    float aEdge = clamp(aGate * clamp(_edge_color.a * e, 0.0, 1.0), 0.0, 1.0);\n"
+            "    float aFinal = max(aOut, aEdge);\n"
+            "    vec3 outRgb = clamp(baseRgb * aOut + (_edge_color.rgb * max(_edge_gain, 0.0)) * aEdge, vec3(0.0), vec3(1.0));\n"
+            "    SV_Target0 = vec4(outRgb, aFinal);\n"
+            "}\n"
+            "#endif\n";
+        const u16 sid = register_glsl(
+            "field_transfer", kTrH1, kBuiltinFieldTransferGlsl,
+            static_cast<u32>(sizeof(kBuiltinFieldTransferGlsl) - 1u));
+        if (sid != 0u) {
+            bind_alias(sid, kTrH2);
+            bind_alias(sid, kTrH3);
+            bind_param_alias(sid, fnv1a_canon("threshold"),  fnv1a_canon("cutoff"));
+            bind_param_alias(sid, fnv1a_canon("softness"),   fnv1a_canon("feather"));
+            bind_param_alias(sid, fnv1a_canon("edge_width"), fnv1a_canon("rim_width"));
+            bind_param_alias(sid, fnv1a_canon("low_color"),  fnv1a_canon("dark_color"));
+            bind_param_alias(sid, fnv1a_canon("high_color"), fnv1a_canon("light_color"));
+            bind_param_alias(sid, fnv1a_canon("edge_color"), fnv1a_canon("rim_color"));
+            bind_param_alias(sid, fnv1a_canon("edge_gain"),  fnv1a_canon("rim_gain"));
+        }
+        return sid;
+    }
+
+    // 5. Axiom G2: Chromatic Subspace Metric & Selective Partition Operator (`chroma_gate`)
+    //    1:1 algebraic mirror of law::eval_chroma_gate in native/property/law.h.
+    //    Unifies: Selective Color (B&W + isolated hue), Chroma Key (green/blue screen),
+    //    Color Replacement, and Chromatic Alpha Matte with ZERO hardcode!
+    static constexpr u32 kCgH0 = fnv1a_canon("chroma_gate");
+    static constexpr u32 kCgH1 = fnv1a_canon("color_gate");
+    static constexpr u32 kCgH2 = fnv1a_canon("selective_color");
+    static constexpr u32 kCgH3 = fnv1a_canon("chroma_key");
+    if (canonHash == kCgH0 || canonHash == kCgH1 || canonHash == kCgH2 || canonHash == kCgH3) {
+        static constexpr const char kBuiltinChromaGateGlsl[] =
+            "//@fx name=chroma_gate abi=COLOR scalars_first alias=color_gate\n"
+            "//@param _tolerance   float default=0.30            alias=tolerance\n"
+            "//@param _softness    float default=0.10            alias=softness\n"
+            "//@param _min_chroma  float default=0.15            alias=min_chroma\n"
+            "//@param _angular     float default=1.0             alias=angular\n"
+            "//@param _invert      float default=0.0             alias=invert\n"
+            "//@param _match_alpha float default=1.0             alias=match_alpha\n"
+            "//@param _other_alpha float default=1.0             alias=other_alpha\n"
+            "//@param _other_desat float default=1.0             alias=other_desat\n"
+            "//@param _match_gain  float default=1.0             alias=match_gain\n"
+            "//@param _key_color   vec3  default=1.0,0.0,0.0     alias=key_color\n"
+            "//@param _match_color vec4  default=0.0,0.0,0.0,0.0 alias=match_color\n"
+            "//@param _other_color vec4  default=0.0,0.0,0.0,0.0 alias=other_color\n"
+            "#ifdef FRAGMENT\n"
+            "#version 300 es\n"
+            "precision highp float;\n"
+            "uniform float _tolerance;\n"
+            "uniform float _softness;\n"
+            "uniform float _min_chroma;\n"
+            "uniform float _angular;\n"
+            "uniform float _invert;\n"
+            "uniform float _match_alpha;\n"
+            "uniform float _other_alpha;\n"
+            "uniform float _other_desat;\n"
+            "uniform float _match_gain;\n"
+            "uniform vec3  _key_color;\n"
+            "uniform vec4  _match_color;\n"
+            "uniform vec4  _other_color;\n"
+            "in highp vec2 vs_TEXCOORD0;\n"
+            "layout(location = 0) out highp vec4 SV_Target0;\n"
+            "void main() {\n"
+            "    vec4 col = SV_Target0;\n"
+            "    float a = clamp(col.a, 0.0, 1.0);\n"
+            "    float hasA = step(1e-5, a);\n"
+            "    vec3 c = clamp(col.rgb * (hasA / max(a, 1e-5)), vec3(0.0), vec3(1.0));\n"
+            "    float dEuc = length(c - _key_color);\n"
+            "    float cosA = dot(c, _key_color) / max(length(c) * length(_key_color), 1e-5);\n"
+            "    float dAng = clamp(1.0 - cosA, 0.0, 1.0);\n"
+            "    float dist = mix(dEuc, dAng, clamp(_angular, 0.0, 1.0));\n"
+            "    float chroma = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));\n"
+            "    float sig = max(_softness, 1e-5);\n"
+            "    float qd = clamp((dist - (_tolerance - sig)) / (2.0 * sig), 0.0, 1.0);\n"
+            "    float qs = clamp((chroma - (_min_chroma - sig)) / (2.0 * sig), 0.0, 1.0);\n"
+            "    float gd = 1.0 - qd * qd * (3.0 - 2.0 * qd);\n"
+            "    float gs = qs * qs * (3.0 - 2.0 * qs);\n"
+            "    float mu0 = gd * gs;\n"
+            "    float mu = mix(mu0, 1.0 - mu0, clamp(_invert, 0.0, 1.0));\n"
+            "    vec3 inRgb = mix(clamp(c * max(_match_gain, 0.0), vec3(0.0), vec3(1.0)), _match_color.rgb, clamp(_match_color.a, 0.0, 1.0));\n"
+            "    float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));\n"
+            "    vec3 dRgb = mix(c, vec3(luma), clamp(_other_desat, 0.0, 1.0));\n"
+            "    vec3 outRgb = mix(dRgb, _other_color.rgb, clamp(_other_color.a, 0.0, 1.0));\n"
+            "    vec3 finRgb = clamp(mix(outRgb, inRgb, mu), vec3(0.0), vec3(1.0));\n"
+            "    float finA = a * clamp(mix(clamp(_other_alpha, 0.0, 1.0), clamp(_match_alpha, 0.0, 1.0), mu), 0.0, 1.0);\n"
+            "    SV_Target0 = vec4(finRgb * finA, finA);\n"
+            "}\n"
+            "#endif\n";
+        const u16 sid = register_glsl(
+            "chroma_gate", kCgH1, kBuiltinChromaGateGlsl,
+            static_cast<u32>(sizeof(kBuiltinChromaGateGlsl) - 1u));
+        if (sid != 0u) {
+            bind_alias(sid, kCgH2);
+            bind_alias(sid, kCgH3);
+            bind_param_alias(sid, fnv1a_canon("key_color"),   fnv1a_canon("key"));
+            bind_param_alias(sid, fnv1a_canon("key_color"),   fnv1a_canon("color"));
+            bind_param_alias(sid, fnv1a_canon("tolerance"),   fnv1a_canon("radius"));
+            bind_param_alias(sid, fnv1a_canon("softness"),    fnv1a_canon("feather"));
+            bind_param_alias(sid, fnv1a_canon("other_desat"), fnv1a_canon("desaturate"));
+        }
+        return sid;
+    }
+
+    // 6. Axiom G3: Affine Vector-Field Directional Convolution (`affine_blur`)
+    //    1:1 algebraic mirror of law::eval_affine_field + law::eval_gaussian_weight in law.h.
+    //    Unifies: Linear Motion / Whip-Pan Blur, Radial Zoom Blur, Spin Blur,
+    //    Spiral Vortex Blur, and Optical Chromatic Dispersion Streaks with ZERO hardcode!
+    static constexpr u32 kAbH0 = fnv1a_canon("affine_blur");
+    static constexpr u32 kAbH1 = fnv1a_canon("field_blur");
+    static constexpr u32 kAbH2 = fnv1a_canon("directional_blur");
+    static constexpr u32 kAbH3 = fnv1a_canon("radial_blur");
+    static constexpr u32 kAbH4 = fnv1a_canon("motion_blur");
+    static constexpr u32 kAbH5 = fnv1a_canon("spin_blur");
+    if (canonHash == kAbH0 || canonHash == kAbH1 || canonHash == kAbH2 ||
+        canonHash == kAbH3 || canonHash == kAbH4 || canonHash == kAbH5) {
+        static constexpr const char kBuiltinAffineBlurGlsl[] =
+            "//@fx name=affine_blur abi=SAMPLE D2 alias=field_blur\n"
+            "//@param _radial     float default=0.0     alias=radial\n"
+            "//@param _spin       float default=0.0     alias=spin\n"
+            "//@param _dispersion float default=0.0     alias=dispersion\n"
+            "//@param _sigma      float default=0.45    alias=sigma\n"
+            "//@param _edge_clamp float default=1.0     alias=edge_clamp\n"
+            "//@param _dir        vec2  default=0.0,0.0 alias=dir\n"
+            "//@param _center     vec2  default=0.5,0.5 alias=center\n"
+            "#ifdef FRAGMENT\n"
+            "uniform sampler2D _SourceTex;\n"
+            "uniform vec4 _SourceTex_TexelSize;\n"
+            "uniform float _radial;\n"
+            "uniform float _spin;\n"
+            "uniform float _dispersion;\n"
+            "uniform float _sigma;\n"
+            "uniform float _edge_clamp;\n"
+            "uniform vec2 _dir;\n"
+            "uniform vec2 _center;\n"
+            "void main() {\n"
+            "    vec2 uv = vs_TEXCOORD0;\n"
+            "    vec2 r = uv - _center;\n"
+            "    vec2 v = _dir * _SourceTex_TexelSize.xy + _radial * r + _spin * vec2(-r.y, r.x);\n"
+            "    float ec = clamp(_edge_clamp, 0.0, 1.0);\n"
+            "    if (dot(v, v) < 1e-10) {\n"
+            "        vec2 inB = step(vec2(0.0), uv) * step(uv, vec2(1.0));\n"
+            "        float m = mix(inB.x * inB.y, 1.0, ec);\n"
+            "        SV_Target0 = texture(_SourceTex, clamp(uv, vec2(0.0), vec2(1.0))) * m;\n"
+            "        return;\n"
+            "    }\n"
+            "    float sig = max(_sigma, 0.05);\n"
+            "    float inv2s2 = 1.0 / (2.0 * sig * sig);\n"
+            "    vec4 acc = vec4(0.0);\n"
+            "    float wSum = 0.0;\n"
+            "    bool hasDisp = abs(_dispersion) > 1e-5;\n"
+            "    for (int i = -8; i <= 8; ++i) {\n"
+            "        float s = float(i) * 0.125;\n"
+            "        float w = exp(-(s * s) * inv2s2);\n"
+            "        vec2 q = uv + v * s;\n"
+            "        vec2 inB = step(vec2(0.0), q) * step(q, vec2(1.0));\n"
+            "        float m = mix(inB.x * inB.y, 1.0, ec);\n"
+            "        vec4 smp = texture(_SourceTex, clamp(q, vec2(0.0), vec2(1.0))) * m;\n"
+            "        if (hasDisp) {\n"
+            "            vec2 qR = uv + v * (s + _dispersion);\n"
+            "            vec2 qB = uv + v * (s - _dispersion);\n"
+            "            vec2 bR = step(vec2(0.0), qR) * step(qR, vec2(1.0));\n"
+            "            vec2 bB = step(vec2(0.0), qB) * step(qB, vec2(1.0));\n"
+            "            smp.r = texture(_SourceTex, clamp(qR, vec2(0.0), vec2(1.0))).r * mix(bR.x * bR.y, 1.0, ec);\n"
+            "            smp.b = texture(_SourceTex, clamp(qB, vec2(0.0), vec2(1.0))).b * mix(bB.x * bB.y, 1.0, ec);\n"
+            "        }\n"
+            "        acc += smp * w;\n"
+            "        wSum += w;\n"
+            "    }\n"
+            "    SV_Target0 = acc / max(wSum, 1e-5);\n"
+            "}\n"
+            "#endif\n";
+        const u16 sid = register_glsl(
+            "affine_blur", kAbH1, kBuiltinAffineBlurGlsl,
+            static_cast<u32>(sizeof(kBuiltinAffineBlurGlsl) - 1u));
+        if (sid != 0u) {
+            bind_alias(sid, kAbH2);
+            bind_alias(sid, kAbH3);
+            bind_alias(sid, kAbH4);
+            bind_alias(sid, kAbH5);
+            bind_param_alias(sid, fnv1a_canon("dir"),        fnv1a_canon("velocity"));
+            bind_param_alias(sid, fnv1a_canon("dir"),        fnv1a_canon("direction"));
+            bind_param_alias(sid, fnv1a_canon("radial"),     fnv1a_canon("zoom"));
+            bind_param_alias(sid, fnv1a_canon("spin"),       fnv1a_canon("rotation"));
+            bind_param_alias(sid, fnv1a_canon("dispersion"), fnv1a_canon("chromatic"));
+        }
+        return sid;
     }
     return 0u;
 }

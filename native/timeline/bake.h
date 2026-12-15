@@ -114,7 +114,8 @@ inline void sync_slot_style(
 
 template <law::Bitset Mask>
 [[nodiscard]] inline u64 compute_varying_mask(const Scene<Mask>& scene, u32 slot) noexcept {
-    const u32 s = scene.clamp_slot(slot);
+    assert(slot < scene.capacity_slots());
+    const u32 s = slot;
     const Item& it = scene.items[s];
     if (it.type == MediaType::None) return 0ULL;
     u64 vMask = 0ULL;
@@ -199,7 +200,8 @@ template <law::Bitset Mask>
     const TextBlock& activeBlk,
     u32 slot
 ) noexcept {
-    const u32 s = scene.clamp_slot(slot);
+    assert(slot < scene.capacity_slots());
+    const u32 s = slot;
     const Item& it = scene.items[s];
     if (it.type == MediaType::None) return 0ULL;
     const auto& sl = regime.slots[s];
@@ -235,7 +237,8 @@ template <law::Bitset Mask>
 template <law::Bitset Mask>
 inline void bake_slot_occlusion(const Scene<Mask>& scene, Regime<Mask>& regime, u32 slot) noexcept {
     using R = Regime<Mask>;
-    const u32 s = scene.clamp_slot(slot);
+    assert(slot < scene.capacity_slots());
+    const u32 s = slot;
     const Item& it = scene.items[s];
     regime.row(R::FullBlocker).clear_bit(s);
     auto& sl          = regime.slots[s];
@@ -247,13 +250,14 @@ inline void bake_slot_occlusion(const Scene<Mask>& scene, Regime<Mask>& regime, 
 
     const Spec* sp             = scene.specs.at(s);
     const bool isProj          = (sp != nullptr) && sp->has_project();
+    const bool needsBg         = (sp != nullptr) && sp->needs_backdrop();
     const bool noKfVary        = (sl.varyingProps == 0u);
     const bool noRotation      = (it.rotateDeg == 0.0f && it.spinSpeed == 0.0f);
     const Surface* sf          = scene.surfaces.find(s);
     const bool noSurfaceAlpha  = !sf || !surf::has_alpha_cut(*sf);
     const float baseOpacity    = scene.blocks[s].template get_value<float, text_reg::OPACITY>();
     const bool solidColorOpaque = (it.type != MediaType::Background) || ((it.resourceId >> 24) == 255u);
-    const bool canOcclude      = !isProj && noKfVary && noRotation && noSurfaceAlpha && solidColorOpaque &&
+    const bool canOcclude      = !isProj && !needsBg && noKfVary && noRotation && noSurfaceAlpha && solidColorOpaque &&
                                  (baseOpacity >= OPACITY_OPAQUE_MIN) &&
                                  (it.type != MediaType::Text) && (it.type != MediaType::Path);
     const Rect<float>& aabb    = sl.aabb;
@@ -284,7 +288,8 @@ inline void bake_slot(
 ) noexcept {
     using S = Scene<Mask>;
     using R = Regime<Mask>;
-    const u32 s = scene.clamp_slot(slot);
+    assert(slot < scene.capacity_slots());
+    const u32 s = slot;
     for (u32 m = 0u; m < TRACK_MODE_NB; ++m)     regime.row(R::ModeBase, m).clear_bit(s);
     for (u32 n = 0u; n < DYNAMIC_NATURE_NB; ++n) regime.row(R::NatureBase, n).clear_bit(s);
     for (u32 a = 0u; a < DYNAMIC_AXIS_NB; ++a)   regime.row(R::AxisBase, a).clear_bit(s);
@@ -838,6 +843,7 @@ template <law::Bitset Mask>
     u32 best = static_cast<u32>(S::BG_SENTINEL);
     i64 bestKey = -1;
     bb.for_each_active([&](u32 s) {
+        if (const Spec* sp = scene.specs.at(s); sp && sp->is_adjustment()) return;
         const i64 key  = ((static_cast<i64>(scene.effective_order_key(s)) + Z_INDEX_SORT_BIAS) << S::kSlotBits) | static_cast<i64>(s);
         const i64 take = static_cast<i64>(key > bestKey);
         const i64 m    = -take;
@@ -855,7 +861,8 @@ template <law::Bitset Mask>
     TimePoint winEndMs
 ) noexcept {
     using S = Scene<Mask>;
-    const u32 s    = scene.clamp_slot(slot);
+    assert(slot < scene.capacity_slots());
+    const u32 s    = slot;
     const Item& it = scene.items[s];
     if (it.type == MediaType::None) return false;
     const i64 relStart = winStartMs - it.startMs;
@@ -1414,7 +1421,8 @@ template <law::Bitset Mask>
 inline void erase_slot(Scene<Mask>& scene, Regime<Mask>& regime, u32 slot, u32 batchDepth) noexcept {
     using S = Scene<Mask>;
     using R = Regime<Mask>;
-    const u32 s = scene.clamp_slot(slot);
+    assert(slot < scene.capacity_slots());
+    const u32 s = slot;
     remove_z_slot(scene, regime, slot, batchDepth);
     scene.row(S::Order).clear_bit(slot);
     scene.orderKey[s] = 0;
@@ -1449,6 +1457,7 @@ inline void erase_slot(Scene<Mask>& scene, Regime<Mask>& regime, u32 slot, u32 b
     scene.row(S::Origin).clear_bit(slot);
     scene.row(S::Decomp).clear_bit(slot);
     scene.row(S::DynCurve).clear_bit(slot);
+    scene.row(S::AnimShape).clear_bit(slot);
     scene.defProps[slot].clear();
     scene.kfProps[slot].clear();
     scene.impProps[slot].clear();
@@ -1523,6 +1532,7 @@ inline void stage_slot_keyframe(
     Track& dst = scene.ensure_primary_track(s);
     dst.template bake_from_keyframes<UniversalMedia>(
         scene.kf, staging.data(), newCount, baseM, prevCurve, prevContent, true, stockcut::Mask<u64[1]>(0x7FULL));
+    scene.sync_anim_shape_bit(s);
     scene.bump_slot(s);
 }
 
@@ -1537,6 +1547,7 @@ inline void patch_track_info(
     } else if (tr.count == 0u) {
         tr.count = static_cast<u16>((count <= MAX_KEYFRAMES_PER_SLOT) ? count : MAX_KEYFRAMES_PER_SLOT);
     }
+    scene.sync_anim_shape_bit(s);
     tr.contentMask = contentMask;
     u8 newMeta = static_cast<u8>(tr.meta & ~(TRACK_FLAG_HAS_SPATIAL | TRACK_FLAG_DYNAMIC_CURVE | TRACK_FLAG_HAS_OVERSHOOT));
     if (hasSpatial != 0u || tr.has_any_anim())                   newMeta |= TRACK_FLAG_HAS_SPATIAL;

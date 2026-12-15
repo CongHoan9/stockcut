@@ -580,7 +580,8 @@ inline constexpr u64 kLanesSkew        = pack_lanes4(PROP_SKEW_X,      PROP_SKEW
 inline constexpr u64 kLanesGridCol     = pack_lanes4(PROP_GRID_COLUMN_START, PROP_GRID_COLUMN_END, STANDARD_PROP_COUNT, STANDARD_PROP_COUNT);
 inline constexpr u64 kLanesGridRow     = pack_lanes4(PROP_GRID_ROW_START,    PROP_GRID_ROW_END,    STANDARD_PROP_COUNT, STANDARD_PROP_COUNT);
 
-consteval u64 axis_entry(u8 kind, const char* name, u8 a, u8 b = 0xFu) noexcept {
+template <usize N>
+consteval u64 axis_entry(u8 kind, const char (&name)[N], u8 a, u8 b = 0xFu) noexcept {
     return (static_cast<u64>(fnv1a_32_norm(name)) << 32) |
            (static_cast<u64>(kind) << 16) |
            (1ULL << 8) |
@@ -783,24 +784,19 @@ inline constexpr MultiArray<Bucket, kTableCap> kTable = build_table();
     }
 }
 
-[[nodiscard]] constexpr Id lookup(const char* str) noexcept {
-    if (!str || !*str) return INVALID_PROPERTY_ID;
-    return lookup(StringSpan::from_cstr(str));
-}
-
-constexpr bool verify_table() noexcept {
+consteval bool verify_table() noexcept {
     for (u32 i = 0u; i < STANDARD_PROP_COUNT; ++i) {
         const auto& s = kSchemas[i];
-        if (s.kebab && lookup(s.kebab) != s.id) return false;
-        if (s.camel && lookup(s.camel) != s.id) return false;
-        if (s.alias && lookup(s.alias) != s.id) return false;
-        if (s.alt   && lookup(s.alt)   != s.id) return false;
+        if (s.kebab && lookup(StringSpan::from_cstr(s.kebab)) != s.id) return false;
+        if (s.camel && lookup(StringSpan::from_cstr(s.camel)) != s.id) return false;
+        if (s.alias && lookup(StringSpan::from_cstr(s.alias)) != s.id) return false;
+        if (s.alt   && lookup(StringSpan::from_cstr(s.alt))   != s.id) return false;
     }
     return true;
 }
 static_assert(verify_table(), "Compile-time LUT kTable must resolve 100% of kSchemas names/aliases");
 
-// Unified Compile-Time Root Dispatch Tables (0 switch, 0 new structs!)
+// Unified Compile-Time Root Dispatch Tables (Axiom H3 shared build_hash_lut!)
 // Packed u64 entry: [63..32]=hash, [15..8]=mode (0=axisDecode, 1=sizeProp, 2=borderInfix), [7..0]=tableIdx/propKey
 inline constexpr MultiArray<u64, 13> kRootLanesExt = {{
     kLanesPadding, kLanesMargin, kLanesInset, kLanesBorder,
@@ -811,64 +807,31 @@ inline constexpr MultiArray<u8, 13> kRootAxisKind = {{
     0u, 0u, 0u, 0u, 0u, 1u, 2u, 2u, 2u, 2u, 2u, 3u, 3u
 }};
 
-consteval MultiArray<u64, 32> build_root2_lut() noexcept {
-    constexpr MultiArray<u64, 8> kRaw = {{
-        (static_cast<u64>(fnv1a_32_norm("border_width"))  << 32) | (0ULL << 8) | 4ULL,
-        (static_cast<u64>(fnv1a_32_norm("border_radius")) << 32) | (0ULL << 8) | 5ULL,
-        (static_cast<u64>(fnv1a_32_norm("grid_column"))   << 32) | (0ULL << 8) | 11ULL,
-        (static_cast<u64>(fnv1a_32_norm("grid_row"))      << 32) | (0ULL << 8) | 12ULL,
-        (static_cast<u64>(fnv1a_32_norm("min_inline"))    << 32) | (1ULL << 8) | static_cast<u64>(PROP_MIN_WIDTH),
-        (static_cast<u64>(fnv1a_32_norm("max_inline"))    << 32) | (1ULL << 8) | static_cast<u64>(PROP_MAX_WIDTH),
-        (static_cast<u64>(fnv1a_32_norm("min_block"))     << 32) | (1ULL << 8) | static_cast<u64>(PROP_MIN_HEIGHT),
-        (static_cast<u64>(fnv1a_32_norm("max_block"))     << 32) | (1ULL << 8) | static_cast<u64>(PROP_MAX_HEIGHT)
-    }};
-    MultiArray<u64, 32> tbl{};
-    for (usize i = 0u; i < 8u; ++i) {
-        const u32 h = static_cast<u32>(kRaw[i] >> 32);
-        u32 idx = (h ^ (h >> 16)) & 31u;
-        while (tbl[idx] != 0ULL) idx = (idx + 1u) & 31u;
-        tbl[idx] = kRaw[i] | (1ULL << 16);
-    }
-    return tbl;
-}
+inline constexpr MultiArray<u64, 32> kRoot2Lut = build_hash_lut<32>(MultiArray<u64, 8>{{
+    (static_cast<u64>(fnv1a_32_norm("border_width"))  << 32) | (0ULL << 8) | 4ULL,
+    (static_cast<u64>(fnv1a_32_norm("border_radius")) << 32) | (0ULL << 8) | 5ULL,
+    (static_cast<u64>(fnv1a_32_norm("grid_column"))   << 32) | (0ULL << 8) | 11ULL,
+    (static_cast<u64>(fnv1a_32_norm("grid_row"))      << 32) | (0ULL << 8) | 12ULL,
+    (static_cast<u64>(fnv1a_32_norm("min_inline"))    << 32) | (1ULL << 8) | static_cast<u64>(PROP_MIN_WIDTH),
+    (static_cast<u64>(fnv1a_32_norm("max_inline"))    << 32) | (1ULL << 8) | static_cast<u64>(PROP_MAX_WIDTH),
+    (static_cast<u64>(fnv1a_32_norm("min_block"))     << 32) | (1ULL << 8) | static_cast<u64>(PROP_MIN_HEIGHT),
+    (static_cast<u64>(fnv1a_32_norm("max_block"))     << 32) | (1ULL << 8) | static_cast<u64>(PROP_MAX_HEIGHT)
+}});
 
-consteval MultiArray<u64, 32> build_root1_lut() noexcept {
-    constexpr MultiArray<u64, 12> kRaw = {{
-        (static_cast<u64>(fnv1a_32_norm("padding"))   << 32) | (0ULL << 8) | 0ULL,
-        (static_cast<u64>(fnv1a_32_norm("margin"))    << 32) | (0ULL << 8) | 1ULL,
-        (static_cast<u64>(fnv1a_32_norm("inset"))     << 32) | (0ULL << 8) | 2ULL,
-        (static_cast<u64>(fnv1a_32_norm("radius"))    << 32) | (0ULL << 8) | 5ULL,
-        (static_cast<u64>(fnv1a_32_norm("inline"))    << 32) | (1ULL << 8) | static_cast<u64>(PROP_WIDTH),
-        (static_cast<u64>(fnv1a_32_norm("block"))     << 32) | (1ULL << 8) | static_cast<u64>(PROP_HEIGHT),
-        (static_cast<u64>(fnv1a_32_norm("border"))    << 32) | (2ULL << 8) | 3ULL,
-        (static_cast<u64>(fnv1a_32_norm("gap"))       << 32) | (0ULL << 8) | 6ULL,
-        (static_cast<u64>(fnv1a_32_norm("overflow"))  << 32) | (0ULL << 8) | 7ULL,
-        (static_cast<u64>(fnv1a_32_norm("scale"))     << 32) | (0ULL << 8) | 8ULL,
-        (static_cast<u64>(fnv1a_32_norm("translate")) << 32) | (0ULL << 8) | 9ULL,
-        (static_cast<u64>(fnv1a_32_norm("skew"))      << 32) | (0ULL << 8) | 10ULL
-    }};
-    MultiArray<u64, 32> tbl{};
-    for (usize i = 0u; i < 12u; ++i) {
-        const u32 h = static_cast<u32>(kRaw[i] >> 32);
-        u32 idx = (h ^ (h >> 16)) & 31u;
-        while (tbl[idx] != 0ULL) idx = (idx + 1u) & 31u;
-        tbl[idx] = kRaw[i] | (1ULL << 16);
-    }
-    return tbl;
-}
-
-inline constexpr MultiArray<u64, 32> kRoot2Lut = build_root2_lut();
-inline constexpr MultiArray<u64, 32> kRoot1Lut = build_root1_lut();
-
-[[nodiscard]] constexpr u64 lookup_root_lut(const MultiArray<u64, 32>& tbl, u32 h) noexcept {
-    u32 idx = (h ^ (h >> 16)) & 31u;
-    for (;;) {
-        const u64 e = tbl[idx];
-        if (e == 0ULL) return 0ULL;
-        if (static_cast<u32>(e >> 32) == h) return e;
-        idx = (idx + 1u) & 31u;
-    }
-}
+inline constexpr MultiArray<u64, 32> kRoot1Lut = build_hash_lut<32>(MultiArray<u64, 12>{{
+    (static_cast<u64>(fnv1a_32_norm("padding"))   << 32) | (0ULL << 8) | 0ULL,
+    (static_cast<u64>(fnv1a_32_norm("margin"))    << 32) | (0ULL << 8) | 1ULL,
+    (static_cast<u64>(fnv1a_32_norm("inset"))     << 32) | (0ULL << 8) | 2ULL,
+    (static_cast<u64>(fnv1a_32_norm("radius"))    << 32) | (0ULL << 8) | 5ULL,
+    (static_cast<u64>(fnv1a_32_norm("inline"))    << 32) | (1ULL << 8) | static_cast<u64>(PROP_WIDTH),
+    (static_cast<u64>(fnv1a_32_norm("block"))     << 32) | (1ULL << 8) | static_cast<u64>(PROP_HEIGHT),
+    (static_cast<u64>(fnv1a_32_norm("border"))    << 32) | (2ULL << 8) | 3ULL,
+    (static_cast<u64>(fnv1a_32_norm("gap"))       << 32) | (0ULL << 8) | 6ULL,
+    (static_cast<u64>(fnv1a_32_norm("overflow"))  << 32) | (0ULL << 8) | 7ULL,
+    (static_cast<u64>(fnv1a_32_norm("scale"))     << 32) | (0ULL << 8) | 8ULL,
+    (static_cast<u64>(fnv1a_32_norm("translate")) << 32) | (0ULL << 8) | 9ULL,
+    (static_cast<u64>(fnv1a_32_norm("skew"))      << 32) | (0ULL << 8) | 10ULL
+}});
 
 // Unified O(1) Direct LUT + O(1) FNV-1a Factored Root x Axis Resolver (Axiom E1, 0 switches, 0 structs!)
 [[nodiscard]] constexpr KeyPack resolve_key(StringSpan rawKey) noexcept {
@@ -912,7 +875,7 @@ inline constexpr MultiArray<u64, 32> kRoot1Lut = build_root1_lut();
 
     // O(1) 2-segment compound root split via kRoot2Lut
     if (d1 > d0 && d1 + 1u < nlen) {
-        const u64 e2 = lookup_root_lut(kRoot2Lut, fnv1a_32_norm_n(norm, d1));
+        const u64 e2 = probe_hash_lut_raw<32>(kRoot2Lut, fnv1a_32_norm_n(norm, d1));
         if (e2 != 0ULL) {
             const StringSpan suf2{ norm + d1 + 1u, nlen - d1 - 1u };
             const u32 mode = static_cast<u32>((e2 >> 8) & 0xFFu);
@@ -923,7 +886,7 @@ inline constexpr MultiArray<u64, 32> kRoot1Lut = build_root1_lut();
         }
     }
     // O(1) 1-segment root split via kRoot1Lut (+ infix border-<axis>-width, logical inline/block-size)
-    const u64 e1 = lookup_root_lut(kRoot1Lut, fnv1a_32_norm_n(norm, d0));
+    const u64 e1 = probe_hash_lut_raw<32>(kRoot1Lut, fnv1a_32_norm_n(norm, d0));
     if (e1 == 0ULL) return kEmptyPack;
     const StringSpan suf1{ norm + d0 + 1u, nlen - d0 - 1u };
     const u32 mode = static_cast<u32>((e1 >> 8) & 0xFFu);
@@ -940,13 +903,9 @@ inline constexpr MultiArray<u64, 32> kRoot1Lut = build_root1_lut();
     return decode_axis_pack(0u, kLanesBorder, suf1);
 }
 
-[[nodiscard]] constexpr KeyPack resolve_key(const char* str) noexcept {
-    return (str && *str) ? resolve_key(StringSpan::from_cstr(str)) : kEmptyPack;
-}
-
 consteval bool verify_factored_keys() noexcept {
-    auto eq1 = [](const char* k, Key a) { return resolve_key(k) == pack_key(a); };
-    auto eq2 = [](const char* k, Key a, Key b) { return resolve_key(k) == pack_pair(a, b); };
+    auto eq1 = [](StringSpan k, Key a) { return resolve_key(k) == pack_key(a); };
+    auto eq2 = [](StringSpan k, Key a, Key b) { return resolve_key(k) == pack_pair(a, b); };
     return eq2("padding-x",       PROP_PADDING_LEFT, PROP_PADDING_RIGHT) &&
            eq2("paddingX",        PROP_PADDING_LEFT, PROP_PADDING_RIGHT) &&
            eq2("padding-inline",  PROP_PADDING_LEFT, PROP_PADDING_RIGHT) &&
@@ -1247,11 +1206,6 @@ struct Bag {
         return true;
     }
 
-    inline bool set_by_key(const char* key, const char* rawVal, u8 origin = ORIGIN_ITEM) noexcept {
-        if (!key || !rawVal) return false;
-        return set_by_key(StringSpan::from_cstr(key), StringSpan::from_cstr(rawVal), origin);
-    }
-
     // Resolves all pending var(--x, fallback) references in O(popcount(hasVarRef))!
     inline void resolve_vars_inplace() noexcept {
         if (hasVarRef.empty()) return;
@@ -1263,12 +1217,14 @@ struct Bag {
             const Entry e = entries[id];
             const StringSpan src{slab_ptr() + e.off, static_cast<u32>(e.len)};
             const u32 n = expand_vars(src, tmp, static_cast<u32>(sizeof(tmp)));
-            if (n > 0u) {
+            const StringSpan trimmed = trim_span(StringSpan{tmp, n});
+            if (trimmed.length > 0u) {
                 const u32 off = slabUsed;
-                char* dst = alloc_slab(n + 1u);
+                char* dst = alloc_slab(trimmed.length + 1u);
                 if (!dst) return;
-                std::memcpy(dst, tmp, n + 1u);
-                entries[id] = Entry{off, static_cast<u16>(n), e.prec};
+                std::memcpy(dst, trimmed.data, trimmed.length);
+                dst[trimmed.length] = '\0';
+                entries[id] = Entry{off, static_cast<u16>(trimmed.length), e.prec};
             }
         });
     }
@@ -1371,14 +1327,27 @@ struct Bag {
         return (id < STANDARD_PROP_COUNT) && important.test_bit(id);
     }
 
-    [[nodiscard]] [[gnu::always_inline]] inline const char* cstr(Id id) const noexcept {
-        return has(id) ? (slab_ptr() + entries[id].off) : "";
-    }
-
+    template <bool Checked = true>
     [[nodiscard]] [[gnu::always_inline]] inline StringSpan span(Id id) const noexcept {
-        if (!has(id)) return StringSpan{};
+        if constexpr (Checked) {
+            if (!has(id)) return StringSpan{};
+        } else {
+            assert(id < STANDARD_PROP_COUNT && found.test_bit(id));
+        }
         const Entry& e = entries[id];
         return StringSpan{slab_ptr() + e.off, static_cast<u32>(e.len)};
+    }
+
+    template <bool Checked = true>
+    [[nodiscard]] [[gnu::always_inline]] inline u32 hash_canon(Id id) const noexcept {
+        const StringSpan s = span<Checked>(id);
+        return fnv1a_32_norm_n(s.data, s.length);
+    }
+
+    template <bool Checked = true>
+    [[nodiscard]] [[gnu::always_inline]] inline u32 hash31(Id id) const noexcept {
+        const StringSpan s = span<Checked>(id);
+        return hash31_bytes(s.data, s.length);
     }
 
     [[nodiscard]] [[gnu::always_inline]] inline u16 precedence(Id id) const noexcept {

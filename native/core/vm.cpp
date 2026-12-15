@@ -466,7 +466,7 @@ Scan scan_toks(const char* src, const Tok* t, u32 n) noexcept {
         if (n <= 4u && n > 0u) {
             const u32 li = (t[n - 1u].k == TK_SEMI && n >= 2u) ? (n - 2u) : (n - 1u);
             if (t[li].k == TK_ID) {
-                s.pureBlend = parse_blend(src + t[li].off, t[li].len);
+                s.pureBlend = blend_from_hash(fnv1a_32_norm_n(src + t[li].off, t[li].len));
             }
         }
         if (s.pureBlend == 0u && s.readsBg && s.writesCol) {
@@ -677,10 +677,11 @@ u16 emit_gpu(u64 key, const char* src, const Tok* t, u32 n, const Scan& s, char*
     w.str(pureUv ? "SV_TargetUV = uv;\n}\n" : "SV_Target0 = col;\n}\n");
 
     char name[32];
-    std::snprintf(name, sizeof(name), "_vm_%08x%08x",
+    const int nLen = std::snprintf(name, sizeof(name), "_vm_%08x%08x",
                   static_cast<u32>(key >> 32), static_cast<u32>(key & 0xFFFFFFFFULL));
+    const u32 nameLen = (nLen > 0) ? min<u32>(static_cast<u32>(nLen), static_cast<u32>(sizeof(name) - 1u)) : 0u;
     auto& reg = effect_registry::EffectRegistry::instance();
-    const u16 sid = reg.register_glsl(name, 0u, w.d, w.len, nullptr, 0u);
+    const u16 sid = reg.register_glsl(StringSpan{name, nameLen}, 0u, w.d, w.len, nullptr, 0u);
     if (sid != 0u) if (const auto* sc = reg.get_schema(sid)) outAlg = sc->algebraWord;
     return sid;
 }

@@ -46,8 +46,11 @@ public:
     bool isObjectDocument() const;
     // Compares the decoded contents of a bounded JSON string span.
     bool stringValueEquals(u32 start, u32 end, const char* expected) const;
-    // Decodes a bounded JSON string span into caller-provided storage.
+    // Decodes a bounded JSON string span into caller-provided storage (preserving exact decoded length).
     bool readStringValue(u32 start, u32 end, char* output, u32 capacity) const;
+    bool readStringValue(u32 start, u32 end, char* output, u32 capacity, u32& outLen) const;
+    // Direct 1-pass canonical FNV-1a 32-bit hash over a JSON string span (trimmed, lower, '-'/' '->'_', 0 copy!).
+    [[nodiscard]] u32 hash_canon_value(u32 start, u32 end) const noexcept;
     // Copies a bounded source span verbatim into caller-provided storage.
     bool copySpan(u32 start, u32 end, char* output, u32 capacity, u32& used) const;
     // Compares a named string field without dynamic allocation.
@@ -71,8 +74,8 @@ private:
     bool stringBounds(u32 start, u32& contentStart, u32& end) const;
     // Compares a JSON string's decoded contents to an ASCII field name.
     bool stringEquals(u32 contentStart, u32 end, const char* expected) const;
-    // Decodes a JSON string into caller-provided fixed storage.
-    bool readString(u32 start, u32 end, char* out, u32 capacity) const;
+    // Decodes a JSON string into caller-provided fixed storage (optionally returning exact decoded byte length).
+    bool readString(u32 start, u32 end, char* out, u32 capacity, u32* outLen = nullptr) const;
     // Validates and skips a nested JSON value.
     bool skipValue(u32 start, u32& end, u32 depth) const;
     // Validates an exact JSON literal token.

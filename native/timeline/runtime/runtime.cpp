@@ -178,10 +178,16 @@ bool readProperty(
 
 bool readText(
     const project::JsonReader& json, const JsonSpan& value,
-    char* output, u32 capacity
+    char* output, u32 capacity, u32* outLen = nullptr
 ) {
-    if (!value.found || !capacity) return false;
-    return json.readStringValue(value.start, value.end, output, capacity);
+    if (!value.found || !capacity) {
+        if (outLen) *outLen = 0u;
+        return false;
+    }
+    u32 len = 0u;
+    const bool ok = json.readStringValue(value.start, value.end, output, capacity, len);
+    if (outLen) *outLen = ok ? len : 0u;
+    return ok;
 }
 
 bool readScalar(
@@ -330,8 +336,9 @@ void applyOptionValue(
     if (kind == effect_registry::ParamKind::Enum) {
         valBuf[0] = '\0';
         float fVal = 0.0f;
-        if (json.readStringValue(vStart, vEnd, valBuf.data(), static_cast<u32>(valBuf.size()))) {
-            if (reg.resolve_enum(opt, effect_catalog::fnv1a_canon(valBuf.data()), fVal)) {
+        u32 vLen = 0u;
+        if (json.readStringValue(vStart, vEnd, valBuf.data(), static_cast<u32>(valBuf.size()), vLen)) {
+            if (reg.resolve_enum(opt, effect_catalog::fnv1a_canon_n(valBuf.data(), vLen), fVal)) {
                 arena.set_reg_f32(instSlot, opt.regOff, clampOptionVal(opt, fVal));
                 return;
             }
@@ -362,9 +369,10 @@ void applyOptionValue(
             }
         } else {
             valBuf[0] = '\0';
-            if (json.readStringValue(vStart, vEnd, valBuf.data(), static_cast<u32>(valBuf.size()))) {
+            u32 vLen = 0u;
+            if (json.readStringValue(vStart, vEnd, valBuf.data(), static_cast<u32>(valBuf.size()), vLen)) {
                 const bool toLin = (opt.flags & effect_registry::opt_f::SRGB_TO_LIN) != 0u;
-                const StringSpan cSpan = StringSpan::from_cstr(valBuf.data());
+                const StringSpan cSpan{valBuf.data(), vLen};
                 const char* fName = reg.param_name(opt);
                 parsed = toLin
                     ? parse_cold_json_color_f32<true>(cSpan, fName, rgba)
@@ -408,10 +416,11 @@ void applyOptionValue(
     // Legacy CSS color string on Vec3/Vec4 options from standalone .glsl shaders
     if (opt.compCount >= 3u) {
         valBuf[0] = '\0';
-        if (json.readStringValue(vStart, vEnd, valBuf.data(), static_cast<u32>(valBuf.size()))) {
+        u32 vLen = 0u;
+        if (json.readStringValue(vStart, vEnd, valBuf.data(), static_cast<u32>(valBuf.size()), vLen)) {
             float rgba[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
             const bool toLin = (opt.flags & effect_registry::opt_f::SRGB_TO_LIN) != 0u;
-            const StringSpan cSpan = StringSpan::from_cstr(valBuf.data());
+            const StringSpan cSpan{valBuf.data(), vLen};
             const char* fName = reg.param_name(opt);
             const bool ok = toLin
                 ? parse_cold_json_color_f32<true>(cSpan, fName, rgba)
@@ -474,8 +483,9 @@ void parseExternalEffectFields(
 
     while (json.nextObjectField(pos, objEnd, kStart, kEnd, vStart, vEnd)) {
         keyBuf[0] = '\0';
-        if (!json.readStringValue(kStart, kEnd, keyBuf.data(), static_cast<u32>(keyBuf.size()))) continue;
-        const u32 pHash = effect_catalog::fnv1a_canon(keyBuf.data());
+        u32 kLen = 0u;
+        if (!json.readStringValue(kStart, kEnd, keyBuf.data(), static_cast<u32>(keyBuf.size()), kLen)) continue;
+        const u32 pHash = effect_catalog::fnv1a_canon_n(keyBuf.data(), kLen);
 
         // Root flat group toggle (e.g. "_enable_static1": true)
         if (groupId == 0xFFu) {
@@ -536,8 +546,9 @@ void parseExternalInlines(
         u32 fPos = cStart + 1u, kS = 0u, kE = 0u, vS = 0u, vE = 0u;
         while (json.nextObjectField(fPos, cEnd, kS, kE, vS, vE)) {
             keyBuf[0] = '\0';
-            if (!json.readStringValue(kS, kE, keyBuf.data(), static_cast<u32>(keyBuf.size()))) continue;
-            if (const effect_registry::EffectOption* g = reg.find_group(schemaId, effect_catalog::fnv1a_canon(keyBuf.data()))) {
+            u32 kLen = 0u;
+            if (!json.readStringValue(kS, kE, keyBuf.data(), static_cast<u32>(keyBuf.size()), kLen)) continue;
+            if (const effect_registry::EffectOption* g = reg.find_group(schemaId, effect_catalog::fnv1a_canon_n(keyBuf.data(), kLen))) {
                 grpOpt = g;
                 grpEnabled = parseBoolSpan(json, JsonSpan{ vS, vE, true }, true);
                 break;
@@ -549,8 +560,9 @@ void parseExternalInlines(
             JsonSpan nameSpan{};
             if (findFirstEffectField(json, cStart, noParams, kLayerNameKeys, nameSpan) && nameSpan.found) {
                 nameBuf[0] = '\0';
-                if (readText(json, nameSpan, nameBuf.data(), static_cast<u32>(nameBuf.size()))) {
-                    grpOpt = reg.find_group(schemaId, effect_catalog::fnv1a_canon(nameBuf.data()));
+                u32 nLen = 0u;
+                if (readText(json, nameSpan, nameBuf.data(), static_cast<u32>(nameBuf.size()), &nLen)) {
+                    grpOpt = reg.find_group(schemaId, effect_catalog::fnv1a_canon_n(nameBuf.data(), nLen));
                 }
             }
             JsonSpan enSpan{};
@@ -605,7 +617,8 @@ bool parseSlotPostFxConfigImpl(
         return false;
     effect.found = true;
     MultiArray<char, 64> effectName;
-    if (!readText(json, effect, effectName.data(), static_cast<u32>(effectName.size())))
+    u32 effectNameLen = 0u;
+    if (!readText(json, effect, effectName.data(), static_cast<u32>(effectName.size()), &effectNameLen))
         return false;
     lower_ascii_inplace(effectName.data());
     item.effect = make_effect_kind(effectName.data());
@@ -657,10 +670,11 @@ bool parseSlotPostFxConfigImpl(
             return false;
         if (color.found) {
             MultiArray<char, 64> colorText;
-            if (!readText(json, color, colorText.data(), static_cast<u32>(colorText.size())))
+            u32 colorLen = 0u;
+            if (!readText(json, color, colorText.data(), static_cast<u32>(colorText.size()), &colorLen))
                 return false;
             float linearRgba[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
-            if (parse_cold_json_color_f32<true>(StringSpan::from_cstr(colorText.data()), "bloom.color", linearRgba)) {
+            if (parse_cold_json_color_f32<true>(StringSpan{colorText.data(), colorLen}, "bloom.color", linearRgba)) {
                 item.effectColor[0] = linearRgba[0];
                 item.effectColor[1] = linearRgba[1];
                 item.effectColor[2] = linearRgba[2];
@@ -786,7 +800,7 @@ bool parseSlotPostFxConfigImpl(
             if (fadeSpan.found && readScalar(json, fadeSpan, fade)) hasParentFade = true;
         }
 
-        const u32 canonHash = effect_catalog::fnv1a_canon(effectName.data());
+        const u32 canonHash = effect_catalog::fnv1a_canon_n(effectName.data(), effectNameLen);
         auto& reg = effect_registry::EffectRegistry::instance();
         const u16 schemaId = reg.find_by_hash(canonHash);
         const auto* sc = (schemaId != 0u) ? reg.get_schema(schemaId) : nullptr;
@@ -3401,7 +3415,7 @@ bool build_standalone_effect_frame(
     bool foundItem = defsValid && defsReader.field(0u, effectId, itemS, itemE);
     if (!foundItem && defsValid) {
         const auto& reg = effect_registry::EffectRegistry::instance();
-        const u16 sid = reg.find_by_hash(effect_catalog::fnv1a_canon(effectId));
+        const u16 sid = reg.find_by_hash(effect_catalog::fnv1a_canon_span(StringSpan::from_cstr(effectId)));
         const char* canonName = (sid != 0u) ? reg.schema_name(sid) : nullptr;
         if (canonName && canonName[0]) {
             foundItem = defsReader.field(0u, canonName, itemS, itemE);
@@ -3448,9 +3462,10 @@ bool build_standalone_effect_frame(
                             }
                             if (cs < ce) {
                                 MultiArray<char, 64> colBuf{};
-                                if (jr.readStringValue(cs, ce, colBuf.data(), static_cast<u32>(colBuf.size()))) {
+                                u32 colLen = 0u;
+                                if (jr.readStringValue(cs, ce, colBuf.data(), static_cast<u32>(colBuf.size()), colLen)) {
                                     (void)parse_cold_json_color_f32<false>(
-                                        StringSpan::from_cstr(colBuf.data()), "bg.color", outBgRgba.data());
+                                        StringSpan{colBuf.data(), colLen}, "bg.color", outBgRgba.data());
                                 }
                             }
                             break;

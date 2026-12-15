@@ -22,27 +22,16 @@
 #include "../core/types.h"
 #include "../core/memory.h"
 #include "../core/ds.h"
+#include "../core/parse.h"
 
 namespace stockcut {
 namespace effect_catalog {
 
 // ============================================================================
-// 1. CANONICAL FNV-1a HASHING (ZERO-ENUM IDENTITY)
+// 1. CANONICAL FNV-1a HASHING (ZERO-ENUM IDENTITY, AXIOM H3 CONSTEVAL-LITERAL)
 // ============================================================================
-[[nodiscard]] constexpr u32 fnv1a_lower(const char* s) noexcept {
-    if (!s) return 0u;
-    u32 h = 2166136261u;
-    while (*s) {
-        u8 c = static_cast<u8>(*s++);
-        if (c >= 'A' && c <= 'Z') c = static_cast<u8>(c + 32u);
-        h ^= c;
-        h *= 16777619u;
-    }
-    return h;
-}
-
 [[nodiscard]] constexpr u32 fnv1a_lower_n(const char* s, u32 len) noexcept {
-    if (!s || len == 0u) return 0u;
+    if (len == 0u) return 0u;
     u32 h = 2166136261u;
     for (u32 i = 0u; i < len; ++i) {
         u8 c = static_cast<u8>(s[i]);
@@ -53,8 +42,13 @@ namespace effect_catalog {
     return h;
 }
 
+template <usize N>
+[[nodiscard]] consteval u32 fnv1a_lower(const char (&lit)[N]) noexcept {
+    return fnv1a_lower_n(lit, static_cast<u32>(N - 1u));
+}
+
 [[nodiscard]] constexpr u32 fnv1a_canon_n(const char* s, u32 len) noexcept {
-    if (!s || len == 0u) return 0u;
+    if (len == 0u) return 0u;
     u32 start = 0u;
     for (u32 i = 0u; i < len; ++i) {
         if (s[i] == '/' || s[i] == '\\') start = i + 1u;
@@ -86,11 +80,13 @@ namespace effect_catalog {
     return h;
 }
 
-[[nodiscard]] constexpr u32 fnv1a_canon(const char* s) noexcept {
-    if (!s) return 0u;
-    u32 n = 0u;
-    while (s[n]) ++n;
-    return fnv1a_canon_n(s, n);
+template <usize N>
+[[nodiscard]] consteval u32 fnv1a_canon(const char (&lit)[N]) noexcept {
+    return fnv1a_canon_n(lit, static_cast<u32>(N - 1u));
+}
+
+[[nodiscard]] constexpr u32 fnv1a_canon_span(StringSpan s) noexcept {
+    return fnv1a_canon_n(s.data, s.length);
 }
 
 } // namespace effect_catalog
@@ -101,6 +97,7 @@ using effect_catalog::fnv1a_lower;
 using effect_catalog::fnv1a_lower_n;
 using effect_catalog::fnv1a_canon;
 using effect_catalog::fnv1a_canon_n;
+using effect_catalog::fnv1a_canon_span;
 
 constexpr u32 MAX_SCHEMAS               = 256u;     // schemaId 1..255 (0 = invalid)
 constexpr u32 MAX_TOTAL_PARAMS          = 4096u;
@@ -171,10 +168,6 @@ static_assert(sizeof(OptionEnumEntry) == 16 && std::is_standard_layout_v<OptionE
 // Anonymous 16B pass slice tuple: [0]=nameHash, [1]=srcOff, [2]=srcLen, [3]=(u32(flags)<<16)|schemaId.
 using PassSlice = MultiArray<u32, 4>;
 static_assert(sizeof(PassSlice) == 16 && std::is_standard_layout_v<PassSlice>);
-
-// Anonymous 8B param alias tuple: [0]=aliasHash, [1]=(u32(schemaId)<<16)|paramIdx.
-using ParamAlias = MultiArray<u32, 2>;
-static_assert(sizeof(ParamAlias) == 8 && std::is_standard_layout_v<ParamAlias>);
 
 struct alignas(8) DefaultOverride {
     u32   nameHash;   // 0..3
@@ -525,6 +518,7 @@ static_assert(sizeof(MissingEffectEntry) == 64);
 // ============================================================================
 class EffectRegistry {
 public:
+    EffectRegistry() noexcept;
     static EffectRegistry& instance() noexcept;
 
     void clear() noexcept;
@@ -534,7 +528,7 @@ public:
 
     // Legacy / standalone .glsl & .shader.glsl registration (100% preserved for ExtractedEffects/)
     u16 register_glsl(
-        const char* canonicalName,
+        StringSpan canonicalName,
         u32 aliasHash,
         const char* glslSource,
         u32 glslLen,
@@ -545,8 +539,8 @@ public:
     void bind_alias(u16 schemaId, u32 aliasHash) noexcept;
 
     [[nodiscard]] u16 find_by_hash(u32 canonHash) const noexcept;
-    [[nodiscard]] u16 find_by_name(const char* name) const noexcept {
-        return find_by_hash(fnv1a_canon(name));
+    [[nodiscard]] u16 find_by_name(StringSpan name) const noexcept {
+        return find_by_hash(fnv1a_canon_span(name));
     }
     // Lazy zero-overhead intrinsic builtin registration (0B when unused; external .zip/.glsl overrides win via find_by_hash)
     [[nodiscard]] u16 ensure_builtin(u32 canonHash) noexcept;
@@ -554,24 +548,35 @@ public:
         const u16 sid = find_by_hash(canonHash);
         return (sid != 0u) ? sid : ensure_builtin(canonHash);
     }
-    [[nodiscard]] u16 find_or_builtin(const char* name) noexcept {
-        return find_or_builtin(fnv1a_canon(name));
+    [[nodiscard]] u16 find_or_builtin(StringSpan name) noexcept {
+        return find_or_builtin(fnv1a_canon_span(name));
     }
 
-    [[nodiscard]] const EffectSchema* get_schema(u16 schemaId) const noexcept {
-        if (schemaId == 0u || schemaId > schemaCount_) return nullptr;
-        return &schemas_[schemaId];
+    template <bool Checked = true>
+    [[nodiscard]] [[gnu::always_inline]] inline decltype(auto) get_schema(u16 schemaId) const noexcept {
+        if constexpr (Checked) {
+            return (schemaId == 0u || schemaId > schemaCount_) ? nullptr : &schemas_[schemaId];
+        } else {
+            assert(schemaId > 0u && schemaId <= schemaCount_);
+            return static_cast<const EffectSchema&>(schemas_[schemaId]);
+        }
     }
 
-    [[nodiscard]] [[gnu::always_inline]] const EffectSchema& schema_unchecked(u16 schemaId) const noexcept {
-        assert(schemaId > 0u && schemaId <= schemaCount_);
-        return schemas_[schemaId];
-    }
-    [[nodiscard]] [[gnu::always_inline]] const char* schema_glsl_fn_unchecked(u16 schemaId, u32& outLen) const noexcept {
-        assert(schemaId > 0u && schemaId <= schemaCount_);
+    template <bool Checked = true>
+    [[nodiscard]] [[gnu::always_inline]] inline const char* schema_glsl_fn(u16 schemaId, u32* outLen = nullptr) const noexcept {
+        if constexpr (Checked) {
+            if (schemaId == 0u || schemaId > schemaCount_ || !glslPool_.data()) {
+                if (outLen) *outLen = 0u;
+                return nullptr;
+            }
+        } else {
+            assert(schemaId > 0u && schemaId <= schemaCount_);
+        }
         const EffectSchema& sc = schemas_[schemaId];
-        assert(sc.glslFnLen > 0u && (sc.glslFnOff + sc.glslFnLen) <= glslUsed_);
-        outLen = sc.glslFnLen;
+        if constexpr (!Checked) {
+            assert(sc.glslFnLen > 0u && (sc.glslFnOff + sc.glslFnLen) <= glslUsed_);
+        }
+        if (outLen) *outLen = sc.glslFnLen;
         return glslPool_.data() + sc.glslFnOff;
     }
 
@@ -587,18 +592,17 @@ public:
     [[nodiscard]] const EffectOption* schema_params(u16 schemaId, u32& outCount) const noexcept;
     [[nodiscard]] const float*        schema_default_regs(u16 schemaId) const noexcept;
     [[nodiscard]] u64                 schema_default_bits(u16 schemaId) const noexcept;
-    [[nodiscard]] const char*         schema_glsl_fn(u16 schemaId, u32* outLen = nullptr) const noexcept;
     [[nodiscard]] const char*         schema_name(u16 schemaId) const noexcept;
     [[nodiscard]] const char*         param_name(const EffectOption& p) const noexcept;
     [[nodiscard]] const char*         name_at(u32 nameOff) const noexcept {
-        return (namePool_.data() && nameOff < nameUsed_) ? (namePool_.data() + nameOff) : "";
+        return (nameOff < nameUsed_) ? (namePool_.data() + nameOff) : "";
     }
 
     // Shader pass lookup (by index or canonical name)
     [[nodiscard]] Span<const char> pass_source_by_index(u16 passIdx) const noexcept;
     [[nodiscard]] Span<const char> find_pass_source(u16 schemaId, u32 passNameHash) const noexcept;
-    [[nodiscard]] Span<const char> find_pass_source(u16 schemaId, const char* passName) const noexcept {
-        return find_pass_source(schemaId, fnv1a_canon(passName));
+    [[nodiscard]] Span<const char> find_pass_source(u16 schemaId, StringSpan passName) const noexcept {
+        return find_pass_source(schemaId, fnv1a_canon_span(passName));
     }
 
     // Graph-Tier accessors (used by generic GraphExecutor — 0 hardcoded effects!)
@@ -664,7 +668,8 @@ public:
              + (defaultsScratch_ ? (DEFAULTS_SCRATCH_CAP * sizeof(DefaultOverride)) : 0u)
              + static_cast<usize>(missing_.capacity())      * sizeof(MissingEffectEntry)
              + static_cast<usize>(passes_.capacity())       * sizeof(PassSlice)
-             + static_cast<usize>(paramAliases_.capacity()) * sizeof(ParamAlias)
+             + static_cast<usize>(paramDirKeys_.capacity()) * sizeof(u64)
+             + static_cast<usize>(paramDirVals_.capacity()) * sizeof(u16)
              + static_cast<usize>(enumEntries_.capacity())  * sizeof(OptionEnumEntry)
              + static_cast<usize>(graphs_.capacity())       * sizeof(EffectGraphDesc)
              + static_cast<usize>(prepasses_.capacity())    * sizeof(PrePassDesc)
@@ -684,8 +689,15 @@ private:
         u32              pngLen = 0u;
     };
 
-    void ensure_storage() noexcept;
     void dir_insert(u32 hash, u16 schemaId) noexcept;
+    void param_dir_grow() noexcept;
+    void param_dir_insert(u16 schemaId, u8 bucket, u32 keyHash, u16 paramIdx, bool isAlias, u16 minValidIdx) noexcept;
+    void param_dir_index_option(u16 schemaId, u16 paramIdx, u16 paramBegin) noexcept;
+    void param_dir_index_alias(u16 schemaId, u32 aliasHash, u16 paramIdx, u16 paramBegin) noexcept;
+    [[nodiscard]] const EffectOption* param_dir_find(
+        u16 schemaId, u8 bucket, u32 keyHash, u16 paramBegin, u16 paramEnd
+    ) const noexcept;
+    void bind_param_alias(u16 schemaId, u32 canonKeyHash, u32 aliasHash) noexcept;
     u32  alloc_name(const char* s, u32 len) noexcept;
     u16  store_pass_source(u16 schemaId, u32 nameHash, const char* src, u32 len) noexcept;
 
@@ -695,7 +707,9 @@ private:
     MultiArray<char[], 4096>             namePool_;
     MultiArray<char[], 16384>            glslPool_;
     MultiArray<PassSlice[], 16>          passes_;
-    MultiArray<ParamAlias[], 32>         paramAliases_;
+    // Flat open-addressed O(1) param/group/alias directory (Axiom H4 — 0 new structs, 0 linear scans!)
+    MultiArray<u64[], 256>               paramDirKeys_;
+    MultiArray<u16[], 256>               paramDirVals_;
     MultiArray<OptionEnumEntry[], 16>    enumEntries_;
 
     // Anonymous Graph-Tier pools (truly lazy: 0B until a Graph-Tier .zip registers!)
@@ -724,7 +738,8 @@ private:
     u32 nameUsed_         = 0u;
     u32 glslUsed_         = 0u;
     u32 passUsed_         = 0u;
-    u32 paramAliasUsed_   = 0u;
+    u32 paramDirMask_     = 255u;
+    u32 paramDirCount_    = 0u;
     u32 enumUsed_         = 0u;
     u32 graphCount_       = 0u;
     u32 prepassUsed_      = 0u;

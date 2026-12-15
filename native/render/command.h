@@ -38,8 +38,9 @@ enum QuadCmdFlag : u16 {
     QCMD_HAS_SURFACE = 1u << 6, // Per-quad flags_[]: Slot owns CSS Surface (border/radius/shadow/clip/mask/fit)
     QFLAG_PURE_BOX   = 1u << 7, // Per-quad flags_[]: pure-AABB moving texture quad (16B-only rect4_ PATCH_DIRECT!)
     QCMD_ROOT_FOLDED = 1u << 8, // Stream-level: quad[0] is fullscreen opaque ROOT_SLOT_SENTINEL solid color
-    QCMD_MULTI_TEX   = 1u << 9, // Stream-level: >= 2 distinct non-zero textureIds in texIds_[]
-    QCMD_HAS_PROJ    = 1u << 10 // Stream-level: >= 1 quad has a Projective-stage Spec (Central Projection)
+    QCMD_MULTI_TEX    = 1u << 9, // Stream-level: >= 2 distinct non-zero textureIds in texIds_[]
+    QCMD_HAS_PROJ     = 1u << 10, // Stream-level: >= 1 quad has a Projective-stage Spec (Central Projection)
+    QCMD_HAS_BACKDROP = 1u << 11  // Stream-level: >= 1 quad Spec reads backdrop (Adjustment / backdrop-filter / Blend::Shader)
 };
 
 // Compact 8-byte Cold/Structural Quad Metadata (8 quads / 1 L1 cacheline, 0B dead padding!)
@@ -119,7 +120,8 @@ public:
     // Anonymous Eager Monoid Summary (48B Block<8, 1>):
     //   bits.words[0]   = auxMask,   active.words[0] = capsMask
     //   reg[0] = u32 opaqueNonRootCount, reg[1] = opaqueAreaNonRoot, reg[2] = totalAreaNonRoot,
-    //   reg[3] = maxOpaqueFrom1, reg[4] = maxOpaqueFrom2, reg[5] = opaqueAreaRoot, reg[6] = totalAreaRoot
+    //   reg[3] = maxOpaqueFrom1, reg[4] = maxOpaqueFrom2, reg[5] = opaqueAreaRoot, reg[6] = totalAreaRoot,
+    //   reg[7] = u32 maxSlotSeen (max non-root slot index in stream; 0 if none)
     using Summary = Block<8, 1>;
 
     [[nodiscard]] inline bool has_sentinel() const noexcept {
@@ -153,6 +155,7 @@ public:
     // Pure Branchless O(1) Readers (Summary is maintained eagerly on rebuild/patch!)
     [[nodiscard]] [[gnu::always_inline]] inline u16 stream_caps_mask() const noexcept { return static_cast<u16>(summary_.get_active_word<0>()); }
     [[nodiscard]] [[gnu::always_inline]] inline u64 stream_aux_mask() const noexcept  { return summary_.get_bit_word<0>(); }
+    [[nodiscard]] [[gnu::always_inline]] inline u32 stream_max_slot() const noexcept  { return summary_.get_value<u32, 7>(); }
 
     [[nodiscard]] [[gnu::always_inline]] inline Area stream_area_stats(
         float screenArea, bool rootFolded, u16 = 0u
@@ -376,7 +379,9 @@ private:
 
     inline void recompute_area_summary() noexcept {
         summary_.set_value<0>(Vec4f{ 0.0f, 0.0f, 0.0f, 0.0f });
-        summary_.set_value<4>(Vec4f{ 0.0f, 0.0f, 0.0f, 0.0f });
+        summary_.set_value<4>(0.0f);
+        summary_.set_value<5>(0.0f);
+        summary_.set_value<6>(0.0f);
         const u32 n = count_;
         if (n == 0u || (stream_caps_mask() & QCMD_OPAQUE) == 0u) return;
         const Vec4f* const rects = stream_.v4_data<0>();
@@ -422,20 +427,27 @@ private:
                 while (mask != 0u) {
                     const u32 bit = static_cast<u32>(__builtin_ctz(mask));
                     mask &= (mask - 1u);
-                    const auto& sp = specs.at_unchecked(mt[i + bit].slot);
+                    const auto& sp = specs.at<false>(mt[i + bit].slot);
                     aux |= sp.auxMask;
                     if (checkProj && sp.has_project()) caps |= static_cast<u16>(QCMD_HAS_PROJ);
+                    if (sp.needs_backdrop()) caps |= static_cast<u16>(QCMD_HAS_BACKDROP);
                 }
             }
 #else
             for (u32 i = 0u; i < n; ++i) {
                 if ((fl[i] & QCMD_HAS_SPEC) != 0u) {
-                    const auto& sp = specs.at_unchecked(mt[i].slot);
+                    const auto& sp = specs.at<false>(mt[i].slot);
                     aux |= sp.auxMask;
                     if (checkProj && sp.has_project()) caps |= static_cast<u16>(QCMD_HAS_PROJ);
+                    if (sp.needs_backdrop()) caps |= static_cast<u16>(QCMD_HAS_BACKDROP);
                 }
             }
 #endif
+        }
+        u32 maxSlot = 0u;
+        for (u32 i = 0u; i < n; ++i) {
+            const u32 s = mt[i].slot;
+            if (s != ROOT_SLOT_SENTINEL && s > maxSlot) maxSlot = s;
         }
         const QuadMeta& m0 = mt[0];
         const u32 lw = static_cast<u32>(lastDimKey_ >> 32);
@@ -452,6 +464,7 @@ private:
         }
         summary_.set_active_word<0>(caps);
         summary_.set_bit_word<0>(aux);
+        summary_.set_value<7>(maxSlot);
         recompute_area_summary();
     }
 
