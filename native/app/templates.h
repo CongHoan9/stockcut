@@ -120,6 +120,7 @@ public:
     TemplateArena() noexcept { reset(); }
 
     void reset() noexcept;
+    void swap_with(TemplateArena& o) noexcept;
     TemplateNode* root_sentinel() noexcept { return &templates_[0]; }
     TemplateNode* allocate_template(const char* name, const char* type = "") noexcept;
     TemplateNode* find_template(const char* name) noexcept;

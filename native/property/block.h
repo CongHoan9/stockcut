@@ -75,10 +75,59 @@ struct alignas(16) Block {
         } else if constexpr (sizeof(T) == sizeof(float)) {
             static_assert(Addr < FloatCount, "Block::set_value 32-bit register address out of bounds");
             reg[Addr] = std::bit_cast<float>(val);
+        } else if constexpr (sizeof(T) == 16u && (Addr % 4u) == 0u) {
+            static_assert(Addr + 4u <= FloatCount, "Block::set_value 128-bit lane out of bounds");
+#if defined(__wasm_simd128__)
+            wasm_v128_store(&reg[Addr], wasm_v128_load(&val));
+#else
+            std::memcpy(&reg[Addr], &val, 16u);
+#endif
         } else {
             static_assert(Addr * sizeof(float) + sizeof(T) <= FloatCount * sizeof(float), "Block::set_value multi-reg out of bounds");
             std::memcpy(&reg[Addr], &val, sizeof(T));
         }
+    }
+
+    // Axiom F6 Differential Update (state += delta) directly on Block registers (1 SIMD128 op for Vec4f!)
+    template <usize Addr, typename T>
+    [[gnu::always_inline]] inline void add_value(const T& delta) noexcept {
+        if constexpr (std::is_same_v<T, float>) {
+            static_assert(Addr < FloatCount, "Block::add_value float register address out of bounds");
+            reg[Addr] += delta;
+        } else if constexpr (sizeof(T) == 16u && (Addr % 4u) == 0u) {
+            static_assert(Addr + 4u <= FloatCount, "Block::add_value 128-bit lane out of bounds");
+#if defined(__wasm_simd128__)
+            wasm_v128_store(&reg[Addr], wasm_f32x4_add(wasm_v128_load(&reg[Addr]), wasm_v128_load(&delta)));
+#else
+            float d[4];
+            std::memcpy(d, &delta, 16u);
+            reg[Addr + 0u] += d[0];
+            reg[Addr + 1u] += d[1];
+            reg[Addr + 2u] += d[2];
+            reg[Addr + 3u] += d[3];
+#endif
+        }
+    }
+
+    template <usize WordIdx = 0u>
+    [[nodiscard]] [[gnu::always_inline]] inline u64 get_bit_word() const noexcept {
+        static_assert(WordIdx < BitBlocks, "Block::get_bit_word out of bounds");
+        return bits.words[WordIdx];
+    }
+    template <usize WordIdx = 0u>
+    [[gnu::always_inline]] inline void set_bit_word(u64 w) noexcept {
+        static_assert(WordIdx < BitBlocks, "Block::set_bit_word out of bounds");
+        bits.words[WordIdx] = w;
+    }
+    template <usize WordIdx = 0u>
+    [[nodiscard]] [[gnu::always_inline]] inline u64 get_active_word() const noexcept {
+        static_assert(WordIdx < RegBlocks, "Block::get_active_word out of bounds");
+        return active.words[WordIdx];
+    }
+    template <usize WordIdx = 0u>
+    [[gnu::always_inline]] inline void set_active_word(u64 w) noexcept {
+        static_assert(WordIdx < RegBlocks, "Block::set_active_word out of bounds");
+        active.words[WordIdx] = w;
     }
 
     template <typename T>
@@ -188,6 +237,15 @@ struct alignas(16) Block {
         } else if constexpr (sizeof(T) == sizeof(float)) {
             static_assert(Addr < FloatCount, "Block::get_value 32-bit register address out of bounds");
             return std::bit_cast<T>(reg[Addr]);
+        } else if constexpr (sizeof(T) == 16u && (Addr % 4u) == 0u) {
+            static_assert(Addr + 4u <= FloatCount, "Block::get_value 128-bit lane out of bounds");
+            T out;
+#if defined(__wasm_simd128__)
+            wasm_v128_store(&out, wasm_v128_load(&reg[Addr]));
+#else
+            std::memcpy(&out, &reg[Addr], 16u);
+#endif
+            return out;
         } else {
             static_assert(Addr * sizeof(float) + sizeof(T) <= FloatCount * sizeof(float), "Block::get_value multi-reg out of bounds");
             T out;
@@ -558,152 +616,162 @@ alignas(16) inline constexpr auto kBouncePieces = build_bounce_pieces();
     return static_cast<u32>(z >= kT0) + static_cast<u32>(z >= kT1) + static_cast<u32>(z >= kT2);
 }
 
-// Fast Hot-Path Sub-Segment & Local-Tau Resolver (0 KfArena memory reads!)
+// Pre-Baked Unified 16B-Aligned Built-In Curve Coefficient Bank (0 runtime bounce algebra, 0 switch!)
+// [0]=Linear, [1]=Hold, [2]=InQuad, [3]=OutQuad, [4..5]=InOutQuad, [6]=InCubic, [7]=OutCubic,
+// [8..9]=InOutCubic, [10]=Smoothstep, [11..14]=OutBounce, [15..18]=InBounce,
+// [19..22]=InOutBounce[0..3], [23..26]=InOutBounce[4..7]
+consteval MultiArray<MultiArray<float, 4>, 27> build_builtin_pieces() noexcept {
+    MultiArray<MultiArray<float, 4>, 27> t{};
+    t[0] = {{ 0.0f, 1.0f, 0.0f, 0.0f }}; // Linear
+    t[1] = {{ 0.0f, 0.0f, 0.0f, 0.0f }}; // Hold
+    for (usize i = 1u; i < 10u; ++i) {
+        for (usize j = 0u; j < 4u; ++j) t[i + 1u][j] = kPolyTable[i][j];
+    }
+    for (usize p = 0u; p < 4u; ++p) {
+        const auto& q = kBouncePieces[p];
+        t[11u + p] = q;
+        t[15u + p] = {{ 1.0f - q[0], -q[1], -q[2], 0.0f }};
+        t[19u + p] = {{ 0.5f - 0.5f * q[0], -0.5f * q[1], -0.5f * q[2], 0.0f }};
+        t[23u + p] = {{ 0.5f + 0.5f * q[0],  0.5f * q[1],  0.5f * q[2], 0.0f }};
+    }
+    return t;
+}
+alignas(16) inline constexpr auto kBuiltinPieces = build_builtin_pieces();
+inline constexpr MultiArray<u8, 16> kPolyPieceBase = {{
+    2u, 3u, 4u, 6u, 7u, 8u, 10u, 11u, 15u, 19u,
+    0u, 0u, 0u, 0u, 0u, 0u
+}};
+inline constexpr MultiArray<u8, 16> kPolyPieceMask = {{
+    0u, 0u, 1u, 0u, 0u, 1u, 0u, 3u, 3u, 7u,
+    0u, 0u, 0u, 0u, 0u, 0u
+}};
+
+using SubTauFn    = void (*)(u32 token, float u, u32& outSubIdx, float& outLocalTau) noexcept;
+using LoadPieceFn = void (*)(u32 token, const KfArena& arena, u32 subIdx, float outK[4]) noexcept;
+
+inline void sub_tau_identity(u32, float u, u32& s, float& tau) noexcept { s = 0u; tau = u; }
+inline void sub_tau_hold(u32, float, u32& s, float& tau) noexcept { s = 0u; tau = 0.0f; }
+inline void sub_tau_half(u32, float u, u32& s, float& tau) noexcept { s = static_cast<u32>(u >= 0.5f); tau = u; }
+inline void sub_tau_out_bounce(u32, float u, u32& s, float& tau) noexcept { s = bounce_piece_of(u); tau = u; }
+inline void sub_tau_in_bounce(u32, float u, u32& s, float& tau) noexcept {
+    const float z = 1.0f - u;
+    s = bounce_piece_of(z);
+    tau = z;
+}
+inline void sub_tau_in_out_bounce(u32, float u, u32& s, float& tau) noexcept {
+    const bool hi = (u >= 0.5f);
+    const float z = hi ? (2.0f * u - 1.0f) : (1.0f - 2.0f * u);
+    s = (static_cast<u32>(hi) << 2u) + bounce_piece_of(z);
+    tau = z;
+}
+inline constexpr MultiArray<SubTauFn, 16> kPolySubTauDispatch = {{
+    &sub_tau_identity,      // 0: POLY_IN_QUAD
+    &sub_tau_identity,      // 1: POLY_OUT_QUAD
+    &sub_tau_half,          // 2: POLY_IN_OUT_QUAD
+    &sub_tau_identity,      // 3: POLY_IN_CUBIC
+    &sub_tau_identity,      // 4: POLY_OUT_CUBIC
+    &sub_tau_half,          // 5: POLY_IN_OUT_CUBIC
+    &sub_tau_identity,      // 6: POLY_SMOOTHSTEP
+    &sub_tau_out_bounce,    // 7: POLY_OUT_BOUNCE
+    &sub_tau_in_bounce,     // 8: POLY_IN_BOUNCE
+    &sub_tau_in_out_bounce, // 9: POLY_IN_OUT_BOUNCE
+    &sub_tau_identity, &sub_tau_identity, &sub_tau_identity,
+    &sub_tau_identity, &sub_tau_identity, &sub_tau_identity
+}};
+inline void sub_tau_poly_builtin(u32 token, float u, u32& s, float& tau) noexcept {
+    kPolySubTauDispatch[(token >> 8) & 15u](token, u, s, tau);
+}
+inline void sub_tau_lut16(u32, float u, u32& s, float& tau) noexcept {
+    const float scaled = u * 16.0f;
+    const u32 seg = (scaled >= 15.0f) ? 15u : static_cast<u32>(scaled);
+    s = seg;
+    tau = scaled - static_cast<float>(seg);
+}
+inline void sub_tau_steps(u32 token, float u, u32& s, float& tau) noexcept {
+    const u32 n = (token >> 8) & 0xFFFu;
+    const u32 cnt = (n > 0u) ? n : 1u;
+    const u32 raw = static_cast<u32>(u * static_cast<float>(cnt));
+    s = (u >= 1.0f) ? cnt : ((raw < cnt) ? raw : (cnt - 1u));
+    tau = 0.0f;
+}
+inline constexpr MultiArray<SubTauFn, 16> kSubTauDispatch = {{
+    &sub_tau_identity,     // 0: CURVE_LINEAR
+    &sub_tau_hold,         // 1: CURVE_HOLD
+    &sub_tau_poly_builtin, // 2: CURVE_POLY_BUILTIN
+    &sub_tau_identity,     // 3: CURVE_CUBIC_ARENA
+    &sub_tau_lut16,        // 4: CURVE_LUT16_ARENA
+    &sub_tau_steps,        // 5: CURVE_STEPS
+    &sub_tau_identity,     // 6: CURVE_VM_TAPE
+    &sub_tau_identity, &sub_tau_identity, &sub_tau_identity, &sub_tau_identity,
+    &sub_tau_identity, &sub_tau_identity, &sub_tau_identity, &sub_tau_identity, &sub_tau_identity
+}};
+
+// Fast Hot-Path Sub-Segment & Local-Tau Resolver (O(1) Static Table Dispatch, 0 switch, 0 KfArena reads!)
 [[gnu::always_inline]] inline void resolve_sub_tau(
     u32 token, float linearU, u32& outSubIdx, float& outLocalTau
 ) noexcept {
     const float u = (linearU < 0.0f) ? 0.0f : ((linearU > 1.0f) ? 1.0f : linearU);
-    const u32 kind = token & CURVE_KIND_MASK;
-    switch (kind) {
-        case CURVE_LINEAR:
-        case CURVE_CUBIC_ARENA:
-            outSubIdx   = 0u;
-            outLocalTau = u;
-            return;
-        case CURVE_HOLD:
-            outSubIdx   = 0u;
-            outLocalTau = 0.0f;
-            return;
-        case CURVE_POLY_BUILTIN: {
-            const u32 pid = (token >> 8) & 0xFFu;
-            if (pid == POLY_IN_OUT_QUAD || pid == POLY_IN_OUT_CUBIC) {
-                outSubIdx   = static_cast<u32>(u >= 0.5f);
-                outLocalTau = u;
-            } else if (pid == POLY_OUT_BOUNCE) {
-                outSubIdx   = bounce_piece_of(u);
-                outLocalTau = u;
-            } else if (pid == POLY_IN_BOUNCE) {
-                const float z = 1.0f - u;
-                outSubIdx   = bounce_piece_of(z);
-                outLocalTau = z;
-            } else if (pid == POLY_IN_OUT_BOUNCE) {
-                if (u < 0.5f) {
-                    const float z = 1.0f - 2.0f * u;
-                    outSubIdx   = bounce_piece_of(z);
-                    outLocalTau = z;
-                } else {
-                    const float z = 2.0f * u - 1.0f;
-                    outSubIdx   = 4u + bounce_piece_of(z);
-                    outLocalTau = z;
-                }
-            } else {
-                outSubIdx   = 0u;
-                outLocalTau = u;
-            }
-            return;
-        }
-        case CURVE_LUT16_ARENA: {
-            const float scaled = u * 16.0f;
-            const u32 s = (scaled >= 15.0f) ? 15u : static_cast<u32>(scaled);
-            outSubIdx   = s;
-            outLocalTau = scaled - static_cast<float>(s);
-            return;
-        }
-        case CURVE_STEPS: {
-            const u32 n = (token >> 8) & 0xFFFu;
-            const u32 cnt = (n > 0u) ? n : 1u;
-            outSubIdx   = (u >= 1.0f) ? cnt : ((static_cast<u32>(u * static_cast<float>(cnt)) < cnt)
-                                               ? static_cast<u32>(u * static_cast<float>(cnt)) : (cnt - 1u));
-            outLocalTau = 0.0f;
-            return;
-        }
-        default:
-            outSubIdx   = 0u;
-            outLocalTau = u;
-            return;
-    }
+    kSubTauDispatch[token & CURVE_KIND_MASK](token, u, outSubIdx, outLocalTau);
 }
 
-// Cache-Miss Piece Coefficient Loader: writes exact degree-3 k[0..3] for localTau!
+inline void load_piece_linear(u32, const KfArena&, u32, float outK[4]) noexcept {
+    std::memcpy(outK, kBuiltinPieces[0].data(), 16u);
+}
+inline void load_piece_hold(u32, const KfArena&, u32, float outK[4]) noexcept {
+    std::memcpy(outK, kBuiltinPieces[1].data(), 16u);
+}
+inline void load_piece_poly_builtin(u32 token, const KfArena&, u32 subIdx, float outK[4]) noexcept {
+    const u32 pid = (token >> 8) & 15u;
+    const u32 idx = static_cast<u32>(kPolyPieceBase[pid]) + (subIdx & static_cast<u32>(kPolyPieceMask[pid]));
+    std::memcpy(outK, kBuiltinPieces[idx].data(), 16u);
+}
+inline void load_piece_cubic_arena(u32 token, const KfArena& arena, u32, float outK[4]) noexcept {
+    const usize off = static_cast<usize>(token >> 8) << 4u;
+    const void* src = (arena.buffer && off + 16u <= arena.cursor)
+        ? static_cast<const void*>(arena.buffer.get() + off)
+        : static_cast<const void*>(kBuiltinPieces[0].data());
+    std::memcpy(outK, src, 16u);
+}
+inline void load_piece_lut16_arena(u32 token, const KfArena& arena, u32 subIdx, float outK[4]) noexcept {
+    const usize off = (static_cast<usize>(token >> 8) << 4u) + static_cast<usize>(subIdx & 15u) * 16u;
+    const void* src = (arena.buffer && off + 16u <= arena.cursor)
+        ? static_cast<const void*>(arena.buffer.get() + off)
+        : static_cast<const void*>(kBuiltinPieces[0].data());
+    std::memcpy(outK, src, 16u);
+}
+inline void load_piece_steps(u32 token, const KfArena&, u32 subIdx, float outK[4]) noexcept {
+    const u32 rawN = (token >> 8) & 0xFFFu;
+    const u32 n    = (rawN > 0u) ? rawN : 1u;
+    const u32 mode = (token >> 20) & 3u;
+    float w = 1.0f;
+    if (subIdx < n) {
+        const float fn = static_cast<float>(n);
+        const float fs = static_cast<float>(subIdx);
+        // Branchless jumpMode arithmetic: END=fs/fn, START=(fs+1)/fn, BOTH=(fs+1)/(fn+1), NONE=fs/max(1,fn-1)
+        const float num = fs + static_cast<float>((mode == JUMP_START) | (mode == JUMP_BOTH));
+        const float den = (mode == JUMP_BOTH) ? (fn + 1.0f)
+                        : ((mode == JUMP_NONE) ? ((n > 1u) ? (fn - 1.0f) : 1.0f) : fn);
+        w = ((mode == JUMP_NONE) & (n <= 1u)) ? 0.0f : (num / den);
+    }
+    outK[0] = w; outK[1] = 0.0f; outK[2] = 0.0f; outK[3] = 0.0f;
+}
+inline constexpr MultiArray<LoadPieceFn, 16> kLoadPieceDispatch = {{
+    &load_piece_linear,       // 0: CURVE_LINEAR
+    &load_piece_hold,         // 1: CURVE_HOLD
+    &load_piece_poly_builtin, // 2: CURVE_POLY_BUILTIN
+    &load_piece_cubic_arena,  // 3: CURVE_CUBIC_ARENA
+    &load_piece_lut16_arena,  // 4: CURVE_LUT16_ARENA
+    &load_piece_steps,        // 5: CURVE_STEPS
+    &load_piece_linear,       // 6: CURVE_VM_TAPE
+    &load_piece_linear, &load_piece_linear, &load_piece_linear, &load_piece_linear,
+    &load_piece_linear, &load_piece_linear, &load_piece_linear, &load_piece_linear, &load_piece_linear
+}};
+
+// Cache-Miss Piece Coefficient Loader: O(1) Static Table Dispatch, 0 switch!
 inline void load_piece_coeffs(
     u32 token, const KfArena& arena, u32 subIdx, float outK[4]
 ) noexcept {
-    const u32 kind = token & CURVE_KIND_MASK;
-    switch (kind) {
-        case CURVE_LINEAR:
-            std::memcpy(outK, kPolyTable[0].data(), 4u * sizeof(float));
-            return;
-        case CURVE_HOLD:
-            outK[0] = 0.0f; outK[1] = 0.0f; outK[2] = 0.0f; outK[3] = 0.0f;
-            return;
-        case CURVE_POLY_BUILTIN: {
-            const u32 pid = (token >> 8) & 0xFFu;
-            switch (pid) {
-                case POLY_IN_QUAD:      std::memcpy(outK, kPolyTable[1].data(), 16u); return;
-                case POLY_OUT_QUAD:     std::memcpy(outK, kPolyTable[2].data(), 16u); return;
-                case POLY_IN_OUT_QUAD:  std::memcpy(outK, kPolyTable[3u + (subIdx & 1u)].data(), 16u); return;
-                case POLY_IN_CUBIC:     std::memcpy(outK, kPolyTable[5].data(), 16u); return;
-                case POLY_OUT_CUBIC:    std::memcpy(outK, kPolyTable[6].data(), 16u); return;
-                case POLY_IN_OUT_CUBIC: std::memcpy(outK, kPolyTable[7u + (subIdx & 1u)].data(), 16u); return;
-                case POLY_SMOOTHSTEP:   std::memcpy(outK, kPolyTable[9].data(), 16u); return;
-                case POLY_OUT_BOUNCE:   std::memcpy(outK, kBouncePieces[subIdx & 3u].data(), 16u); return;
-                case POLY_IN_BOUNCE: {
-                    const auto& q = kBouncePieces[subIdx & 3u];
-                    outK[0] = 1.0f - q[0]; outK[1] = -q[1]; outK[2] = -q[2]; outK[3] = 0.0f;
-                    return;
-                }
-                case POLY_IN_OUT_BOUNCE: {
-                    const auto& q = kBouncePieces[subIdx & 3u];
-                    if (subIdx < 4u) {
-                        outK[0] = 0.5f - 0.5f * q[0]; outK[1] = -0.5f * q[1]; outK[2] = -0.5f * q[2]; outK[3] = 0.0f;
-                    } else {
-                        outK[0] = 0.5f + 0.5f * q[0]; outK[1] =  0.5f * q[1]; outK[2] =  0.5f * q[2]; outK[3] = 0.0f;
-                    }
-                    return;
-                }
-                default:
-                    std::memcpy(outK, kPolyTable[0].data(), 16u);
-                    return;
-            }
-        }
-        case CURVE_CUBIC_ARENA: {
-            const usize off = static_cast<usize>(token >> 8) << 4u;
-            if (arena.buffer && off + 16u <= arena.cursor) {
-                std::memcpy(outK, arena.buffer.get() + off, 16u);
-            } else {
-                std::memcpy(outK, kPolyTable[0].data(), 16u);
-            }
-            return;
-        }
-        case CURVE_LUT16_ARENA: {
-            const usize off = (static_cast<usize>(token >> 8) << 4u) + static_cast<usize>(subIdx & 15u) * 16u;
-            if (arena.buffer && off + 16u <= arena.cursor) {
-                std::memcpy(outK, arena.buffer.get() + off, 16u);
-            } else {
-                std::memcpy(outK, kPolyTable[0].data(), 16u);
-            }
-            return;
-        }
-        case CURVE_STEPS: {
-            const u32 rawN = (token >> 8) & 0xFFFu;
-            const u32 n    = (rawN > 0u) ? rawN : 1u;
-            const u32 mode = (token >> 20) & 3u;
-            float w = 1.0f;
-            if (subIdx < n) {
-                const float fn = static_cast<float>(n);
-                const float fs = static_cast<float>(subIdx);
-                if (mode == JUMP_END)        w = fs / fn;
-                else if (mode == JUMP_START) w = (fs + 1.0f) / fn;
-                else if (mode == JUMP_BOTH)  w = (fs + 1.0f) / (fn + 1.0f);
-                else                         w = (n > 1u) ? (fs / static_cast<float>(n - 1u)) : 0.0f;
-            }
-            outK[0] = w; outK[1] = 0.0f; outK[2] = 0.0f; outK[3] = 0.0f;
-            return;
-        }
-        default:
-            std::memcpy(outK, kPolyTable[0].data(), 16u);
-            return;
-    }
+    kLoadPieceDispatch[token & CURVE_KIND_MASK](token, arena, subIdx, outK);
 }
 
 // Universal Scalar Curve Weight Evaluator (used by color channels, eval_direct, AudioSlot)
@@ -1719,6 +1787,22 @@ struct alignas(32) Track {
             apply_step_and_bits(arena, rawIdx, outBlock);
         }
         return true;
+    }
+
+    // Encapsulated Block overload (Axiom F6: 0 external .reg.data() leakage!)
+    template <usize SingleReg = 0xFFFFu, typename BlockT>
+    [[gnu::always_inline]] inline bool eval_block_direct(
+        const KfArena& arena,
+        i32 relMs,
+        const BlockT& baseBlock,
+        Poly4& poly,
+        u64& polyKey,
+        u32 epoch,
+        float* __restrict outVals,
+        bool& outRamping
+    ) const noexcept {
+        return eval_aabb4_direct<SingleReg>(
+            arena, relMs, baseBlock.reg.data(), poly, polyKey, epoch, outVals, outRamping);
     }
 
     // Ultra-Fast Single-Cacheline Direct Evaluator (AABB4 or 1 scalar register via SingleReg template!)

@@ -46,10 +46,10 @@ namespace un_r {
 
 namespace un {
     [[gnu::always_inline]] inline void init(Unit& u, u8 kind, u16 owner) noexcept {
-        u.bits.words[0]   = (static_cast<u64>(kind & 0xFu) << un_b::UKIND) |
-                            (1ULL << un_b::ACTIVE) | (1ULL << un_b::VISIBLE) |
-                            (static_cast<u64>(owner) << un_b::OWNER);
-        u.active.words[0] = 0ULL;
+        u.set_bit_word<0u>((static_cast<u64>(kind & 0xFu) << un_b::UKIND) |
+                           (1ULL << un_b::ACTIVE) | (1ULL << un_b::VISIBLE) |
+                           (static_cast<u64>(owner) << un_b::OWNER));
+        u.set_active_word<0u>(0ULL);
         u.set_value<un_r::SLICE>(pack_u16(0u, 0u));
         u.set_value<un_r::LINK>(pack_u16(INVALID_U16, 0u));
         u.set_value<un_r::START_MS>(0.0f);
@@ -67,8 +67,8 @@ namespace un {
     [[nodiscard]] [[gnu::always_inline]] inline u16   end(const Unit& u) noexcept        { return hi_u16(u.get_value<u32, un_r::SLICE>()); }
     [[nodiscard]] [[gnu::always_inline]] inline u16   fx_head(const Unit& u) noexcept    { return lo_u16(u.get_value<u32, un_r::LINK>()); }
     [[nodiscard]] [[gnu::always_inline]] inline u16   schema(const Unit& u) noexcept     { return hi_u16(u.get_value<u32, un_r::LINK>()); }
-    [[nodiscard]] [[gnu::always_inline]] inline float start_ms(const Unit& u) noexcept   { return u.reg[un_r::START_MS]; }
-    [[nodiscard]] [[gnu::always_inline]] inline float end_ms(const Unit& u) noexcept     { return u.reg[un_r::END_MS]; }
+    [[nodiscard]] [[gnu::always_inline]] inline float start_ms(const Unit& u) noexcept   { return u.get_value<float, un_r::START_MS>(); }
+    [[nodiscard]] [[gnu::always_inline]] inline float end_ms(const Unit& u) noexcept     { return u.get_value<float, un_r::END_MS>(); }
 
     [[gnu::always_inline]] inline void set_slice(Unit& u, u16 b, u16 e) noexcept         { u.set_value<un_r::SLICE>(pack_u16(b, e)); }
     [[gnu::always_inline]] inline void set_fx_head(Unit& u, u16 h) noexcept              { u.set_value<un_r::LINK>(pack_u16(h, schema(u))); }
@@ -86,21 +86,22 @@ namespace un {
         u.set_value<un_b::BLEND, 1>(op != 0u);
     }
     [[gnu::always_inline]] inline void set_timing(Unit& u, float sMs, float eMs) noexcept {
-        u.reg[un_r::START_MS] = sMs;
-        u.reg[un_r::END_MS]   = eMs;
+        u.set_value<un_r::START_MS>(sMs);
+        u.set_value<un_r::END_MS>(eMs);
     }
 
     [[gnu::always_inline]] inline void set_uv(Unit& u, float u0, float v0, float u1, float v1) noexcept {
         const auto q = [](float f) noexcept -> u16 {
             return static_cast<u16>(clamp(f, 0.0f, 1.0f) * 65535.0f + 0.5f);
         };
-        u.active.words[0] = static_cast<u64>(pack_u16(q(u0), q(v0))) |
-                            (static_cast<u64>(pack_u16(q(u1), q(v1))) << 32);
+        u.set_active_word<0u>(static_cast<u64>(pack_u16(q(u0), q(v0))) |
+                              (static_cast<u64>(pack_u16(q(u1), q(v1))) << 32));
     }
     [[gnu::always_inline]] inline void get_uv(const Unit& u, float& u0, float& v0, float& u1, float& v1) noexcept {
         constexpr float kInv = 1.0f / 65535.0f;
-        const u32 lo = static_cast<u32>(u.active.words[0] & 0xFFFFFFFFULL);
-        const u32 hi = static_cast<u32>(u.active.words[0] >> 32);
+        const u64 w  = u.get_active_word<0u>();
+        const u32 lo = static_cast<u32>(w & 0xFFFFFFFFULL);
+        const u32 hi = static_cast<u32>(w >> 32);
         u0 = static_cast<float>(lo_u16(lo)) * kInv;
         v0 = static_cast<float>(hi_u16(lo)) * kInv;
         u1 = static_cast<float>(lo_u16(hi)) * kInv;
@@ -188,20 +189,46 @@ struct alignas(32) Dyn {
 };
 static_assert(sizeof(Dyn) == 32 && std::is_standard_layout_v<Dyn>);
 
-// split: 0=Whole, 1=Word, 2=Char(Grapheme), 3=Line, 4=GridNxM, 5=PathSeg
+// split: 0=Whole, 1=Word, 2=Char(Grapheme), 3=Line, 4=GridNxM, 5=PathSeg (0 switch, O(1) LUT!)
+consteval MultiArray<u64, 32> build_split_lut() noexcept {
+    constexpr MultiArray<u64, 12> kEntries = {{
+        (static_cast<u64>(ctrl_hash("word"))     << 32) | 1ULL,
+        (static_cast<u64>(ctrl_hash("words"))    << 32) | 1ULL,
+        (static_cast<u64>(ctrl_hash("char"))     << 32) | 2ULL,
+        (static_cast<u64>(ctrl_hash("chars"))    << 32) | 2ULL,
+        (static_cast<u64>(ctrl_hash("grapheme")) << 32) | 2ULL,
+        (static_cast<u64>(ctrl_hash("line"))     << 32) | 3ULL,
+        (static_cast<u64>(ctrl_hash("lines"))    << 32) | 3ULL,
+        (static_cast<u64>(ctrl_hash("grid"))     << 32) | 4ULL,
+        (static_cast<u64>(ctrl_hash("tile"))     << 32) | 4ULL,
+        (static_cast<u64>(ctrl_hash("tiles"))    << 32) | 4ULL,
+        (static_cast<u64>(ctrl_hash("seg"))      << 32) | 5ULL,
+        (static_cast<u64>(ctrl_hash("subpath"))  << 32) | 5ULL
+    }};
+    MultiArray<u64, 32> tbl{};
+    for (usize i = 0u; i < 12u; ++i) {
+        const u32 h = static_cast<u32>(kEntries[i] >> 32);
+        u32 idx = (h ^ (h >> 16)) & 31u;
+        while (tbl[idx] != 0ULL) idx = (idx + 1u) & 31u;
+        tbl[idx] = kEntries[i] | 0x100ULL;
+    }
+    return tbl;
+}
+inline constexpr MultiArray<u64, 32> kSplitLut = build_split_lut();
+
 [[nodiscard]] constexpr u8 parse_split(const char* s) noexcept {
     if (!s || !s[0]) return 0u;
-    switch (ctrl_hash(s)) {
-        case ctrl_hash("word"):     case ctrl_hash("words"):    return 1u;
-        case ctrl_hash("char"):     case ctrl_hash("chars"):
-        case ctrl_hash("grapheme"):                             return 2u;
-        case ctrl_hash("line"):     case ctrl_hash("lines"):    return 3u;
-        case ctrl_hash("grid"):     case ctrl_hash("tile"):
-        case ctrl_hash("tiles"):                                return 4u;
-        case ctrl_hash("seg"):      case ctrl_hash("subpath"):  return 5u;
-        default:                                                return 0u;
+    const u32 h = ctrl_hash(s);
+    u32 idx = (h ^ (h >> 16)) & 31u;
+    for (;;) {
+        const u64 e = kSplitLut[idx];
+        if (e == 0ULL) return 0u;
+        if (static_cast<u32>(e >> 32) == h) return static_cast<u8>(e & 0xFFu);
+        idx = (idx + 1u) & 31u;
     }
 }
+static_assert(parse_split("word") == 1u && parse_split("grapheme") == 2u && parse_split("subpath") == 5u,
+              "kSplitLut compile-time verification");
 
 struct alignas(32) Rule {
     u16   whenTape;

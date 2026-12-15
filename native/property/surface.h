@@ -128,15 +128,15 @@ static_assert(sizeof(TrackCodec) == 96 && std::is_trivially_copyable_v<TrackCode
 [[nodiscard]] inline Surface make_default() noexcept {
     Surface s{};
     s.clear();
-    s.reg[reg::OBJ_POS_X] = 0.5f;
-    s.reg[reg::OBJ_POS_Y] = 0.5f;
+    s.template set_value<reg::OBJ_POS_X>(0.5f);
+    s.template set_value<reg::OBJ_POS_Y>(0.5f);
     return s;
 }
 
 [[nodiscard]] inline Key hash(const Surface& s) noexcept {
-    Key h = s.bits.words[0] * SPLITMIX_MUL1;
+    Key h = s.template get_bit_word<0u>() * SPLITMIX_MUL1;
     for (usize i = 0; i < Surface::kFloatCount; ++i) {
-        const u32 bits = std::bit_cast<u32>(s.reg[i]);
+        const u32 bits = s.template get_value<u32, 4>(i);
         if (bits != 0u) {
             h = (h ^ (static_cast<u64>(bits) + (i * HASH_GOLDEN_64))) * SPLITMIX_MUL2;
         }
@@ -160,8 +160,10 @@ static_assert(sizeof(TrackCodec) == 96 && std::is_trivially_copyable_v<TrackCode
     if (!sf || !sf->template get_value<bool, bit::HAS_RADIUS, 1>()) return false;
     if (bw <= 0.0f || bh <= 0.0f || std::fabs(bw - bh) > 1.0f) return false;
     const float thr = 0.495f * ((bw < bh) ? bw : bh);
-    return sf->reg[reg::RADIUS_TL] >= thr && sf->reg[reg::RADIUS_TR] >= thr &&
-           sf->reg[reg::RADIUS_BR] >= thr && sf->reg[reg::RADIUS_BL] >= thr;
+    return sf->template get_value<float, reg::RADIUS_TL>() >= thr &&
+           sf->template get_value<float, reg::RADIUS_TR>() >= thr &&
+           sf->template get_value<float, reg::RADIUS_BR>() >= thr &&
+           sf->template get_value<float, reg::RADIUS_BL>() >= thr;
 }
 
 inline constexpr u32 kMaxLayers = 4u;

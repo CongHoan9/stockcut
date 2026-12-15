@@ -8,6 +8,14 @@
 
 namespace stockcut {
 
+// Compile-Time Geometry & Dirty-Rect ABI Freeze Proofs (Convergence 3)
+static_assert(sizeof(Rect<double>) == 32 && std::is_standard_layout_v<Rect<double>>,
+              "Rect<double> ABI must remain 32 bytes");
+static_assert(sizeof(Rect<float>) == 16 && alignof(Rect<float>) == 16 && std::is_standard_layout_v<Rect<float>>,
+              "Rect<float> ABI must remain 16-byte SIMD128 aligned");
+static_assert(sizeof(RenderScale) == 16 && alignof(RenderScale) == 16,
+              "RenderScale ABI must remain 16 bytes");
+
 struct DirtyRectState {
     alignas(32) MultiArray<Rect<double>, MAX_DIRTY_RECTS_CAP> rects{};
     alignas(32) double area = 0.0;

@@ -101,8 +101,6 @@ static u32 tick_clock(double deltaMs) {
         if (sh.state.projectDurationMs > 0.0 && sh.state.currentTimeMs >= sh.state.projectDurationMs) {
             sh.state.currentTimeMs = 0.0;
             sh.state.flags |= SHARED_FLAG_LOOPED;
-            timeline_position().invalidate_history();
-            engineManager().gpuQuadStream().reset();
         }
     }
     Telemetry& telem = *telemetry_get_ptr();
@@ -170,8 +168,6 @@ WASM_EXPORT(wasm_clock_seek) u32 wasm_clock_seek(double timeMs) {
     }
     sh.state.currentTimeMs = timeMs;
     sh.state.flags |= SHARED_FLAG_SEEKED;
-    timeline_position().invalidate_history();
-    engineManager().gpuQuadStream().reset();
     const u32 cmdCount = sync_clock_position<true, false>(timeMs);
     sh.publish_clock();
     return cmdCount;

@@ -220,14 +220,18 @@ inline void append_folded_snippet(
     auto is_ident = [](char c) noexcept -> bool {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
     };
+    static constexpr MultiArray<i8, 128> kSwizCompLut = []() consteval noexcept {
+        MultiArray<i8, 128> t{};
+        for (usize k = 0u; k < 128u; ++k) t[k] = -1;
+        t['x'] = 0; t['r'] = 0;
+        t['y'] = 1; t['g'] = 1;
+        t['z'] = 2; t['b'] = 2;
+        t['w'] = 3; t['a'] = 3;
+        return t;
+    }();
     auto swiz_comp = [](char c) noexcept -> i32 {
-        switch (c) {
-            case 'x': case 'r': return 0;
-            case 'y': case 'g': return 1;
-            case 'z': case 'b': return 2;
-            case 'w': case 'a': return 3;
-            default: return -1;
-        }
+        const u8 uc = static_cast<u8>(c);
+        return (uc < 128u) ? static_cast<i32>(kSwizCompLut[uc]) : -1;
     };
     static constexpr const char kXyzw[4] = { 'x', 'y', 'z', 'w' };
 

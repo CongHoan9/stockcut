@@ -183,21 +183,18 @@ using SpatialFrame = Codec<Block<12, 1>, MediaType::Image, 0x3FFULL, 0ULL>;
 [[gnu::always_inline]] inline void compose_spatial_frame(
     const SpatialFrame& sf, TextBlock& outBlock) noexcept
 {
-    const float ux = sf.reg[0] + sf.reg[4];
-    const float uy = sf.reg[1] + sf.reg[5];
-    const float uw = sf.reg[2];
-    const float uh = sf.reg[3];
-    const float sx = sf.reg[6];
-    const float sy = sf.reg[7];
-    const float ox = sf.bits.test_bit(0u) ? sf.reg[8] : (sf.reg[8] * uw);
-    const float oy = sf.bits.test_bit(1u) ? sf.reg[9] : (sf.reg[9] * uh);
+    const float ux = sf.get_value<float, 0u>() + sf.get_value<float, 4u>();
+    const float uy = sf.get_value<float, 1u>() + sf.get_value<float, 5u>();
+    const float uw = sf.get_value<float, 2u>();
+    const float uh = sf.get_value<float, 3u>();
+    const float sx = sf.get_value<float, 6u>();
+    const float sy = sf.get_value<float, 7u>();
+    const float ox = sf.get_value<bool, 0u, 1u>() ? sf.get_value<float, 8u>() : (sf.get_value<float, 8u>() * uw);
+    const float oy = sf.get_value<bool, 1u, 1u>() ? sf.get_value<float, 9u>() : (sf.get_value<float, 9u>() * uh);
     const float x0 = ux + ox * (1.0f - sx);
     const float y0 = uy + oy * (1.0f - sy);
-    outBlock.reg[reg::X0]      = x0;
-    outBlock.reg[reg::Y0]      = y0;
-    outBlock.reg[reg::X1]      = x0 + uw * sx;
-    outBlock.reg[reg::Y1]      = y0 + uh * sy;
-    outBlock.reg[reg::SCALE_X] = sx;
+    outBlock.set_value<reg::X0>(Vec4f{ x0, y0, x0 + uw * sx, y0 + uh * sy });
+    outBlock.set_value<reg::SCALE_X>(sx);
 }
 
 template <law::Bitset Mask = DefaultSlotMask>
@@ -301,6 +298,61 @@ struct alignas(64) Scene {
         clear();
     }
 
+    // O(1) In-Place Buffer Swap: preserves &scene and all sub-arena addresses (SMP workers, FlowArena&, Specs&)!
+    inline void swap_with(Scene& o) noexcept {
+        std::swap(cap, o.cap);
+        std::swap(topCount, o.topCount);
+        std::swap(epoch, o.epoch);
+        std::swap(topoEpoch, o.topoEpoch);
+        std::swap(trackUsed, o.trackUsed);
+        const u32 maxStyles = (styleCount > o.styleCount) ? styleCount : o.styleCount;
+        std::swap(styleCount, o.styleCount);
+        std::swap(durationMs, o.durationMs);
+        std::swap(stageW, o.stageW);
+        std::swap(stageH, o.stageH);
+        std::swap(items, o.items);
+        std::swap(blocks, o.blocks);
+        std::swap(stamp, o.stamp);
+        std::swap(spans, o.spans);
+        std::swap(tracks, o.tracks);
+        std::swap(kf, o.kf);
+        std::swap(populated, o.populated);
+        std::swap(mask, o.mask);
+        std::swap(specs, o.specs);
+        std::swap(units, o.units);
+        audio.swap_with(o.audio);
+        std::swap(rootBlock, o.rootBlock);
+        std::swap(defProps, o.defProps);
+        std::swap(kfProps, o.kfProps);
+        std::swap(impProps, o.impProps);
+        std::swap(impReg, o.impReg);
+        std::swap(impBits, o.impBits);
+        std::swap(orderKey, o.orderKey);
+        std::swap(ctrls, o.ctrls);
+        std::swap(rootCtrl, o.rootCtrl);
+        std::swap(bass, o.bass);
+        std::swap(surfaces, o.surfaces);
+        std::swap(spatials, o.spatials);
+        std::swap(pivots, o.pivots);
+        std::swap(textPads, o.textPads);
+        std::swap(flows, o.flows);
+        std::swap(steps, o.steps);
+        std::swap(fx, o.fx);
+        std::swap(hits, o.hits);
+        std::swap(scopes, o.scopes);
+        std::swap(paths, o.paths);
+        std::swap(curves, o.curves);
+        std::swap(slab, o.slab);
+        for (u32 i = 0u; i < maxStyles && i < MAX_STYLE_SEGMENTS; ++i) {
+            std::swap(styles[i], o.styles[i]);
+        }
+        styles[styleCount].startMs     = TIME_MAX_SENTINEL_I64;
+        styles[styleCount].endMs       = TIME_MAX_SENTINEL_I64;
+        o.styles[o.styleCount].startMs = TIME_MAX_SENTINEL_I64;
+        o.styles[o.styleCount].endMs   = TIME_MAX_SENTINEL_I64;
+        std::swap(planes, o.planes);
+    }
+
     [[nodiscard]] [[gnu::always_inline]] inline u32 capacity_slots() const noexcept {
         if constexpr (Mask::kIsDynamic) return cap;
         else return static_cast<u32>(CAPACITY);
@@ -349,16 +401,13 @@ struct alignas(64) Scene {
         return b;
     }
 
-    // Single Authoring Spatial SSOT Synchronizer: writes canonical AABB + rotateDeg into blocks[s].reg[0..4]
+    // Single Authoring Spatial SSOT Synchronizer: writes canonical AABB + rotateDeg via Block::set_value
     inline void sync_spatial_block(u32 s) noexcept {
         const Item& it = items[s];
         if (it.type == MediaType::Audio || it.type == MediaType::None) return;
         TextBlock& blk = blocks[s];
-        blk.reg[reg::X0]         = it.baseX;
-        blk.reg[reg::Y0]         = it.baseY;
-        blk.reg[reg::X1]         = it.baseX + it.baseW;
-        blk.reg[reg::Y1]         = it.baseY + it.baseH;
-        blk.reg[reg::ROTATE_DEG] = it.rotateDeg;
+        blk.set_value<reg::X0>(Vec4f{ it.baseX, it.baseY, it.baseX + it.baseW, it.baseY + it.baseH });
+        blk.set_value<reg::ROTATE_DEG>(it.rotateDeg);
     }
 
     inline void ensure_track_pool(u32 needed) noexcept {

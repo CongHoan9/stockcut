@@ -683,7 +683,9 @@ stockcut::u32 wasm_audio_analyze_and_bake(
     double durationMs
 ) {
     stockcut::SuperFluxParams params{{static_cast<double>(cutoff), static_cast<double>(sensitivity), static_cast<double>(threshold), static_cast<double>(release), durationMs}};
-    return stockcut::audio_analyze_pcm_and_bake(pcmSamples, numSamples, sampleRate, params);
+    const stockcut::u32 res = stockcut::audio_analyze_pcm_and_bake(pcmSamples, numSamples, sampleRate, params);
+    stockcut::timeline_position().notify_audio_mutated();
+    return res;
 }
 
 } // extern "C"

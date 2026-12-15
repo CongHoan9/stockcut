@@ -3,14 +3,13 @@
 // CoreEngine - Default WASM Timeline Shell (Scene + Regime + Position)
 // ============================================================================
 #include "position.h"
+#include "property/abi_freeze.h"
 
 namespace stockcut {
 namespace {
 
 struct alignas(64) Shell {
-    alignas(64) Scene<>    scene{};
-    alignas(64) Regime<>   regime{};
-    alignas(64) Position<> position{ scene, regime };
+    alignas(64) Position<> position{};
     u32                    resetEpoch = 0u;
 
     Shell() noexcept {
@@ -26,11 +25,11 @@ inline Shell& default_shell() noexcept {
 } // namespace
 
 Scene<>& timeline_scene() noexcept {
-    return default_shell().scene;
+    return default_shell().position.scene();
 }
 
 Regime<>& timeline_regime() noexcept {
-    return default_shell().regime;
+    return default_shell().position.regime();
 }
 
 Position<>& timeline_position() noexcept {
@@ -41,6 +40,10 @@ void timeline_position_reset() {
     Shell& sh = default_shell();
     sh.position.clear();
     ++sh.resetEpoch;
+}
+
+void timeline_position_bump_reset_epoch() noexcept {
+    ++default_shell().resetEpoch;
 }
 
 u32 timeline_position_reset_epoch() noexcept {

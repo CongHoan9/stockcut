@@ -140,7 +140,7 @@ struct alignas(64) EffectArena {
 
         Fx& it = items[slot];
         it.reset();
-        it.bits.words[0] = tp->algebra;
+        it.set_bit_word<0u>(tp->algebra);
         it.set_hdr(tp->schema, static_cast<u8>(fCnt), static_cast<u8>(bCnt), targetSlot,
                    static_cast<u16>(fx_h::F_ACTIVE | fx_h::F_DIRTY));
         it.set_value<fx_r::HASH>(static_cast<u32>(tp->key & 0xFFFFFFFFULL));
@@ -232,7 +232,8 @@ struct alignas(64) EffectArena {
 
         FxParamBlock baseState{};
         const u32 copyCnt = min<u32>(fCnt, 16u);
-        std::memcpy(baseState.reg.data(), regSlab.data() + fx.roff(), static_cast<usize>(copyCnt) * sizeof(float));
+        const float* srcRegs = regSlab.data() + fx.roff();
+        for (u32 i = 0u; i < copyCnt; ++i) baseState.set_value(i, srcRegs[i]);
 
         if (resetChain) meta_[fxSlot].kfIdx = INVALID_U16;
         if (kfCount >= kMaxDynamicInstances) return false;
@@ -291,7 +292,7 @@ struct alignas(64) EffectArena {
         assert(copyCnt > 0u);
         float* dst = regSlab.data() + fx.roff();
         FxParamBlock tmp{};
-        std::memcpy(tmp.reg.data(), dst, static_cast<usize>(copyCnt) * sizeof(float));
+        for (u32 i = 0u; i < copyCnt; ++i) tmp.set_value(i, dst[i]);
 
         bool anyEval = false;
         bool anyRamp = false;
@@ -310,7 +311,7 @@ struct alignas(64) EffectArena {
             return false;
         }
         if (outRamping) *outRamping = anyRamp;
-        std::memcpy(dst, tmp.reg.data(), static_cast<usize>(copyCnt) * sizeof(float));
+        for (u32 i = 0u; i < copyCnt; ++i) dst[i] = tmp.get_value<float, 4>(i);
         fx.or_flags(fx_h::F_DIRTY);
         return true;
     }
@@ -378,7 +379,7 @@ struct alignas(64) EffectArena {
 
         Fx& it = items[slot];
         it.reset();
-        it.bits.words[0] = sc->algebraWord;
+        it.set_bit_word<0u>(sc->algebraWord);
         it.set_hdr(schemaId, sc->floatCount, static_cast<u8>(bWords), targetSlot,
                    static_cast<u16>(fx_h::F_ACTIVE | fx_h::F_DIRTY));
         it.set_value<fx_r::HASH>(sc->effectHash);

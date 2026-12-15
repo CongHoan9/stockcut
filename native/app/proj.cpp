@@ -128,7 +128,7 @@ bool CutProject::do_edit<TEMPLATE>(const char* payload, u32 len, HistDirty* outD
                     }
                 }
 
-                const prop::Id pId = prop::find_prop_id(key.data());
+                const prop::Id pId = prop::lookup(key.data());
                 if (pId < TemplateNode::MAX_PROPS) {
                     if (isNum) {
                         target->set_defined_property<true>(pId, key.data(), val.data(), numVal, isImp);

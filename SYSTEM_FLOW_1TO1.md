@@ -1,7 +1,7 @@
-# SYSTEM FLOW 1:1 & SPECIALIZED TEMPLATE MAP (POST PURE DATAFLOW + AXIOM A5 + ZERO-ALLOC)
+# SYSTEM FLOW 1:1 & SPECIALIZED TEMPLATE MAP (DIFFERENTIAL-EVOLUTION PHYSICS F1-F6 + LAW Q1-Q11)
 
-> Snapshot mã nguồn thật sau Đại Số Dòng Chảy Vô Danh (Pha 1–6), Tiên Đề Không Gian CSS A5, và Cấm Cấp Phát Heap Luồng Nóng (Luật Q8–Q9):
-> `132 files` | `96,733 LOC` | `448 engine structs` (**-67 struct** so với mốc `515` tại commit `1980817`) | `121 struct templates` | **0 vi phạm** trên 14/14 hạt nhân toán học & 9/9 Luật kiến trúc (Q1–Q9).
+> Snapshot mã nguồn thật sau Hội Tụ Vật Lý Tiến Hóa Vi Sai (`09_differential_evolution_physics.md`, Axioms F1–F6):
+> `434 engine structs` (**-81 struct** so với mốc `515`) | `382 static_assert` | `482 if constexpr` | `0` hot dispatch switches (`prop_switch.inl` đã xóa) | `0` `is_batching` guard | `0` raw `.reg[`/`.bits.words`/`.active.words` ngoài `block.h` (Law Q11) | `ABI_FREEZE_HASH = 0x7AB72E2FBEAF986D` | **0 vi phạm** trên 23/23 hạt nhân toán học & 11/11 Luật kiến trúc (Q1–Q11).
 > Xanh = Đã chuẩn hóa / 0-if / 0-alloc / Đạt kiểm chứng | Vàng = Định hướng gộp tầng dài hạn | Đỏ = Ràng buộc ABI JS.
 
 ---
@@ -15,30 +15,30 @@ flowchart TD
     classDef abi fill:#450a0a,stroke:#ef4444,color:#fecaca,stroke-width:1.5px
     classDef stage fill:#18181d,stroke:#52525b,color:#f4f4f5,stroke-width:1px
 
-    subgraph COLD["COLD PATH: LOAD PROJECT JSON (1,024 obj: 50.1ms | 4,096 obj: 157.1ms | 0 per-item/per-span alloc)"]
+    subgraph COLD["COLD PATH: ISOLATED GENESIS STAGING (0 is_batching | CtrlReg/Template/Styles isolated | 1,024 obj: maxSlice 1.63ms | 100% bit-exact)"]
         direction TD
-        C0["EngineManager::loadProjectJson -> compileProject (tai su dung compileScratch_ + trMetas/kf*Scratch_)"]:::resolved
-        C1["JsonReader -> prop::resolve_key (Factored Root x Axis, 187 props) + sequence/transition desugar (Axiom E1/E3)"]:::resolved
-        C2["expandSceneGroups: solveUnifiedBox2D -> box::solve_axis_box / solve_relative_axis (Axiom A1-A5, 0-if)"]:::resolved
-        C3["emitCompiledItems: 64B CompiledSpan (gx,gy,gw,gh,flags,edgeBits[48..55],anchorX/Y) — 0B phinh them"]:::resolved
-        C4["ABI CONTRACT: outputJson + CompiledSpan giu nguyen cho js/engine-kernel + render-worker + audit"]:::abi
-        C5["applyTimeline_T + compileItemTracks: parent div CB (cbX,cbY,cbW,cbH), right/bottom anchor + HarfBuzz lock"]:::resolved
-        C6["bake.h (bake_z_buckets / bake_z_shadows / bake_temporal_regimes): Stockfish *cur++ = ... tren Regime scratch (0 alloc)"]:::resolved
+        C0["EngineManager::beginLoadProjectJson -> stepLoadProjectJson(budget) [sync = budget 0xFFFFFFFF] + O(1) abortLoadProjectJson"]:::resolved
+        C1["JsonReader -> prop::lookup/resolve_key (0 prop_switch.inl, 187 frozen schemas) + consteval LUTs (Axiom E1/E3)"]:::resolved
+        C2["INGEST_EXPANDING: stepExpandSceneGroups_ (stagingCtrlReg + stagingTemplates + SceneLayout 56B raw u64, Axiom A1-A5 + F1)"]:::resolved
+        C3["INGEST_EMITTING: stepEmitItems_ -> OutputItemSpan 80B -> CompiledSpan 64B (direct u64 lane copy, 0 field decode)"]:::resolved
+        C4["ABI CONTRACT: outputJson + CompiledSpan + IngestProgress u32[4] + ABI_FREEZE_HASH 0x7AB72E2FBEAF986D"]:::abi
+        C5["INGEST_APPLYING -> FINALIZING: commit_staged_slots -> reset_project_state -> O(1) adopt_from swap (Scene/Regime/CtrlReg/Templates/styles sentinel)"]:::resolved
+        C6["bake.h (branchless pMask + static_assert contracts + *cur++ = ... tren Regime scratch, 0 alloc)"]:::resolved
         C7["CON LAI (Dot sau): Gop 3 kho thuoc tinh (Item + Block + Planes) -> 1 SSOT Planes"]:::remaining
 
         C0 --> C1 --> C2 --> C3 --> C4 --> C5 --> C6 --> C7
     end
 
-    subgraph HOT["HOT PATH: FRAME TICK -> WEBGL2 PRESENT (4,096 obj: 5,546 FPS CPU | dense64: 199.3ns | 0 hot heap alloc)"]
+    subgraph HOT["HOT PATH: DIFFERENTIAL-EVOLUTION F1-F6 -> LiveBlock UBO -> WEBGL2 (4,096 obj WASM: 6,948 FPS | diff4096 play: 519K FPS | master_1x: 990ns | Q11 0 raw)"]
         direction TD
-        H0["Render::render_timeline_frame(nowMs, w, h) + fxmath.cpp 32KB stack LUT *fOut++ (0 alloc)"]:::resolved
-        H1["Position::advance(nowMs): CL0 Horizon Gate -> eval_pure_box_varying / eval_mode_slot + HarfBuzz anchor re-lock"]:::resolved
-        H2["Tang 0 O(1) Zero-Loop Gate (dynamicGroupMembersBB & activeBB, 0 for loop) -> presentZobristSkip"]:::resolved
-        H3["QuadStream (Tensor<V4,U32,U8> 64B) + scopes.evaluate_groups + Porter-Duff Boolean (Axiom E2, SIMD128)"]:::resolved
-        H4["renderEffectsOnly + GraphGpu::specScratch / FusionExecutor::lookPlan_ (tai su dung, 0 per-call alloc)"]:::resolved
+        H0["Render::render_timeline_frame (0 is_batching, L0 RenderDirty/Epoch guard, 0 seek invalidate_history) + law::resolve_sharp_text_bg"]:::resolved
+        H1["Position::advance/undo_step/notify_audio_mutated -> Seek-As-Delta (Topo XOR + Safe Plateau Pruning + Selective bgEdge + Scoped Style) -> Pull-Cleared Bake/RenderDirty"]:::resolved
+        H2["eval_pure_box_varying (inline LiveBlock 16B SIMD) + 6/6 live law::* kernels (sync_frame_block_slot/update_slot_text_bounds/apply_passthrough) + Tang 0 O(1) Gate"]:::resolved
+        H3["QuadStream (reads const FrameBlock* via get_value, consumes RenderDirty on all paths, law::propagate_delta_translate) + Porter-Duff SIMD128"]:::resolved
+        H4["renderEffectsOnly (static kStandaloneRouteLut/kAttachedRouteLut/kFxHashLut) + GraphGpu/FusionExecutor reusable scratch"]:::resolved
         H5["Tang 1 (L2) Zobrist Breaker Skip truoc FrameJit / AreaStats / Dirty-256"]:::resolved
         H6["CON LAI (Dot sau): Hop nhat 4 nhanh GPU song song (Pull / DirectNoPost / Dirty-256 / MultiPass)"]:::remaining
-        H7["emit_text_flow / emit_curved_text_glyphs (0-if inner loop, 33.6ns/glyph) -> Batch::flush -> Present"]:::resolved
+        H7["emit_text_flow / emit_curved_text_glyphs (0-if inner loop, 33.85ns/glyph) -> Batch::flush -> Present"]:::resolved
 
         H0 --> H1 --> H2
         H2 -- "L0 static hit (0 loop)" --> H7
@@ -47,12 +47,12 @@ flowchart TD
         H5 -- "miss" --> H6 --> H7
     end
 
-    C6 -. "Zero-Copy Contiguous Scene + Regime + Pose + Curves" .-> H0
+    C6 -. "Zero-Copy Contiguous Scene + Regime + Pose::bake (const FrameBlock*)" .-> H0
 ```
 
 ---
 
-## 2. BIỂU ĐỒ TEMPLATE CHUYÊN BIỆT & ĐẠI SỐ DÒNG CHẢY VÔ DANH (515 -> 448 STRUCTS)
+## 2. BIỂU ĐỒ TEMPLATE CHUYÊN BIỆT & ĐẠI SỐ DÒNG CHẢY VÔ DANH (515 -> 434 STRUCTS)
 
 ```mermaid
 flowchart LR
@@ -60,18 +60,18 @@ flowchart LR
     classDef keep fill:#0c4a6e,stroke:#38bdf8,color:#e0f2fe,stroke-width:1.5px
     classDef todo fill:#451a03,stroke:#f59e0b,color:#fde68a,stroke-width:1.5px
 
-    subgraph CLEANED["DA SAP NHAP VE DONG CHAY VO DANH (PHA 1-6: -67 STRUCTS, LAW Q8-Q9)"]
-        X1["Pha 1-2: box.h (0 struct) + color.h (0 struct) + tensor.h (Tensor/FloatTensor 64B) + QuadStream/Unit/Flow"]:::done
-        X2["Pha 3-4: Xoa DirtyMutation/MathOp; gom FxTrackBlock, SweepEv, GL Locs, HornerCache, SuperFlux, GroupAnimTrack"]:::done
-        X3["Pha 5-6: Gom 14 struct compiler/duration (ParsedItemTrack, CompiledSpan...) + runtime/registry/renderer/bake"]:::done
-        X4["Law Q9 (*out++ pattern): 0 alloc o fxmath.cpp, bake.h, graph.cpp, fuse.h/.cpp, compiler.cpp, engine-kernel.js"]:::done
-        X5["Axiom A5: box::solve_axis_box + solve_relative_axis (0-if, 18.3ns/op) + edgeBits 64B + HarfBuzz right/bottom lock"]:::done
+    subgraph CLEANED["DA HOI TU VE VAT LY TIEN HOA VI SAI F1-F6 + LAW Q8-Q11 (TONG -81 STRUCTS)"]
+        X1["Pha 1-7 (-81): box.h/color.h/tensor.h + naked lanes + 0 hot alloc (Q9) + 382 static_assert"]:::done
+        X2["Axiom F1: Isolated Genesis Staging (Scene/Regime/CtrlReg/TemplateArena/styles sentinel) -> O(1) atomic swap (0 is_batching)"]:::done
+        X3["Axiom F2-F3: AffineBox = Block<12,1> + 6 law::* 0-if kernels (law.h) + JSON-kf DirtyDomain vs invariant MediaType law"]:::done
+        X4["Axiom F4-F5: Seek-As-Delta (Topo XOR, Plateau Pruning, Selective bgEdge, Diff undo_step) + Pull-Cleared BakeDirty/RenderDirty (1B CL1 gates)"]:::done
+        X5["Axiom F6 (Q11) + ABI Freeze: 0 raw .reg[/.bits.words/.active.words ngoai block.h + abi_freeze.h (0x7AB72E2FBEAF986D)"]:::done
     end
 
     subgraph CORE["LOI TEMPLATE CHUYEN BIET & PURE-MATH 0-IF (DANG HOAT DONG)"]
-        K1["Tensor / FloatTensor 64B + Block<N,B> + Codec + Mask SIMD128 + Group<T> + Sparse<T> + TT + Horner"]:::keep
-        K2["box.h (A1-A5, C3, E2-E3: 0-if) + curve.h (256-LUT SE2: 0-if) + mat4.h (64B SIMD128: 0-if)"]:::keep
-        K3["Mo rong bang du lieu: prop::kSchemas (187) + kAxisFamilies (14) + css::kLaws + EffectRegistry + CtrlReg"]:::keep
+        K1["Tensor / FloatTensor 64B + Block<N,B> + FrameBlock/AffineBox 64B + Codec + Mask SIMD128 + Group<T> + Sparse<T> + TT + Horner"]:::keep
+        K2["box.h (A1-A5, C3, E2-E3, Conv3: 0-if) + law.h (F2-F5: 0-if) + curve.h (256-LUT SE2: 0-if) + mat4.h (64B SIMD128: 0-if)"]:::keep
+        K3["Mo rong bang du lieu: prop::kSchemas (187 frozen) + kAxisFamilies (14) + css::kLaws + EffectRegistry + CtrlReg"]:::keep
     end
 
     subgraph NEXT["CON LAI CHO DOT REBUILD SAU (KHONG PHA ABI)"]

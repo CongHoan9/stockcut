@@ -829,8 +829,9 @@
         };
 
         // --------------------------------------------------------------------
-        // 7. PROJECT LOAD / COMPILED ITEMS / RESET (100% Unified)
+        // 7. PROJECT LOAD / CHUNKED PROGRESSIVE INGESTION / RESET (100% Unified)
         // --------------------------------------------------------------------
+        const _loadProgress = { state: 0, processed: 0, total: 0, gen: 0 };
         const project = {
             loadJsonBytes(bytes, stageW = 1920, stageH = 1080) {
                 const u8 = (bytes instanceof Uint8Array) ? bytes : encodeUtf8(String(bytes || ''));
@@ -845,6 +846,43 @@
                 v.u8.set(u8, bufPtr);
                 loadFn(u8.length >>> 0, Number(stageW) || 1920, Number(stageH) || 1080);
                 return true;
+            },
+            beginLoadJsonBytes(bytes, stageW = 1920, stageH = 1080) {
+                const u8 = (bytes instanceof Uint8Array) ? bytes : encodeUtf8(String(bytes || ''));
+                const getPtr = getFn('wasm_manager_get_project_json_ptr');
+                const beginFn = getFn('wasm_manager_begin_load_project');
+                const getCap = getFn('wasm_manager_get_project_json_capacity');
+                if (!getPtr || !beginFn) return 0;
+                const cap = getCap ? (getCap() >>> 0) : 1048576;
+                const bufPtr = getPtr() >>> 0;
+                const v = getViews();
+                if (!bufPtr || !v || u8.length === 0 || u8.length > cap) return 0;
+                v.u8.set(u8, bufPtr);
+                return beginFn(u8.length >>> 0, Number(stageW) || 1920, Number(stageH) || 1080) >>> 0;
+            },
+            stepLoad(itemBudget = 64) {
+                const stepFn = getFn('wasm_manager_step_load_project');
+                if (!stepFn) return 6; // INGEST_ERROR
+                return stepFn((itemBudget >>> 0) || 1) >>> 0;
+            },
+            abortLoad() {
+                const fn = getFn('wasm_manager_abort_load_project');
+                if (fn) fn();
+                return true;
+            },
+            readLoadProgress(out = _loadProgress) {
+                const getProgPtr = getFn('wasm_manager_get_load_progress_ptr');
+                const v = getViews();
+                if (!getProgPtr || !v) {
+                    out.state = 0; out.processed = 0; out.total = 0; out.gen = 0;
+                    return out;
+                }
+                const idx = (getProgPtr() >>> 0) >>> 2;
+                out.state = v.u32[idx] >>> 0;
+                out.processed = v.u32[idx + 1] >>> 0;
+                out.total = v.u32[idx + 2] >>> 0;
+                out.gen = v.u32[idx + 3] >>> 0;
+                return out;
             },
             readCompiledItems() {
                 const getOutPtr = getFn('wasm_manager_get_compiled_items_json_ptr');

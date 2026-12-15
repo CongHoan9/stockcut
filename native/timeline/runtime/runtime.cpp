@@ -998,20 +998,18 @@ bool buildGaussianKernel(
         std::max<u32>(1, static_cast<u32>(std::ceil(sigma * 3.0))));
     kernelIndex = frame.kernelCount++;
     BlurKernel& kernel = frame.kernels[kernelIndex];
-    kernel.levelCount = 0u;
-    kernel.kernelFlags = 0u;
-    kernel.tapCount = static_cast<u8>(tapCount);
+    bk_set_header(kernel, static_cast<u8>(tapCount), 0u, 0u);
     double totalWeight = 1.0;
     for (u32 tap = 1; tap <= tapCount; ++tap) {
         const double normalized = static_cast<double>(tap) / sigma;
         const double weight = std::exp(-0.5 * normalized * normalized);
-        kernel.weights[tap] = static_cast<float>(weight);
+        bk_set_weight(kernel, tap, static_cast<float>(weight));
         totalWeight += 2.0 * weight;
     }
-    kernel.weights[0] = static_cast<float>(1.0 / totalWeight);
+    bk_set_weight(kernel, 0u, static_cast<float>(1.0 / totalWeight));
     for (u32 tap = 1; tap <= tapCount; ++tap)
-        kernel.weights[tap] = static_cast<float>(
-            static_cast<double>(kernel.weights[tap]) / totalWeight);
+        bk_set_weight(kernel, tap, static_cast<float>(
+            static_cast<double>(bk_weight(kernel, tap)) / totalWeight));
     (void)slot;
     return true;
 }
@@ -1058,7 +1056,7 @@ bool appendBlurPasses(
     u32 kernelIndex = 0;
     if (!buildGaussianKernel(frame, item.slot, effectiveRadius, kernelIndex))
         return false;
-    frame.kernels[kernelIndex].levelCount = static_cast<u8>(levels);
+    bk_set_level_count(frame.kernels[kernelIndex], static_cast<u8>(levels));
     frame.targets[horizontalTarget] = RenderTarget{{currentWidth, currentHeight}};
     frame.targets[verticalTarget] = RenderTarget{{currentWidth, currentHeight}};
     if (!appendPass<RuntimePassKind::GaussianHorizontal>(
@@ -1100,95 +1098,201 @@ bool appendBloomOp(
         pack_bloom_pass_meta(opIdx, levelCount, meta.effectHasColor()));
 }
 
-template <typename Mask = DefaultSlotMask, typename AppendStageFxFn, typename MakeShaderFxCallFn>
-bool append_standalone_fx_passes_impl(
-    Frame<Mask>& frame,
+template <typename Mask = DefaultSlotMask>
+bool append_stage_fx_call(Frame<Mask>& frame, u32 width, u32 height, const effect::FxCall& call) noexcept {
+    if (call.algebraWord == 0ULL) return true; // Unloaded external shader -> cleanly bypassed
+    const u32 fxIdx = frame.stageFxCount;
+    frame.ensure_stage_fx_capacity(fxIdx + 1u);
+    frame.stageFxCalls[fxIdx] = call;
+    frame.stageFxCount = static_cast<u16>(fxIdx + 1u);
+    frame.stageAuxMask |= effect_algebra::aux_bits(call.algebraWord);
+    if (frame.passCount > 0u) {
+        RenderPass& prev = frame.passes[frame.passCount - 1u];
+        if (prev.kind == RuntimePassKind::FuseFxChain &&
+            prev.inputTarget == 0u &&
+            prev.width == width && prev.height == height &&
+            prev.kernelIndex < effect::FUSION_MAX_INPUT_EFFECTS &&
+            prev.slot + prev.kernelIndex == fxIdx) {
+            ++prev.kernelIndex;
+            return true;
+        }
+    }
+    return appendPass<RuntimePassKind::FuseFxChain>(
+        frame, fxIdx, 0u, 0u, width, height, 0.0f, 1.0f, 1u);
+}
+
+template <typename Mask = DefaultSlotMask>
+effect::FxCall make_shader_fx_call(
+    const Frame<Mask>& frame,
     const FxComp& meta,
     const FrameItem& item,
-    double stageWidth,
-    double stageHeight,
-    u32 width,
-    u32 height,
-    AppendStageFxFn&& appendStageFx,
-    MakeShaderFxCallFn&& makeShaderFxCall
+    const GpuFxEntry* extFxMeta,
+    u32 extFxCap
 ) noexcept {
-    const FxRoute route = static_cast<FxRoute>(fx_contract(meta.effect)[0]);
-    switch (route) {
-        case FxRoute::None:
-            return false;
-        case FxRoute::Flicker: {
-            effect::FxCall inv{};
-            inv.algebraWord = effect_algebra::kKernelAlgebraWords[effect_algebra::KERNEL_ORD_AFFINE_COL];
-            inv.effectHash  = effect_catalog::fnv1a_lower("brightness");
-            inv.slot        = item.slot;
-            inv.p0          = item.effectIntensity;
-            return appendStageFx(inv);
-        }
-        case FxRoute::Zoom: {
-            ZoomVal result;
-            if (meta.effectBassSource()) {
-                result.x = item.effectScale;
-                result.y = item.effectRotation;
-            } else if (meta.effectMirror()) {
-                zoom_evaluate_periodic_inline<true>(
-                    meta.effectSpeed, meta.effectAmplitude,
-                    meta.effectPhase, meta.effectTilt, item.elapsedMsF, result);
-            } else {
-                zoom_evaluate_periodic_inline<false>(
-                    meta.effectSpeed, meta.effectAmplitude,
-                    meta.effectPhase, meta.effectTilt, item.elapsedMsF, result);
+    effect::FxCall inv{};
+    inv.slot = item.slot;
+    const float elapsedSec = static_cast<float>(static_cast<double>(item.elapsedMsF) * MS_TO_SEC_F64);
+    const float fadeFactor = meta.bakedFadeEnvelope.evaluate_f64(
+        frame.timeMs - meta.startMs, meta.endMs - frame.timeMs, meta.effectFade);
+    if (meta.effect == EffectKind::External) {
+        if (extFxMeta && item.slot < extFxCap) {
+            const GpuFxEntry& ext = extFxMeta[item.slot];
+            if (ext.schemaId != 0u) {
+                inv.algebraWord     = ext.algebraWord;
+                inv.effectHash      = ext.effectHash;
+                inv.schemaId        = ext.schemaId;
+                inv.instanceSlot    = ext.instanceSlot;
+                inv.blockRegOff     = ext.blockRegOff;
+                inv.blockFloatCount = ext.blockFloatCount;
+                inv.timeSec         = elapsedSec;
+                inv.env             = fadeFactor;
             }
-            effect::FxCall inv{};
-            inv.algebraWord = effect_algebra::kKernelAlgebraWords[effect_algebra::KERNEL_ORD_AFFINE_2D];
-            inv.effectHash  = effect_catalog::fnv1a_lower("zoom");
-            inv.slot        = item.slot;
-            inv.p0          = result.x;
-            inv.p1          = result.y;
-            inv.p2          = meta.effectMirror() ? 1.0f : 0.0f;
-            inv.flags       = static_cast<u16>(1u | (meta.effectMirror() ? 2u : 0u));
-            return appendStageFx(inv);
         }
-        case FxRoute::Shake: {
-            ShakeVal result;
-            if (meta.effectFade > OPACITY_EPSILON) {
-                shake_evaluate<true>(
-                    meta.effectSpeed, meta.effectAmplitude,
-                    meta.effectTilt, meta.effectFade, item.elapsedMsF,
-                    meta.endMs - meta.startMs,
-                    static_cast<float>(width), static_cast<float>(height),
-                    result);
-            } else {
-                shake_evaluate<false>(
-                    meta.effectSpeed, meta.effectAmplitude,
-                    meta.effectTilt, 0.0f, item.elapsedMsF,
-                    meta.endMs - meta.startMs,
-                    static_cast<float>(width), static_cast<float>(height),
-                    result);
-            }
-            effect::FxCall inv{};
-            inv.algebraWord = effect_algebra::kKernelAlgebraWords[effect_algebra::KERNEL_ORD_AFFINE_2D];
-            inv.effectHash  = effect_catalog::fnv1a_lower("shake");
-            inv.slot        = item.slot;
-            inv.p0          = result.w;
-            inv.p1          = result.z;
-            inv.extra0      = result.x;
-            inv.extra1      = result.y;
-            return appendStageFx(inv);
-        }
-        case FxRoute::Bloom:
-            return appendBloomOp(frame, meta, item, 0u, width, height, stageHeight);
-        case FxRoute::Shader:
-            return appendStageFx(makeShaderFxCall(meta, item));
-        case FxRoute::Glow:
-        case FxRoute::Blur:
-            return (route == FxRoute::Glow)
-                ? appendBlurPasses<RuntimePassKind::CompositeGlow>(
-                    frame, meta, item, 0, width, height, stageWidth, stageHeight)
-                : appendBlurPasses<RuntimePassKind::CompositeSceneBlur>(
-                    frame, meta, item, 0, width, height, stageWidth, stageHeight);
+    } else {
+        const u8 ord = static_cast<u8>(meta.effect);
+        inv.algebraWord = effect_algebra::fx_word(ord);
+        inv.effectHash  = static_cast<u32>(ord) * 2654435761u;
+        inv.timeSec     = elapsedSec;
+        inv.env         = fadeFactor;
+        inv.p0          = item.effectIntensity;
+        inv.p1          = meta.bakedPassParam1;
+        inv.p2          = meta.effectBrightness;
+        inv.p3          = meta.effectRadius;
     }
+    return inv;
+}
+
+// Static 8-Entry Function Pointer Dispatch Tables for FxRoute (0 switch in runtime.cpp!)
+template <typename Mask>
+using FxRoutePassFn = bool (*)(
+    Frame<Mask>&, const FxComp&, const FrameItem&,
+    const GpuFxEntry*, u32, double, double, u32, u32
+) noexcept;
+
+template <typename Mask>
+bool route_standalone_none(Frame<Mask>&, const FxComp&, const FrameItem&, const GpuFxEntry*, u32, double, double, u32, u32) noexcept {
     return false;
 }
+template <typename Mask>
+bool route_standalone_blur(Frame<Mask>& frame, const FxComp& meta, const FrameItem& item, const GpuFxEntry*, u32, double stageW, double stageH, u32 w, u32 h) noexcept {
+    return appendBlurPasses<RuntimePassKind::CompositeSceneBlur>(frame, meta, item, 0, w, h, stageW, stageH);
+}
+template <typename Mask>
+bool route_standalone_glow(Frame<Mask>& frame, const FxComp& meta, const FrameItem& item, const GpuFxEntry*, u32, double stageW, double stageH, u32 w, u32 h) noexcept {
+    return appendBlurPasses<RuntimePassKind::CompositeGlow>(frame, meta, item, 0, w, h, stageW, stageH);
+}
+template <typename Mask>
+bool route_standalone_flicker(Frame<Mask>& frame, const FxComp&, const FrameItem& item, const GpuFxEntry*, u32, double, double, u32 w, u32 h) noexcept {
+    effect::FxCall inv{};
+    inv.algebraWord = effect_algebra::kKernelAlgebraWords[effect_algebra::KERNEL_ORD_AFFINE_COL];
+    inv.effectHash  = effect_catalog::fnv1a_lower("brightness");
+    inv.slot        = item.slot;
+    inv.p0          = item.effectIntensity;
+    return append_stage_fx_call(frame, w, h, inv);
+}
+template <typename Mask>
+bool route_standalone_zoom(Frame<Mask>& frame, const FxComp& meta, const FrameItem& item, const GpuFxEntry*, u32, double, double, u32 w, u32 h) noexcept {
+    ZoomVal result;
+    if (meta.effectBassSource()) {
+        result.x = item.effectScale;
+        result.y = item.effectRotation;
+    } else if (meta.effectMirror()) {
+        zoom_evaluate_periodic_inline<true>(
+            meta.effectSpeed, meta.effectAmplitude, meta.effectPhase, meta.effectTilt, item.elapsedMsF, result);
+    } else {
+        zoom_evaluate_periodic_inline<false>(
+            meta.effectSpeed, meta.effectAmplitude, meta.effectPhase, meta.effectTilt, item.elapsedMsF, result);
+    }
+    effect::FxCall inv{};
+    inv.algebraWord = effect_algebra::kKernelAlgebraWords[effect_algebra::KERNEL_ORD_AFFINE_2D];
+    inv.effectHash  = effect_catalog::fnv1a_lower("zoom");
+    inv.slot        = item.slot;
+    inv.p0          = result.x;
+    inv.p1          = result.y;
+    inv.p2          = meta.effectMirror() ? 1.0f : 0.0f;
+    inv.flags       = static_cast<u16>(1u | (meta.effectMirror() ? 2u : 0u));
+    return append_stage_fx_call(frame, w, h, inv);
+}
+template <typename Mask>
+bool route_standalone_shake(Frame<Mask>& frame, const FxComp& meta, const FrameItem& item, const GpuFxEntry*, u32, double, double, u32 w, u32 h) noexcept {
+    ShakeVal result;
+    if (meta.effectFade > OPACITY_EPSILON) {
+        shake_evaluate<true>(
+            meta.effectSpeed, meta.effectAmplitude, meta.effectTilt, meta.effectFade, item.elapsedMsF,
+            meta.endMs - meta.startMs, static_cast<float>(w), static_cast<float>(h), result);
+    } else {
+        shake_evaluate<false>(
+            meta.effectSpeed, meta.effectAmplitude, meta.effectTilt, 0.0f, item.elapsedMsF,
+            meta.endMs - meta.startMs, static_cast<float>(w), static_cast<float>(h), result);
+    }
+    effect::FxCall inv{};
+    inv.algebraWord = effect_algebra::kKernelAlgebraWords[effect_algebra::KERNEL_ORD_AFFINE_2D];
+    inv.effectHash  = effect_catalog::fnv1a_lower("shake");
+    inv.slot        = item.slot;
+    inv.p0          = result.w;
+    inv.p1          = result.z;
+    inv.extra0      = result.x;
+    inv.extra1      = result.y;
+    return append_stage_fx_call(frame, w, h, inv);
+}
+template <typename Mask>
+bool route_standalone_bloom(Frame<Mask>& frame, const FxComp& meta, const FrameItem& item, const GpuFxEntry*, u32, double, double stageH, u32 w, u32 h) noexcept {
+    return appendBloomOp(frame, meta, item, 0u, w, h, stageH);
+}
+template <typename Mask>
+bool route_standalone_shader(Frame<Mask>& frame, const FxComp& meta, const FrameItem& item, const GpuFxEntry* extFx, u32 extCap, double, double, u32 w, u32 h) noexcept {
+    return append_stage_fx_call(frame, w, h, make_shader_fx_call(frame, meta, item, extFx, extCap));
+}
+
+template <typename Mask>
+bool route_attached_draw_only(Frame<Mask>& frame, const FxComp&, const FrameItem& item, const GpuFxEntry*, u32, double, double, u32 w, u32 h) noexcept {
+    return appendPass<RuntimePassKind::DrawLayer>(frame, item.slot, PASS_NO_TARGET, 0, w, h);
+}
+template <typename Mask>
+bool route_attached_blur(Frame<Mask>& frame, const FxComp& meta, const FrameItem& item, const GpuFxEntry*, u32, double stageW, double stageH, u32 w, u32 h) noexcept {
+    return appendPass<RuntimePassKind::DrawLayer>(frame, item.slot, PASS_NO_TARGET, 1, w, h) &&
+           appendBlurPasses<RuntimePassKind::CompositeBlur>(frame, meta, item, 1, w, h, stageW, stageH);
+}
+template <typename Mask>
+bool route_attached_glow(Frame<Mask>& frame, const FxComp& meta, const FrameItem& item, const GpuFxEntry*, u32, double stageW, double stageH, u32 w, u32 h) noexcept {
+    return appendPass<RuntimePassKind::DrawLayer>(frame, item.slot, PASS_NO_TARGET, 0, w, h) &&
+           appendPass<RuntimePassKind::DrawLayer>(frame, item.slot, PASS_NO_TARGET, 1, w, h) &&
+           appendBlurPasses<RuntimePassKind::CompositeGlow>(frame, meta, item, 1, w, h, stageW, stageH);
+}
+template <typename Mask>
+bool route_attached_bloom(Frame<Mask>& frame, const FxComp& meta, const FrameItem& item, const GpuFxEntry*, u32, double, double stageH, u32 w, u32 h) noexcept {
+    return appendPass<RuntimePassKind::DrawLayer>(frame, item.slot, PASS_NO_TARGET, 0, w, h) &&
+           appendBloomOp(frame, meta, item, 0u, w, h, stageH);
+}
+template <typename Mask>
+bool route_attached_shader(Frame<Mask>& frame, const FxComp& meta, const FrameItem& item, const GpuFxEntry* extFx, u32 extCap, double, double, u32 w, u32 h) noexcept {
+    return appendPass<RuntimePassKind::DrawLayer>(frame, item.slot, PASS_NO_TARGET, 0, w, h) &&
+           append_stage_fx_call(frame, w, h, make_shader_fx_call(frame, meta, item, extFx, extCap));
+}
+
+template <typename Mask>
+inline constexpr MultiArray<FxRoutePassFn<Mask>, 8> kStandaloneRouteLut = {{
+    &route_standalone_none<Mask>,    // 0: None
+    &route_standalone_blur<Mask>,    // 1: Blur
+    &route_standalone_glow<Mask>,    // 2: Glow
+    &route_standalone_flicker<Mask>, // 3: Flicker
+    &route_standalone_zoom<Mask>,    // 4: Zoom
+    &route_standalone_shake<Mask>,   // 5: Shake
+    &route_standalone_bloom<Mask>,   // 6: Bloom
+    &route_standalone_shader<Mask>   // 7: Shader
+}};
+
+template <typename Mask>
+inline constexpr MultiArray<FxRoutePassFn<Mask>, 8> kAttachedRouteLut = {{
+    &route_attached_draw_only<Mask>, // 0: None
+    &route_attached_blur<Mask>,      // 1: Blur
+    &route_attached_glow<Mask>,      // 2: Glow
+    &route_attached_draw_only<Mask>, // 3: Flicker
+    &route_attached_draw_only<Mask>, // 4: Zoom
+    &route_attached_draw_only<Mask>, // 5: Shake
+    &route_attached_bloom<Mask>,     // 6: Bloom
+    &route_attached_shader<Mask>     // 7: Shader
+}};
 
 template <typename Mask = DefaultSlotMask>
 bool buildRenderPlan(
@@ -1219,62 +1323,6 @@ bool buildRenderPlan(
         }
         return true;
     }
-
-    auto appendStageFx = [&](const effect::FxCall& call) noexcept -> bool {
-        if (call.algebraWord == 0ULL) return true; // Unloaded external shader -> cleanly bypassed
-        const u32 fxIdx = frame.stageFxCount;
-        frame.ensure_stage_fx_capacity(fxIdx + 1u);
-        frame.stageFxCalls[fxIdx] = call;
-        frame.stageFxCount = static_cast<u16>(fxIdx + 1u);
-        frame.stageAuxMask |= effect_algebra::aux_bits(call.algebraWord);
-        if (frame.passCount > 0u) {
-            RenderPass& prev = frame.passes[frame.passCount - 1u];
-            if (prev.kind == RuntimePassKind::FuseFxChain &&
-                prev.inputTarget == 0u &&
-                prev.width == width && prev.height == height &&
-                prev.kernelIndex < effect::FUSION_MAX_INPUT_EFFECTS &&
-                prev.slot + prev.kernelIndex == fxIdx) {
-                ++prev.kernelIndex;
-                return true;
-            }
-        }
-        return appendPass<RuntimePassKind::FuseFxChain>(
-            frame, fxIdx, 0u, 0u, width, height, 0.0f, 1.0f, 1u);
-    };
-
-    auto makeShaderFxCall = [&](const FxComp& meta, const FrameItem& item) noexcept -> effect::FxCall {
-        effect::FxCall inv{};
-        inv.slot = item.slot;
-        const float elapsedSec = static_cast<float>(static_cast<double>(item.elapsedMsF) * MS_TO_SEC_F64);
-        const float fadeFactor = meta.bakedFadeEnvelope.evaluate_f64(
-            frame.timeMs - meta.startMs, meta.endMs - frame.timeMs, meta.effectFade);
-        if (meta.effect == EffectKind::External) {
-            if (extFxMeta && item.slot < extFxCap) {
-                const GpuFxEntry& ext = extFxMeta[item.slot];
-                if (ext.schemaId != 0u) {
-                    inv.algebraWord     = ext.algebraWord;
-                    inv.effectHash      = ext.effectHash;
-                    inv.schemaId        = ext.schemaId;
-                    inv.instanceSlot    = ext.instanceSlot;
-                    inv.blockRegOff     = ext.blockRegOff;
-                    inv.blockFloatCount = ext.blockFloatCount;
-                    inv.timeSec         = elapsedSec;
-                    inv.env             = fadeFactor;
-                }
-            }
-        } else {
-            const u8 ord = static_cast<u8>(meta.effect);
-            inv.algebraWord = effect_algebra::fx_word(ord);
-            inv.effectHash  = static_cast<u32>(ord) * 2654435761u;
-            inv.timeSec     = elapsedSec;
-            inv.env         = fadeFactor;
-            inv.p0          = item.effectIntensity;
-            inv.p1          = meta.bakedPassParam1;
-            inv.p2          = meta.effectBrightness;
-            inv.p3          = meta.effectRadius;
-        }
-        return inv;
-    };
 
     Stack<u16> openGroups{};
     Stack<u16> toOpen{};
@@ -1331,53 +1379,12 @@ bool buildRenderPlan(
             }
         }
 
-        const FxRoute route = static_cast<FxRoute>(fx_contract(meta.effect)[0]);
-        if (meta.is_standalone_effect()) {
-            if (!append_standalone_fx_passes_impl(
-                    frame, meta, item, stageWidth, stageHeight, width, height,
-                    appendStageFx, makeShaderFxCall))
-                return false;
-            continue;
-        }
-        switch (route) {
-            case FxRoute::None:
-            case FxRoute::Flicker:
-            case FxRoute::Zoom:
-            case FxRoute::Shake:
-                if (!appendPass<RuntimePassKind::DrawLayer>(
-                        frame, item.slot, PASS_NO_TARGET, 0, width, height))
-                    return false;
-                break;
-            case FxRoute::Bloom:
-                if (!appendPass<RuntimePassKind::DrawLayer>(
-                        frame, item.slot, PASS_NO_TARGET, 0, width, height) ||
-                    !appendBloomOp(
-                        frame, meta, item, 0u, width, height, stageHeight))
-                    return false;
-                break;
-            case FxRoute::Shader:
-                if (!appendPass<RuntimePassKind::DrawLayer>(
-                        frame, item.slot, PASS_NO_TARGET, 0, width, height) ||
-                    !appendStageFx(makeShaderFxCall(meta, item)))
-                    return false;
-                break;
-            case FxRoute::Glow:
-                if (!appendPass<RuntimePassKind::DrawLayer>(
-                        frame, item.slot, PASS_NO_TARGET, 0, width, height) ||
-                    !appendPass<RuntimePassKind::DrawLayer>(
-                        frame, item.slot, PASS_NO_TARGET, 1, width, height) ||
-                    !appendBlurPasses<RuntimePassKind::CompositeGlow>(
-                        frame, meta, item, 1, width, height, stageWidth, stageHeight))
-                    return false;
-                break;
-            case FxRoute::Blur:
-                if (!appendPass<RuntimePassKind::DrawLayer>(
-                        frame, item.slot, PASS_NO_TARGET, 1, width, height) ||
-                    !appendBlurPasses<RuntimePassKind::CompositeBlur>(
-                        frame, meta, item, 1, width, height, stageWidth, stageHeight))
-                    return false;
-                break;
-        }
+        const u32 routeIdx = static_cast<u32>(fx_contract(meta.effect)[0]) & 7u;
+        const FxRoutePassFn<Mask> passFn = meta.is_standalone_effect()
+            ? kStandaloneRouteLut<Mask>[routeIdx]
+            : kAttachedRouteLut<Mask>[routeIdx];
+        if (!passFn(frame, meta, item, extFxMeta, extFxCap, stageWidth, stageHeight, width, height))
+            return false;
     }
     while (!openGroups.empty()) {
         const u16 topG = openGroups.pop();
@@ -1480,10 +1487,10 @@ inline void dispatchUniformJobs(
     if (const u32 n = counts[0]; n > 0u) {
         const UniformJob* const end = job + n;
         do {
-            const float v = frameItems[job->itemIdx].effectIntensity;
-            const UniformJob* const rEnd = job + job->sameRunLen;
+            const float v = frameItems[uj_item(*job)].effectIntensity;
+            const UniformJob* const rEnd = job + uj_run(*job);
             do {
-                fxCalls[job->passIdx].p0 = v;
+                fxCalls[uj_pass(*job)].p0 = v;
             } while (++job < rEnd);
         } while (job < end);
     }
@@ -1492,12 +1499,12 @@ inline void dispatchUniformJobs(
     if (const u32 n = counts[1]; n > 0u) {
         const UniformJob* const end = job + n;
         do {
-            const FrameItem& item = frameItems[job->itemIdx];
+            const FrameItem& item = frameItems[uj_item(*job)];
             const float sc = item.effectScale;
             const float rt = item.effectRotation;
-            const UniformJob* const rEnd = job + job->sameRunLen;
+            const UniformJob* const rEnd = job + uj_run(*job);
             do {
-                effect::FxCall& c = fxCalls[job->passIdx];
+                effect::FxCall& c = fxCalls[uj_pass(*job)];
                 c.p0 = sc;
                 c.p1 = rt;
             } while (++job < rEnd);
@@ -1508,21 +1515,21 @@ inline void dispatchUniformJobs(
     if (const u32 n = counts[2]; n > 0u) {
         const UniformJob* const end = job + n;
         do {
-            const FxComp& meta = items[job->slot];
+            const FxComp& meta = items[uj_slot(*job)];
             const float elapsedF = static_cast<float>(timeMs - meta.startMs);
             ShakeVal cachedShake;
-            if ((job->flags & UNIFORM_JOB_FLAG_HAS_FADE) != 0u) {
+            if ((uj_flags(*job) & UNIFORM_JOB_FLAG_HAS_FADE) != 0u) {
                 shake_evaluate_preboost_inline<true>(
                     meta.effectSpeed, meta.effectAmplitude, meta.effectTilt, meta.effectFade,
-                    elapsedF, meta.endMs - meta.startMs, job->preParam0, cachedShake);
+                    elapsedF, meta.endMs - meta.startMs, uj_p0(*job), cachedShake);
             } else {
                 shake_evaluate_preboost_inline<false>(
                     meta.effectSpeed, meta.effectAmplitude, meta.effectTilt, 0.0f,
-                    elapsedF, meta.endMs - meta.startMs, job->preParam0, cachedShake);
+                    elapsedF, meta.endMs - meta.startMs, uj_p0(*job), cachedShake);
             }
-            const UniformJob* const rEnd = job + job->sameRunLen;
+            const UniformJob* const rEnd = job + uj_run(*job);
             do {
-                effect::FxCall& c = fxCalls[job->passIdx];
+                effect::FxCall& c = fxCalls[uj_pass(*job)];
                 c.p0     = cachedShake.w;
                 c.p1     = cachedShake.z;
                 c.extra0 = cachedShake.x;
@@ -1535,17 +1542,17 @@ inline void dispatchUniformJobs(
     if (const u32 n = counts[3]; n > 0u) {
         const UniformJob* const end = job + n;
         do {
-            const FxComp& meta = items[job->slot];
+            const FxComp& meta = items[uj_slot(*job)];
             const double localMs = timeMs - meta.startMs;
             const float cachedSec = static_cast<float>(localMs * MS_TO_SEC_F64);
             float cachedFade = 1.0f;
-            if ((job->flags & UNIFORM_JOB_FLAG_HAS_FADE) != 0u) {
+            if ((uj_flags(*job) & UNIFORM_JOB_FLAG_HAS_FADE) != 0u) {
                 cachedFade = meta.bakedFadeEnvelope.evaluate_f64(
                     localMs, meta.endMs - timeMs, meta.effectFade);
             }
-            const UniformJob* const rEnd = job + job->sameRunLen;
+            const UniformJob* const rEnd = job + uj_run(*job);
             do {
-                effect::FxCall& c = fxCalls[job->passIdx];
+                effect::FxCall& c = fxCalls[uj_pass(*job)];
                 c.timeSec = cachedSec;
                 c.env     = cachedFade;
             } while (++job < rEnd);
@@ -1556,12 +1563,12 @@ inline void dispatchUniformJobs(
     if (const u32 n = counts[4]; n > 0u) {
         const UniformJob* const end = job + n;
         do {
-            const FxComp& meta = items[job->slot];
+            const FxComp& meta = items[uj_slot(*job)];
             const float cachedOut = meta.bakedFadeEnvelope.evaluate_f64(
                 timeMs - meta.startMs, meta.endMs - timeMs, meta.effectFade);
-            const UniformJob* const rEnd = job + job->sameRunLen;
+            const UniformJob* const rEnd = job + uj_run(*job);
             do {
-                bloomOps[job->passIdx][3].w = cachedOut;
+                bloomOps[uj_pass(*job)][3].w = cachedOut;
             } while (++job < rEnd);
         } while (job < end);
     }
@@ -1688,41 +1695,51 @@ inline u64 evaluate_dynamic_fx_item(
         }
     }
 
-    switch (item.bakedEffectHashMask) {
-        case FX_HASH_MASK_NONE:
+    using FxHashFn = u64 (*)(const FxComp&, const FrameItem&, float, MultiArray<u64, 7>&) noexcept;
+    static constexpr MultiArray<FxHashFn, 6> kFxHashLut = {{
+        // 0: FX_HASH_MASK_NONE
+        [](const FxComp&, const FrameItem&, float, MultiArray<u64, 7>&) noexcept -> u64 {
             return 0ULL;
-        case FX_HASH_MASK_STATIC_BLOOM:
-            return item.bakedEffectHashSeed;
-        case FX_HASH_MASK_TIME_ONLY: {
-            if (elapsedF != std::bit_cast<float>(static_cast<u32>(memo[6] >> 32))) {
-                memo[6] = (memo[6] & 0xFFFFFFFFULL) | (static_cast<u64>(std::bit_cast<u32>(elapsedF)) << 32);
-                const u32 qTime32 = static_cast<u32>(hzobrist_quantize_midtread(elapsedF, FX_QUANT_TIME));
-                memo[4] =
-                    (static_cast<u64>(qTime32 & INVALID_U16) << 48) ^
-                    (static_cast<u64>(qTime32 >> 16) * ZOBRIST_MUL_D);
+        },
+        // 1: FX_HASH_MASK_STATIC_BLOOM
+        [](const FxComp& it, const FrameItem&, float, MultiArray<u64, 7>&) noexcept -> u64 {
+            return it.bakedEffectHashSeed;
+        },
+        // 2: FX_HASH_MASK_FLICKER
+        [](const FxComp& it, const FrameItem& ac, float, MultiArray<u64, 7>&) noexcept -> u64 {
+            const u64 qInt = static_cast<u64>(static_cast<u16>(hzobrist_quantize_midtread(ac.effectIntensity, FX_QUANT_INTENSITY)));
+            return hzobrist_mix64(qInt ^ it.bakedEffectHashSeed);
+        },
+        // 3: FX_HASH_MASK_ZOOM
+        [](const FxComp& it, const FrameItem& ac, float, MultiArray<u64, 7>&) noexcept -> u64 {
+            const u64 qScale = static_cast<u64>(static_cast<u16>(hzobrist_quantize_midtread(ac.effectScale, FX_QUANT_SCALE)));
+            const u64 qRot   = static_cast<u64>(hzobrist_pack_rot16(ac.effectRotation));
+            return hzobrist_mix64(((qScale << 16) | (qRot << 32)) ^ it.bakedEffectHashSeed);
+        },
+        // 4: FX_HASH_MASK_TIME_ONLY
+        [](const FxComp& it, const FrameItem&, float elF, MultiArray<u64, 7>& m) noexcept -> u64 {
+            if (elF != std::bit_cast<float>(static_cast<u32>(m[6] >> 32))) {
+                m[6] = (m[6] & 0xFFFFFFFFULL) | (static_cast<u64>(std::bit_cast<u32>(elF)) << 32);
+                const u32 qTime32 = static_cast<u32>(hzobrist_quantize_midtread(elF, FX_QUANT_TIME));
+                m[4] = (static_cast<u64>(qTime32 & INVALID_U16) << 48) ^
+                       (static_cast<u64>(qTime32 >> 16) * ZOBRIST_MUL_D);
             }
-            return hzobrist_mix64(memo[4] ^ item.bakedEffectHashSeed);
-        }
-        case FX_HASH_MASK_FLICKER: {
-            const u64 qInt = static_cast<u64>(static_cast<u16>(hzobrist_quantize_midtread(active.effectIntensity, FX_QUANT_INTENSITY)));
-            return hzobrist_mix64(qInt ^ item.bakedEffectHashSeed);
-        }
-        case FX_HASH_MASK_ZOOM: {
-            const u64 qScale = static_cast<u64>(static_cast<u16>(hzobrist_quantize_midtread(active.effectScale, FX_QUANT_SCALE)));
-            const u64 qRot   = static_cast<u64>(hzobrist_pack_rot16(active.effectRotation));
-            return hzobrist_mix64(((qScale << 16) | (qRot << 32)) ^ item.bakedEffectHashSeed);
-        }
-        default: {
-            const u64 qInt   = static_cast<u64>(static_cast<u16>(hzobrist_quantize_midtread(active.effectIntensity, FX_QUANT_INTENSITY)));
-            const u64 qScale = static_cast<u64>(static_cast<u16>(hzobrist_quantize_midtread(active.effectScale, FX_QUANT_SCALE)));
-            const u64 qRot   = static_cast<u64>(hzobrist_pack_rot16(active.effectRotation));
-            const u32 qTime32 = static_cast<u32>(hzobrist_quantize_midtread(elapsedF * item.bakedTimeHashScale, FX_QUANT_TIME));
+            return hzobrist_mix64(m[4] ^ it.bakedEffectHashSeed);
+        },
+        // 5: FX_HASH_MASK_FULL_4D
+        [](const FxComp& it, const FrameItem& ac, float elF, MultiArray<u64, 7>&) noexcept -> u64 {
+            const u64 qInt   = static_cast<u64>(static_cast<u16>(hzobrist_quantize_midtread(ac.effectIntensity, FX_QUANT_INTENSITY)));
+            const u64 qScale = static_cast<u64>(static_cast<u16>(hzobrist_quantize_midtread(ac.effectScale, FX_QUANT_SCALE)));
+            const u64 qRot   = static_cast<u64>(hzobrist_pack_rot16(ac.effectRotation));
+            const u32 qTime32 = static_cast<u32>(hzobrist_quantize_midtread(elF * it.bakedTimeHashScale, FX_QUANT_TIME));
             const u64 qTime  = static_cast<u64>(qTime32 & INVALID_U16);
             const u64 fxPack = qInt | (qScale << 16) | (qRot << 32) | (qTime << 48) ^
                                (static_cast<u64>(qTime32 >> 16) * ZOBRIST_MUL_D);
-            return hzobrist_mix64(fxPack ^ item.bakedEffectHashSeed);
+            return hzobrist_mix64(fxPack ^ it.bakedEffectHashSeed);
         }
-    }
+    }};
+    const u32 hIdx = (item.bakedEffectHashMask < 6ULL) ? static_cast<u32>(item.bakedEffectHashMask) : 5u;
+    return kFxHashLut[hIdx](item, active, elapsedF, memo);
 }
 } // namespace
 
@@ -2200,14 +2217,14 @@ u64 Timeline<Mask>::execute_dyn_fx_jobs(
     auto xor_run_4way = [](const DynFxJob*& cur, const DynFxJob* rEnd, u64 qPack) noexcept -> u64 {
         u64 z0 = 0ULL, z1 = 0ULL, z2 = 0ULL, z3 = 0ULL;
         for (; cur + 4 <= rEnd; cur += 4) {
-            z0 ^= hzobrist_mix64(qPack ^ cur[0].hashSeed);
-            z1 ^= hzobrist_mix64(qPack ^ cur[1].hashSeed);
-            z2 ^= hzobrist_mix64(qPack ^ cur[2].hashSeed);
-            z3 ^= hzobrist_mix64(qPack ^ cur[3].hashSeed);
+            z0 ^= hzobrist_mix64(qPack ^ dj_seed(cur[0]));
+            z1 ^= hzobrist_mix64(qPack ^ dj_seed(cur[1]));
+            z2 ^= hzobrist_mix64(qPack ^ dj_seed(cur[2]));
+            z3 ^= hzobrist_mix64(qPack ^ dj_seed(cur[3]));
         }
         u64 acc = (z0 ^ z1) ^ (z2 ^ z3);
         for (; cur < rEnd; ++cur) {
-            acc ^= hzobrist_mix64(qPack ^ cur->hashSeed);
+            acc ^= hzobrist_mix64(qPack ^ dj_seed(*cur));
         }
         return acc;
     };
@@ -2216,9 +2233,9 @@ u64 Timeline<Mask>::execute_dyn_fx_jobs(
     if (const u32 n = counts[0]; n > 0u) {
         const DynFxJob* const end = job + n;
         while (job < end) {
-            const u32 run = job->sameRunLen;
-            const FxComp& item = items[job->slot];
-            const float cachedInt = ((job->flags & DYN_FX_FLAG_VARIANT) != 0u)
+            const u32 run = dj_run(*job);
+            const FxComp& item = items[dj_slot(*job)];
+            const float cachedInt = ((dj_flags(*job) & DYN_FX_FLAG_VARIANT) != 0u)
                 ? flicker_evaluate_periodic_inline<true>(
                     item.effectSpeed, item.effectBrightness, item.effectBase, timeMs - item.startMs)
                 : flicker_evaluate_periodic_inline<false>(
@@ -2229,19 +2246,19 @@ u64 Timeline<Mask>::execute_dyn_fx_jobs(
             if constexpr (WriteFrameItems) {
                 u64 z0 = 0ULL, z1 = 0ULL, z2 = 0ULL, z3 = 0ULL;
                 for (; job + 4 <= rEnd; job += 4) {
-                    outItems[job[0].itemIdx].effectIntensity = cachedInt;
-                    outItems[job[1].itemIdx].effectIntensity = cachedInt;
-                    outItems[job[2].itemIdx].effectIntensity = cachedInt;
-                    outItems[job[3].itemIdx].effectIntensity = cachedInt;
-                    z0 ^= hzobrist_mix64(cachedQInt ^ job[0].hashSeed);
-                    z1 ^= hzobrist_mix64(cachedQInt ^ job[1].hashSeed);
-                    z2 ^= hzobrist_mix64(cachedQInt ^ job[2].hashSeed);
-                    z3 ^= hzobrist_mix64(cachedQInt ^ job[3].hashSeed);
+                    outItems[dj_item(job[0])].effectIntensity = cachedInt;
+                    outItems[dj_item(job[1])].effectIntensity = cachedInt;
+                    outItems[dj_item(job[2])].effectIntensity = cachedInt;
+                    outItems[dj_item(job[3])].effectIntensity = cachedInt;
+                    z0 ^= hzobrist_mix64(cachedQInt ^ dj_seed(job[0]));
+                    z1 ^= hzobrist_mix64(cachedQInt ^ dj_seed(job[1]));
+                    z2 ^= hzobrist_mix64(cachedQInt ^ dj_seed(job[2]));
+                    z3 ^= hzobrist_mix64(cachedQInt ^ dj_seed(job[3]));
                 }
                 dynZ ^= (z0 ^ z1) ^ (z2 ^ z3);
                 for (; job < rEnd; ++job) {
-                    outItems[job->itemIdx].effectIntensity = cachedInt;
-                    dynZ ^= hzobrist_mix64(cachedQInt ^ job->hashSeed);
+                    outItems[dj_item(*job)].effectIntensity = cachedInt;
+                    dynZ ^= hzobrist_mix64(cachedQInt ^ dj_seed(*job));
                 }
             } else {
                 dynZ ^= xor_run_4way(job, rEnd, cachedQInt);
@@ -2253,11 +2270,11 @@ u64 Timeline<Mask>::execute_dyn_fx_jobs(
     if (const u32 n = counts[1]; n > 0u) {
         const DynFxJob* const end = job + n;
         while (job < end) {
-            const u32 run = job->sameRunLen;
-            const FxComp& item = items[job->slot];
+            const u32 run = dj_run(*job);
+            const FxComp& item = items[dj_slot(*job)];
             const float zElapsed = static_cast<float>(timeMs - item.startMs);
             ZoomVal zRes;
-            if ((job->flags & DYN_FX_FLAG_VARIANT) != 0u) {
+            if ((dj_flags(*job) & DYN_FX_FLAG_VARIANT) != 0u) {
                 zoom_evaluate_periodic_inline<true>(
                     item.effectSpeed, item.effectAmplitude, item.effectPhase, item.effectTilt,
                     zElapsed, zRes);
@@ -2276,25 +2293,25 @@ u64 Timeline<Mask>::execute_dyn_fx_jobs(
             if constexpr (WriteFrameItems) {
                 u64 z0 = 0ULL, z1 = 0ULL, z2 = 0ULL, z3 = 0ULL;
                 for (; job + 4 <= rEnd; job += 4) {
-                    outItems[job[0].itemIdx].effectScale = cachedScale;
-                    outItems[job[0].itemIdx].effectRotation = cachedRot;
-                    outItems[job[1].itemIdx].effectScale = cachedScale;
-                    outItems[job[1].itemIdx].effectRotation = cachedRot;
-                    outItems[job[2].itemIdx].effectScale = cachedScale;
-                    outItems[job[2].itemIdx].effectRotation = cachedRot;
-                    outItems[job[3].itemIdx].effectScale = cachedScale;
-                    outItems[job[3].itemIdx].effectRotation = cachedRot;
-                    z0 ^= hzobrist_mix64(cachedQPack ^ job[0].hashSeed);
-                    z1 ^= hzobrist_mix64(cachedQPack ^ job[1].hashSeed);
-                    z2 ^= hzobrist_mix64(cachedQPack ^ job[2].hashSeed);
-                    z3 ^= hzobrist_mix64(cachedQPack ^ job[3].hashSeed);
+                    outItems[dj_item(job[0])].effectScale = cachedScale;
+                    outItems[dj_item(job[0])].effectRotation = cachedRot;
+                    outItems[dj_item(job[1])].effectScale = cachedScale;
+                    outItems[dj_item(job[1])].effectRotation = cachedRot;
+                    outItems[dj_item(job[2])].effectScale = cachedScale;
+                    outItems[dj_item(job[2])].effectRotation = cachedRot;
+                    outItems[dj_item(job[3])].effectScale = cachedScale;
+                    outItems[dj_item(job[3])].effectRotation = cachedRot;
+                    z0 ^= hzobrist_mix64(cachedQPack ^ dj_seed(job[0]));
+                    z1 ^= hzobrist_mix64(cachedQPack ^ dj_seed(job[1]));
+                    z2 ^= hzobrist_mix64(cachedQPack ^ dj_seed(job[2]));
+                    z3 ^= hzobrist_mix64(cachedQPack ^ dj_seed(job[3]));
                 }
                 dynZ ^= (z0 ^ z1) ^ (z2 ^ z3);
                 for (; job < rEnd; ++job) {
-                    FrameItem& active = outItems[job->itemIdx];
+                    FrameItem& active = outItems[dj_item(*job)];
                     active.effectScale = cachedScale;
                     active.effectRotation = cachedRot;
-                    dynZ ^= hzobrist_mix64(cachedQPack ^ job->hashSeed);
+                    dynZ ^= hzobrist_mix64(cachedQPack ^ dj_seed(*job));
                 }
             } else {
                 dynZ ^= xor_run_4way(job, rEnd, cachedQPack);
@@ -2314,8 +2331,8 @@ u64 Timeline<Mask>::execute_dyn_fx_jobs(
             dynZ ^= xor_run_4way(job, end, qTimeShifted);
         } else {
             while (job < end) {
-                const u32 run = job->sameRunLen;
-                const float elF = static_cast<float>(timeMs - items[job->slot].startMs);
+                const u32 run = dj_run(*job);
+                const float elF = static_cast<float>(timeMs - items[dj_slot(*job)].startMs);
                 const u32 qTime32 = static_cast<u32>(
                     hzobrist_quantize_midtread(elF, FX_QUANT_TIME));
                 const u64 qTimeShifted =
@@ -2331,15 +2348,16 @@ u64 Timeline<Mask>::execute_dyn_fx_jobs(
         const bool hasScript = (script.totalSamples > 0u);
         DynFxFrameMemo fxMemo = make_dyn_fx_memo();
         for (const DynFxJob* const end = job + n; job < end; ++job) {
-            const FxComp& item = items[job->slot];
-            FrameItem& active = outItems[job->itemIdx];
+            const u16 slot = dj_slot(*job);
+            const FxComp& item = items[slot];
+            FrameItem& active = outItems[dj_item(*job)];
             active.effectIntensity = (item.effect == EffectKind::Flicker) ? item.effectBase : item.effectIntensity;
             active.effectScale = 1.0f;
             active.effectRotation = 0.0f;
             const float elF = static_cast<float>(timeMs - item.startMs);
             dynZ ^= evaluate_dynamic_fx_item(
                 item, active, timeMs, elF, script, hasScript,
-                bassMeta_[job->slot], bassLevels_.get(), bassHits_.get(), fxMemo);
+                bassMeta_[slot], bassLevels_.get(), bassHits_.get(), fxMemo);
         }
     }
     return dynZ;
@@ -2466,17 +2484,22 @@ bool Timeline<Mask>::finalize_plan_miss(
     const float heightF = static_cast<float>(height);
 
     const auto clusterJobs = [](auto* base, u32 count, u8 sameFlag, auto&& eq) noexcept {
-        constexpr u32 kMaxRun = (sizeof(base[0].sameRunLen) == 1u) ? 255u : 65535u;
+        using JobT = std::remove_cvref_t<decltype(base[0])>;
+        static_assert(std::is_same_v<JobT, UniformJob> || std::is_same_v<JobT, DynFxJob>,
+                      "clusterJobs only accepts UniformJob or DynFxJob");
+        constexpr u32 kMaxRun = std::is_same_v<JobT, UniformJob> ? 255u : 65535u;
         for (u32 i = 0; i < count; ) {
             u32 groupEnd = i + 1u;
             for (u32 k = groupEnd; k < count && (groupEnd - i) < kMaxRun; ++k) {
                 if (eq(base[i], base[k])) {
                     if (k != groupEnd) std::swap(base[groupEnd], base[k]);
-                    base[groupEnd].flags |= sameFlag;
+                    if constexpr (std::is_same_v<JobT, UniformJob>) uj_or_flags(base[groupEnd], sameFlag);
+                    else                                            dj_or_flags(base[groupEnd], sameFlag);
                     ++groupEnd;
                 }
             }
-            base[i].sameRunLen = static_cast<decltype(base[i].sameRunLen)>(groupEnd - i);
+            if constexpr (std::is_same_v<JobT, UniformJob>) uj_set_run(base[i], static_cast<u8>(groupEnd - i));
+            else                                            dj_set_run(base[i], static_cast<u16>(groupEnd - i));
             i = groupEnd;
         }
     };
@@ -2535,14 +2558,14 @@ bool Timeline<Mask>::finalize_plan_miss(
             u8 flags = 0u;
             const DynFxKind kind = classifyDynSlot(slot, flags);
             const u32 b = static_cast<u32>(kind);
-            dynFxJobs_[dOff[b]++] = {
+            dynFxJobs_[dOff[b]++] = make_dyn_fx_job(
                 items_[slot].bakedEffectHashSeed,
                 static_cast<u16>(output.slotMap[slot]),
                 static_cast<u16>(slot),
                 kind,
                 flags,
                 1u
-            };
+            );
             ++writtenDyn;
         });
 
@@ -2553,32 +2576,32 @@ bool Timeline<Mask>::finalize_plan_miss(
         if (dynBucketCounts_[0] > 1u) {
             clusterJobs(dynFxJobs_.data() + b0Off, dynBucketCounts_[0], DYN_FX_FLAG_SAME_AS_PREV,
                 [&](const DynFxJob& a, const DynFxJob& b) noexcept {
-                    const FxComp& ma = items_[a.slot];
-                    const FxComp& mb = items_[b.slot];
+                    const FxComp& ma = items_[dj_slot(a)];
+                    const FxComp& mb = items_[dj_slot(b)];
                     return ma.startMs == mb.startMs &&
                            ma.effectSpeed == mb.effectSpeed &&
                            ma.effectBrightness == mb.effectBrightness &&
                            ma.effectBase == mb.effectBase &&
-                           (a.flags & DYN_FX_FLAG_VARIANT) == (b.flags & DYN_FX_FLAG_VARIANT);
+                           (dj_flags(a) & DYN_FX_FLAG_VARIANT) == (dj_flags(b) & DYN_FX_FLAG_VARIANT);
                 });
         }
         if (dynBucketCounts_[1] > 1u) {
             clusterJobs(dynFxJobs_.data() + b1Off, dynBucketCounts_[1], DYN_FX_FLAG_SAME_AS_PREV,
                 [&](const DynFxJob& a, const DynFxJob& b) noexcept {
-                    const FxComp& ma = items_[a.slot];
-                    const FxComp& mb = items_[b.slot];
+                    const FxComp& ma = items_[dj_slot(a)];
+                    const FxComp& mb = items_[dj_slot(b)];
                     return ma.startMs == mb.startMs &&
                            ma.effectSpeed == mb.effectSpeed &&
                            ma.effectAmplitude == mb.effectAmplitude &&
                            ma.effectPhase == mb.effectPhase &&
                            ma.effectTilt == mb.effectTilt &&
-                           (a.flags & DYN_FX_FLAG_VARIANT) == (b.flags & DYN_FX_FLAG_VARIANT);
+                           (dj_flags(a) & DYN_FX_FLAG_VARIANT) == (dj_flags(b) & DYN_FX_FLAG_VARIANT);
                 });
         }
         if (!allZero && dynBucketCounts_[2] > 1u) {
             clusterJobs(dynFxJobs_.data() + b2Off, dynBucketCounts_[2], DYN_FX_FLAG_SAME_AS_PREV,
                 [&](const DynFxJob& a, const DynFxJob& b) noexcept {
-                    return items_[a.slot].startMs == items_[b.slot].startMs;
+                    return items_[dj_slot(a)].startMs == items_[dj_slot(b)].startMs;
                 });
         }
 
@@ -2780,7 +2803,7 @@ bool Timeline<Mask>::finalize_plan_miss(
                     pre0 = it.bakedPassParam1;
                     pre1 = it.effectIntensity;
                 }
-                uniformPasses_[uOff[b]++] = {
+                uniformPasses_[uOff[b]++] = make_uniform_job(
                     static_cast<u16>(fi),
                     static_cast<u16>(output.slotMap[slot]),
                     static_cast<u16>(slot),
@@ -2788,7 +2811,7 @@ bool Timeline<Mask>::finalize_plan_miss(
                     jFlags,
                     pre0,
                     pre1
-                };
+                );
                 ++writtenUni;
             }
         }
@@ -2797,7 +2820,7 @@ bool Timeline<Mask>::finalize_plan_miss(
                 const RenderPass& pass = output.passes[p];
                 if (pass.kind == RuntimePassKind::BloomPyramid && items_[pass.slot].effectFade > 0.0f) {
                     const u32 slot = pass.slot;
-                    uniformPasses_[uOff[4]++] = {
+                    uniformPasses_[uOff[4]++] = make_uniform_job(
                         static_cast<u16>(bloom_pass_op_idx(pass.kernelIndex)),
                         static_cast<u16>(output.slotMap[slot]),
                         static_cast<u16>(slot),
@@ -2805,7 +2828,7 @@ bool Timeline<Mask>::finalize_plan_miss(
                         UNIFORM_JOB_FLAG_HAS_FADE,
                         0.0f,
                         0.0f
-                    };
+                    );
                     ++writtenUni;
                 }
             }
@@ -2820,8 +2843,8 @@ bool Timeline<Mask>::finalize_plan_miss(
         if (uniBucketCounts_[0] > 1u) {
             clusterJobs(uniformPasses_.data(), uniBucketCounts_[0], UNIFORM_JOB_FLAG_SAME_AS_PREV,
                 [&](const UniformJob& a, const UniformJob& b) noexcept {
-                    const FxComp& ma = items_[a.slot];
-                    const FxComp& mb = items_[b.slot];
+                    const FxComp& ma = items_[uj_slot(a)];
+                    const FxComp& mb = items_[uj_slot(b)];
                     return !ma.effectBassSource() && !mb.effectBassSource() &&
                            ma.effect == mb.effect &&
                            ma.startMs == mb.startMs &&
@@ -2835,8 +2858,8 @@ bool Timeline<Mask>::finalize_plan_miss(
         if (uniBucketCounts_[1] > 1u) {
             clusterJobs(uniformPasses_.data() + u1Off, uniBucketCounts_[1], UNIFORM_JOB_FLAG_SAME_AS_PREV,
                 [&](const UniformJob& a, const UniformJob& b) noexcept {
-                    const FxComp& ma = items_[a.slot];
-                    const FxComp& mb = items_[b.slot];
+                    const FxComp& ma = items_[uj_slot(a)];
+                    const FxComp& mb = items_[uj_slot(b)];
                     return !ma.effectBassSource() && !mb.effectBassSource() &&
                            ma.effect == mb.effect &&
                            ma.startMs == mb.startMs &&
@@ -2850,22 +2873,22 @@ bool Timeline<Mask>::finalize_plan_miss(
         if (uniBucketCounts_[2] > 1u) {
             clusterJobs(uniformPasses_.data() + u2Off, uniBucketCounts_[2], UNIFORM_JOB_FLAG_SAME_AS_PREV,
                 [&](const UniformJob& a, const UniformJob& b) noexcept {
-                    const FxComp& ma = items_[a.slot];
-                    const FxComp& mb = items_[b.slot];
+                    const FxComp& ma = items_[uj_slot(a)];
+                    const FxComp& mb = items_[uj_slot(b)];
                     return ma.startMs == mb.startMs &&
                            ma.endMs == mb.endMs &&
                            ma.effectSpeed == mb.effectSpeed &&
                            ma.effectAmplitude == mb.effectAmplitude &&
                            ma.effectTilt == mb.effectTilt &&
                            ma.effectFade == mb.effectFade &&
-                           (a.flags & UNIFORM_JOB_FLAG_HAS_FADE) == (b.flags & UNIFORM_JOB_FLAG_HAS_FADE);
+                           (uj_flags(a) & UNIFORM_JOB_FLAG_HAS_FADE) == (uj_flags(b) & UNIFORM_JOB_FLAG_HAS_FADE);
                 });
         }
         if (uniBucketCounts_[3] > 1u) {
             clusterJobs(uniformPasses_.data() + u3Off, uniBucketCounts_[3], UNIFORM_JOB_FLAG_SAME_AS_PREV,
                 [&](const UniformJob& a, const UniformJob& b) noexcept {
-                    const FxComp& ma = items_[a.slot];
-                    const FxComp& mb = items_[b.slot];
+                    const FxComp& ma = items_[uj_slot(a)];
+                    const FxComp& mb = items_[uj_slot(b)];
                     return ma.startMs == mb.startMs &&
                            ma.endMs == mb.endMs &&
                            ma.effectFade == mb.effectFade &&
@@ -2876,8 +2899,8 @@ bool Timeline<Mask>::finalize_plan_miss(
         if (uniBucketCounts_[4] > 1u) {
             clusterJobs(uniformPasses_.data() + u4Off, uniBucketCounts_[4], UNIFORM_JOB_FLAG_SAME_AS_PREV,
                 [&](const UniformJob& a, const UniformJob& b) noexcept {
-                    const FxComp& ma = items_[a.slot];
-                    const FxComp& mb = items_[b.slot];
+                    const FxComp& ma = items_[uj_slot(a)];
+                    const FxComp& mb = items_[uj_slot(b)];
                     return ma.startMs == mb.startMs &&
                            ma.endMs == mb.endMs &&
                            ma.effectFade == mb.effectFade;
@@ -3489,52 +3512,21 @@ bool build_standalone_effect_frame(
     outFrame.hasZoomTiltBass = static_cast<u8>(meta.bakedEffectFlags & FX_FLAG_MASK_HEADER);
     outFrame.hasBassReactiveItem = static_cast<u8>(meta.effectBassSource() ? RUNTIME_ITEM_FX_FLAG_BASS_REACTIVE : 0u);
 
-    auto appendStageFx = [&](const effect::FxCall& call) noexcept -> bool {
-        if (call.algebraWord == 0ULL) return false;
-        const u32 fxIdx = outFrame.stageFxCount;
-        outFrame.ensure_stage_fx_capacity(fxIdx + 1u);
-        outFrame.stageFxCalls[fxIdx] = call;
-        outFrame.stageFxCount = static_cast<u16>(fxIdx + 1u);
-        outFrame.stageAuxMask |= effect_algebra::aux_bits(call.algebraWord);
-        return appendPass<RuntimePassKind::FuseFxChain>(
-            outFrame, fxIdx, 0u, 0u, width, height, 0.0f, 1.0f, 1u);
-    };
-    auto makeShaderFxCall = [&](const FxComp& m, const FrameItem& it) noexcept -> effect::FxCall {
-        effect::FxCall inv{};
-        inv.slot = it.slot;
-        const float elapsedSec = static_cast<float>(static_cast<double>(it.elapsedMsF) * MS_TO_SEC_F64);
-        const float fadeFactor = m.bakedFadeEnvelope.evaluate_f64(
-            safeNowMs - m.startMs, m.endMs - safeNowMs, m.effectFade);
-        if (m.effect == EffectKind::External) {
-            inv.algebraWord     = extFx.algebraWord;
-            inv.effectHash      = extFx.effectHash;
-            inv.schemaId        = extFx.schemaId;
-            inv.instanceSlot    = 0xFFFFu;
-            inv.blockRegOff     = 0u;
-            inv.blockFloatCount = 0u;
-            inv.timeSec         = elapsedSec;
-            inv.env             = fadeFactor;
-            inv.extra0          = bass;
-            inv.alpha           = 1.0f;
-        } else {
-            const u8 ord = static_cast<u8>(m.effect);
-            inv.algebraWord = effect_algebra::fx_word(ord);
-            inv.effectHash  = static_cast<u32>(ord) * 2654435761u;
-            inv.timeSec     = elapsedSec;
-            inv.env         = fadeFactor;
-            inv.p0          = it.effectIntensity;
-            inv.p1          = m.bakedPassParam1;
-            inv.p2          = m.effectBrightness;
-            inv.p3          = m.effectRadius;
-        }
-        return inv;
-    };
-
     const double previewW = static_cast<double>(width);
     const double previewH = static_cast<double>(height);
-    if (!append_standalone_fx_passes_impl(
-            outFrame, meta, active, previewW, previewH, width, height,
-            appendStageFx, makeShaderFxCall)) {
+    if (meta.effect == EffectKind::External) {
+        if (extFx.algebraWord == 0ULL) return false;
+        effect::FxCall inv = make_shader_fx_call(outFrame, meta, active, &extFx, 1u);
+        inv.instanceSlot    = 0xFFFFu;
+        inv.blockRegOff     = 0u;
+        inv.blockFloatCount = 0u;
+        inv.extra0          = bass;
+        inv.alpha           = 1.0f;
+        return append_stage_fx_call(outFrame, width, height, inv);
+    }
+    const u32 routeIdx = static_cast<u32>(fx_contract(meta.effect)[0]) & 7u;
+    if (!kStandaloneRouteLut<DefaultSlotMask>[routeIdx](
+            outFrame, meta, active, nullptr, 0u, previewW, previewH, width, height)) {
         return false;
     }
     return true;

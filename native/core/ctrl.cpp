@@ -39,12 +39,82 @@ inline void init_def(CtrlDef& d, CtrlMeta& m, Kind k, u8 flags, u16 id, u16 base
 
 } // namespace
 
-CtrlReg& CtrlReg::get() noexcept {
+static CtrlReg* s_activeCtrlOverride = nullptr;
+
+CtrlReg& CtrlReg::live() noexcept {
     static CtrlReg reg;
     if (!reg.inited_) [[unlikely]] {
         reg.ensure_init();
     }
     return reg;
+}
+
+CtrlReg& CtrlReg::get() noexcept {
+    if (s_activeCtrlOverride != nullptr) [[unlikely]] {
+        if (!s_activeCtrlOverride->inited_) [[unlikely]] {
+            s_activeCtrlOverride->ensure_init();
+        }
+        return *s_activeCtrlOverride;
+    }
+    return live();
+}
+
+CtrlReg* CtrlReg::set_active_override(CtrlReg* reg) noexcept {
+    CtrlReg* prev = s_activeCtrlOverride;
+    s_activeCtrlOverride = reg;
+    return prev;
+}
+
+void CtrlReg::clone_base_from(const CtrlReg& src) noexcept {
+    ensure_def_cap(src.count_ + 2u);
+    inited_       = src.inited_;
+    builtinCount_ = src.builtinCount_;
+    builtinIds_   = src.builtinIds_;
+    bcRun_        = src.bcRun_;
+    u32 newCount  = builtinCount_;
+    for (u32 i = 1u; i <= src.count_; ++i) {
+        if ((src.defs_[i].flagVal & (cd_m::F_JSON | cd_m::F_INST)) == 0u && src.defs_[i].idVal != 0u) {
+            defs_[i]  = src.defs_[i];
+            metas_[i] = src.metas_[i];
+            if (i > newCount) newCount = i;
+        } else {
+            std::memset(&defs_[i], 0, sizeof(CtrlDef));
+            std::memset(&metas_[i], 0, sizeof(CtrlMeta));
+        }
+    }
+    for (u32 i = src.count_ + 1u; i <= count_; ++i) {
+        std::memset(&defs_[i], 0, sizeof(CtrlDef));
+        std::memset(&metas_[i], 0, sizeof(CtrlMeta));
+    }
+    count_ = newCount;
+    if (src.aliasCount_ > aliases_.capacity()) aliases_.ensure_zeroed(src.aliasCount_ + 4u);
+    u32 keep = 0u;
+    for (u32 i = 0u; i < src.aliasCount_; ++i) {
+        const u32 aid = src.aliases_[i].id;
+        if (aid <= count_ && defs_[aid].idVal != 0u) {
+            aliases_[keep++] = src.aliases_[i];
+        }
+    }
+    aliasCount_ = keep;
+    stateUsed_  = 0u;
+    dirtyBake_  = false;
+    ++gen_;
+}
+
+void CtrlReg::swap_with(CtrlReg& o) noexcept {
+    std::swap(defs_, o.defs_);
+    std::swap(metas_, o.metas_);
+    std::swap(aliases_, o.aliases_);
+    std::swap(states_, o.states_);
+    std::swap(builtinIds_, o.builtinIds_);
+    std::swap(bcRun_, o.bcRun_);
+    std::swap(count_, o.count_);
+    std::swap(builtinCount_, o.builtinCount_);
+    std::swap(aliasCount_, o.aliasCount_);
+    std::swap(stateUsed_, o.stateUsed_);
+    std::swap(gen_, o.gen_);
+    std::swap(inited_, o.inited_);
+    std::swap(dirtyBake_, o.dirtyBake_);
 }
 
 void CtrlReg::ensure_def_cap(u32 needed) noexcept {

@@ -51,18 +51,13 @@ struct CompileResult {
     u32 sceneLeafCount;
     u32 templateCount;
 };
-struct CompileOptions {
-    double stageWidth;
-    double stageHeight;
-};
-struct CompNode {
-    u32 sourceStart;
-    u32 sourceEnd;
-    u32 topLevelIndex;
-    u32 sequence;
-    u16 depth;
-};
+// Anonymous 16B stage option pair: [0]=stageWidth, [1]=stageHeight
+using CompileOptions = MultiArray<double, 2>;
+// Anonymous 20B compiled scene leaf descriptor:
+// [0]=sourceStart | [1]=sourceEnd | [2]=topLevelIndex | [3]=sequence | [4]=depth
+using CompNode = MultiArray<u32, 5>;
 static_assert(sizeof(CompileResult) == 32);
+static_assert(sizeof(CompileOptions) == 16);
 static_assert(sizeof(CompNode) == 20);
 struct PatchInfo {
     DefaultSlotMask changedSlotsBB{};
@@ -72,6 +67,21 @@ struct PatchInfo {
     u32 updatedSlotCount = 0u;
     u8  fullRebuild      = 0u;
 };
+
+enum IngestState : u32 {
+    INGEST_IDLE       = 0u,
+    INGEST_EXPANDING  = 1u,
+    INGEST_EMITTING   = 2u,
+    INGEST_APPLYING   = 3u,
+    INGEST_FINALIZING = 4u,
+    INGEST_DONE       = 5u,
+    INGEST_ERROR      = 6u
+};
+// Anonymous 16B zero-copy ingestion progress stream (WASM/JS u32[4]):
+// [0]=IngestState | [1]=processed | [2]=total | [3]=generation
+using IngestProgress = MultiArray<u32, 4>;
+static_assert(sizeof(IngestProgress) == 16 && alignof(IngestProgress) == 4,
+              "IngestProgress must be 16 bytes (u32[4]) for zero-copy WASM/JS view");
 
 // Self-contained per-video JSON -> Position/Timeline compiler (0 file-scope mutable globals).
 class ProjectCompiler {
@@ -86,7 +96,7 @@ public:
     CompileResult compile(
         const char* json,
         u32 length,
-        const CompileOptions& options = {DEFAULT_STAGE_WIDTH, DEFAULT_STAGE_HEIGHT}
+        const CompileOptions& options = {{DEFAULT_STAGE_WIDTH, DEFAULT_STAGE_HEIGHT}}
     );
     const CompNode* scene_nodes() const noexcept;
     const char* items_json() const noexcept;
@@ -113,6 +123,23 @@ public:
     );
     TemplateArena& templates() noexcept;
 
+    // Single-codepath chunked progressive ingestion (sync load = step_ingest(0xFFFFFFFFu))
+    u32 begin_ingest(
+        const char* json,
+        u32 length,
+        Position<DefaultSlotMask>& pos,
+        runtime::Timeline<DefaultSlotMask>& rt,
+        EngineManager& mgr,
+        Render& render,
+        const CompileOptions& options = {{DEFAULT_STAGE_WIDTH, DEFAULT_STAGE_HEIGHT}},
+        runtime::RuntimeLoadStatus* outStatus = nullptr
+    );
+    IngestState step_ingest(u32 itemBudget);
+    void abort_ingest(u32 compileStatus) noexcept;
+    const IngestProgress& ingest_progress() const noexcept;
+    const u32* ingest_progress_ptr() noexcept;
+    const CompileResult& last_compile_result() const noexcept;
+
 private:
     struct Impl;
     Impl& ensure_impl() noexcept;
@@ -125,7 +152,7 @@ ProjectCompiler& defaultCompiler() noexcept;
 CompileResult compileProject(
     const char* json,
     u32 length,
-    const CompileOptions& options = {DEFAULT_STAGE_WIDTH, DEFAULT_STAGE_HEIGHT}
+    const CompileOptions& options = {{DEFAULT_STAGE_WIDTH, DEFAULT_STAGE_HEIGHT}}
 );
 const CompNode* compiledSceneNodes();
 const char* compiledItemsJson();

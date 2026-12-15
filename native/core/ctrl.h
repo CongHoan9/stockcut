@@ -106,28 +106,58 @@ static_assert(static_cast<u32>(MediaType::Background) + 1u == static_cast<u32>(K
     return fnv1a_32_norm(s);
 }
 
-// Single-source O(1) Hook parser (case/separator-insensitive via ctrl_hash)
+// Single-source O(1) Hook lookup table (0 switch, 0 new structs!)
+consteval MultiArray<u64, 64> build_hook_lut() noexcept {
+    constexpr MultiArray<u64, 24> kEntries = {{
+        (static_cast<u64>(ctrl_hash("onInit"))          << 32) | static_cast<u64>(HK_INIT),
+        (static_cast<u64>(ctrl_hash("onCreate"))        << 32) | static_cast<u64>(HK_INIT),
+        (static_cast<u64>(ctrl_hash("onAdd"))           << 32) | static_cast<u64>(HK_ADD),
+        (static_cast<u64>(ctrl_hash("onAddNext"))       << 32) | static_cast<u64>(HK_ADD),
+        (static_cast<u64>(ctrl_hash("onReady"))         << 32) | static_cast<u64>(HK_READY),
+        (static_cast<u64>(ctrl_hash("onTreeReady"))     << 32) | static_cast<u64>(HK_READY),
+        (static_cast<u64>(ctrl_hash("onGeom"))          << 32) | static_cast<u64>(HK_GEOM),
+        (static_cast<u64>(ctrl_hash("onLayout"))        << 32) | static_cast<u64>(HK_GEOM),
+        (static_cast<u64>(ctrl_hash("onEnter"))         << 32) | static_cast<u64>(HK_ENTER),
+        (static_cast<u64>(ctrl_hash("onExit"))          << 32) | static_cast<u64>(HK_EXIT),
+        (static_cast<u64>(ctrl_hash("onEval"))          << 32) | static_cast<u64>(HK_EVAL),
+        (static_cast<u64>(ctrl_hash("onEvaluate"))      << 32) | static_cast<u64>(HK_EVAL),
+        (static_cast<u64>(ctrl_hash("onChild"))         << 32) | static_cast<u64>(HK_CHILD),
+        (static_cast<u64>(ctrl_hash("onEvalUnit"))      << 32) | static_cast<u64>(HK_UNIT),
+        (static_cast<u64>(ctrl_hash("onUnit"))          << 32) | static_cast<u64>(HK_UNIT),
+        (static_cast<u64>(ctrl_hash("onGlyph"))         << 32) | static_cast<u64>(HK_UNIT),
+        (static_cast<u64>(ctrl_hash("onFxUpdate"))      << 32) | static_cast<u64>(HK_FX_UPD),
+        (static_cast<u64>(ctrl_hash("onEffectUpdate"))  << 32) | static_cast<u64>(HK_FX_UPD),
+        (static_cast<u64>(ctrl_hash("onFxAlgebra"))     << 32) | static_cast<u64>(HK_FX_ALG),
+        (static_cast<u64>(ctrl_hash("onEffectAlgebra")) << 32) | static_cast<u64>(HK_FX_ALG),
+        (static_cast<u64>(ctrl_hash("onRender"))        << 32) | static_cast<u64>(HK_RENDER),
+        (static_cast<u64>(ctrl_hash("onEmit"))          << 32) | static_cast<u64>(HK_EMIT),
+        (static_cast<u64>(ctrl_hash("onSample"))        << 32) | static_cast<u64>(HK_SAMPLE),
+        (static_cast<u64>(ctrl_hash("onComposite"))     << 32) | static_cast<u64>(HK_SAMPLE)
+    }};
+    MultiArray<u64, 64> tbl{};
+    for (usize i = 0u; i < 24u; ++i) {
+        const u32 h = static_cast<u32>(kEntries[i] >> 32);
+        u32 idx = (h ^ (h >> 16)) & 63u;
+        while (tbl[idx] != 0ULL) idx = (idx + 1u) & 63u;
+        tbl[idx] = kEntries[i] | 0x100ULL;
+    }
+    return tbl;
+}
+inline constexpr MultiArray<u64, 64> kHookLut = build_hook_lut();
+
 [[nodiscard]] constexpr Hook parse_hook(const char* s) noexcept {
     if (!s || !s[0]) return HK_NB;
-    switch (ctrl_hash(s)) {
-        case ctrl_hash("onInit"):     case ctrl_hash("onCreate"):    return HK_INIT;
-        case ctrl_hash("onAdd"):      case ctrl_hash("onAddNext"):   return HK_ADD;
-        case ctrl_hash("onReady"):    case ctrl_hash("onTreeReady"): return HK_READY;
-        case ctrl_hash("onGeom"):     case ctrl_hash("onLayout"):    return HK_GEOM;
-        case ctrl_hash("onEnter"):                                   return HK_ENTER;
-        case ctrl_hash("onExit"):                                    return HK_EXIT;
-        case ctrl_hash("onEval"):     case ctrl_hash("onEvaluate"):  return HK_EVAL;
-        case ctrl_hash("onChild"):                                   return HK_CHILD;
-        case ctrl_hash("onEvalUnit"): case ctrl_hash("onUnit"):
-        case ctrl_hash("onGlyph"):                                   return HK_UNIT;
-        case ctrl_hash("onFxUpdate"): case ctrl_hash("onEffectUpdate"):  return HK_FX_UPD;
-        case ctrl_hash("onFxAlgebra"): case ctrl_hash("onEffectAlgebra"): return HK_FX_ALG;
-        case ctrl_hash("onRender"):                                  return HK_RENDER;
-        case ctrl_hash("onEmit"):                                    return HK_EMIT;
-        case ctrl_hash("onSample"):   case ctrl_hash("onComposite"): return HK_SAMPLE;
-        default:                                                     return HK_NB;
+    const u32 h = ctrl_hash(s);
+    u32 idx = (h ^ (h >> 16)) & 63u;
+    for (;;) {
+        const u64 e = kHookLut[idx];
+        if (e == 0ULL) return HK_NB;
+        if (static_cast<u32>(e >> 32) == h) return static_cast<Hook>(e & 0xFFu);
+        idx = (idx + 1u) & 63u;
     }
 }
+static_assert(parse_hook("onInit") == HK_INIT && parse_hook("onGlyph") == HK_UNIT &&
+              parse_hook("onComposite") == HK_SAMPLE, "kHookLut compile-time verification");
 
 // ============================================================================
 // 2. ANONYMOUS BIT & REGISTER ADDRESS TABLES (ZERO PROPERTY ENUMS!)
@@ -244,13 +274,11 @@ struct alignas(alignof(B)) VisCtrl : public Ctrl<D, B> {
     static constexpr bool kFx      = false;
 
     [[nodiscard]] [[gnu::always_inline]] inline Rect<float> box() const noexcept {
-        return { this->reg[0], this->reg[1], this->reg[2], this->reg[3] };
+        const Vec4f r = this->template get_value<Vec4f, 0u>();
+        return { r.x, r.y, r.z, r.w };
     }
     [[gnu::always_inline]] inline void set_box(const Rect<float>& r) noexcept {
-        this->reg[0] = r.x0;
-        this->reg[1] = r.y0;
-        this->reg[2] = r.x1;
-        this->reg[3] = r.y1;
+        this->template set_value<0u>(Vec4f{ r.x0, r.y0, r.x1, r.y1 });
     }
 };
 
@@ -366,8 +394,8 @@ struct alignas(32) Fx : public Ctrl<Fx, Block<4, 1>> {
     static constexpr bool kOpaque     = false;
 
     [[gnu::always_inline]] inline void reset() noexcept {
-        bits.words[0]   = 0ULL;
-        active.words[0] = static_cast<u64>(INVALID_U16) << fx_h::TARGET_SH;
+        set_bit_word<0u>(0ULL);
+        set_active_word<0u>(static_cast<u64>(INVALID_U16) << fx_h::TARGET_SH);
         set_value<fx_r::HASH>(0u);
         set_value<fx_r::ROFF>(0u);
         set_value<fx_r::BOFF>(0u);
@@ -375,12 +403,12 @@ struct alignas(32) Fx : public Ctrl<Fx, Block<4, 1>> {
     }
 
     // Raw anonymous accessors over Block<4, 1> (0 bytes overhead)
-    [[nodiscard]] [[gnu::always_inline]] inline u64 algebra() const noexcept { return bits.words[0]; }
-    [[nodiscard]] [[gnu::always_inline]] inline u16 schema()  const noexcept { return static_cast<u16>(active.words[0] & 0xFFFFULL); }
-    [[nodiscard]] [[gnu::always_inline]] inline u8  floats()  const noexcept { return static_cast<u8>((active.words[0] >> fx_h::FLOATS_SH) & 0xFFULL); }
-    [[nodiscard]] [[gnu::always_inline]] inline u8  bwords()  const noexcept { return static_cast<u8>((active.words[0] >> fx_h::BWORDS_SH) & 0xFFULL); }
-    [[nodiscard]] [[gnu::always_inline]] inline u16 target()  const noexcept { return static_cast<u16>((active.words[0] >> fx_h::TARGET_SH) & 0xFFFFULL); }
-    [[nodiscard]] [[gnu::always_inline]] inline u16 flags()   const noexcept { return static_cast<u16>((active.words[0] >> fx_h::FLAGS_SH) & 0xFFFFULL); }
+    [[nodiscard]] [[gnu::always_inline]] inline u64 algebra() const noexcept { return get_bit_word<0u>(); }
+    [[nodiscard]] [[gnu::always_inline]] inline u16 schema()  const noexcept { return static_cast<u16>(get_active_word<0u>() & 0xFFFFULL); }
+    [[nodiscard]] [[gnu::always_inline]] inline u8  floats()  const noexcept { return static_cast<u8>((get_active_word<0u>() >> fx_h::FLOATS_SH) & 0xFFULL); }
+    [[nodiscard]] [[gnu::always_inline]] inline u8  bwords()  const noexcept { return static_cast<u8>((get_active_word<0u>() >> fx_h::BWORDS_SH) & 0xFFULL); }
+    [[nodiscard]] [[gnu::always_inline]] inline u16 target()  const noexcept { return static_cast<u16>((get_active_word<0u>() >> fx_h::TARGET_SH) & 0xFFFFULL); }
+    [[nodiscard]] [[gnu::always_inline]] inline u16 flags()   const noexcept { return static_cast<u16>((get_active_word<0u>() >> fx_h::FLAGS_SH) & 0xFFFFULL); }
     [[nodiscard]] [[gnu::always_inline]] inline u32 hash()    const noexcept { return get_value<u32, fx_r::HASH>(); }
     [[nodiscard]] [[gnu::always_inline]] inline u32 roff()    const noexcept { return get_value<u32, fx_r::ROFF>(); }
     [[nodiscard]] [[gnu::always_inline]] inline u32 boff()    const noexcept { return get_value<u32, fx_r::BOFF>(); }
@@ -389,22 +417,22 @@ struct alignas(32) Fx : public Ctrl<Fx, Block<4, 1>> {
     [[nodiscard]] [[gnu::always_inline]] inline bool on()     const noexcept { return (flags() & fx_h::F_ACTIVE) != 0u; }
 
     [[gnu::always_inline]] inline void set_hdr(u16 sid, u8 fc, u8 bw, u16 tgt, u16 fl) noexcept {
-        active.words[0] = static_cast<u64>(sid) |
-                          (static_cast<u64>(fc)  << fx_h::FLOATS_SH) |
-                          (static_cast<u64>(bw)  << fx_h::BWORDS_SH) |
-                          (static_cast<u64>(tgt) << fx_h::TARGET_SH) |
-                          (static_cast<u64>(fl)  << fx_h::FLAGS_SH);
+        set_active_word<0u>(static_cast<u64>(sid) |
+                            (static_cast<u64>(fc)  << fx_h::FLOATS_SH) |
+                            (static_cast<u64>(bw)  << fx_h::BWORDS_SH) |
+                            (static_cast<u64>(tgt) << fx_h::TARGET_SH) |
+                            (static_cast<u64>(fl)  << fx_h::FLAGS_SH));
     }
     [[gnu::always_inline]] inline void set_target(u16 tgt) noexcept {
-        active.words[0] = (active.words[0] & ~(0xFFFFULL << fx_h::TARGET_SH)) |
-                          (static_cast<u64>(tgt) << fx_h::TARGET_SH);
+        set_active_word<0u>((get_active_word<0u>() & ~(0xFFFFULL << fx_h::TARGET_SH)) |
+                            (static_cast<u64>(tgt) << fx_h::TARGET_SH));
     }
     [[gnu::always_inline]] inline void set_flags(u16 fl) noexcept {
-        active.words[0] = (active.words[0] & ~(0xFFFFULL << fx_h::FLAGS_SH)) |
-                          (static_cast<u64>(fl) << fx_h::FLAGS_SH);
+        set_active_word<0u>((get_active_word<0u>() & ~(0xFFFFULL << fx_h::FLAGS_SH)) |
+                            (static_cast<u64>(fl) << fx_h::FLAGS_SH));
     }
     [[gnu::always_inline]] inline void or_flags(u16 fl) noexcept {
-        active.words[0] |= (static_cast<u64>(fl) << fx_h::FLAGS_SH);
+        set_active_word<0u>(get_active_word<0u>() | (static_cast<u64>(fl) << fx_h::FLAGS_SH));
     }
     [[gnu::always_inline]] inline void set_link(u16 hkId, u16 nxt) noexcept {
         set_value<fx_r::LINK>(pack_u16(hkId, nxt));
@@ -479,18 +507,24 @@ template <> struct CtrlOf<MediaType::Path>       { using type = Path; };
 template <> struct CtrlOf<MediaType::Text>       { using type = Text; };
 template <> struct CtrlOf<MediaType::Audio>      { using type = Audio; };
 
-template <typename Fn>
+template <Kind K> struct CtrlOfKind { using type = Panel; };
+template <> struct CtrlOfKind<Kind::Bg>    { using type = Bg; };
+template <> struct CtrlOfKind<Kind::Video> { using type = Video; };
+template <> struct CtrlOfKind<Kind::Image> { using type = Image; };
+template <> struct CtrlOfKind<Kind::Path>  { using type = Path; };
+template <> struct CtrlOfKind<Kind::Text>  { using type = Text; };
+template <> struct CtrlOfKind<Kind::Audio> { using type = Audio; };
+template <> struct CtrlOfKind<Kind::Fx>    { using type = Fx; };
+
+template <u32 Idx = static_cast<u32>(Kind::Panel), typename Fn>
 [[gnu::always_inline]] inline decltype(auto) visit_ctrl(Kind k, Fn&& fn) noexcept {
-    switch (k) {
-        case Kind::Panel: return fn(Panel{});
-        case Kind::Bg:    return fn(Bg{});
-        case Kind::Video: return fn(Video{});
-        case Kind::Image: return fn(Image{});
-        case Kind::Path:  return fn(Path{});
-        case Kind::Text:  return fn(Text{});
-        case Kind::Audio: return fn(Audio{});
-        case Kind::Fx:    return fn(Fx{});
-        default:          return fn(Panel{});
+    if constexpr (Idx >= static_cast<u32>(Kind::Nb)) {
+        return fn(Panel{});
+    } else {
+        if (static_cast<u32>(k) == Idx) {
+            return fn(typename CtrlOfKind<static_cast<Kind>(Idx)>::type{});
+        }
+        return visit_ctrl<Idx + 1u>(k, static_cast<Fn&&>(fn));
     }
 }
 
@@ -503,8 +537,8 @@ static_assert(sizeof(CtrlNode) == 32 && std::is_standard_layout_v<CtrlNode> && s
 
 namespace cn {
     [[gnu::always_inline]] inline void init(CtrlNode& n) noexcept {
-        n.bits.words[0]   = (1ULL << cn_b::ENABLED) | (static_cast<u64>(INVALID_U16) << cn_b::STATE_OFF);
-        n.active.words[0] = 0ULL;
+        n.set_bit_word<0u>((1ULL << cn_b::ENABLED) | (static_cast<u64>(INVALID_U16) << cn_b::STATE_OFF));
+        n.set_active_word<0u>(0ULL);
         n.set_value<cn_r::TREE0>(pack_u16(INVALID_U16, INVALID_U16));
         n.set_value<cn_r::TREE1>(pack_u16(INVALID_U16, INVALID_U16));
         n.set_value<cn_r::LINK>(pack_u16(0u, INVALID_U16));
@@ -642,15 +676,19 @@ public:
 
     [[nodiscard]] static constexpr Op parse_op(const char* s) noexcept {
         if (!s || !s[0]) return Op::Replace;
-        switch (ctrl_hash(s)) {
-            case ctrl_hash("before"): return Op::Before;
-            case ctrl_hash("after"):  return Op::After;
-            case ctrl_hash("detach"): return Op::Detach;
-            default:                  return Op::Replace;
-        }
+        const u32 h = ctrl_hash(s);
+        return (h == ctrl_hash("before")) ? Op::Before
+             : (h == ctrl_hash("after"))  ? Op::After
+             : (h == ctrl_hash("detach")) ? Op::Detach
+                                          : Op::Replace;
     }
 
     static CtrlReg& get() noexcept;
+    static CtrlReg& live() noexcept;
+    static CtrlReg* set_active_override(CtrlReg* reg) noexcept;
+
+    void clone_base_from(const CtrlReg& src) noexcept;
+    void swap_with(CtrlReg& o) noexcept;
 
     void clear_all() noexcept;
     void reset_user() noexcept;

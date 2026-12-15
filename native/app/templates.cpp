@@ -23,6 +23,36 @@ void TemplateArena::reset() noexcept {
     strCursor_ = 0;
 }
 
+void TemplateArena::swap_with(TemplateArena& o) noexcept {
+    const u32 maxCnt = (count_ > o.count_) ? count_ : o.count_;
+    auto rebind = [](TemplateArena& dst, const TemplateArena& oldBase, u32 n) noexcept {
+        for (u32 i = 0u; i <= n && i <= MAX_TEMPLATES; ++i) {
+            TemplateNode& nd = dst.templates_[i];
+            if (nd.parent >= &oldBase.templates_[0] && nd.parent <= &oldBase.templates_[MAX_TEMPLATES]) {
+                const usize idx = static_cast<usize>(nd.parent - &oldBase.templates_[0]);
+                nd.parent = &dst.templates_[idx];
+            } else {
+                nd.parent = &dst.templates_[0];
+            }
+            nd.owner = &dst;
+        }
+    };
+    for (u32 i = 0u; i <= maxCnt && i <= MAX_TEMPLATES; ++i) {
+        std::swap(templates_[i], o.templates_[i]);
+    }
+    std::swap(topoOrder_, o.topoOrder_);
+    std::swap(count_, o.count_);
+    std::swap(topoCount_, o.topoCount_);
+    std::swap(propPool_, o.propPool_);
+    std::swap(propCap_, o.propCap_);
+    std::swap(propCount_, o.propCount_);
+    std::swap(strPool_, o.strPool_);
+    std::swap(strCap_, o.strCap_);
+    std::swap(strCursor_, o.strCursor_);
+    rebind(*this, o, count_);
+    rebind(o, *this, o.count_);
+}
+
 u16 TemplateArena::alloc_prop_entry(const char* propVal, bool isNumeric, double numVal) noexcept {
     if (propCount_ >= 65534u) return 0u;
     if (propCount_ >= propCap_) {

@@ -26,6 +26,15 @@ constexpr TimePoint REVERSE_SEEK_UNDO_WINDOW_MS = 25;
 constexpr u32       STATIC_PREFIX_MIN_STILL     = 2u;
 constexpr double    I64_DOUBLE_LIMIT            = 9223372036854775808.0;
 
+// Compile-Time WASM ABI & Shared-Memory Stride Proofs (Law Q10)
+static_assert(sizeof(DurationResult) == 16, "DurationResult ABI must remain 16B");
+static_assert(sizeof(timeline::runtime::RenderPass) == 40, "RenderPass ABI must remain 40B");
+static_assert(sizeof(timeline::runtime::BlurKernel) == 136, "BlurKernel ABI must remain 136B");
+static_assert(sizeof(timeline::runtime::FrameItem) == 32, "FrameItem ABI must remain 32B");
+static_assert(sizeof(timeline::project::CompileResult) == 32, "CompileResult ABI must remain 32B");
+static_assert(sizeof(timeline::project::CompNode) == 20, "CompNode ABI must remain 20B");
+static_assert(sizeof(timeline::project::CompileOptions) == 16, "CompileOptions ABI must remain 16B");
+
 inline double normalizeStageDimension(double val, double fallback) noexcept {
     constexpr double maxStageDimension = static_cast<double>(std::numeric_limits<float>::max());
     return (std::isfinite(val) && val > 0.0 && val <= maxStageDimension) ? val : fallback;
@@ -239,7 +248,7 @@ void EngineManager::resetPostLoadCaches() noexcept {
     ++projectGeneration_;
 }
 
-DurationResult EngineManager::loadProjectJson(
+u32 EngineManager::beginLoadProjectJson(
     u32 length,
     double stageW,
     double stageH
@@ -247,25 +256,64 @@ DurationResult EngineManager::loadProjectJson(
     JsonColorDiag::instance().clear();
     const double normalizedStageW = normalizeStageDimension(stageW, DEFAULT_STAGE_WIDTH);
     const double normalizedStageH = normalizeStageDimension(stageH, DEFAULT_STAGE_HEIGHT);
+    auto& comp = timeline::project::defaultCompiler();
     if (length > timeline::project::projectJsonCapacity()) {
         projectCompileStatus_ = timeline::project::PROJECT_COMPILE_INPUT_CAPACITY_EXCEEDED;
         pendingDurationResult_ = {-1.0, 0, 0};
-        return pendingDurationResult_;
+        comp.abort_ingest(projectCompileStatus_);
+        return comp.ingest_progress()[3];
     }
-    timeline::project::CompileResult compiled =
-        timeline::project::compileProject(
-            timeline::project::projectJsonBuffer(), length,
-            {normalizedStageW, normalizedStageH});
-    projectCompileStatus_ = compiled.status;
-    if (compiled.status != timeline::project::PROJECT_COMPILE_OK) {
+    ensureFontManifestLoaded();
+    const u32 gen = comp.begin_ingest(
+        timeline::project::projectJsonBuffer(), length,
+        timeline_position(), projectRuntime(), *this, default_render(),
+        {{normalizedStageW, normalizedStageH}}, &projectRuntimeStatusRef());
+    if (comp.ingest_progress()[0] == timeline::project::INGEST_ERROR) {
+        projectCompileStatus_ = comp.last_compile_result().status;
         pendingDurationResult_ = {-1.0, 0, 0};
-        return pendingDurationResult_;
     }
-    timeline::project::configureCompiledAudioTracks(compiled.duration.durationMs);
-    pendingDurationResult_ = compiled.duration;
-    if (!beginTimeline(static_cast<float>(normalizedStageW), static_cast<float>(normalizedStageH))) {
-        projectCompileStatus_ = timeline::project::PROJECT_COMPILE_INVALID_TIMELINE;
+    return gen;
+}
+
+u32 EngineManager::stepLoadProjectJson(u32 itemBudget) {
+    auto& comp = timeline::project::defaultCompiler();
+    const timeline::project::IngestState st = comp.step_ingest(itemBudget);
+    if (st == timeline::project::INGEST_DONE) {
+        const auto& compiled = comp.last_compile_result();
+        projectCompileStatus_ = compiled.status;
+        pendingDurationResult_ = compiled.duration;
+        NnueBrain::instance().on_project_loaded(timeline_position());
+        resetPostLoadCaches();
+    } else if (st == timeline::project::INGEST_ERROR) {
+        projectCompileStatus_ = comp.last_compile_result().status;
         pendingDurationResult_ = {-1.0, 0, 0};
+    }
+    return static_cast<u32>(st);
+}
+
+void EngineManager::abortLoadProjectJson() noexcept {
+    auto& comp = timeline::project::defaultCompiler();
+    const u32 curSt = comp.ingest_progress()[0];
+    if (curSt >= timeline::project::INGEST_EXPANDING &&
+        curSt <= timeline::project::INGEST_FINALIZING) {
+        comp.abort_ingest(timeline::project::PROJECT_COMPILE_OK);
+    }
+}
+
+const u32* EngineManager::loadProgressPtr() noexcept {
+    return timeline::project::defaultCompiler().ingest_progress_ptr();
+}
+
+DurationResult EngineManager::loadProjectJson(
+    u32 length,
+    double stageW,
+    double stageH
+) {
+    (void)beginLoadProjectJson(length, stageW, stageH);
+    u32 st = stepLoadProjectJson(0xFFFFFFFFu);
+    while (st >= timeline::project::INGEST_EXPANDING &&
+           st <= timeline::project::INGEST_FINALIZING) {
+        st = stepLoadProjectJson(0xFFFFFFFFu);
     }
     return pendingDurationResult_;
 }
@@ -304,12 +352,20 @@ DurationResult EngineManager::doProjectJsonMove(
         return pendingDurationResult_;
     }
     ensureFontManifestLoaded();
+    {
+        auto& comp = timeline::project::defaultCompiler();
+        const u32 curSt = comp.ingest_progress()[0];
+        if (curSt >= timeline::project::INGEST_EXPANDING &&
+            curSt <= timeline::project::INGEST_FINALIZING) {
+            comp.abort_ingest(timeline::project::PROJECT_COMPILE_OK);
+        }
+    }
     Position<>& position = timeline_position();
     const TimePoint savedTimeMs = position.time();
     timeline::project::CompileResult compiled =
         timeline::project::compileProject(
             timeline::project::projectJsonBuffer(), length,
-            {normalizedStageW, normalizedStageH});
+            {{normalizedStageW, normalizedStageH}});
     projectCompileStatus_ = compiled.status;
     if (compiled.status != timeline::project::PROJECT_COMPILE_OK) {
         pendingDurationResult_ = {-1.0, 0, 0};
@@ -751,6 +807,30 @@ wasm_manager_load_project_json(
         projectRuntimeStatusRef() =
             stockcut::timeline::runtime::RUNTIME_LOAD_COMPILE_FAILED;
     }
+}
+
+WASM_EXPORT(wasm_manager_begin_load_project) stockcut::u32
+wasm_manager_begin_load_project(
+    stockcut::u32 length,
+    double stageW,
+    double stageH
+) {
+    return manager().beginLoadProjectJson(length, stageW, stageH);
+}
+
+WASM_EXPORT(wasm_manager_step_load_project) stockcut::u32
+wasm_manager_step_load_project(stockcut::u32 itemBudget) {
+    return manager().stepLoadProjectJson(itemBudget);
+}
+
+WASM_EXPORT(wasm_manager_abort_load_project) void
+wasm_manager_abort_load_project() {
+    manager().abortLoadProjectJson();
+}
+
+WASM_EXPORT(wasm_manager_get_load_progress_ptr) const stockcut::u32*
+wasm_manager_get_load_progress_ptr() {
+    return manager().loadProgressPtr();
 }
 
 WASM_EXPORT(wasm_manager_get_project_compile_status) stockcut::u32

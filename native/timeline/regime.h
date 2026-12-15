@@ -206,6 +206,43 @@ struct alignas(64) Regime {
         clear(static_cast<u32>(CAPACITY));
     }
 
+    // O(1) In-Place Buffer Swap: preserves &regime address for SMP workers & shared references!
+    inline void swap_with(Regime& o) noexcept {
+        std::swap(entries, o.entries);
+        std::swap(dir, o.dir);
+        std::swap(rail, o.rail);
+        std::swap(count, o.count);
+        std::swap(dirCount, o.dirCount);
+        std::swap(dirShift, o.dirShift);
+        std::swap(slots, o.slots);
+        std::swap(zLevels, o.zLevels);
+        std::swap(zBuckets, o.zBuckets);
+        std::swap(zPrefix, o.zPrefix);
+        std::swap(rankToSlot, o.rankToSlot);
+        std::swap(slotToRank, o.slotToRank);
+        std::swap(visibleTiles, o.visibleTiles);
+        std::swap(scissor, o.scissor);
+        std::swap(mask, o.mask);
+        std::swap(sortScratch, o.sortScratch);
+        std::swap(occScratch, o.occScratch);
+        std::swap(evScratch, o.evScratch);
+        std::swap(edgeScratch, o.edgeScratch);
+        std::swap(cap, o.cap);
+        std::swap(zBucketCount, o.zBucketCount);
+        std::swap(sceneEpoch, o.sceneEpoch);
+        std::swap(zRankCount, o.zRankCount);
+        std::swap(bgInsertRank, o.bgInsertRank);
+        std::swap(presentTypes, o.presentTypes);
+        std::swap(presentModes, o.presentModes);
+        std::swap(dirty, o.dirty);
+        std::swap(zDirty, o.zDirty);
+        std::swap(shadowDirty, o.shadowDirty);
+        std::swap(hasIntrinsicVisual, o.hasIntrinsicVisual);
+        std::swap(hasContentDyn, o.hasContentDyn);
+        std::swap(hasVaryingVisual, o.hasVaryingVisual);
+        std::swap(hasBass, o.hasBass);
+    }
+
     [[nodiscard]] [[gnu::always_inline]] inline ViewMask row(Bit b) noexcept {
         return mask[static_cast<u32>(b)];
     }
@@ -246,7 +283,9 @@ struct alignas(64) Regime {
     inline void sync_capacity(u32 newCap) noexcept {
         if constexpr (Mask::kIsDynamic) {
             const u32 oldCap = (slots.capacity() >= cap) ? cap : 0u;
-            if (newCap <= oldCap && slots.capacity() >= newCap) return;
+            const u32 newDepth = (newCap + 63u) >> 6;
+            if (newCap <= oldCap && slots.capacity() >= newCap &&
+                mask.stride_depth() >= newDepth && zBuckets.stride_depth() >= newDepth) return;
             slots.ensure_zeroed(newCap);
             zLevels.ensure_zeroed(newCap);
             rankToSlot.ensure_zeroed(newCap);
@@ -259,7 +298,6 @@ struct alignas(64) Regime {
                 rankToSlot[i]          = static_cast<SlotIdx>(i);
                 slotToRank[i]          = static_cast<SlotIdx>(i);
             }
-            const u32 newDepth = (newCap + 63u) >> 6;
             mask.reshape(static_cast<u32>(BitCount), newDepth);
             zBuckets.reshape(newCap, newDepth);
             zPrefix.reshape(1u, newDepth);
@@ -277,6 +315,7 @@ struct alignas(64) Regime {
         zPrefix.clear_all();
         mask.reshape(static_cast<u32>(BitCount), maskDepth);
         mask.clear_all();
+        cap = capSlots;
         for (u32 i = 0u; i < capSlots; ++i) {
             slots[i]               = Slot{};
             slots[i].topLevelIndex = static_cast<u16>(i);

@@ -73,52 +73,80 @@ constexpr MultiArray<BlendFactors, static_cast<usize>(Blend::Nb)> kBlendFactors 
     return blend_annihilates_outside(static_cast<u8>(b));
 }
 
-// Single-source O(1) FNV-1a Blend & Boolean Composite parser (shared by vm.cpp and compiler.cpp)
+// Single-source O(1) FNV-1a Blend & Boolean Composite Lookup Table (0 switch, 0 new structs!)
+constexpr MultiArray<u64, 34> kBlendAliasEntries = {{
+    (static_cast<u64>(fnv1a_32_norm("normal"))          << 32) | static_cast<u64>(Blend::Normal),
+    (static_cast<u64>(fnv1a_32_norm("union"))           << 32) | static_cast<u64>(Blend::Normal),
+    (static_cast<u64>(fnv1a_32_norm("over"))            << 32) | static_cast<u64>(Blend::Normal),
+    (static_cast<u64>(fnv1a_32_norm("source_over"))     << 32) | static_cast<u64>(Blend::Normal),
+    (static_cast<u64>(fnv1a_32_norm("invert"))          << 32) | static_cast<u64>(Blend::Invert),
+    (static_cast<u64>(fnv1a_32_norm("invert_backdrop")) << 32) | static_cast<u64>(Blend::Invert),
+    (static_cast<u64>(fnv1a_32_norm("difference"))      << 32) | static_cast<u64>(Blend::Invert),
+    (static_cast<u64>(fnv1a_32_norm("multiply"))        << 32) | static_cast<u64>(Blend::Multiply),
+    (static_cast<u64>(fnv1a_32_norm("multiply_bg"))     << 32) | static_cast<u64>(Blend::Multiply),
+    (static_cast<u64>(fnv1a_32_norm("screen"))          << 32) | static_cast<u64>(Blend::Screen),
+    (static_cast<u64>(fnv1a_32_norm("screen_bg"))       << 32) | static_cast<u64>(Blend::Screen),
+    (static_cast<u64>(fnv1a_32_norm("add"))             << 32) | static_cast<u64>(Blend::Add),
+    (static_cast<u64>(fnv1a_32_norm("additive"))        << 32) | static_cast<u64>(Blend::Add),
+    (static_cast<u64>(fnv1a_32_norm("erase"))           << 32) | static_cast<u64>(Blend::Erase),
+    (static_cast<u64>(fnv1a_32_norm("knockout"))        << 32) | static_cast<u64>(Blend::Erase),
+    (static_cast<u64>(fnv1a_32_norm("subtract"))        << 32) | static_cast<u64>(Blend::Erase),
+    (static_cast<u64>(fnv1a_32_norm("cut"))             << 32) | static_cast<u64>(Blend::Erase),
+    (static_cast<u64>(fnv1a_32_norm("dst_out"))         << 32) | static_cast<u64>(Blend::Erase),
+    (static_cast<u64>(fnv1a_32_norm("destination_out")) << 32) | static_cast<u64>(Blend::Erase),
+    (static_cast<u64>(fnv1a_32_norm("sweep"))           << 32) | static_cast<u64>(Blend::Sweep),
+    (static_cast<u64>(fnv1a_32_norm("atop"))            << 32) | static_cast<u64>(Blend::Sweep),
+    (static_cast<u64>(fnv1a_32_norm("source_atop"))     << 32) | static_cast<u64>(Blend::Sweep),
+    (static_cast<u64>(fnv1a_32_norm("sweep_add"))       << 32) | static_cast<u64>(Blend::SweepAdd),
+    (static_cast<u64>(fnv1a_32_norm("atop_add"))        << 32) | static_cast<u64>(Blend::SweepAdd),
+    (static_cast<u64>(fnv1a_32_norm("light_sweep"))     << 32) | static_cast<u64>(Blend::SweepAdd),
+    (static_cast<u64>(fnv1a_32_norm("glow_sweep"))      << 32) | static_cast<u64>(Blend::SweepAdd),
+    (static_cast<u64>(fnv1a_32_norm("intersect"))       << 32) | static_cast<u64>(Blend::Intersect),
+    (static_cast<u64>(fnv1a_32_norm("in"))              << 32) | static_cast<u64>(Blend::Intersect),
+    (static_cast<u64>(fnv1a_32_norm("source_in"))       << 32) | static_cast<u64>(Blend::Intersect),
+    (static_cast<u64>(fnv1a_32_norm("clip"))            << 32) | static_cast<u64>(Blend::Clip),
+    (static_cast<u64>(fnv1a_32_norm("dst_in"))          << 32) | static_cast<u64>(Blend::Clip),
+    (static_cast<u64>(fnv1a_32_norm("destination_in"))  << 32) | static_cast<u64>(Blend::Clip),
+    (static_cast<u64>(fnv1a_32_norm("mask"))            << 32) | static_cast<u64>(Blend::Clip),
+    (static_cast<u64>(fnv1a_32_norm("subtract_inv"))    << 32) | static_cast<u64>(Blend::SubtractInv)
+}};
+constexpr MultiArray<u64, 5> kBlendAliasEntriesTail = {{
+    (static_cast<u64>(fnv1a_32_norm("inv_subtract"))    << 32) | static_cast<u64>(Blend::SubtractInv),
+    (static_cast<u64>(fnv1a_32_norm("out"))             << 32) | static_cast<u64>(Blend::SubtractInv),
+    (static_cast<u64>(fnv1a_32_norm("source_out"))      << 32) | static_cast<u64>(Blend::SubtractInv),
+    (static_cast<u64>(fnv1a_32_norm("exclude"))         << 32) | static_cast<u64>(Blend::Exclude),
+    (static_cast<u64>(fnv1a_32_norm("xor"))             << 32) | static_cast<u64>(Blend::Exclude)
+}};
+consteval MultiArray<u64, 128> build_blend_lut() noexcept {
+    MultiArray<u64, 128> tbl{};
+    auto ins = [&](u64 e) {
+        const u32 h = static_cast<u32>(e >> 32);
+        u32 idx = (h ^ (h >> 16)) & 127u;
+        while (tbl[idx] != 0ULL) idx = (idx + 1u) & 127u;
+        tbl[idx] = e | 0x100ULL; // bit 8 = occupied sentinel
+    };
+    for (usize i = 0u; i < 34u; ++i) ins(kBlendAliasEntries[i]);
+    for (usize i = 0u; i < 5u; ++i)  ins(kBlendAliasEntriesTail[i]);
+    return tbl;
+}
+inline constexpr MultiArray<u64, 128> kBlendLut = build_blend_lut();
+
 [[nodiscard]] constexpr u8 parse_blend(const char* s, u32 n) noexcept {
     if (!s || n == 0u) return 0u;
-    switch (fnv1a_32_norm_n(s, n)) {
-        case fnv1a_32_norm("normal"):
-        case fnv1a_32_norm("union"):
-        case fnv1a_32_norm("over"):
-        case fnv1a_32_norm("source_over"):     return static_cast<u8>(Blend::Normal);
-        case fnv1a_32_norm("invert"):
-        case fnv1a_32_norm("invert_backdrop"):
-        case fnv1a_32_norm("difference"):      return static_cast<u8>(Blend::Invert);
-        case fnv1a_32_norm("multiply"):
-        case fnv1a_32_norm("multiply_bg"):     return static_cast<u8>(Blend::Multiply);
-        case fnv1a_32_norm("screen"):
-        case fnv1a_32_norm("screen_bg"):       return static_cast<u8>(Blend::Screen);
-        case fnv1a_32_norm("add"):
-        case fnv1a_32_norm("additive"):        return static_cast<u8>(Blend::Add);
-        case fnv1a_32_norm("erase"):
-        case fnv1a_32_norm("knockout"):
-        case fnv1a_32_norm("subtract"):
-        case fnv1a_32_norm("cut"):
-        case fnv1a_32_norm("dst_out"):
-        case fnv1a_32_norm("destination_out"): return static_cast<u8>(Blend::Erase);
-        case fnv1a_32_norm("sweep"):
-        case fnv1a_32_norm("atop"):
-        case fnv1a_32_norm("source_atop"):     return static_cast<u8>(Blend::Sweep);
-        case fnv1a_32_norm("sweep_add"):
-        case fnv1a_32_norm("atop_add"):
-        case fnv1a_32_norm("light_sweep"):
-        case fnv1a_32_norm("glow_sweep"):      return static_cast<u8>(Blend::SweepAdd);
-        case fnv1a_32_norm("intersect"):
-        case fnv1a_32_norm("in"):
-        case fnv1a_32_norm("source_in"):       return static_cast<u8>(Blend::Intersect);
-        case fnv1a_32_norm("clip"):
-        case fnv1a_32_norm("dst_in"):
-        case fnv1a_32_norm("destination_in"):
-        case fnv1a_32_norm("mask"):            return static_cast<u8>(Blend::Clip);
-        case fnv1a_32_norm("subtract_inv"):
-        case fnv1a_32_norm("inv_subtract"):
-        case fnv1a_32_norm("out"):
-        case fnv1a_32_norm("source_out"):      return static_cast<u8>(Blend::SubtractInv);
-        case fnv1a_32_norm("exclude"):
-        case fnv1a_32_norm("xor"):             return static_cast<u8>(Blend::Exclude);
-        default:                               return 0u;
+    const u32 h = fnv1a_32_norm_n(s, n);
+    u32 idx = (h ^ (h >> 16)) & 127u;
+    for (;;) {
+        const u64 e = kBlendLut[idx];
+        if (e == 0ULL) return 0u;
+        if (static_cast<u32>(e >> 32) == h) return static_cast<u8>(e & 0xFFu);
+        idx = (idx + 1u) & 127u;
     }
 }
+static_assert(parse_blend("normal", 6) == static_cast<u8>(Blend::Normal) &&
+              parse_blend("sweep_add", 9) == static_cast<u8>(Blend::SweepAdd) &&
+              parse_blend("xor", 3) == static_cast<u8>(Blend::Exclude) &&
+              parse_blend("destination_in", 14) == static_cast<u8>(Blend::Clip),
+              "kBlendLut compile-time O(1) verification");
 [[nodiscard]] constexpr u8 parse_blend(const char* s) noexcept {
     if (!s || !s[0]) return 0u;
     u32 n = 0u;
@@ -264,11 +292,25 @@ public:
         if (!mask_.test_bit(slot)) {
             data_[slot] = Spec::identity();
             mask_.set_bit(slot, true);
-            ++epoch_;
         }
+        ++epoch_;
         data_[slot].epoch = epoch_;
         return data_[slot];
     }
+
+    // Differential Runtime Hook Mutator: avoids bumping global epoch_ unless slot was newly created!
+    [[nodiscard]] inline Spec& mut_inline(u32 slot) noexcept {
+        if (slot >= data_.capacity()) [[unlikely]] {
+            data_.ensure_capacity(slot + 1u, Spec::identity());
+        }
+        if (!mask_.test_bit(slot)) [[unlikely]] {
+            data_[slot] = Spec::identity();
+            mask_.set_bit(slot, true);
+            ++epoch_;
+        }
+        return data_[slot];
+    }
+    [[gnu::always_inline]] inline void bump_epoch() noexcept { ++epoch_; }
 
     [[nodiscard]] [[gnu::always_inline]] inline const Spec* at(u32 slot) const noexcept {
         return mask_.test_bit(slot) ? &data_[slot] : nullptr;
@@ -307,6 +349,8 @@ public:
                     sp.flags |= allFlags;
                     sp.key = hash_mix64(sp.key ? sp.key : HASH_GOLDEN_64,
                                         (static_cast<u64>(entry.schemaId) << 32) | entry.sourceHash);
+                    ++epoch_;
+                    sp.epoch = epoch_;
                     return true;
                 }
             }
@@ -353,6 +397,8 @@ public:
                             (static_cast<u64>(entry.schemaId) << 32) |
                             (static_cast<u64>(entry.instanceSlot) << 16) |
                             static_cast<u64>(sp.gpuFxCount));
+        ++epoch_;
+        sp.epoch = epoch_;
         return true;
     }
 

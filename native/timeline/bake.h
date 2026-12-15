@@ -20,6 +20,20 @@
 
 namespace stockcut {
 
+// Compile-Time Bake Contract Proofs (Law Q10: enforce layout & bitmask bounds at compile time)
+static_assert(text_reg::ROTATE_DEG < 32u && text_reg::OPACITY < 32u,
+              "Primary transform/opacity registers must fit in animRegMaskLo (32-bit)");
+static_assert(((1u << text_reg::ROTATE_DEG) & 0x7Fu) != 0u &&
+              ((1u << text_reg::OPACITY) & 0x7Fu) != 0u,
+              "ROTATE_DEG and OPACITY must lie inside the 7-bit fast plane mask 0x7F");
+static_assert(Plane::All == (Plane::Box | Plane::Rot | Plane::Opacity | Plane::Meta | Plane::Vis | Plane::Style),
+              "Plane::All must equal the exact union of all 6 evaluation planes");
+static_assert((vary::GEOM | vary::ROTATE | vary::OPACITY | vary::COLOR |
+               vary::CONTENT_STEP | vary::MEDIA | vary::VOLUME | vary::HOOK) <= 0xFFULL,
+              "Varying property bits must fit inside u8 Slot::varyingProps");
+static_assert(MEDIA_TYPE_NB <= 16u && MEDIA_TIER_NB <= 8u,
+              "MediaType and MediaTier counts must fit inside packed Regime bitfields");
+
 template <law::Bitset Mask>
 [[nodiscard]] inline bool slot_has_fx_kf(const Scene<Mask>& scene, u32 slot) noexcept {
     if (__builtin_expect(!scene.fx.has_kf(), 1)) return false;
@@ -55,8 +69,8 @@ inline void sync_slot_style_T(
     const u64 bitAllow = (env.bitMask[Traits::kTypeIdx] & (~scene.impBits[s])) |
                          (env.importantBits[Traits::kTypeIdx] & (~scene.impBits[s]));
     outActive.overwrite_from(scene.blocks[s], parentStyle, parentAllow, bitAllow);
-    const float baseOp = scene.blocks[s].reg[text_reg::OPACITY];
-    outActive.reg[text_reg::OPACITY] = baseOp;
+    const float baseOp = scene.blocks[s].template get_value<float, text_reg::OPACITY>();
+    outActive.template set_value<text_reg::OPACITY>(baseOp);
     const bool opLocked = ((slotImpReg & (1u << text_reg::OPACITY)) != 0u) &&
                           !env.importantReg[Traits::kTypeIdx].test_bit(text_reg::OPACITY);
     outResolvedOpacity = baseOp * (opLocked ? 1.0f : env.opacityMul[Traits::kTypeIdx]);
@@ -314,7 +328,8 @@ inline void bake_slot(
 
     const TextBlock& baseBlk = scene.blocks[s];
     if (it.type != MediaType::Audio) {
-        sl.aabb = Rect<float>{baseBlk.reg[reg::X0], baseBlk.reg[reg::Y0], baseBlk.reg[reg::X1], baseBlk.reg[reg::Y1]};
+        const Vec4f r = baseBlk.template get_value<Vec4f, 0u>();
+        sl.aabb = Rect<float>{r.x, r.y, r.z, r.w};
     } else {
         sl.aabb = Rect<float>{it.baseX, it.baseY, it.baseX + it.baseW, it.baseY + it.baseH};
     }
@@ -372,21 +387,21 @@ inline void bake_slot(
                 pMask |= Plane::Box;
                 return;
             }
-            if ((tr.animRegMaskLo & 0x0Fu) != 0u)                        pMask |= Plane::Box;
-            if ((tr.animRegMaskLo & (1u << text_reg::ROTATE_DEG)) != 0u) pMask |= Plane::Rot;
-            if ((tr.animRegMaskLo & (1u << text_reg::OPACITY)) != 0u)    pMask |= Plane::Opacity;
-            if ((tr.animRegMaskLo & ~0x7Fu) != 0u || tr.colorCh > 0u || tr.stepCh > 0u)
-                pMask |= Plane::Meta;
-            if (tr.has_bit_anim()) pMask |= Plane::Vis;
+            const u32 lo = tr.animRegMaskLo;
+            pMask |= static_cast<u8>(
+                ((lo & 0x0Fu) != 0u ? Plane::Box : 0u) |
+                ((lo & (1u << text_reg::ROTATE_DEG)) != 0u ? Plane::Rot : 0u) |
+                ((lo & (1u << text_reg::OPACITY)) != 0u ? Plane::Opacity : 0u) |
+                (((lo & ~0x7Fu) != 0u || tr.colorCh > 0u || tr.stepCh > 0u) ? Plane::Meta : 0u) |
+                (tr.has_bit_anim() ? Plane::Vis : 0u));
         }
     });
-    if (it.spinSpeed != 0.0f) pMask |= Plane::Rot;
-    if (scene.bass[s].isBassActive != 0u) pMask |= Plane::Meta;
-    if (it.type == MediaType::Text &&
-        (scene.flows.is_flow(s) || scene.steps.has_steps(s) || primTr.contentMask != 0u)) {
-        pMask |= Plane::Meta;
-    }
-    if (hasSurfAnim || hasFxKf) pMask |= Plane::Style;
+    pMask |= static_cast<u8>(
+        (it.spinSpeed != 0.0f ? Plane::Rot : 0u) |
+        (scene.bass[s].isBassActive != 0u ? Plane::Meta : 0u) |
+        ((it.type == MediaType::Text &&
+          (scene.flows.is_flow(s) || scene.steps.has_steps(s) || primTr.contentMask != 0u)) ? Plane::Meta : 0u) |
+        ((hasSurfAnim || hasFxKf) ? Plane::Style : 0u));
     if (cn::has_dep(scene.ctrls[s], DEP_TIME | DEP_AUDIO)) pMask = Plane::All;
     sl.animPlanes = pMask;
 
@@ -941,14 +956,15 @@ template <law::Bitset Mask>
 
     if (scene.styleCount == 0u) {
         if (sl.mode == TrackMode::Static) {
-            if (scene.blocks[slot].reg[text_reg::OPACITY] <= OPACITY_EPSILON) return true;
+            if (scene.blocks[slot].template get_value<float, text_reg::OPACITY>() <= OPACITY_EPSILON) return true;
         } else if (tr.count > 1u && tr.has_frames() && scene.kf.buffer &&
                    (tr.animRegMaskLo & (1u << text_reg::OPACITY)) != 0u) {
             TextBlock b0 = scene.blocks[slot];
             TextBlock b1 = scene.blocks[slot];
             tr.eval_direct(scene.kf, relStart, b0);
             tr.eval_direct(scene.kf, relEnd,   b1);
-            float maxOp = stockcut::max(b0.reg[text_reg::OPACITY], b1.reg[text_reg::OPACITY]);
+            float maxOp = stockcut::max(b0.template get_value<float, text_reg::OPACITY>(),
+                                        b1.template get_value<float, text_reg::OPACITY>());
             if (maxOp <= OPACITY_EPSILON) {
                 const i32* times = tr.times_ptr(scene.kf);
                 for (u32 i = 0u; i < tr.count; ++i) {
@@ -956,7 +972,8 @@ template <law::Bitset Mask>
                     if (kt > relStart && kt < relEnd) {
                         TextBlock bk = scene.blocks[slot];
                         tr.eval_direct(scene.kf, kt, bk);
-                        if (bk.reg[text_reg::OPACITY] > maxOp) maxOp = bk.reg[text_reg::OPACITY];
+                        const float kOp = bk.template get_value<float, text_reg::OPACITY>();
+                        if (kOp > maxOp) maxOp = kOp;
                         if (maxOp > OPACITY_EPSILON) break;
                     }
                 }
@@ -976,20 +993,23 @@ template <law::Bitset Mask>
         TextBlock b1 = scene.blocks[slot];
         tr.eval_direct(scene.kf, relStart, b0);
         tr.eval_direct(scene.kf, relEnd,   b1);
-        float minX0 = stockcut::min(b0.reg[0], b1.reg[0]);
-        float minY0 = stockcut::min(b0.reg[1], b1.reg[1]);
-        float maxX1 = stockcut::max(b0.reg[2], b1.reg[2]);
-        float maxY1 = stockcut::max(b0.reg[3], b1.reg[3]);
+        const Vec4f r0 = b0.template get_value<Vec4f, 0u>();
+        const Vec4f r1 = b1.template get_value<Vec4f, 0u>();
+        float minX0 = stockcut::min(r0.x, r1.x);
+        float minY0 = stockcut::min(r0.y, r1.y);
+        float maxX1 = stockcut::max(r0.z, r1.z);
+        float maxY1 = stockcut::max(r0.w, r1.w);
         const i32* times = tr.times_ptr(scene.kf);
         for (u32 i = 0u; i < tr.count; ++i) {
             const i32 kt = times[i + 1u];
             if (kt > relStart && kt < relEnd) {
                 TextBlock bk = scene.blocks[slot];
                 tr.eval_direct(scene.kf, kt, bk);
-                if (bk.reg[0] < minX0) minX0 = bk.reg[0];
-                if (bk.reg[1] < minY0) minY0 = bk.reg[1];
-                if (bk.reg[2] > maxX1) maxX1 = bk.reg[2];
-                if (bk.reg[3] > maxY1) maxY1 = bk.reg[3];
+                const Vec4f rk = bk.template get_value<Vec4f, 0u>();
+                if (rk.x < minX0) minX0 = rk.x;
+                if (rk.y < minY0) minY0 = rk.y;
+                if (rk.z > maxX1) maxX1 = rk.z;
+                if (rk.w > maxY1) maxY1 = rk.w;
             }
         }
         if ((maxX1 + PADDING_HALO <= 0.0f) || (minX0 - PADDING_HALO >= scene.stageW) ||
@@ -1088,7 +1108,7 @@ inline void bake_rail(const Scene<Mask>& scene, Regime<Mask>& regime) noexcept {
             if (noProj && !dynCurveView.test_bit(s) && scene.spans[s].cnt <= 1u && !spatialDecompView.test_bit(s)) {
                 const Track& tr = scene.primary_track(s);
                 if (noStyleSegs && sl.mode == TrackMode::Static &&
-                    scene.blocks[s].reg[text_reg::OPACITY] <= OPACITY_EPSILON) {
+                    scene.blocks[s].template get_value<float, text_reg::OPACITY>() <= OPACITY_EPSILON) {
                     staticCullBB.set_bit(s);
                 } else if (tr.count > 1u && tr.has_frames() && scene.kf.buffer &&
                            !tr.has_overshoot() && !tr.has_dynamic_curve()) {
@@ -1470,13 +1490,10 @@ inline void stage_slot_keyframe(
     UniversalMedia baseM{};
     static_cast<TextBlock&>(baseM) = scene.blocks[s];
     const Item& it = scene.items[s];
-    baseM.reg[0]   = it.baseX;
-    baseM.reg[1]   = it.baseY;
-    baseM.reg[2]   = it.baseX + it.baseW;
-    baseM.reg[3]   = it.baseY + it.baseH;
-    baseM.reg[4]   = it.rotateDeg;
-    baseM.reg[5]   = 1.0f;
-    baseM.reg[6]   = scene.blocks[s].template get_value<float, text_reg::OPACITY>();
+    baseM.template set_value<0u>(Vec4f{it.baseX, it.baseY, it.baseX + it.baseW, it.baseY + it.baseH});
+    baseM.template set_value<4u>(it.rotateDeg);
+    baseM.template set_value<5u>(1.0f);
+    baseM.template set_value<6u>(scene.blocks[s].template get_value<float, text_reg::OPACITY>());
 
     MultiArray<Keyframe<UniversalMedia>, MAX_KEYFRAMES_PER_SLOT> staging;
     for (u32 i = 0u; i < newCount; ++i) {
@@ -1489,7 +1506,7 @@ inline void stage_slot_keyframe(
             const u8* addrs  = oldTr.lerp_addrs_ptr(scene.kf);
             const float* row = oldTr.lerp_vals_ptr(scene.kf) + (static_cast<usize>(i) + 1u) * oldTr.lerp_stride();
             for (u32 c = 0u; c < oldTr.lerpCh; ++c) {
-                staging[i].state.reg[addrs[c]] = row[c];
+                staging[i].state.set_value(addrs[c], row[c]);
             }
         }
     }
@@ -1498,13 +1515,10 @@ inline void stage_slot_keyframe(
     const float effH        = (h > 0.0f || scale == 0.0f) ? h : it.baseH;
     staging[k].offsetMs     = offsetMs;
     staging[k].curve        = prevCurve;
-    staging[k].state.reg[0] = x;
-    staging[k].state.reg[1] = y;
-    staging[k].state.reg[2] = x + effW;
-    staging[k].state.reg[3] = y + effH;
-    staging[k].state.reg[4] = rotateDeg;
-    staging[k].state.reg[5] = scale;
-    staging[k].state.reg[6] = opacity;
+    staging[k].state.template set_value<0u>(Vec4f{x, y, x + effW, y + effH});
+    staging[k].state.template set_value<4u>(rotateDeg);
+    staging[k].state.template set_value<5u>(scale);
+    staging[k].state.template set_value<6u>(opacity);
 
     Track& dst = scene.ensure_primary_track(s);
     dst.template bake_from_keyframes<UniversalMedia>(

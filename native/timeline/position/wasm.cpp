@@ -287,6 +287,12 @@ WASM_EXPORT(wasm_pos_get_eval_planes_ptr) u32 wasm_pos_get_eval_planes_ptr() {
     return static_cast<u32>(reinterpret_cast<usize>(
         timeline_position().eval_planes_abi()));
 }
+// Exposes the unified flat 64B FrameBlock (Block<12,1>) Uniform Buffer pointer zero-copy (always flushed!).
+WASM_EXPORT(wasm_pos_get_frame_blocks_ptr) u32 wasm_pos_get_frame_blocks_ptr() {
+    auto& pos = timeline_position();
+    return static_cast<u32>(reinterpret_cast<usize>(
+        pos.bake_frame_blocks(*pos.state())));
+}
 WASM_EXPORT(wasm_pos_get_eval_visible_word) u64 wasm_pos_get_eval_visible_word(u32 wordIdx) {
     return timeline_position().eval_visible_bb().word(wordIdx);
 }

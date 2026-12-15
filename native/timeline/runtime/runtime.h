@@ -98,17 +98,32 @@ static_assert(sizeof(BloomOp) == 64 && alignof(BloomOp) == 16,
 constexpr u8 UNIFORM_JOB_FLAG_HAS_FADE     = 1u << 0;
 constexpr u8 UNIFORM_JOB_FLAG_SAME_AS_PREV = 1u << 1;
 
-struct alignas(16) UniformJob {
-    u16 passIdx;          // 0..1: index in output.passes[]
-    u16 itemIdx;          // 2..3: pre-resolved index in output.items[] (0 slotMap indirection!)
-    u16 slot;             // 4..5: pre-resolved slot in items_[] (0 pass.slot load!)
-    u8  sameRunLen;       // 6: total identical-param run length [1..255] starting at cluster leader (0 flag branch!)
-    u8  flags;            // 7: UNIFORM_JOB_FLAG_*
-    float preParam0;      // 8..11: precomputed shake_scale_boost OR bakedPassParam1
-    float preParam1;      // 12..15: baked effectIntensity for ApplyShaderEffect
-};
-static_assert(sizeof(UniformJob) == 16 && alignof(UniformJob) == 16,
+// Anonymous 16B uniform update job (4 jobs per 64B cacheline):
+// [0]=(u32(itemIdx)<<16)|passIdx | [1]=(u32(flags)<<24)|(u32(sameRunLen)<<16)|slot
+// [2]=bit_cast<u32>(preParam0)   | [3]=bit_cast<u32>(preParam1)
+using UniformJob = MultiArray<u32, 4>;
+static_assert(sizeof(UniformJob) == 16,
               "UniformJob must be 16 bytes (4 jobs per 64B cacheline)");
+
+[[nodiscard]] [[gnu::always_inline]] inline UniformJob make_uniform_job(
+    u16 passIdx, u16 itemIdx, u16 slot, u8 sameRunLen, u8 flags, float pre0, float pre1
+) noexcept {
+    return {{
+        (static_cast<u32>(itemIdx) << 16) | static_cast<u32>(passIdx),
+        (static_cast<u32>(flags) << 24) | (static_cast<u32>(sameRunLen) << 16) | static_cast<u32>(slot),
+        std::bit_cast<u32>(pre0),
+        std::bit_cast<u32>(pre1)
+    }};
+}
+[[nodiscard]] [[gnu::always_inline]] inline u16   uj_pass(const UniformJob& j)  noexcept { return static_cast<u16>(j[0] & 0xFFFFu); }
+[[nodiscard]] [[gnu::always_inline]] inline u16   uj_item(const UniformJob& j)  noexcept { return static_cast<u16>(j[0] >> 16); }
+[[nodiscard]] [[gnu::always_inline]] inline u16   uj_slot(const UniformJob& j)  noexcept { return static_cast<u16>(j[1] & 0xFFFFu); }
+[[nodiscard]] [[gnu::always_inline]] inline u8    uj_run(const UniformJob& j)   noexcept { return static_cast<u8>((j[1] >> 16) & 0xFFu); }
+[[nodiscard]] [[gnu::always_inline]] inline u8    uj_flags(const UniformJob& j) noexcept { return static_cast<u8>(j[1] >> 24); }
+[[nodiscard]] [[gnu::always_inline]] inline float uj_p0(const UniformJob& j)    noexcept { return std::bit_cast<float>(j[2]); }
+[[nodiscard]] [[gnu::always_inline]] inline float uj_p1(const UniformJob& j)    noexcept { return std::bit_cast<float>(j[3]); }
+[[gnu::always_inline]] inline void uj_or_flags(UniformJob& j, u8 f) noexcept { j[1] |= (static_cast<u32>(f) << 24); }
+[[gnu::always_inline]] inline void uj_set_run(UniformJob& j, u8 r)  noexcept { j[1] = (j[1] & 0xFF00FFFFu) | (static_cast<u32>(r) << 16); }
 
 enum class DynFxKind : u8 {
     FlickerPeriodic = 0u, // !bass, Flicker, hashMask == FX_HASH_MASK_FLICKER
@@ -120,16 +135,33 @@ enum class DynFxKind : u8 {
 constexpr u8 DYN_FX_FLAG_VARIANT      = 1u << 0; // square / mirror
 constexpr u8 DYN_FX_FLAG_SAME_AS_PREV = 1u << 1; // identical params & startMs as previous job in bucket
 
-struct alignas(16) DynFxJob {
-    u64 hashSeed;         // 0..7: pre-baked bakedEffectHashSeed (0 FxComp cache miss!)
-    u16 itemIdx;          // 8..9: pre-resolved index in output.items[] (0 slotMap indirection!)
-    u16 slot;             // 10..11: pre-resolved slot in items_[] (loaded ONLY at cluster leader!)
-    DynFxKind kind;       // 12: pre-classified Stockfish evaluation kind
-    u8  flags;            // 13: DYN_FX_FLAG_*
-    u16 sameRunLen;       // 14..15: total identical-param run length [1..65535] starting at leader (0 flag branch!)
-};
-static_assert(sizeof(DynFxJob) == 16 && alignof(DynFxJob) == 16,
+// Anonymous 16B dynamic FX evaluation job (4 jobs per 64B cacheline):
+// [0]=bakedEffectHashSeed
+// [1]=(u64(sameRunLen)<<48)|(u64(flags)<<40)|(u64(kind)<<32)|(u64(slot)<<16)|itemIdx
+using DynFxJob = MultiArray<u64, 2>;
+static_assert(sizeof(DynFxJob) == 16,
               "DynFxJob must be 16 bytes (4 jobs per 64B cacheline)");
+
+[[nodiscard]] [[gnu::always_inline]] inline DynFxJob make_dyn_fx_job(
+    u64 hashSeed, u16 itemIdx, u16 slot, DynFxKind kind, u8 flags, u16 sameRunLen
+) noexcept {
+    return {{
+        hashSeed,
+        (static_cast<u64>(sameRunLen) << 48) |
+        (static_cast<u64>(flags) << 40) |
+        (static_cast<u64>(static_cast<u8>(kind)) << 32) |
+        (static_cast<u64>(slot) << 16) |
+        static_cast<u64>(itemIdx)
+    }};
+}
+[[nodiscard]] [[gnu::always_inline]] inline u64       dj_seed(const DynFxJob& j)  noexcept { return j[0]; }
+[[nodiscard]] [[gnu::always_inline]] inline u16       dj_item(const DynFxJob& j)  noexcept { return static_cast<u16>(j[1] & 0xFFFFu); }
+[[nodiscard]] [[gnu::always_inline]] inline u16       dj_slot(const DynFxJob& j)  noexcept { return static_cast<u16>((j[1] >> 16) & 0xFFFFu); }
+[[nodiscard]] [[gnu::always_inline]] inline DynFxKind dj_kind(const DynFxJob& j)  noexcept { return static_cast<DynFxKind>((j[1] >> 32) & 0xFFu); }
+[[nodiscard]] [[gnu::always_inline]] inline u8        dj_flags(const DynFxJob& j) noexcept { return static_cast<u8>((j[1] >> 40) & 0xFFu); }
+[[nodiscard]] [[gnu::always_inline]] inline u16       dj_run(const DynFxJob& j)   noexcept { return static_cast<u16>(j[1] >> 48); }
+[[gnu::always_inline]] inline void dj_or_flags(DynFxJob& j, u8 f)  noexcept { j[1] |= (static_cast<u64>(f) << 40); }
+[[gnu::always_inline]] inline void dj_set_run(DynFxJob& j, u16 r)  noexcept { j[1] = (j[1] & 0x0000FFFFFFFFFFFFULL) | (static_cast<u64>(r) << 48); }
 
 enum class RuntimeGen : u8 {
     PURE_STATIC       = 0u, // bit0=0 (no dynFx), bit1=0 (no uniformJobs)
@@ -214,14 +246,22 @@ struct RenderPass {
 static_assert(sizeof(RenderPass) == 40,
               "RenderPass must be 40 bytes with zero padding");
 
-struct BlurKernel {
-    u8 tapCount;          // 0     (1B)
-    u8 levelCount;        // 1     (1B)
-    u16 kernelFlags;      // 2..3  (2B)
-    MultiArray<float, RUNTIME_BLUR_TAP_CAPACITY + 1> weights; // 4..135 (132B)
-};
-static_assert(sizeof(BlurKernel) == 136,
+// Anonymous 136B Gaussian blur kernel (byte-for-byte ABI-identical to {u8 tapCount, u8 levelCount, u16 flags, float weights[33]}):
+// [0]=(u32(kernelFlags)<<16)|(u32(levelCount)<<8)|tapCount | [1..33]=bit_cast<u32>(weights[0..32])
+using BlurKernel = MultiArray<u32, RUNTIME_BLUR_TAP_CAPACITY + 2u>;
+static_assert(sizeof(BlurKernel) == 136 && alignof(BlurKernel) == 4,
               "BlurKernel must be 136 bytes with zero padding");
+
+[[nodiscard]] [[gnu::always_inline]] inline u8           bk_tap_count(const BlurKernel& k) noexcept { return static_cast<u8>(k[0] & 0xFFu); }
+[[nodiscard]] [[gnu::always_inline]] inline float        bk_weight(const BlurKernel& k, u32 i) noexcept { return std::bit_cast<float>(k[1u + i]); }
+[[nodiscard]] [[gnu::always_inline]] inline const float* bk_weights_ptr(const BlurKernel& k) noexcept { return reinterpret_cast<const float*>(k.data() + 1u); }
+[[gnu::always_inline]] inline void bk_set_header(BlurKernel& k, u8 taps, u8 levels = 0u, u16 flags = 0u) noexcept {
+    k[0] = (static_cast<u32>(flags) << 16) | (static_cast<u32>(levels) << 8) | static_cast<u32>(taps);
+}
+[[gnu::always_inline]] inline void bk_set_level_count(BlurKernel& k, u8 levels) noexcept {
+    k[0] = (k[0] & 0xFFFF00FFu) | (static_cast<u32>(levels) << 8);
+}
+[[gnu::always_inline]] inline void bk_set_weight(BlurKernel& k, u32 i, float v) noexcept { k[1u + i] = std::bit_cast<u32>(v); }
 
 // Anonymous 8B render target dimension pair: [0]=width, [1]=height
 using RenderTarget = MultiArray<u32, 2>;
@@ -671,6 +711,56 @@ public:
         boundFxArena_     = &pos.fx_arena();
         boundMusicScript_ = &pos.music_script();
         boundScopes_      = &pos.scopes();
+    }
+
+    // O(1) Double-Buffered Atomic Swap from an isolated staging Timeline<> (0 deep copies, 0 guards!)
+    inline void adopt_from(Timeline& staging, Position<Mask>& targetPos) noexcept {
+        std::swap(items_, staging.items_);
+        std::swap(stagedItems_, staging.stagedItems_);
+        std::swap(extFxMeta_, staging.extFxMeta_);
+        std::swap(stagedExtFxMeta_, staging.stagedExtFxMeta_);
+        std::swap(bassMeta_, staging.bassMeta_);
+        std::swap(bassLevels_, staging.bassLevels_);
+        std::swap(bassHits_, staging.bassHits_);
+        std::swap(byTypeBB_, staging.byTypeBB_);
+        std::swap(fusibleSlotsBB_, staging.fusibleSlotsBB_);
+        std::swap(postFxSlotsBB_, staging.postFxSlotsBB_);
+        std::swap(dynamicFxSlotsBB_, staging.dynamicFxSlotsBB_);
+        std::swap(extFxSlotsBB_, staging.extFxSlotsBB_);
+        std::swap(zOrderedSlots_, staging.zOrderedSlots_);
+        std::swap(slotToZRank_, staging.slotToZRank_);
+        std::swap(slotOrderKeys_, staging.slotOrderKeys_);
+        std::swap(stagedOrderKeys_, staging.stagedOrderKeys_);
+        std::swap(uniformPasses_, staging.uniformPasses_);
+        std::swap(dynFxJobs_, staging.dynFxJobs_);
+        std::swap(cachedItemStartMs_, staging.cachedItemStartMs_);
+        std::swap(cachedKernels_, staging.cachedKernels_);
+        std::swap(cachedPasses_, staging.cachedPasses_);
+        std::swap(cachedStageFxCalls_, staging.cachedStageFxCalls_);
+        std::swap(cachedBloomOps_, staging.cachedBloomOps_);
+        std::swap(regimeRcu_, staging.regimeRcu_);
+        std::swap(stagedHasExtFx_, staging.stagedHasExtFx_);
+        std::swap(itemCount_, staging.itemCount_);
+        std::swap(bassCap_, staging.bassCap_);
+        std::swap(bassUsed_, staging.bassUsed_);
+        std::swap(durationMs_, staging.durationMs_);
+        std::swap(currentTimeMs_, staging.currentTimeMs_);
+        std::swap(stageWidth_, staging.stageWidth_);
+        std::swap(stageHeight_, staging.stageHeight_);
+        std::swap(stagedStageW_, staging.stagedStageW_);
+        std::swap(stagedStageH_, staging.stagedStageH_);
+        std::swap(stagedDurationMs_, staging.stagedDurationMs_);
+        std::swap(lastStructKey_, staging.lastStructKey_);
+        std::swap(lastExtRegGen_, staging.lastExtRegGen_);
+        activeUniformJobs_ = nullptr;
+        activeDynFxJobs_   = nullptr;
+        activeItemStartMs_ = nullptr;
+        staging.activeUniformJobs_ = nullptr;
+        staging.activeDynFxJobs_   = nullptr;
+        staging.activeItemStartMs_ = nullptr;
+        bind_scene(targetPos);
+        invalidate_plan_epoch();
+        staging.invalidate_plan_epoch();
     }
     [[nodiscard]] inline Rcu<effect::RegimeTable<Mask>>& regime_rcu() const noexcept {
         if (!regimeRcu_) [[unlikely]] regimeRcu_ = make_unique_aligned<Rcu<effect::RegimeTable<Mask>>>();

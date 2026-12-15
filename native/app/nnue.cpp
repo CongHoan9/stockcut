@@ -48,20 +48,17 @@ inline void apply_feature_delta(
 }
 
 [[nodiscard]] inline SlotMut make_slot_delta(const Position<>& pos, u32 slot) noexcept {
-    SlotMut d;
     const TimelineItem& it = pos.item(slot);
-    d.set_slot_type(static_cast<u16>(slot), static_cast<u8>(it.type));
     if (it.type == MediaType::None) {
-        d.key = 0ULL;
-        d.subCheck = 0u;
-        d.featureIdx = 0u;
-        return d;
+        return make_slot_mut(0ULL, 0u, 0u, static_cast<u16>(slot), 0u);
     }
-    pos.compute_slot_commit_digest(slot, d.key, d.subCheck);
-    d.featureIdx = static_cast<u16>(
-        (d.key ^ (static_cast<u64>(slot) * (ZOBRIST_MUL_A >> 32))) &
+    u64 key = 0ULL;
+    u32 subCheck = 0u;
+    pos.compute_slot_commit_digest(slot, key, subCheck);
+    const u16 feat = static_cast<u16>(
+        (key ^ (static_cast<u64>(slot) * (ZOBRIST_MUL_A >> 32))) &
         (NnueBrain::FEATURE_BUCKETS - 1u));
-    return d;
+    return make_slot_mut(key, subCheck, feat, static_cast<u16>(slot), static_cast<u8>(it.type));
 }
 
 } // namespace
@@ -113,7 +110,7 @@ EditInfo* NnueBrain::alloc_edit_state() noexcept {
 Key NnueBrain::compose_project_key(const Position<>& pos) const noexcept {
     u64 pKey = hash_mix64(static_cast<u64>(pos.duration()), (qf(pos.stage_w()) << 32) ^ qf(pos.stage_h()));
     committedOccBB_.for_each_active([&](u32 s) {
-        pKey = hash_mix64(pKey, committedDeltas_[s].key ^ (static_cast<u64>(s + 1u) * HASH_GOLDEN_64));
+        pKey = hash_mix64(pKey, sm_key(committedDeltas_[s]) ^ (static_cast<u64>(s + 1u) * HASH_GOLDEN_64));
     });
     return pKey ? pKey : 1ULL;
 }
@@ -143,8 +140,8 @@ void NnueBrain::ensure_lazy_scores() const noexcept {
     scoresDirty_ = false;
 
     bitart::ArtisticIntelligence::Features f; // KHONG CO {}
-    const ArtCounts& c = cachedArtCounts_;
-    const float itemNorm = clamp(static_cast<float>(c.totalItems) / 16.0f, 0.1f, 1.0f);
+    const ArtCounts& c = cachedArtCounts_; // [0]=total,[1]=vidImg,[2]=text,[3]=audio,[4]=fx,[5]=kf,[6]=bass
+    const float itemNorm = clamp(static_cast<float>(c[0]) / 16.0f, 0.1f, 1.0f);
 
     f[0]  = 0.55f;
     f[1]  = 0.72f;
@@ -153,19 +150,19 @@ void NnueBrain::ensure_lazy_scores() const noexcept {
     f[4]  = 0.76f;
     f[5]  = 0.45f;
     f[6]  = clamp(0.68f + 0.20f * itemNorm, 0.0f, 1.0f);
-    f[7]  = (c.videoImageCount > 0) ? 0.82f : 0.72f;
+    f[7]  = (c[1] > 0) ? 0.82f : 0.72f;
     f[8]  = 0.62f;
     f[9]  = 0.18f;
     f[10] = 0.42f;
-    f[11] = c.keyframedCount > 0 ? 0.86f : 0.72f;
-    f[12] = c.effectCount > 0 ? 0.80f : 0.55f;
+    f[11] = c[5] > 0 ? 0.86f : 0.72f;
+    f[12] = c[4] > 0 ? 0.80f : 0.55f;
     f[13] = 0.58f;
-    f[14] = c.bassReactiveCount > 0 ? 0.90f : 0.68f;
-    f[15] = c.audioCount > 0 ? 0.78f : 0.52f;
+    f[14] = c[6] > 0 ? 0.90f : 0.68f;
+    f[15] = c[3] > 0 ? 0.78f : 0.52f;
     f[16] = 0.64f;
-    f[17] = c.effectCount > 0 ? 0.48f : 0.22f;
+    f[17] = c[4] > 0 ? 0.48f : 0.22f;
     f[18] = 0.86f;
-    f[19] = c.textCount > 0 ? 0.92f : 0.80f;
+    f[19] = c[2] > 0 ? 0.92f : 0.80f;
     f[20] = 0.85f;
     f[21] = 0.68f;
     f[22] = 0.46f;
@@ -173,13 +170,15 @@ void NnueBrain::ensure_lazy_scores() const noexcept {
 
     const float overall = artistic_.score(f);
     artistic_.set_candidate(0, edit_ply() + 1u, f.data(), bitart::kFeatureDims);
-    lastBreakdown_.overallScore        = overall * 100.0f;
-    lastBreakdown_.rhythmSyncScore     = (0.5f * f[14] + 0.5f * f[15]) * 100.0f;
-    lastBreakdown_.compositionScore    = (0.5f * f[6] + 0.5f * f[7]) * 100.0f;
-    lastBreakdown_.temporalPacingScore = (0.5f * f[11] + 0.5f * f[18]) * 100.0f;
-    lastBreakdown_.typographyScore     = f[19] * 100.0f;
+    lastBreakdown_ = ArtScore{{
+        overall * 100.0f,
+        (0.5f * f[14] + 0.5f * f[15]) * 100.0f,
+        (0.5f * f[6] + 0.5f * f[7]) * 100.0f,
+        (0.5f * f[11] + 0.5f * f[18]) * 100.0f,
+        f[19] * 100.0f
+    }};
 
-    currentState_->artisticScore = lastBreakdown_.overallScore;
+    currentState_->artisticScore = lastBreakdown_[0];
     currentState_->nnueScore = NNUE_BLEND_ACCUM * evaluate_accumulator() + NNUE_BLEND_ARTISTIC * currentState_->artisticScore;
 }
 
@@ -199,8 +198,8 @@ void NnueBrain::ensure_lazy_report() const noexcept {
         chunkBuf.data(), NNUE_MEMORY_CHUNK_CAP,
         "do_edit_move ply=%u type=%u slot=%u dirtyBB=0x%llx added=%u removed=%u mutated=%u score=%.1f intent=%s",
         currentState_->editPly,
-        static_cast<u32>(currentState_->lastMove.type),
-        static_cast<u32>(currentState_->lastMove.slot),
+        static_cast<u32>(em_type(currentState_->lastMove)),
+        static_cast<u32>(em_slot(currentState_->lastMove)),
         d.all_dirty_bb().word(0),
         d.addedSlotsBB.popcount(),
         d.removedSlotsBB.popcount(),
@@ -221,10 +220,10 @@ void NnueBrain::ensure_lazy_report() const noexcept {
         currentState_->editPly,
         currentState_->nnueScore,
         currentState_->artisticScore,
-        lastBreakdown_.rhythmSyncScore,
-        lastBreakdown_.compositionScore,
-        lastBreakdown_.temporalPacingScore,
-        lastBreakdown_.typographyScore,
+        lastBreakdown_[1],
+        lastBreakdown_[2],
+        lastBreakdown_[3],
+        lastBreakdown_[4],
         d.all_dirty_bb().word(0),
         d.addedSlotsBB.popcount(),
         d.removedSlotsBB.popcount(),
@@ -256,9 +255,9 @@ void NnueBrain::sync_project_state(const Position<>& pos) noexcept {
         newOcc.for_each_active([&](u32 s) {
             const SlotMut d = make_slot_delta(pos, s);
             committedDeltas_[s] = d;
-            apply_feature_delta<+1>(accumulator_, d.featureIdx);
+            apply_feature_delta<+1>(accumulator_, sm_feat(d));
         });
-        st->lastMove = EditMove::make(EDIT_MOVE_FULL_SYNC, 0, PROP_DIRTY_ALL_MASK, 0ULL);
+        st->lastMove = make_edit_move(EDIT_MOVE_FULL_SYNC, 0, PROP_DIRTY_ALL_MASK, 0ULL);
     } else {
         st->previous = currentState_;
         st->editPly = currentState_ ? (currentState_->editPly + 1u) : 1u;
@@ -277,43 +276,40 @@ void NnueBrain::sync_project_state(const Position<>& pos) noexcept {
         st->dirty.addedSlotsBB.for_each_active([&](u32 s) {
             const SlotMut d = make_slot_delta(pos, s);
             committedDeltas_[s] = d;
-            SlotMutation mut{static_cast<u16>(s), 0, d.type(), SLOT_ACTION_ADDED, PROP_DIRTY_ALL_MASK, 0ULL, d.key};
-            st->dirty.mutations.push_back(mut);
-            st->dirty.addedFeatures.push_back(d.featureIdx);
+            st->dirty.mutations.push_back(make_slot_mutation(
+                static_cast<u16>(s), 0, sm_type(d), SLOT_ACTION_ADDED, PROP_DIRTY_ALL_MASK, 0ULL, sm_key(d)));
+            st->dirty.addedFeatures.push_back(sm_feat(d));
             if (primaryType == EDIT_MOVE_NONE) {
                 primarySlot = static_cast<u16>(s);
                 primaryType = EDIT_MOVE_ADD_SLOT;
             }
             combinedProps |= PROP_DIRTY_ALL_MASK;
-            combinedHash = hash_mix64(combinedHash, d.key);
+            combinedHash = hash_mix64(combinedHash, sm_key(d));
         });
 
         st->dirty.removedSlotsBB = committedOccBB_ - newOcc;
         st->dirty.removedSlotsBB.for_each_active([&](u32 s) {
             const SlotMut oldD = committedDeltas_[s];
-            committedDeltas_[s].key = 0ULL;
-            committedDeltas_[s].subCheck = 0u;
-            committedDeltas_[s].featureIdx = 0u;
-            committedDeltas_[s].set_slot_type(static_cast<u16>(s), 0u);
-            SlotMutation mut{static_cast<u16>(s), oldD.type(), 0, SLOT_ACTION_REMOVED, PROP_DIRTY_ALL_MASK, oldD.key, 0ULL};
-            st->dirty.mutations.push_back(mut);
-            st->dirty.removedFeatures.push_back(oldD.featureIdx);
+            committedDeltas_[s] = make_slot_mut(0ULL, 0u, 0u, static_cast<u16>(s), 0u);
+            st->dirty.mutations.push_back(make_slot_mutation(
+                static_cast<u16>(s), sm_type(oldD), 0, SLOT_ACTION_REMOVED, PROP_DIRTY_ALL_MASK, sm_key(oldD), 0ULL));
+            st->dirty.removedFeatures.push_back(sm_feat(oldD));
             if (primaryType == EDIT_MOVE_NONE) {
                 primarySlot = static_cast<u16>(s);
                 primaryType = EDIT_MOVE_REMOVE_SLOT;
             }
             combinedProps |= PROP_DIRTY_ALL_MASK;
-            combinedHash = hash_mix64(combinedHash, oldD.key);
+            combinedHash = hash_mix64(combinedHash, sm_key(oldD));
         });
 
         (committedOccBB_ & newOcc).for_each_active([&](u32 s) {
             const SlotMut oldD = committedDeltas_[s];
             const SlotMut newD = make_slot_delta(pos, s);
-            if (oldD.key == newD.key) return;
+            if (sm_key(oldD) == sm_key(newD)) return;
 
-            const u32 subDiff = oldD.subCheck ^ newD.subCheck;
+            const u32 subDiff = sm_sub(oldD) ^ sm_sub(newD);
             u32 propMask =
-                (-static_cast<u32>(oldD.type() != newD.type()) & PROP_DIRTY_TYPE) |
+                (-static_cast<u32>(sm_type(oldD) != sm_type(newD)) & PROP_DIRTY_TYPE) |
                 (-static_cast<u32>((subDiff & 0x000000FFu) != 0u) & PROP_DIRTY_TIMING) |
                 (-static_cast<u32>((subDiff & 0x0000FF00u) != 0u) & PROP_DIRTY_KEYFRAMES) |
                 (-static_cast<u32>((subDiff & 0x00FF0000u) != 0u) & (PROP_DIRTY_GEOMETRY | PROP_DIRTY_ROT_SPIN | PROP_DIRTY_ZINDEX)) |
@@ -322,10 +318,10 @@ void NnueBrain::sync_project_state(const Position<>& pos) noexcept {
 
             committedDeltas_[s] = newD;
             st->dirty.mutatedSlotsBB.set_bit(s);
-            SlotMutation mut{static_cast<u16>(s), oldD.type(), newD.type(), SLOT_ACTION_MUTATED, propMask, oldD.key, newD.key};
-            st->dirty.mutations.push_back(mut);
-            st->dirty.removedFeatures.push_back(oldD.featureIdx);
-            st->dirty.addedFeatures.push_back(newD.featureIdx);
+            st->dirty.mutations.push_back(make_slot_mutation(
+                static_cast<u16>(s), sm_type(oldD), sm_type(newD), SLOT_ACTION_MUTATED, propMask, sm_key(oldD), sm_key(newD)));
+            st->dirty.removedFeatures.push_back(sm_feat(oldD));
+            st->dirty.addedFeatures.push_back(sm_feat(newD));
 
             if (primaryType == EDIT_MOVE_NONE) {
                 primarySlot = static_cast<u16>(s);
@@ -335,7 +331,7 @@ void NnueBrain::sync_project_state(const Position<>& pos) noexcept {
                 else primaryType = EDIT_MOVE_MUTATE_SLOT;
             }
             combinedProps |= propMask;
-            combinedHash = hash_mix64(combinedHash, newD.key);
+            combinedHash = hash_mix64(combinedHash, sm_key(newD));
         });
 
         if (primaryType == EDIT_MOVE_NONE && st->dirty.configDirtyMask != 0u) {
@@ -343,7 +339,7 @@ void NnueBrain::sync_project_state(const Position<>& pos) noexcept {
         }
         committedOccBB_ = newOcc;
         update_accumulator_incremental(st->dirty);
-        st->lastMove = EditMove::make(primaryType, primarySlot, combinedProps, combinedHash);
+        st->lastMove = make_edit_move(primaryType, primarySlot, combinedProps, combinedHash);
     }
 
     committedDurationMs_ = pos.duration();
@@ -358,13 +354,15 @@ void NnueBrain::sync_project_state(const Position<>& pos) noexcept {
     const auto& script = pos.music_script();
     if (script.totalSamples > 0) bassReactiveCount |= 1u;
 
-    cachedArtCounts_.totalItems        = static_cast<u16>(pos.populated_slots().popcount());
-    cachedArtCounts_.videoImageCount   = static_cast<u16>((pos.by_type_bb<MediaType::Video>() | pos.by_type_bb<MediaType::Image>()).popcount());
-    cachedArtCounts_.textCount         = static_cast<u16>(pos.by_type_bb<MediaType::Text>().popcount());
-    cachedArtCounts_.audioCount        = static_cast<u16>(pos.by_type_bb<MediaType::Audio>().popcount());
-    cachedArtCounts_.effectCount       = static_cast<u16>(pos.fx_arena().instanceCount);
-    cachedArtCounts_.keyframedCount    = static_cast<u16>(pos.by_dynamic_axis_bb<DynamicAxis::Keyframe>().popcount());
-    cachedArtCounts_.bassReactiveCount = bassReactiveCount;
+    cachedArtCounts_ = ArtCounts{{
+        static_cast<u16>(pos.populated_slots().popcount()),
+        static_cast<u16>((pos.by_type_bb<MediaType::Video>() | pos.by_type_bb<MediaType::Image>()).popcount()),
+        static_cast<u16>(pos.by_type_bb<MediaType::Text>().popcount()),
+        static_cast<u16>(pos.by_type_bb<MediaType::Audio>().popcount()),
+        static_cast<u16>(pos.fx_arena().instanceCount),
+        static_cast<u16>(pos.by_dynamic_axis_bb<DynamicAxis::Keyframe>().popcount()),
+        bassReactiveCount
+    }};
 
     st->projectKey = compose_project_key(pos);
     currentState_ = st;

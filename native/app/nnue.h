@@ -49,46 +49,67 @@ enum SlotMutationAction : u8 {
     SLOT_ACTION_MUTATED = 3
 };
 
-struct EditMove {
-    u32 raw = 0;
-    EditMoveType type = EDIT_MOVE_NONE;
-    u16 slot = 0;
-    u32 propMask = 0;
-    u64 valueHash = 0;
-    static constexpr EditMove make(EditMoveType t, u16 s, u32 props, u64 h = 0) noexcept {
-        EditMove m{};
-        m.raw = (static_cast<u32>(t & 0x7u) << 28) | ((props & 0x3FFFFu) << 10) | (static_cast<u32>(s) & 0x3FFu);
-        m.type = t;
-        m.slot = s;
-        m.propMask = props;
-        m.valueHash = h;
-        return m;
-    }
-};
+// Anonymous 16B edit move:
+// [0]=(u64(propMask)<<32)|(u64(type)<<16)|u64(slot) | [1]=valueHash
+using EditMove = MultiArray<u64, 2>;
+static_assert(sizeof(EditMove) == 16, "EditMove must be 16 bytes");
 
-struct SlotMutation {
-    u16 slot = 0;
-    u8 oldType = 0;
-    u8 newType = 0;
-    u8 action = SLOT_ACTION_NONE;
-    u32 changedPropsMask = 0;
-    u64 oldSlotHash = 0;
-    u64 newSlotHash = 0;
-};
+[[nodiscard]] [[gnu::always_inline]] constexpr EditMove make_edit_move(
+    EditMoveType t, u16 s, u32 props, u64 h = 0ULL
+) noexcept {
+    return {{
+        (static_cast<u64>(props) << 32) | (static_cast<u64>(static_cast<u8>(t)) << 16) | static_cast<u64>(s),
+        h
+    }};
+}
+[[nodiscard]] [[gnu::always_inline]] constexpr u16          em_slot(const EditMove& m)  noexcept { return static_cast<u16>(m[0] & 0xFFFFu); }
+[[nodiscard]] [[gnu::always_inline]] constexpr EditMoveType em_type(const EditMove& m)  noexcept { return static_cast<EditMoveType>((m[0] >> 16) & 0xFFu); }
+[[nodiscard]] [[gnu::always_inline]] constexpr u32          em_props(const EditMove& m) noexcept { return static_cast<u32>(m[0] >> 32); }
+[[nodiscard]] [[gnu::always_inline]] constexpr u64          em_hash(const EditMove& m)  noexcept { return m[1]; }
 
-// Pha E: Compact 16-byte Stockfish-Style Incremental Slot Delta (supports up to 1024+ slots)
-struct alignas(16) SlotMut {
-    u64 key = 0ULL;       // 0..7: Unique slot digest
-    u32 subCheck = 0;     // 8..11: Packed sub-channel 8-bit tags [timing|kf|geom|style]
-    u16 featureIdx = 0;   // 12..13: NNUE accumulator feature bucket
-    u16 slotAndType = 0;  // 14..15: [11..0]: slot (0..4095) | [15..12]: MediaType (0..15)
-    [[nodiscard]] constexpr u16 slot() const noexcept { return static_cast<u16>(slotAndType & 0x0FFFu); }
-    [[nodiscard]] constexpr u8 type() const noexcept { return static_cast<u8>((slotAndType >> 12) & 0xFu); }
-    constexpr void set_slot_type(u16 s, u8 t) noexcept {
-        slotAndType = static_cast<u16>((s & 0x0FFFu) | ((static_cast<u16>(t) & 0xFu) << 12));
-    }
-};
+// Anonymous 24B slot mutation delta:
+// [0]=(u64(changedPropsMask)<<32)|(u64(action)<<24)|(u64(newType&0xFu)<<20)|(u64(oldType&0xFu)<<16)|u64(slot)
+// [1]=oldSlotHash | [2]=newSlotHash
+using SlotMutation = MultiArray<u64, 3>;
+static_assert(sizeof(SlotMutation) == 24, "SlotMutation must be 24 bytes");
+static_assert(static_cast<u32>(MEDIA_TYPE_NB) <= 16u, "MediaType must fit in 4-bit packed nibble");
+
+[[nodiscard]] [[gnu::always_inline]] constexpr SlotMutation make_slot_mutation(
+    u16 slot, u8 oldType, u8 newType, u8 action, u32 changedPropsMask, u64 oldHash, u64 newHash
+) noexcept {
+    return {{
+        (static_cast<u64>(changedPropsMask) << 32) |
+        (static_cast<u64>(action) << 24) |
+        (static_cast<u64>(newType & 0xFu) << 20) |
+        (static_cast<u64>(oldType & 0xFu) << 16) |
+        static_cast<u64>(slot),
+        oldHash,
+        newHash
+    }};
+}
+
+// Anonymous 16B compact Stockfish-style incremental slot delta (supports full 65,535 slots):
+// [0]=key (64-bit slot digest)
+// [1]=(u64(slot)<<48)|(u64(type&0xFu)<<44)|(u64(featureIdx&0x0FFFu)<<32)|u64(subCheck)
+using SlotMut = MultiArray<u64, 2>;
 static_assert(sizeof(SlotMut) == 16, "SlotMut must fit in 16 bytes");
+
+[[nodiscard]] [[gnu::always_inline]] constexpr SlotMut make_slot_mut(
+    u64 key, u32 subCheck, u16 featureIdx, u16 slot, u8 type
+) noexcept {
+    return {{
+        key,
+        (static_cast<u64>(slot) << 48) |
+        (static_cast<u64>(type & 0xFu) << 44) |
+        (static_cast<u64>(featureIdx & 0x0FFFu) << 32) |
+        static_cast<u64>(subCheck)
+    }};
+}
+[[nodiscard]] [[gnu::always_inline]] constexpr u64 sm_key(const SlotMut& d)  noexcept { return d[0]; }
+[[nodiscard]] [[gnu::always_inline]] constexpr u32 sm_sub(const SlotMut& d)  noexcept { return static_cast<u32>(d[1] & 0xFFFFFFFFu); }
+[[nodiscard]] [[gnu::always_inline]] constexpr u16 sm_feat(const SlotMut& d) noexcept { return static_cast<u16>((d[1] >> 32) & 0x0FFFu); }
+[[nodiscard]] [[gnu::always_inline]] constexpr u8  sm_type(const SlotMut& d) noexcept { return static_cast<u8>((d[1] >> 44) & 0xFu); }
+[[nodiscard]] [[gnu::always_inline]] constexpr u16 sm_slot(const SlotMut& d) noexcept { return static_cast<u16>(d[1] >> 48); }
 
 // STRICT COLD PATH ENFORCEMENT (GEMINI.md Rule 7 & 9)
 struct HistDirty {
@@ -123,18 +144,16 @@ struct EditInfo {
     EditInfo* previous = nullptr;
 };
 
-struct ArtScore {
-    float overallScore = 0.0f;
-    float rhythmSyncScore = 0.0f;
-    float compositionScore = 0.0f;
-    float temporalPacingScore = 0.0f;
-    float typographyScore = 0.0f;
-};
+// Anonymous 20B aesthetic score vector:
+// [0]=overall | [1]=rhythmSync | [2]=composition | [3]=temporalPacing | [4]=typography
+using ArtScore = MultiArray<float, 5>;
+static_assert(sizeof(ArtScore) == 20, "ArtScore must be 20 bytes");
 
 class NnueBrain {
 public:
     static constexpr u32 ACCUMULATOR_DIM   = 256;
     static constexpr u32 FEATURE_BUCKETS   = 1024;
+    static_assert(FEATURE_BUCKETS <= 4096u, "FEATURE_BUCKETS must fit inside 12-bit SlotMut featureIdx lane");
     static constexpr u32 EDIT_HISTORY_RING = 64;
 
     NnueBrain() noexcept { init(); }
@@ -172,15 +191,10 @@ private:
     void ensure_lazy_scores() const noexcept;
     void ensure_lazy_report() const noexcept;
 
-    struct ArtCounts {
-        u16 totalItems = 0;
-        u16 videoImageCount = 0;
-        u16 textCount = 0;
-        u16 audioCount = 0;
-        u16 effectCount = 0;
-        u16 keyframedCount = 0;
-        u16 bassReactiveCount = 0;
-    };
+    // Anonymous 14B artistic inventory counters:
+    // [0]=totalItems | [1]=videoImage | [2]=text | [3]=audio | [4]=effect | [5]=keyframed | [6]=bassReactive
+    using ArtCounts = MultiArray<u16, 7>;
+    static_assert(sizeof(ArtCounts) == 14, "ArtCounts must be 14 bytes");
 
     [[nodiscard]] bool has_pending_sync() const noexcept {
         return pendingSync_ != PendingSync::None && pendingResetEpoch_ == timeline_position_reset_epoch();

@@ -690,6 +690,73 @@ async function main() {
 
         runScaleStress(1024);
         runScaleStress(4096);
+
+        // ====================================================================
+        // 8. CHUNKED PROGRESSIVE PROJECT INGESTION (1,024 OBJ PARITY + CANCEL)
+        // ====================================================================
+        {
+            const items = [];
+            for (let i = 0; i < 1024; ++i) {
+                items.push(
+                    `{"type":"image","src":"c_${i & 15}.png","start":${(i * 7) % 4000},"end":${((i * 7) % 4000) + 2500},` +
+                    `"left":"${(i * 13) % 90}%","top":"${(i * 17) % 90}%","width":"96px","height":"64px","z-index":${i % 64}}`
+                );
+            }
+            const bigJson = `{"config":{"durationMs":8000,"width":1920,"height":1080},"timeline":[${items.join(',')}]}`;
+            const bigBytes = enc.encode(bigJson);
+            assert.ok(bigBytes.length > 65536, `Test JSON must exceed 64KB chunk threshold (${bigBytes.length}B)`);
+
+            const pPtr = mod._wasm_manager_get_project_json_ptr() >>> 0;
+            const progPtr = mod._wasm_manager_get_load_progress_ptr() >>> 0;
+            assert.ok(progPtr > 0, 'wasm_manager_get_load_progress_ptr must return valid address');
+
+            // 1. Sync reference load
+            mod.HEAPU8.set(bigBytes, pPtr);
+            mod._wasm_manager_load_project_json(bigBytes.length, 1920.0, 1080.0);
+            assert.equal(mod._wasm_manager_get_project_compile_status() >>> 0, 0);
+            const nSync = mod._wasm_render_batch_evaluate(0.0, 5000.0, 100.0, 30) >>> 0;
+            const hPtr = mod._wasm_render_get_batch_buffer_ptr() >>> 0;
+            const syncHashes = Array.from(new BigUint64Array(mod.wasmMemory.buffer, hPtr, nSync));
+
+            // 2. Mid-load cancel -> start chunked gen1, step 2 slices, cancel with gen2 and finish with budget=32
+            mod.HEAPU8.set(bigBytes, pPtr);
+            const gen1 = mod._wasm_manager_begin_load_project(bigBytes.length, 1920.0, 1080.0) >>> 0;
+            mod._wasm_manager_step_load_project(32);
+            mod._wasm_manager_step_load_project(32);
+
+            mod.HEAPU8.set(bigBytes, pPtr);
+            const gen2 = mod._wasm_manager_begin_load_project(bigBytes.length, 1920.0, 1080.0) >>> 0;
+            assert.equal(gen2, (gen1 + 1) >>> 0, 'New begin_load_project must bump generation atomically');
+
+            let slices = 0;
+            let maxSliceMs = 0;
+            let st = 1;
+            while (st >= 1 && st <= 4) {
+                const ts0 = performance.now();
+                st = mod._wasm_manager_step_load_project(32) >>> 0;
+                const dt = performance.now() - ts0;
+                if (dt > maxSliceMs) maxSliceMs = dt;
+                ++slices;
+                assert.ok(slices < 500, 'Chunked ingestion must terminate cleanly');
+            }
+            const u32 = new Uint32Array(mod.wasmMemory.buffer);
+            const pIdx = progPtr >>> 2;
+            assert.equal(st, 5, `Chunked ingestion must finish with INGEST_DONE (5), got ${st}`);
+            assert.equal(u32[pIdx] >>> 0, 5);
+            assert.equal(u32[pIdx + 3] >>> 0, gen2);
+            assert.ok(slices >= 30, `Expected progressive multi-slice stepping (slices=${slices})`);
+
+            const nChunk = mod._wasm_render_batch_evaluate(0.0, 5000.0, 100.0, 30) >>> 0;
+            const chunkHashes = Array.from(new BigUint64Array(mod.wasmMemory.buffer, hPtr, nChunk));
+            assert.equal(nChunk, nSync);
+            for (let k = 0; k < nSync; ++k) {
+                assert.equal(chunkHashes[k], syncHashes[k], `Chunked vs sync Zobrist mismatch at frame ${k}`);
+            }
+            console.log(
+                `  [CHUNKED INGEST 1024 OBJ PASS] bytes=${bigBytes.length}B | slices=${slices} | ` +
+                `maxSlice=${maxSliceMs.toFixed(2)}ms | 30-frame Zobrist parity=100% BIT-EXACT`
+            );
+        }
     }
 
     console.log('PASS: Tier-2 Native WASM 2.0 SIMD128 Micro-JIT + Planes<4096> + Clock SSOT + Unified CSS Law + 4,096-Object Global Pipeline');

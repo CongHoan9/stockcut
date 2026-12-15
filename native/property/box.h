@@ -17,6 +17,7 @@
 #include "../core/types.h"
 #include "../core/ds.h"
 #include "../core/parse.h"
+#include "block.h"
 #include <algorithm>
 #include <cmath>
 #include <type_traits>
@@ -147,6 +148,83 @@ using TextBoxes = MultiArray<Vec4f, 2>;
         Vec4f{ borderX, borderY, borderW, borderH },
         Vec4f{ borderX + pad.w, borderY + pad.x, contentW, contentH }
     } };
+}
+
+// Pure Arithmetic Block-to-Bake Text Box Solver (Axiom F6: 0 if, 0 for, 0 alloc, 100% get_value!)
+// Reads directly from frozen TextBlock registers reg[0..3] (x0,y0,x1,y1) & reg[7..8] (anchorX,anchorY).
+[[nodiscard]] [[gnu::always_inline]] inline TextBoxes solve_text_block_boxes(
+    const Block<24, 1>& tb,
+    float contentMeasW,
+    float contentMeasH,
+    bool hasExplicitW,
+    bool hasExplicitH,
+    const BoxPad& pad
+) noexcept {
+    const Vec4f r = tb.template get_value<Vec4f, 0u>();
+    return resolve_text_boxes(
+        r.x, r.y, r.z - r.x, r.w - r.y,
+        contentMeasW, contentMeasH,
+        tb.template get_value<float, 7u>(), tb.template get_value<float, 8u>(),
+        hasExplicitW, hasExplicitH,
+        pad);
+}
+
+// Pure Arithmetic Register-to-Bake Projection (Axiom F6: 0 if, 0 for, 100% get_value/set_value SIMD128!)
+// Projects frozen Block<24,1> registers straight into FrameBlock<12,1> without leaking Path DATA_HASH into TEXT_BG.
+template <bool IsText = true>
+[[gnu::always_inline]] inline void project_block_to_frame(
+    const Block<24, 1>& src,
+    Block<12, 1>& dstBake
+) noexcept {
+    dstBake.template set_value<0u>(src.template get_value<Vec4f, 0u>());
+    dstBake.template set_value<4u>(src.template get_value<float, 4u>());
+    dstBake.template set_value<6u>(src.template get_value<float, 6u>());
+    dstBake.template set_value<9u>(src.template get_value<u32, 16u>());
+    if constexpr (IsText) {
+        dstBake.template set_value<10u>(src.template get_value<u32, 18u>());
+    } else {
+        dstBake.template set_value<10u>(0u);
+    }
+}
+
+// Pure Arithmetic W3C CSS Box Inset-to-Frame Writer (Axiom A5 -> FrameBlock, 0 if, 0 for, 100% set_value!)
+// Matches W3C §10.3.7 including over-constrained (hasL && hasR && hasW -> effAnc = 0) & non-negative size clamp.
+[[gnu::always_inline]] inline void solve_box_inset_to_frame(
+    float parentX, float parentY, float parentW, float parentH,
+    float leftPx, float topPx, float rightPx, float bottomPx,
+    float explicitW, float explicitH,
+    bool hasL, bool hasT, bool hasR, bool hasB,
+    bool hasW, bool hasH,
+    float anchorX, float anchorY,
+    Block<12, 1>& outBake
+) noexcept {
+    const float bothX    = static_cast<float>(hasL & hasR);
+    const float stretchX = static_cast<float>(hasL & hasR & !hasW);
+    const float rPinX    = static_cast<float>(!hasL & hasR);
+    const float lPinX    = 1.0f - stretchX - rPinX;
+    const float rawStrW  = parentW - leftPx - rightPx;
+    const float strW     = rawStrW * static_cast<float>(rawStrW > 0.0f);
+    const float clExpW   = explicitW * static_cast<float>(explicitW > 0.0f);
+    const float w        = stretchX * strW + (1.0f - stretchX) * clExpW;
+    const float effAncX  = (1.0f - bothX) * anchorX;
+    const float x0       = parentX + lPinX * (leftPx - effAncX * w)
+                                   + rPinX * (parentW - rightPx - w)
+                                   + stretchX * leftPx;
+
+    const float bothY    = static_cast<float>(hasT & hasB);
+    const float stretchY = static_cast<float>(hasT & hasB & !hasH);
+    const float bPinY    = static_cast<float>(!hasT & hasB);
+    const float tPinY    = 1.0f - stretchY - bPinY;
+    const float rawStrH  = parentH - topPx - bottomPx;
+    const float strH     = rawStrH * static_cast<float>(rawStrH > 0.0f);
+    const float clExpH   = explicitH * static_cast<float>(explicitH > 0.0f);
+    const float h        = stretchY * strH + (1.0f - stretchY) * clExpH;
+    const float effAncY  = (1.0f - bothY) * anchorY;
+    const float y0       = parentY + tPinY * (topPx - effAncY * h)
+                                   + bPinY * (parentH - bottomPx - h)
+                                   + stretchY * topPx;
+
+    outBake.template set_value<0u>(Vec4f{ x0, y0, x0 + w, y0 + h });
 }
 
 // ============================================================================

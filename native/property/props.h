@@ -580,81 +580,72 @@ inline constexpr u64 kLanesSkew        = pack_lanes4(PROP_SKEW_X,      PROP_SKEW
 inline constexpr u64 kLanesGridCol     = pack_lanes4(PROP_GRID_COLUMN_START, PROP_GRID_COLUMN_END, STANDARD_PROP_COUNT, STANDARD_PROP_COUNT);
 inline constexpr u64 kLanesGridRow     = pack_lanes4(PROP_GRID_ROW_START,    PROP_GRID_ROW_END,    STANDARD_PROP_COUNT, STANDARD_PROP_COUNT);
 
+consteval u64 axis_entry(u8 kind, const char* name, u8 a, u8 b = 0xFu) noexcept {
+    return (static_cast<u64>(fnv1a_32_norm(name)) << 32) |
+           (static_cast<u64>(kind) << 16) |
+           (1ULL << 8) |
+           static_cast<u64>((b << 4) | a);
+}
+
+consteval MultiArray<u64, 128> build_axis_suffix_lut() noexcept {
+    constexpr u64 kRaw[] = {
+        // kind=0 (Box4: {T=0, R=1, B=2, L=3})
+        axis_entry(0u, "top",          0u), axis_entry(0u, "t",            0u),
+        axis_entry(0u, "block_start",  0u), axis_entry(0u, "bs",           0u),
+        axis_entry(0u, "right",        1u), axis_entry(0u, "r",            1u),
+        axis_entry(0u, "inline_end",   1u), axis_entry(0u, "ie",           1u),
+        axis_entry(0u, "bottom",       2u), axis_entry(0u, "b",            2u),
+        axis_entry(0u, "block_end",    2u), axis_entry(0u, "be",           2u),
+        axis_entry(0u, "left",         3u), axis_entry(0u, "l",            3u),
+        axis_entry(0u, "inline_start", 3u), axis_entry(0u, "is",           3u),
+        axis_entry(0u, "x",            3u, 1u), axis_entry(0u, "inline",   3u, 1u),
+        axis_entry(0u, "horiz",        3u, 1u), axis_entry(0u, "horizontal", 3u, 1u),
+        axis_entry(0u, "y",            0u, 2u), axis_entry(0u, "block",    0u, 2u),
+        axis_entry(0u, "vert",         0u, 2u), axis_entry(0u, "vertical", 0u, 2u),
+        // kind=1 (Corner4: {TL=0, TR=1, BR=2, BL=3})
+        axis_entry(1u, "tl",           0u), axis_entry(1u, "top_left",     0u), axis_entry(1u, "start_start", 0u),
+        axis_entry(1u, "tr",           1u), axis_entry(1u, "top_right",    1u), axis_entry(1u, "start_end",   1u),
+        axis_entry(1u, "br",           2u), axis_entry(1u, "bottom_right", 2u), axis_entry(1u, "end_end",     2u),
+        axis_entry(1u, "bl",           3u), axis_entry(1u, "bottom_left",  3u), axis_entry(1u, "end_start",   3u),
+        axis_entry(1u, "t",            0u, 1u), axis_entry(1u, "top",      0u, 1u),
+        axis_entry(1u, "b",            3u, 2u), axis_entry(1u, "bottom",   3u, 2u),
+        axis_entry(1u, "l",            0u, 3u), axis_entry(1u, "left",     0u, 3u),
+        axis_entry(1u, "r",            1u, 2u), axis_entry(1u, "right",    1u, 2u),
+        // kind=2 (Axis2: {X=0, Y=1})
+        axis_entry(2u, "x",            0u), axis_entry(2u, "col",          0u),
+        axis_entry(2u, "column",       0u), axis_entry(2u, "inline",       0u),
+        axis_entry(2u, "y",            1u), axis_entry(2u, "row",          1u),
+        axis_entry(2u, "block",        1u),
+        // kind=3 (Span2: {Start=0, End=1})
+        axis_entry(3u, "start",        0u), axis_entry(3u, "s",            0u),
+        axis_entry(3u, "end",          1u), axis_entry(3u, "e",            1u)
+    };
+    MultiArray<u64, 128> tbl{};
+    for (const u64 e : kRaw) {
+        const u32 h = static_cast<u32>(e >> 32);
+        const u32 k = static_cast<u32>((e >> 16) & 0xFFu);
+        u32 idx = (h ^ (h >> 16) ^ (k * 31u)) & 127u;
+        while (tbl[idx] != 0ULL) idx = (idx + 1u) & 127u;
+        tbl[idx] = e;
+    }
+    return tbl;
+}
+inline constexpr MultiArray<u64, 128> kAxisSuffixLut = build_axis_suffix_lut();
+
 [[nodiscard]] constexpr KeyPack decode_axis_pack(u8 kind, u64 lanes, StringSpan suf) noexcept {
     if (!suf.data || suf.length == 0u) return kEmptyPack;
     const u32 h = fnv1a_32_norm_n(suf.data, suf.length);
-    if (kind == 0u) { // Box4: {T, R, B, L}
-        switch (h) {
-            case fnv1a_32_norm("top"):
-            case fnv1a_32_norm("t"):
-            case fnv1a_32_norm("block_start"):
-            case fnv1a_32_norm("bs"):          return pack_key(lane4_at(lanes, 0u));
-            case fnv1a_32_norm("right"):
-            case fnv1a_32_norm("r"):
-            case fnv1a_32_norm("inline_end"):
-            case fnv1a_32_norm("ie"):          return pack_key(lane4_at(lanes, 1u));
-            case fnv1a_32_norm("bottom"):
-            case fnv1a_32_norm("b"):
-            case fnv1a_32_norm("block_end"):
-            case fnv1a_32_norm("be"):          return pack_key(lane4_at(lanes, 2u));
-            case fnv1a_32_norm("left"):
-            case fnv1a_32_norm("l"):
-            case fnv1a_32_norm("inline_start"):
-            case fnv1a_32_norm("is"):          return pack_key(lane4_at(lanes, 3u));
-            case fnv1a_32_norm("x"):
-            case fnv1a_32_norm("inline"):
-            case fnv1a_32_norm("horiz"):
-            case fnv1a_32_norm("horizontal"):  return pack_pair(lane4_at(lanes, 3u), lane4_at(lanes, 1u));
-            case fnv1a_32_norm("y"):
-            case fnv1a_32_norm("block"):
-            case fnv1a_32_norm("vert"):
-            case fnv1a_32_norm("vertical"):    return pack_pair(lane4_at(lanes, 0u), lane4_at(lanes, 2u));
-            default:                           return kEmptyPack;
+    u32 idx = (h ^ (h >> 16) ^ (static_cast<u32>(kind) * 31u)) & 127u;
+    for (;;) {
+        const u64 e = kAxisSuffixLut[idx];
+        if (e == 0ULL) return kEmptyPack;
+        if (static_cast<u32>(e >> 32) == h && static_cast<u8>((e >> 16) & 0xFFu) == kind) {
+            const u8 a = static_cast<u8>(e & 0xFu);
+            const u8 b = static_cast<u8>((e >> 4) & 0xFu);
+            return (b == 0xFu) ? pack_key(lane4_at(lanes, a))
+                               : pack_pair(lane4_at(lanes, a), lane4_at(lanes, b));
         }
-    }
-    if (kind == 1u) { // Corner4: {TL, TR, BR, BL}
-        switch (h) {
-            case fnv1a_32_norm("tl"):
-            case fnv1a_32_norm("top_left"):
-            case fnv1a_32_norm("start_start"): return pack_key(lane4_at(lanes, 0u));
-            case fnv1a_32_norm("tr"):
-            case fnv1a_32_norm("top_right"):
-            case fnv1a_32_norm("start_end"):   return pack_key(lane4_at(lanes, 1u));
-            case fnv1a_32_norm("br"):
-            case fnv1a_32_norm("bottom_right"):
-            case fnv1a_32_norm("end_end"):     return pack_key(lane4_at(lanes, 2u));
-            case fnv1a_32_norm("bl"):
-            case fnv1a_32_norm("bottom_left"):
-            case fnv1a_32_norm("end_start"):   return pack_key(lane4_at(lanes, 3u));
-            case fnv1a_32_norm("t"):
-            case fnv1a_32_norm("top"):         return pack_pair(lane4_at(lanes, 0u), lane4_at(lanes, 1u));
-            case fnv1a_32_norm("b"):
-            case fnv1a_32_norm("bottom"):      return pack_pair(lane4_at(lanes, 3u), lane4_at(lanes, 2u));
-            case fnv1a_32_norm("l"):
-            case fnv1a_32_norm("left"):        return pack_pair(lane4_at(lanes, 0u), lane4_at(lanes, 3u));
-            case fnv1a_32_norm("r"):
-            case fnv1a_32_norm("right"):       return pack_pair(lane4_at(lanes, 1u), lane4_at(lanes, 2u));
-            default:                           return kEmptyPack;
-        }
-    }
-    if (kind == 2u) { // Axis2: {X, Y}
-        switch (h) {
-            case fnv1a_32_norm("x"):
-            case fnv1a_32_norm("col"):
-            case fnv1a_32_norm("column"):
-            case fnv1a_32_norm("inline"):      return pack_key(lane4_at(lanes, 0u));
-            case fnv1a_32_norm("y"):
-            case fnv1a_32_norm("row"):
-            case fnv1a_32_norm("block"):       return pack_key(lane4_at(lanes, 1u));
-            default:                           return kEmptyPack;
-        }
-    }
-    switch (h) { // Span2: {Start, End}
-        case fnv1a_32_norm("start"):
-        case fnv1a_32_norm("s"):               return pack_key(lane4_at(lanes, 0u));
-        case fnv1a_32_norm("end"):
-        case fnv1a_32_norm("e"):               return pack_key(lane4_at(lanes, 1u));
-        default:                               return kEmptyPack;
+        idx = (idx + 1u) & 127u;
     }
 }
 
@@ -797,8 +788,6 @@ inline constexpr MultiArray<Bucket, kTableCap> kTable = build_table();
     return lookup(StringSpan::from_cstr(str));
 }
 
-#include "prop_switch.inl"
-
 constexpr bool verify_table() noexcept {
     for (u32 i = 0u; i < STANDARD_PROP_COUNT; ++i) {
         const auto& s = kSchemas[i];
@@ -811,7 +800,77 @@ constexpr bool verify_table() noexcept {
 }
 static_assert(verify_table(), "Compile-time LUT kTable must resolve 100% of kSchemas names/aliases");
 
-// Unified O(1) Direct LUT + O(1) FNV-1a Factored Root x Axis Resolver (Axiom E1, 0 structs!)
+// Unified Compile-Time Root Dispatch Tables (0 switch, 0 new structs!)
+// Packed u64 entry: [63..32]=hash, [15..8]=mode (0=axisDecode, 1=sizeProp, 2=borderInfix), [7..0]=tableIdx/propKey
+inline constexpr MultiArray<u64, 13> kRootLanesExt = {{
+    kLanesPadding, kLanesMargin, kLanesInset, kLanesBorder,
+    kLanesBorderWidth, kLanesRadius, kLanesGap, kLanesOverflow,
+    kLanesScale, kLanesTranslate, kLanesSkew, kLanesGridCol, kLanesGridRow
+}};
+inline constexpr MultiArray<u8, 13> kRootAxisKind = {{
+    0u, 0u, 0u, 0u, 0u, 1u, 2u, 2u, 2u, 2u, 2u, 3u, 3u
+}};
+
+consteval MultiArray<u64, 32> build_root2_lut() noexcept {
+    constexpr MultiArray<u64, 8> kRaw = {{
+        (static_cast<u64>(fnv1a_32_norm("border_width"))  << 32) | (0ULL << 8) | 4ULL,
+        (static_cast<u64>(fnv1a_32_norm("border_radius")) << 32) | (0ULL << 8) | 5ULL,
+        (static_cast<u64>(fnv1a_32_norm("grid_column"))   << 32) | (0ULL << 8) | 11ULL,
+        (static_cast<u64>(fnv1a_32_norm("grid_row"))      << 32) | (0ULL << 8) | 12ULL,
+        (static_cast<u64>(fnv1a_32_norm("min_inline"))    << 32) | (1ULL << 8) | static_cast<u64>(PROP_MIN_WIDTH),
+        (static_cast<u64>(fnv1a_32_norm("max_inline"))    << 32) | (1ULL << 8) | static_cast<u64>(PROP_MAX_WIDTH),
+        (static_cast<u64>(fnv1a_32_norm("min_block"))     << 32) | (1ULL << 8) | static_cast<u64>(PROP_MIN_HEIGHT),
+        (static_cast<u64>(fnv1a_32_norm("max_block"))     << 32) | (1ULL << 8) | static_cast<u64>(PROP_MAX_HEIGHT)
+    }};
+    MultiArray<u64, 32> tbl{};
+    for (usize i = 0u; i < 8u; ++i) {
+        const u32 h = static_cast<u32>(kRaw[i] >> 32);
+        u32 idx = (h ^ (h >> 16)) & 31u;
+        while (tbl[idx] != 0ULL) idx = (idx + 1u) & 31u;
+        tbl[idx] = kRaw[i] | (1ULL << 16);
+    }
+    return tbl;
+}
+
+consteval MultiArray<u64, 32> build_root1_lut() noexcept {
+    constexpr MultiArray<u64, 12> kRaw = {{
+        (static_cast<u64>(fnv1a_32_norm("padding"))   << 32) | (0ULL << 8) | 0ULL,
+        (static_cast<u64>(fnv1a_32_norm("margin"))    << 32) | (0ULL << 8) | 1ULL,
+        (static_cast<u64>(fnv1a_32_norm("inset"))     << 32) | (0ULL << 8) | 2ULL,
+        (static_cast<u64>(fnv1a_32_norm("radius"))    << 32) | (0ULL << 8) | 5ULL,
+        (static_cast<u64>(fnv1a_32_norm("inline"))    << 32) | (1ULL << 8) | static_cast<u64>(PROP_WIDTH),
+        (static_cast<u64>(fnv1a_32_norm("block"))     << 32) | (1ULL << 8) | static_cast<u64>(PROP_HEIGHT),
+        (static_cast<u64>(fnv1a_32_norm("border"))    << 32) | (2ULL << 8) | 3ULL,
+        (static_cast<u64>(fnv1a_32_norm("gap"))       << 32) | (0ULL << 8) | 6ULL,
+        (static_cast<u64>(fnv1a_32_norm("overflow"))  << 32) | (0ULL << 8) | 7ULL,
+        (static_cast<u64>(fnv1a_32_norm("scale"))     << 32) | (0ULL << 8) | 8ULL,
+        (static_cast<u64>(fnv1a_32_norm("translate")) << 32) | (0ULL << 8) | 9ULL,
+        (static_cast<u64>(fnv1a_32_norm("skew"))      << 32) | (0ULL << 8) | 10ULL
+    }};
+    MultiArray<u64, 32> tbl{};
+    for (usize i = 0u; i < 12u; ++i) {
+        const u32 h = static_cast<u32>(kRaw[i] >> 32);
+        u32 idx = (h ^ (h >> 16)) & 31u;
+        while (tbl[idx] != 0ULL) idx = (idx + 1u) & 31u;
+        tbl[idx] = kRaw[i] | (1ULL << 16);
+    }
+    return tbl;
+}
+
+inline constexpr MultiArray<u64, 32> kRoot2Lut = build_root2_lut();
+inline constexpr MultiArray<u64, 32> kRoot1Lut = build_root1_lut();
+
+[[nodiscard]] constexpr u64 lookup_root_lut(const MultiArray<u64, 32>& tbl, u32 h) noexcept {
+    u32 idx = (h ^ (h >> 16)) & 31u;
+    for (;;) {
+        const u64 e = tbl[idx];
+        if (e == 0ULL) return 0ULL;
+        if (static_cast<u32>(e >> 32) == h) return e;
+        idx = (idx + 1u) & 31u;
+    }
+}
+
+// Unified O(1) Direct LUT + O(1) FNV-1a Factored Root x Axis Resolver (Axiom E1, 0 switches, 0 structs!)
 [[nodiscard]] constexpr KeyPack resolve_key(StringSpan rawKey) noexcept {
     if (!rawKey.data || rawKey.length == 0u) return kEmptyPack;
     const Id direct = lookup(rawKey);
@@ -851,43 +910,34 @@ static_assert(verify_table(), "Compile-time LUT kTable must resolve 100% of kSch
     }
     if (d0 == 0u || d0 + 1u >= nlen) return kEmptyPack;
 
-    // O(1) 2-segment compound root split (border-width-*, border-radius-*, grid-column-*, grid-row-*, logical min/max-*-size)
+    // O(1) 2-segment compound root split via kRoot2Lut
     if (d1 > d0 && d1 + 1u < nlen) {
-        const StringSpan suf2{ norm + d1 + 1u, nlen - d1 - 1u };
-        switch (fnv1a_32_norm_n(norm, d1)) {
-            case fnv1a_32_norm("border_width"):  return decode_axis_pack(0u, kLanesBorderWidth, suf2);
-            case fnv1a_32_norm("border_radius"): return decode_axis_pack(1u, kLanesRadius,      suf2);
-            case fnv1a_32_norm("grid_column"):   return decode_axis_pack(3u, kLanesGridCol,     suf2);
-            case fnv1a_32_norm("grid_row"):      return decode_axis_pack(3u, kLanesGridRow,     suf2);
-            case fnv1a_32_norm("min_inline"):    return (fnv1a_32_norm_n(suf2.data, suf2.length) == fnv1a_32_norm("size")) ? pack_key(PROP_MIN_WIDTH)  : kEmptyPack;
-            case fnv1a_32_norm("max_inline"):    return (fnv1a_32_norm_n(suf2.data, suf2.length) == fnv1a_32_norm("size")) ? pack_key(PROP_MAX_WIDTH)  : kEmptyPack;
-            case fnv1a_32_norm("min_block"):     return (fnv1a_32_norm_n(suf2.data, suf2.length) == fnv1a_32_norm("size")) ? pack_key(PROP_MIN_HEIGHT) : kEmptyPack;
-            case fnv1a_32_norm("max_block"):     return (fnv1a_32_norm_n(suf2.data, suf2.length) == fnv1a_32_norm("size")) ? pack_key(PROP_MAX_HEIGHT) : kEmptyPack;
-            default: break;
+        const u64 e2 = lookup_root_lut(kRoot2Lut, fnv1a_32_norm_n(norm, d1));
+        if (e2 != 0ULL) {
+            const StringSpan suf2{ norm + d1 + 1u, nlen - d1 - 1u };
+            const u32 mode = static_cast<u32>((e2 >> 8) & 0xFFu);
+            const u32 pay  = static_cast<u32>(e2 & 0xFFu);
+            if (mode == 0u) return decode_axis_pack(kRootAxisKind[pay], kRootLanesExt[pay], suf2);
+            return (fnv1a_32_norm_n(suf2.data, suf2.length) == fnv1a_32_norm("size"))
+                ? pack_key(static_cast<Key>(pay)) : kEmptyPack;
         }
     }
-    // O(1) 1-segment root split (+ infix border-<axis>-width, logical inline-size / block-size)
+    // O(1) 1-segment root split via kRoot1Lut (+ infix border-<axis>-width, logical inline/block-size)
+    const u64 e1 = lookup_root_lut(kRoot1Lut, fnv1a_32_norm_n(norm, d0));
+    if (e1 == 0ULL) return kEmptyPack;
     const StringSpan suf1{ norm + d0 + 1u, nlen - d0 - 1u };
-    switch (fnv1a_32_norm_n(norm, d0)) {
-        case fnv1a_32_norm("padding"):   return decode_axis_pack(0u, kLanesPadding,   suf1);
-        case fnv1a_32_norm("margin"):    return decode_axis_pack(0u, kLanesMargin,    suf1);
-        case fnv1a_32_norm("inset"):     return decode_axis_pack(0u, kLanesInset,     suf1);
-        case fnv1a_32_norm("radius"):    return decode_axis_pack(1u, kLanesRadius,    suf1);
-        case fnv1a_32_norm("inline"):    return (fnv1a_32_norm_n(suf1.data, suf1.length) == fnv1a_32_norm("size")) ? pack_key(PROP_WIDTH)  : kEmptyPack;
-        case fnv1a_32_norm("block"):     return (fnv1a_32_norm_n(suf1.data, suf1.length) == fnv1a_32_norm("size")) ? pack_key(PROP_HEIGHT) : kEmptyPack;
-        case fnv1a_32_norm("border"):
-            if (suf1.length > 6u && fnv1a_32_norm_n(norm + nlen - 6u, 6u) == fnv1a_32_norm("_width")) {
-                const KeyPack bw = decode_axis_pack(0u, kLanesBorderWidth, StringSpan{ suf1.data, suf1.length - 6u });
-                if (bw != kEmptyPack) return bw;
-            }
-            return decode_axis_pack(0u, kLanesBorder, suf1);
-        case fnv1a_32_norm("gap"):       return decode_axis_pack(2u, kLanesGap,       suf1);
-        case fnv1a_32_norm("overflow"):  return decode_axis_pack(2u, kLanesOverflow,  suf1);
-        case fnv1a_32_norm("scale"):     return decode_axis_pack(2u, kLanesScale,     suf1);
-        case fnv1a_32_norm("translate"): return decode_axis_pack(2u, kLanesTranslate, suf1);
-        case fnv1a_32_norm("skew"):      return decode_axis_pack(2u, kLanesSkew,      suf1);
-        default:                         return kEmptyPack;
+    const u32 mode = static_cast<u32>((e1 >> 8) & 0xFFu);
+    const u32 pay  = static_cast<u32>(e1 & 0xFFu);
+    if (mode == 0u) return decode_axis_pack(kRootAxisKind[pay], kRootLanesExt[pay], suf1);
+    if (mode == 1u) {
+        return (fnv1a_32_norm_n(suf1.data, suf1.length) == fnv1a_32_norm("size"))
+            ? pack_key(static_cast<Key>(pay)) : kEmptyPack;
     }
+    if (suf1.length > 6u && fnv1a_32_norm_n(norm + nlen - 6u, 6u) == fnv1a_32_norm("_width")) {
+        const KeyPack bw = decode_axis_pack(0u, kLanesBorderWidth, StringSpan{ suf1.data, suf1.length - 6u });
+        if (bw != kEmptyPack) return bw;
+    }
+    return decode_axis_pack(0u, kLanesBorder, suf1);
 }
 
 [[nodiscard]] constexpr KeyPack resolve_key(const char* str) noexcept {

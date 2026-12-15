@@ -16,12 +16,16 @@ namespace timeline {
 // ============================================================================
 
 using Seg = Rect<float>;
+static_assert(sizeof(Seg) == 16 && alignof(Seg) == 16 && std::is_trivially_copyable_v<Seg>,
+              "Outline Seg must match SIMD128-aligned JS Float32Array[4] stride (16B) with zero padding");
 
 struct Outline {
     static constexpr u32 MAX_OUTLINE_SEGMENTS = 512;
     static constexpr u32 MAX_SELECTION_RECTS  = 128;
     static constexpr u32 MAX_SELECTED_INPUT   = 64;
     static constexpr float EPSILON            = 1e-3f;
+    static_assert(MAX_SELECTION_RECTS <= MAX_OUTLINE_SEGMENTS && MAX_SELECTED_INPUT <= MAX_SELECTION_RECTS,
+                  "Outline buffer capacities must satisfy input <= rects <= segments");
 
     MultiArray<u32, MAX_SELECTED_INPUT>   inputIndices; // KHONG CO {}
     MultiArray<Seg, MAX_OUTLINE_SEGMENTS> segments;     // KHONG CO {} (guarded by segmentCount)

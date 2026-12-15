@@ -333,26 +333,135 @@ function applyWorkerMusicScript() {
     return k.audio.bakeMusicScript(ms.levels, ms.hits, ms.sampleCount, ms.hopSec, ms.durationMs);
 }
 
-function reloadWorkerProjectAfterFxReg() {
-    if (!wasmModule || !lastWorkerProject) return;
-    const getPtr = wasmModule._wasm_manager_get_project_json_ptr;
-    const loadFn = wasmModule._wasm_manager_load_project_json;
-    const getCap = wasmModule._wasm_manager_get_project_json_capacity;
-    const cap = getCap ? getCap() : 1048576;
-    const bufPtr = getPtr ? getPtr() : 0;
-    const bytes = lastWorkerProject.bytes;
-    if (bufPtr && loadFn && bytes && bytes.length <= cap) {
-        wasmModule.HEAPU8.set(bytes, bufPtr);
-        loadFn(bytes.length, lastWorkerProject.stageW, lastWorkerProject.stageH);
-        applyWorkerMusicScript();
-        // Refresh active waiter slots in-place without aborting in-flight image decodes!
+const CHUNKED_INGEST_THRESHOLD_BYTES = 65536;
+const CHUNKED_INGEST_BUDGET = 64;
+let workerLoadGen = 0;
+let workerLoadTimerId = 0;
+let workerPendingLoad = null;
+
+function cancelWorkerProjectLoad() {
+    workerLoadGen = (workerLoadGen + 1) >>> 0;
+    if (workerLoadTimerId) {
+        clearTimeout(workerLoadTimerId);
+        workerLoadTimerId = 0;
+    }
+    workerPendingLoad = null;
+    if (wasmModule && wasmModule._wasm_manager_abort_load_project) {
+        wasmModule._wasm_manager_abort_load_project();
+    }
+}
+
+function finalizeWorkerProjectLoad(bytes, stageW, stageH, clearPendingImages, rebindSlotTextures, onDone) {
+    lastWorkerProject = { bytes, stageW, stageH };
+    if (clearPendingImages) {
+        workerImagePending.clear();
+    } else {
         for (const waiters of workerImagePending.values()) {
             waiters.length = 0;
         }
-        syncWorkerCompiledAssets();
-        markWorkerDirty(true);
-        requestWorkerVsync();
     }
+    if (rebindSlotTextures && wasmModule && wasmModule._wasm_render_set_slot_texture) {
+        for (let s = 0; s < slotTexMap.length; ++s) {
+            if (slotTexMap[s] !== 0) {
+                wasmModule._wasm_render_set_slot_texture(s >>> 0, slotTexMap[s] >>> 0);
+            }
+        }
+    }
+    applyWorkerMusicScript();
+    syncWorkerCompiledAssets();
+    markWorkerDirty(true);
+    requestWorkerVsync();
+    if (typeof onDone === 'function') {
+        onDone(bytes.length);
+    }
+}
+
+function startWorkerProjectLoad(bytes, stageW, stageH, clearPendingImages, rebindSlotTextures, onDone) {
+    cancelWorkerProjectLoad();
+    if (!wasmModule || !bytes || bytes.length === 0) return false;
+    const getPtr = wasmModule._wasm_manager_get_project_json_ptr;
+    const getCap = wasmModule._wasm_manager_get_project_json_capacity;
+    const cap = getCap ? (getCap() >>> 0) : 1048576;
+    const bufPtr = getPtr ? (getPtr() >>> 0) : 0;
+    if (!bufPtr || bytes.length > cap) {
+        postWorkerMessage('PROJECT_LOAD_ERROR', { status: 9, gen: workerLoadGen });
+        return false;
+    }
+
+    const myGen = workerLoadGen;
+    wasmModule.HEAPU8.set(bytes, bufPtr);
+
+    const beginFn = wasmModule._wasm_manager_begin_load_project;
+    const stepFn = wasmModule._wasm_manager_step_load_project;
+    const progPtrFn = wasmModule._wasm_manager_get_load_progress_ptr;
+    if (beginFn && stepFn && bytes.length > CHUNKED_INGEST_THRESHOLD_BYTES) {
+        workerPendingLoad = { bytes, stageW, stageH, clearPendingImages, rebindSlotTextures, onDone };
+        beginFn(bytes.length >>> 0, stageW, stageH);
+        const pumpSlice = () => {
+            workerLoadTimerId = 0;
+            if (myGen !== workerLoadGen || !wasmModule) return;
+            const st = stepFn(CHUNKED_INGEST_BUDGET) >>> 0;
+            if (progPtrFn) {
+                const idx = (progPtrFn() >>> 0) >>> 2;
+                const u32 = wasmModule.HEAPU32;
+                postWorkerMessage('PROJECT_LOAD_PROGRESS', {
+                    state: u32[idx] >>> 0,
+                    processed: u32[idx + 1] >>> 0,
+                    total: u32[idx + 2] >>> 0,
+                    gen: myGen
+                });
+            }
+            if (st >= 1 && st <= 4) {
+                workerLoadTimerId = setTimeout(pumpSlice, 0);
+            } else if (st === 5) {
+                workerPendingLoad = null;
+                finalizeWorkerProjectLoad(bytes, stageW, stageH, clearPendingImages, rebindSlotTextures, onDone);
+            } else {
+                workerPendingLoad = null;
+                const status = wasmModule._wasm_manager_get_project_compile_status
+                    ? (wasmModule._wasm_manager_get_project_compile_status() >>> 0) : 1;
+                postWorkerMessage('PROJECT_LOAD_ERROR', { status, gen: myGen });
+            }
+        };
+        pumpSlice();
+        return true;
+    }
+
+    const loadFn = wasmModule._wasm_manager_load_project_json;
+    if (!loadFn) return false;
+    loadFn(bytes.length >>> 0, stageW, stageH);
+    const compileStatus = wasmModule._wasm_manager_get_project_compile_status
+        ? (wasmModule._wasm_manager_get_project_compile_status() >>> 0) : 0;
+    if (compileStatus !== 0) {
+        postWorkerMessage('PROJECT_LOAD_ERROR', { status: compileStatus, gen: myGen });
+        return false;
+    }
+    finalizeWorkerProjectLoad(bytes, stageW, stageH, clearPendingImages, rebindSlotTextures, onDone);
+    return true;
+}
+
+function reloadWorkerProjectAfterFxReg() {
+    if (!wasmModule) return;
+    // Preserve in-flight SET_PROJECT_JSON payload & callbacks if a chunked load was interrupted by FX registration
+    const src = workerPendingLoad || (lastWorkerProject && lastWorkerProject.bytes
+        ? {
+            bytes: lastWorkerProject.bytes,
+            stageW: lastWorkerProject.stageW,
+            stageH: lastWorkerProject.stageH,
+            clearPendingImages: false,
+            rebindSlotTextures: false,
+            onDone: null
+        }
+        : null);
+    if (!src || !src.bytes) return;
+    startWorkerProjectLoad(
+        src.bytes,
+        src.stageW,
+        src.stageH,
+        src.clearPendingImages,
+        src.rebindSlotTextures,
+        src.onDone
+    );
 }
 
 // 1. Initialize WebAssembly Module in Worker
@@ -1355,29 +1464,14 @@ self.onmessage = async function (e) {
             absorbWorkerAssetContext(data.baseUrl, data.rootPath, data.assetMap, data.assetFiles, data.workspaceRoot);
             if (wasmModule && data.jsonString) {
                 const bytes = _workerUtf8Encoder.encode(data.jsonString);
-                const getPtr = wasmModule._wasm_manager_get_project_json_ptr;
-                const loadFn = wasmModule._wasm_manager_load_project_json;
-                const getCap = wasmModule._wasm_manager_get_project_json_capacity;
-                const cap = getCap ? getCap() : 1048576;
-                const bufPtr = getPtr ? getPtr() : 0;
-                if (bufPtr && loadFn && bytes.length <= cap) {
-                    workerImagePending.clear();
-                    lastWorkerProject = { bytes, stageW: data.stageW || 1920, stageH: data.stageH || 1080 };
-                    wasmModule.HEAPU8.set(bytes, bufPtr);
-                    loadFn(bytes.length, lastWorkerProject.stageW, lastWorkerProject.stageH);
-                    if (wasmModule._wasm_render_set_slot_texture) {
-                        for (let s = 0; s < slotTexMap.length; ++s) {
-                            if (slotTexMap[s] !== 0) {
-                                wasmModule._wasm_render_set_slot_texture(s >>> 0, slotTexMap[s] >>> 0);
-                            }
-                        }
-                    }
-                    applyWorkerMusicScript();
-                    syncWorkerCompiledAssets();
-                    markWorkerDirty(true);
-                    requestWorkerVsync();
-                    postWorkerMessage('PROJECT_UPDATED', { length: bytes.length });
-                }
+                startWorkerProjectLoad(
+                    bytes,
+                    data.stageW || 1920,
+                    data.stageH || 1080,
+                    true,
+                    true,
+                    (len) => postWorkerMessage('PROJECT_UPDATED', { length: len })
+                );
             }
             break;
         }
@@ -1469,6 +1563,7 @@ self.onmessage = async function (e) {
             break;
         }
         case 'RESET_PROJECT': {
+            cancelWorkerProjectLoad();
             lastWorkerProject = null;
             lastWorkerMusicScript = null;
             workerCompiledItems = [];

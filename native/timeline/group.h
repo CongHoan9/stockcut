@@ -199,12 +199,12 @@ inline void sample_group_anim(
     float& outSx, float& outSy, float& outOp
 ) noexcept {
     GroupTrackBlock blk{};
-    blk.reg[0] = 0.0f;
-    blk.reg[1] = 0.0f;
-    blk.reg[2] = tr[0].z;
-    blk.reg[3] = tr[0].w;
-    blk.reg[4] = tr[1].x;
-    blk.reg[5] = baseOpacity;
+    blk.set_value<0u>(0.0f);
+    blk.set_value<1u>(0.0f);
+    blk.set_value<2u>(tr[0].z);
+    blk.set_value<3u>(tr[0].w);
+    blk.set_value<4u>(tr[1].x);
+    blk.set_value<5u>(baseOpacity);
 
     const double elapsedMs = nowMs - static_cast<double>(ga_start_ms(tr));
     const u16 head = ga_head(tr);
@@ -216,12 +216,12 @@ inline void sample_group_anim(
             tracksPool[ti].eval_direct(*kfArena, relMs, blk, nullptr, liveBass, nowSec, audio);
         }
     }
-    outDx  = blk.reg[0];
-    outDy  = blk.reg[1];
-    outRot = blk.reg[2];
-    outSx  = blk.reg[3];
-    outSy  = blk.reg[4];
-    outOp  = blk.reg[5];
+    outDx  = blk.get_value<float, 0u>();
+    outDy  = blk.get_value<float, 1u>();
+    outRot = blk.get_value<float, 2u>();
+    outSx  = blk.get_value<float, 3u>();
+    outSy  = blk.get_value<float, 4u>();
+    outOp  = blk.get_value<float, 5u>();
     const float spinSpeed = tr[1].y;
     if (spinSpeed != 0.0f && elapsedMs > 0.0) {
         outRot += spinSpeed * static_cast<float>(elapsedMs * 0.001);
@@ -462,13 +462,13 @@ struct ScopeArena {
                 if (s == gd.ownerSlot) return;
                 LeafClassifyInfo info{};
                 inspectLeaf(s, info);
-                const u64 lf = info.active.words[0];
+                const u64 lf = info.get_active_word<0u>();
                 if ((lf & LEAF_CLS_VISUAL) == 0ULL) return;
                 ++visualLeafCnt;
                 if ((lf & LEAF_CLS_SHADER) != 0ULL) anyShaderChild = true;
                 if ((lf & LEAF_CLS_CAN_PULL) == 0ULL) allLeavesPullOk = false;
                 if ((lf & LEAF_CLS_DYN_TEX) != 0ULL) ++dynTexLeafCnt;
-                const Key fKey = info.bits.words[0];
+                const Key fKey = info.get_bit_word<0u>();
                 if (fKey != 0ULL && allLeavesPullOk) {
                     bool seen = false;
                     for (u32 k = 0u; k < distinctFxCnt; ++k) {
@@ -483,7 +483,8 @@ struct ScopeArena {
                     if (boxCnt >= 32u) {
                         overlapFound = true;
                     } else {
-                        const Rect<float> bx{ info.reg[0], info.reg[1], info.reg[2], info.reg[3] };
+                        const Vec4f r = info.get_value<Vec4f, 0u>();
+                        const Rect<float> bx{ r.x, r.y, r.z, r.w };
                         for (u32 bi = 0u; bi < boxCnt; ++bi) {
                             const Rect<float>& o = sampleBoxes[bi];
                             if (bx.x0 < o.x1 && bx.x1 > o.x0 && bx.y0 < o.y1 && bx.y1 > o.y0) {

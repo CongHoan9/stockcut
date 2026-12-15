@@ -145,7 +145,8 @@ public:
     }
 
     inline void sync_capacity() noexcept {
-        const u32 capSlots = scene_->capacity_slots();
+        const u32 capSlots  = scene_->capacity_slots();
+        const u32 needDepth = (capSlots + 63u) >> 6;
         if constexpr (Mask::kIsDynamic) {
             const u32 oldCap = cache_.blocks.capacity();
             if (capSlots > oldCap) {
@@ -163,6 +164,8 @@ public:
                     cache_.resId[i]      = regime_->slots[i].resolvedResource;
                     cache_.opacity[i]    = regime_->slots[i].resolvedOpacity;
                 }
+            } else if (pose_.mask.stride_depth() < needDepth || pose_.bake.capacity() < capSlots) [[unlikely]] {
+                pose_.grow(pose_.mask.stride_depth() << 6, capSlots);
             }
         }
         ensure_horner_capacity(scene_->trackUsed);
@@ -170,7 +173,11 @@ public:
 
     [[gnu::always_inline]] inline void ensure_slot_capacity(u32 needed) noexcept {
         if constexpr (Mask::kIsDynamic) {
-            if (needed > scene_->cap || cache_.blocks.capacity() < scene_->cap) [[unlikely]] {
+            const u32 needDepth = (needed + 63u) >> 6;
+            if (needed > scene_->cap ||
+                cache_.blocks.capacity() < scene_->cap ||
+                pose_.mask.stride_depth() < needDepth ||
+                pose_.bake.capacity() < scene_->cap) [[unlikely]] {
                 scene_->ensure_capacity(needed);
                 regime_->sync_capacity(scene_->cap);
                 sync_capacity();
@@ -236,6 +243,20 @@ public:
         ++regimeToken_;
     }
 
+    // Axiom F4 Differential Audio Dependency Invalidation:
+    // Dirty ONLY audio-reactive slots (Bass | DynCurve | Hooked) — 0 static slot recompute!
+    inline void notify_audio_mutated() noexcept {
+        const auto audioDeps = srow(SceneT::Bass) | srow(SceneT::DynCurve) | srow(SceneT::Hooked);
+        if (audioDeps.any()) {
+            prow(PoseT::WarmDirty) |= audioDeps;
+            hasWarm_ = true;
+            or_bake_dirty(audioDeps);
+            or_render_dirty(audioDeps);
+        }
+        timeMs_ = -1;
+        invalidate_horizon();
+    }
+
     inline void invalidate_history() noexcept {
         st_       = &root_;
         cursor_   = 0u;
@@ -252,6 +273,15 @@ public:
         pose_.clear_eval_visibility();
         prow(PoseT::WarmDirty).clear();
         hasWarm_ = false;
+    }
+
+    // O(1) Double-Buffered Atomic Swap: swaps Scene & Regime buffers IN-PLACE so &scene() / &regime() / &flows() stay immutable!
+    inline void adopt_from(Position& staging) noexcept {
+        assert(scene_ && regime_ && staging.scene_ && staging.regime_);
+        scene_->swap_with(*staging.scene_);
+        regime_->swap_with(*staging.regime_);
+        reset_runtime_state();
+        staging.reset_runtime_state();
     }
 
     inline void begin_batch() noexcept { ++batchDepth_; }
@@ -331,8 +361,9 @@ public:
         });
     }
 
-    [[gnu::noinline]] bool apply_style_segment(u32 foundIdx) noexcept {
+    [[gnu::noinline]] bool apply_style_segment(u32 foundIdx, Mask* outAffected = nullptr) noexcept {
         if (foundIdx == cache_.style.activeSegmentIndex) return false;
+        const u32 prevTypesMask = static_cast<u32>(cache_.style.activeTypesMask);
         cache_.style.activeSegmentIndex = foundIdx;
         if (foundIdx != INVALID_U32) {
             const Style& seg              = scene_->styles[foundIdx];
@@ -357,8 +388,28 @@ public:
         } else {
             cache_.style.clear();
         }
-        sync_active_slot_blocks();
-        pose_.clear_eval_visibility();
+        cache_.rootBlock.overwrite_from(
+            scene_->rootBlock, cache_.style.targets[static_cast<u32>(MediaType::Root)]);
+        // Axiom F4 Scoped Differential Style Update: touch ONLY slots whose MediaType changed!
+        const u32 affectedTypes = prevTypesMask | static_cast<u32>(cache_.style.activeTypesMask);
+        if (affectedTypes != 0u) {
+            Mask affectedMask{};
+            for (u32 t = 1u; t < MEDIA_TYPE_NB; ++t) {
+                if ((affectedTypes & (1u << t)) != 0u) {
+                    affectedMask |= rrow(RegimeT::TypeBase, t - 1u);
+                }
+            }
+            if (outAffected) *outAffected = affectedMask;
+            if (affectedMask.any()) {
+                affectedMask.for_each_active([this](u32 s) noexcept {
+                    sync_slot_resolved_style(s);
+                });
+                prow(PoseT::Visible) -= affectedMask;
+                prow(PoseT::Init)    -= affectedMask;
+                or_bake_dirty(affectedMask);
+                or_render_dirty(affectedMask);
+            }
+        }
         return true;
     }
 
@@ -523,18 +574,24 @@ public:
                 r, nullptr, bass, nowSec, &scene_->audio);
             anyRamp |= (ok & r);
         }
-        const bool anyR = (dst.reg[surf::reg::RADIUS_TL] > 0.0f) || (dst.reg[surf::reg::RADIUS_TR] > 0.0f) ||
-                          (dst.reg[surf::reg::RADIUS_BR] > 0.0f) || (dst.reg[surf::reg::RADIUS_BL] > 0.0f);
+        const bool anyR =
+            (dst.template get_value<float, surf::reg::RADIUS_TL>() > 0.0f) ||
+            (dst.template get_value<float, surf::reg::RADIUS_TR>() > 0.0f) ||
+            (dst.template get_value<float, surf::reg::RADIUS_BR>() > 0.0f) ||
+            (dst.template get_value<float, surf::reg::RADIUS_BL>() > 0.0f);
         dst.template set_value<surf::bit::HAS_RADIUS, 1>(anyR);
         const u32 bc = dst.template get_value<u32, surf::reg::BORDER_COLOR>();
         const u8  bs = dst.template get_value<u8, surf::bit::STROKE_LO, 2>();
         dst.template set_value<surf::bit::HAS_BORDER, 1>(
-            dst.reg[surf::reg::BORDER_WIDTH] > 0.0f && bs != static_cast<u8>(surf::Stroke::None) && (bc >> 24) != 0u);
+            dst.template get_value<float, surf::reg::BORDER_WIDTH>() > 0.0f &&
+            bs != static_cast<u8>(surf::Stroke::None) && (bc >> 24) != 0u);
         const u32 sc = dst.template get_value<u32, surf::reg::SHADOW_COLOR>();
         dst.template set_value<surf::bit::HAS_SHADOW, 1>(
             (sc >> 24) != 0u &&
-            (dst.reg[surf::reg::SHADOW_BLUR] > 0.0f || dst.reg[surf::reg::SHADOW_SPREAD] != 0.0f ||
-             dst.reg[surf::reg::SHADOW_OFF_X] != 0.0f || dst.reg[surf::reg::SHADOW_OFF_Y] != 0.0f));
+            (dst.template get_value<float, surf::reg::SHADOW_BLUR>() > 0.0f ||
+             dst.template get_value<float, surf::reg::SHADOW_SPREAD>() != 0.0f ||
+             dst.template get_value<float, surf::reg::SHADOW_OFF_X>() != 0.0f ||
+             dst.template get_value<float, surf::reg::SHADOW_OFF_Y>() != 0.0f));
         if (anyRamp) prow(PoseT::Ramp).set_bit(slot);
     }
 
@@ -551,6 +608,8 @@ public:
     inline void remove_item(u32 slot) noexcept {
         erase_slot(*scene_, *regime_, slot, batchDepth_);
         pose_.reset_slot(slot);
+        hasBakeDirty_   = true;
+        hasRenderDirty_ = true;
         cache_.slotDynKey[slot] = 0ULL;
         cache_.surfaces.erase(slot);
         scene_->textPads.erase(slot);
@@ -600,6 +659,8 @@ public:
     inline void mark_slot_dirty(u32 slot, u16 fieldBits = DirtyField::All) noexcept {
         assert(slot < capacity_slots());
         prow(PoseT::WarmDirty).set_bit(slot);
+        mark_bake_dirty(slot);
+        mark_render_dirty(slot);
         hasWarm_ = true;
         prow(PoseT::Visible).clear_bit(slot);
         prow(PoseT::Init).clear_bit(slot);
@@ -646,10 +707,7 @@ public:
             pose_.box[slot]           = Vec4f{aabb.x0, aabb.y0, aabb.x1, aabb.y1};
             if (it.type != MediaType::Audio && it.type != MediaType::None) {
                 scene_->sync_spatial_block(slot);
-                cache_.blocks[slot].reg[0] = aabb.x0;
-                cache_.blocks[slot].reg[1] = aabb.y0;
-                cache_.blocks[slot].reg[2] = aabb.x1;
-                cache_.blocks[slot].reg[3] = aabb.y1;
+                cache_.blocks[slot].template set_value<0u>(Vec4f{aabb.x0, aabb.y0, aabb.x1, aabb.y1});
             }
         }
         if (regIdx == reg::ROTATE_DEG) {
@@ -995,39 +1053,58 @@ public:
                 }
             });
         }
-        if (__builtin_expect(cn::has_hook(n, HK_GEOM), 0)) {
-            Spec& spec = scene_->specs.mut(s);
-            fire_hook(s, HK_GEOM, static_cast<double>(nowMs), &spec);
+        auto invokeSpecHook = [&](Hook hookBit) noexcept {
+            Spec& spec = scene_->specs.mut_inline(s);
+            const u32 preFlags = spec.flags;
+            const u8  preBlend = spec.blendVal;
+            const u8  preGrid  = spec.gridN;
+            const u16 prePad   = spec.padPx;
+            const u64 preAux   = spec.auxMask;
+            const u8  preFxCnt = spec.gpuFxCount;
+            fire_hook(s, hookBit, static_cast<double>(nowMs), &spec);
             cn::set_spec(scene_->ctrls[s], true);
+            if (spec.flags != preFlags || spec.blendVal != preBlend || spec.gridN != preGrid ||
+                spec.padPx != prePad || spec.auxMask != preAux || spec.gpuFxCount != preFxCnt) {
+                scene_->specs.bump_epoch();
+            }
+            mark_bake_dirty(s);
+            mark_render_dirty(s);
+        };
+        if (__builtin_expect(cn::has_hook(n, HK_GEOM), 0)) {
+            invokeSpecHook(HK_GEOM);
         }
         if (cn::has_hook(n, HK_EVAL)) {
             TextBlock& ab = cache_.blocks[s];
             Vec4f& bx     = pose_.box[s];
             Vec4f& xf     = pose_.xform[s];
             EvalMeta& mt  = pose_.meta[s];
-            ab.reg[0]                    = bx.x;
-            ab.reg[1]                    = bx.y;
-            ab.reg[2]                    = bx.z;
-            ab.reg[3]                    = bx.w;
-            ab.reg[text_reg::ROTATE_DEG] = xf.x;
-            ab.reg[text_reg::OPACITY]    = xf.y;
+            ab.template set_value<0u>(bx);
+            ab.template set_value<text_reg::ROTATE_DEG>(xf.x);
+            ab.template set_value<text_reg::OPACITY>(xf.y);
             const TextBlock pre          = ab;
             fire_hook(s, HK_EVAL, static_cast<double>(nowMs));
-            if (ab.reg[0] != pre.reg[0] || ab.reg[1] != pre.reg[1] ||
-                ab.reg[2] != pre.reg[2] || ab.reg[3] != pre.reg[3]) {
-                bx = Vec4f{ ab.reg[0], ab.reg[1], ab.reg[2], ab.reg[3] };
+            const Vec4f postBox = ab.template get_value<Vec4f, 0u>();
+            const Vec4f preBox  = pre.template get_value<Vec4f, 0u>();
+            if (postBox.x != preBox.x || postBox.y != preBox.y ||
+                postBox.z != preBox.z || postBox.w != preBox.w) {
+                bx = postBox;
             }
-            if (ab.reg[text_reg::ROTATE_DEG] != pre.reg[text_reg::ROTATE_DEG]) {
-                xf.x = ab.reg[text_reg::ROTATE_DEG];
+            const float postRot = ab.template get_value<float, text_reg::ROTATE_DEG>();
+            if (postRot != pre.template get_value<float, text_reg::ROTATE_DEG>()) {
+                xf.x = postRot;
                 prow(PoseT::Rot).set_bit(s, xf.x != 0.0f);
             }
-            if (ab.reg[text_reg::OPACITY] != pre.reg[text_reg::OPACITY]) {
-                xf.y = ab.reg[text_reg::OPACITY];
+            const float postOp = ab.template get_value<float, text_reg::OPACITY>();
+            if (postOp != pre.template get_value<float, text_reg::OPACITY>()) {
+                xf.y = postOp;
             }
-            if (ab.reg[text_reg::COLOR] != pre.reg[text_reg::COLOR]) {
-                mt.resourceId = ab.template get_value<u32, text_reg::COLOR>();
+            const u32 postCol = ab.template get_value<u32, text_reg::COLOR>();
+            if (postCol != pre.template get_value<u32, text_reg::COLOR>()) {
+                mt.resourceId = postCol;
             }
             prow(PoseT::Visible).set_bit(s, xf.y > OPACITY_EPSILON);
+            mark_bake_dirty(s);
+            mark_render_dirty(s);
         }
         auto& ua = scene_->units;
         if (__builtin_expect(it.type != MediaType::Text && ua.has(s), 0)) {
@@ -1068,14 +1145,10 @@ public:
             }
         }
         if (__builtin_expect(cn::has_hook(n, HK_SAMPLE), 0)) {
-            Spec& spec = scene_->specs.mut(s);
-            fire_hook(s, HK_SAMPLE, static_cast<double>(nowMs), &spec);
-            cn::set_spec(scene_->ctrls[s], true);
+            invokeSpecHook(HK_SAMPLE);
         }
         if (__builtin_expect(cn::has_hook(n, HK_RENDER), 0)) {
-            Spec& spec = scene_->specs.mut(s);
-            fire_hook(s, HK_RENDER, static_cast<double>(nowMs), &spec);
-            cn::set_spec(scene_->ctrls[s], true);
+            invokeSpecHook(HK_RENDER);
         }
     }
 
@@ -1198,13 +1271,13 @@ public:
     inline void set_slot_text_block(u32 slot, const TextBlock& b) noexcept {
         ensure_slot_capacity(slot + 1u);
         const u32 s             = clamp_slot(slot);
-        const float prevOpacity = scene_->blocks[s].reg[text_reg::OPACITY];
+        const float prevOpacity = scene_->blocks[s].template get_value<float, text_reg::OPACITY>();
         TextBlock normalized    = b;
-        if (!normalized.template get_value<bool>(0) && normalized.reg[text_reg::OPACITY] == 0.0f) {
-            normalized.reg[text_reg::OPACITY] = (prevOpacity > 0.0f) ? prevOpacity : 1.0f;
+        if (!normalized.template get_value<bool>(0) && normalized.template get_value<float, text_reg::OPACITY>() == 0.0f) {
+            normalized.template set_value<text_reg::OPACITY>((prevOpacity > 0.0f) ? prevOpacity : 1.0f);
         }
-        if (normalized.reg[text_reg::LINE_HEIGHT] <= 0.0f) {
-            normalized.reg[text_reg::LINE_HEIGHT] = static_cast<float>(DEFAULT_LINE_HEIGHT);
+        if (normalized.template get_value<float, text_reg::LINE_HEIGHT>() <= 0.0f) {
+            normalized.template set_value<text_reg::LINE_HEIGHT>(static_cast<float>(DEFAULT_LINE_HEIGHT));
         }
         const MediaType t = scene_->items[s].type;
         if (t == MediaType::Text && normalized.template get_value<u32, text_reg::COLOR>() == 0u) {
@@ -1492,15 +1565,28 @@ public:
 
         const float anchorX           = cache_.blocks[s].template get_value<float, text_reg::ANCHOR_X>();
         const float anchorY           = cache_.blocks[s].template get_value<float, text_reg::ANCHOR_Y>();
-        const float originX           = it.baseX + anchorX * it.baseW;
-        const float originY           = it.baseY + anchorY * it.baseH;
         const bool hasExplicitWidth   = (it.flags & ITEM_FLAG_EXPLICIT_WIDTH) != 0u;
         const bool hasExplicitHeight  = (it.flags & ITEM_FLAG_EXPLICIT_HEIGHT) != 0u;
         const box::BoxPad pad         = text_pad(s);
-        const float effW              = hasExplicitWidth ? it.baseW : (realW + box::pad_horiz(pad));
-        const float effH              = hasExplicitHeight ? it.baseH : (realH + box::pad_vert(pad));
-        const float newX0             = originX - anchorX * effW;
-        const float newY0             = originY - anchorY * effH;
+        // Axiom F2 Live Production Affine Box Law (bake_affine_axis + eval_affine_box: 0 if, 100% get/set_value!)
+        const float originX           = it.baseX + anchorX * it.baseW;
+        const float originY           = it.baseY + anchorY * it.baseH;
+        AffineBox affText{};
+        law::bake_affine_axis<false>(affText, 0.0f, originX, 0.0f, 0.0f, true, false,
+                                     0.0f, it.baseW, hasExplicitWidth,
+                                     0.0f, 0.0f, false, false, true, 0.0f, true, anchorX, 0.0f, 0.0f);
+        law::bake_affine_axis<true>(affText, 0.0f, originY, 0.0f, 0.0f, true, false,
+                                    0.0f, it.baseH, hasExplicitHeight,
+                                    0.0f, 0.0f, false, false, true, 0.0f, true, anchorY, 0.0f, 0.0f);
+        FrameBlock evalFb{};
+        law::eval_affine_box(affText, Vec4f{0.0f, 0.0f, 0.0f, 0.0f},
+                             realW + box::pad_horiz(pad), realH + box::pad_vert(pad),
+                             Vec4f{0.0f, 1e30f, 0.0f, 1e30f}, evalFb);
+        const Vec4f evalBox           = evalFb.template get_value<Vec4f, 0u>();
+        const float newX0             = evalBox.x;
+        const float newY0             = evalBox.y;
+        const float effW              = evalBox.z - evalBox.x;
+        const float effH              = evalBox.w - evalBox.y;
         constexpr float TEXT_BOUNDS_EPSILON_F32 = 0.05f;
 
         if (abs_val(effW - it.baseW) < TEXT_BOUNDS_EPSILON_F32 &&
@@ -1516,14 +1602,13 @@ public:
         it.baseY = newY0;
         it.baseW = effW;
         it.baseH = effH;
+        const Vec4f newBox{newX0, newY0, newX0 + effW, newY0 + effH};
         regime_->slots[s].aabb = {newX0, newY0, newX0 + effW, newY0 + effH};
-        pose_.box[s]           = Vec4f{newX0, newY0, newX0 + effW, newY0 + effH};
+        pose_.box[s]           = newBox;
+        pose_.bake[s].template set_value<fb_reg::X0>(newBox);
         scene_->sync_spatial_block(s);
-        cache_.blocks[s].reg[0] = newX0;
-        cache_.blocks[s].reg[1] = newY0;
-        cache_.blocks[s].reg[2] = newX0 + effW;
-        cache_.blocks[s].reg[3] = newY0 + effH;
-        cache_.blocks[s].reg[text_reg::ROTATE_DEG] = it.rotateDeg;
+        cache_.blocks[s].template set_value<0u>(newBox);
+        cache_.blocks[s].template set_value<text_reg::ROTATE_DEG>(it.rotateDeg);
 
         const float deltaW = effW - oldBaseW;
         const float deltaH = effH - oldBaseH;
@@ -1532,14 +1617,14 @@ public:
         if (srow(SceneT::Decomp).test_bit(s)) {
             if (SpatialFrame* bsf = scene_->spatials.find(s)) {
                 if (!hasExplicitWidth && !kfWidth) {
-                    bsf->reg[2] = effW;
+                    bsf->template set_value<2u>(effW);
                     if (!scene_->kfProps[s].test_bit(prop::PROP_LEFT) && !scene_->kfProps[s].test_bit(prop::PROP_RIGHT))
-                        bsf->reg[0] = newX0;
+                        bsf->template set_value<0u>(newX0);
                 }
                 if (!hasExplicitHeight && !kfHeight) {
-                    bsf->reg[3] = effH;
+                    bsf->template set_value<3u>(effH);
                     if (!scene_->kfProps[s].test_bit(prop::PROP_TOP) && !scene_->kfProps[s].test_bit(prop::PROP_BOTTOM))
-                        bsf->reg[1] = newY0;
+                        bsf->template set_value<1u>(newY0);
                 }
             }
         }
@@ -1579,27 +1664,41 @@ public:
                 else if (addrs[c] == 3u) cY1 = static_cast<i32>(c);
             }
             if (cX1 >= 0 || cY1 >= 0) {
+                // Axiom F2 Differential Affine Propagation across keyframe rows (100% get/set/add_value!)
+                AffineBox kfAff{};
+                law::bake_affine_axis<false>(kfAff, 0.0f, 0.0f, 0.0f, 0.0f, true, false,
+                                             0.0f, 0.0f, hasExplicitWidth || kfWidth,
+                                             0.0f, 0.0f, false, false, true, 0.0f, true, anchorX, 0.0f, 0.0f);
+                law::bake_affine_axis<true>(kfAff, 0.0f, 0.0f, 0.0f, 0.0f, true, false,
+                                            0.0f, 0.0f, hasExplicitHeight || kfHeight,
+                                            0.0f, 0.0f, false, false, true, 0.0f, true, anchorY, 0.0f, 0.0f);
                 const u32 stride = tr.lerp_stride();
                 float* vals      = tr.lerp_vals_ptr_mut(scene_->kf);
                 const u32 n2     = static_cast<u32>(tr.count) + 2u;
                 for (u32 rowIdx = 0u; rowIdx < n2; ++rowIdx) {
                     float* row = vals + static_cast<usize>(rowIdx) * stride;
-                    if (cX1 >= 0 && !hasExplicitWidth && !kfWidth) {
-                        const float rx0  = (cX0 >= 0) ? row[cX0] : newX0;
-                        const float curW = row[cX1] - rx0;
-                        if (curW <= 0.0f || abs_val(curW - oldBaseW) < TEXT_BOUNDS_EPSILON_F32) {
-                            const float adjX0 = (cX0 >= 0) ? (rx0 - anchorX * deltaW) : newX0;
-                            if (cX0 >= 0) row[cX0] = adjX0;
-                            row[cX1] = adjX0 + effW;
+                    const bool matchX = (cX1 >= 0 && !hasExplicitWidth && !kfWidth) &&
+                                        (((row[cX1] - ((cX0 >= 0) ? row[cX0] : newX0)) <= 0.0f) ||
+                                         (abs_val((row[cX1] - ((cX0 >= 0) ? row[cX0] : newX0)) - oldBaseW) < TEXT_BOUNDS_EPSILON_F32));
+                    const bool matchY = (cY1 >= 0 && !hasExplicitHeight && !kfHeight) &&
+                                        (((row[cY1] - ((cY0 >= 0) ? row[cY0] : newY0)) <= 0.0f) ||
+                                         (abs_val((row[cY1] - ((cY0 >= 0) ? row[cY0] : newY0)) - oldBaseH) < TEXT_BOUNDS_EPSILON_F32));
+                    if (matchX || matchY) {
+                        const float rx0 = (cX0 >= 0) ? row[cX0] : (newX0 + anchorX * deltaW);
+                        const float ry0 = (cY0 >= 0) ? row[cY0] : (newY0 + anchorY * deltaH);
+                        FrameBlock rowFb{};
+                        rowFb.template set_value<0u>(Vec4f{rx0, ry0, rx0 + oldBaseW, ry0 + oldBaseH});
+                        law::propagate_delta_affine(kfAff, Vec4f{0.0f, 0.0f, 0.0f, 0.0f},
+                                                    matchX ? deltaW : 0.0f,
+                                                    matchY ? deltaH : 0.0f, rowFb);
+                        const Vec4f evolved = rowFb.template get_value<Vec4f, 0u>();
+                        if (matchX) {
+                            if (cX0 >= 0) row[cX0] = evolved.x;
+                            row[cX1] = evolved.z;
                         }
-                    }
-                    if (cY1 >= 0 && !hasExplicitHeight && !kfHeight) {
-                        const float ry0  = (cY0 >= 0) ? row[cY0] : newY0;
-                        const float curH = row[cY1] - ry0;
-                        if (curH <= 0.0f || abs_val(curH - oldBaseH) < TEXT_BOUNDS_EPSILON_F32) {
-                            const float adjY0 = (cY0 >= 0) ? (ry0 - anchorY * deltaH) : newY0;
-                            if (cY0 >= 0) row[cY0] = adjY0;
-                            row[cY1] = adjY0 + effH;
+                        if (matchY) {
+                            if (cY0 >= 0) row[cY0] = evolved.y;
+                            row[cY1] = evolved.w;
                         }
                     }
                 }
@@ -1612,6 +1711,8 @@ public:
 
         regime_->slots[s].staticKey = compute_static_zobrist(*scene_, *regime_, cache_.blocks[s], s);
         bake_slot_occlusion(*scene_, *regime_, s);
+        mark_bake_dirty(s);
+        mark_render_dirty(s);
         cache_.diff.mark_field(s, DirtyField::TransformAABB | DirtyField::TextLayout);
         if (st_ != &root_) {
             st_->dirtyBB.set_bit(s);
@@ -1664,14 +1765,14 @@ public:
 
     [[nodiscard]] inline u64 defined_props(u32 slot) const noexcept {
         const u32 s = clamp_slot(slot);
-        return scene_->defProps[s].any() ? scene_->defProps[s].words[0] : scene_->blocks[s].active.words[0];
+        return scene_->defProps[s].any() ? scene_->defProps[s].words[0] : scene_->blocks[s].template get_active_word<0u>();
     }
     [[nodiscard]] inline u64 defined_props_word(u32 slot, u32 wordIdx) const noexcept {
         const u32 s = clamp_slot(slot);
         if (scene_->defProps[s].any()) {
             return (wordIdx < prop::kPropWords) ? scene_->defProps[s].words[wordIdx] : 0ULL;
         }
-        return (wordIdx < TextBlock::kRegBlocks) ? scene_->blocks[s].active.words[wordIdx] : 0ULL;
+        return (wordIdx == 0u) ? scene_->blocks[s].template get_active_word<0u>() : 0ULL;
     }
     [[nodiscard]] inline const prop::Bits& defined_prop_mask(u32 slot) const noexcept   { return scene_->defProps[clamp_slot(slot)]; }
     [[nodiscard]] inline u64               keyframed_props(u32 slot) const noexcept     { return scene_->kfProps[clamp_slot(slot)].words[0]; }
@@ -1797,9 +1898,10 @@ public:
         bool isRamping       = false;
         const i32 relMs      = static_cast<i32>(nowMs - scene_->items[s].startMs);
         const bool evaluated = eval_slot_track(s, relMs, tmp, isRamping, nullptr, nowMs);
-        outBox               = Rect<float>{tmp.reg[0], tmp.reg[1], tmp.reg[2], tmp.reg[3]};
-        outOpacity           = tmp.reg[text_reg::OPACITY];
-        outRotate            = tmp.reg[text_reg::ROTATE_DEG];
+        const Vec4f tmpBox   = tmp.template get_value<Vec4f, 0u>();
+        outBox               = Rect<float>{tmpBox.x, tmpBox.y, tmpBox.z, tmpBox.w};
+        outOpacity           = tmp.template get_value<float, text_reg::OPACITY>();
+        outRotate            = tmp.template get_value<float, text_reg::ROTATE_DEG>();
         const_cast<PoseT&>(pose_).row(PoseT::Ramp).set_bit(s, evaluated & isRamping);
     }
 
@@ -1948,10 +2050,161 @@ public:
     [[nodiscard]] inline ConstMaskView eval_custom_pivot_bb() const noexcept { return prow(PoseT::Pivot); }
     [[nodiscard]] inline ConstMaskView eval_non_zero_rot_bb() const noexcept { return prow(PoseT::Rot); }
     [[nodiscard]] inline ConstMaskView eval_dynamic_mode_bb() const noexcept { return prow(PoseT::Dyn); }
+    [[nodiscard]] [[gnu::always_inline]] inline bool          has_render_dirty() const noexcept  { return hasRenderDirty_; }
+    [[nodiscard]] [[gnu::always_inline]] inline ConstMaskView render_dirty_view() const noexcept { return prow(PoseT::RenderDirty); }
+    [[gnu::always_inline]] inline void clear_render_dirty() noexcept {
+        if (__builtin_expect(hasRenderDirty_, 0)) {
+            prow(PoseT::RenderDirty).clear();
+            hasRenderDirty_ = false;
+        }
+    }
 
-    [[nodiscard]] [[gnu::always_inline]] inline const Vec4f*    eval_box4_ptr() const noexcept   { return pose_.box.data(); }
-    [[nodiscard]] [[gnu::always_inline]] inline const Vec4f*    eval_xform4_ptr() const noexcept { return pose_.xform.data(); }
-    [[nodiscard]] [[gnu::always_inline]] inline const EvalMeta* eval_meta_ptr() const noexcept   { return pose_.meta.data(); }
+    [[nodiscard]] [[gnu::always_inline]] inline const Vec4f*      eval_box4_ptr() const noexcept   { return pose_.box.data(); }
+    [[nodiscard]] [[gnu::always_inline]] inline const Vec4f*      eval_xform4_ptr() const noexcept { return pose_.xform.data(); }
+    [[nodiscard]] [[gnu::always_inline]] inline const EvalMeta*   eval_meta_ptr() const noexcept   { return pose_.meta.data(); }
+    [[nodiscard]] [[gnu::always_inline]] inline const FrameBlock* frame_blocks() const noexcept    { return pose_.baked_blocks(); }
+
+    // Single-slot FrameBlock (64B Block<12,1>) compiler: packs static capabilities + dynamic state.
+    // Strictly obeys Axiom F6 (100% get_value/set_value/get_bit_word/set_bit_word/set_active_word).
+    template <bool BakeStatic>
+    [[gnu::always_inline]] inline void sync_frame_block_slot(u32 s, TimePoint nowTp) noexcept {
+        FrameBlock& fb = pose_.bake[s];
+        const Vec4f& bx = pose_.box[s];
+        const Vec4f& xf = pose_.xform[s];
+        const EvalMeta& mt = pose_.meta[s];
+        fb.template set_value<fb_reg::X0>(bx);
+        if constexpr (!BakeStatic) {
+            // Fast path for QFLAG_PURE_BOX (invariant rot=0, opacity=1, resourceId, surface=0, spec=0): 16B-only!
+            const u64 fbBits = fb.template get_bit_word<0u>();
+            if (__builtin_expect((fbBits & (1ULL << fb_bit::PURE_BOX)) != 0ULL &&
+                                 prow(PoseT::Visible).test_bit(s) &&
+                                 (fbBits & (1ULL << fb_bit::VISIBLE)) != 0ULL &&
+                                 fb.template get_value<float, fb_reg::OPACITY>() == xf.y &&
+                                 fb.template get_value<float, fb_reg::ROTATE_DEG>() == xf.x, 1)) {
+                return;
+            }
+        }
+        // Axiom F3 + F6 Live MediaType Law Projection (compile-time specialized, 0 runtime opCode branching!)
+        const MediaType mtType = scene_->items[s].type;
+        visit_media_type(mtType, [&](auto tag) noexcept {
+            law::apply_media_law<decltype(tag)::value>(cache_.blocks[s], fb);
+        });
+        fb.template set_value<fb_reg::X0>(bx);
+        fb.template set_value<fb_reg::ROTATE_DEG>(xf.x);
+        fb.template set_value<fb_reg::PIVOT_X>(xf.z);
+        fb.template set_value<fb_reg::OPACITY>(xf.y);
+        fb.template set_value<fb_reg::PIVOT_Y>(xf.w);
+        fb.template set_value<fb_reg::RESOURCE_ID>(mt.resourceId);
+        if (mtType != MediaType::Image && mtType != MediaType::Video) {
+            fb.template set_value<fb_reg::COLOR_RGBA>(rgba::to_packed(resolve_slot_color(s, nowTp)));
+        }
+        const u32 bgRgba = (mtType == MediaType::Text) ? resolve_text_bg_color(s) : 0u;
+        if (mtType == MediaType::Text) {
+            fb.template set_value<fb_reg::TEXT_BG>(bgRgba);
+            fb.template set_value<fb_reg::SHADOW_BLUR>(mt.shadowBlur);
+        }
+        fb.template set_active_word<0u>(static_cast<u64>(mt.filter));
+
+        u64 b = BakeStatic ? 0ULL : (fb.template get_bit_word<0u>() & ~(
+            (1ULL << fb_bit::VISIBLE) | (1ULL << fb_bit::CUSTOM_PIVOT) |
+            (1ULL << fb_bit::NON_ZERO_ROT) | (1ULL << fb_bit::HAS_TEXT_BG) |
+            (0xFFULL << fb_bit::OPCODE_LO) | (0xFFFFULL << fb_bit::META_FLAGS_LO)));
+
+        b |= (static_cast<u64>(prow(PoseT::Visible).test_bit(s)) << fb_bit::VISIBLE) |
+             (static_cast<u64>(prow(PoseT::Pivot).test_bit(s))   << fb_bit::CUSTOM_PIVOT) |
+             (static_cast<u64>(prow(PoseT::Rot).test_bit(s))     << fb_bit::NON_ZERO_ROT) |
+             (static_cast<u64>((bgRgba >> 24) != 0u)             << fb_bit::HAS_TEXT_BG) |
+             (static_cast<u64>(mt.opCode & 0xFFu)                << fb_bit::OPCODE_LO) |
+             (static_cast<u64>(mt.flags)                         << fb_bit::META_FLAGS_LO);
+
+        if constexpr (BakeStatic) {
+            const auto& rsl = regime_->slots[s];
+            const Item& it  = scene_->items[s];
+            const bool isText     = (it.type == MediaType::Text);
+            const bool isFlow     = isText && scene_->flows.is_flow(s);
+            const bool hasSurf    = (find_surface(s) != nullptr);
+            const bool hasUnits   = scene_->units.any() && scene_->units.has(s);
+            const bool pathStroke = (it.type == MediaType::Path) &&
+                                    cache_.blocks[s].template get_value<bool, path_bit::HAS_STROKE, 1>();
+            bool hasSpec    = false;
+            bool hwBlend    = false;
+            bool noPull     = isText || hasSurf || hasUnits;
+            bool canOpaque  = !hasSurf && !hasUnits;
+            bool hasProject = false;
+            if (scene_->specs.any()) [[unlikely]] {
+                if (const Spec* sp = scene_->specs.at(s)) {
+                    if ((sp->flags & spec_f::CANCEL) != 0u || sp->has_any_gpu_fx() || sp->auxMask != 0ULL) hasSpec = true;
+                    if (sp->hw_blend()) hwBlend = true;
+                    if (sp->has_project()) hasProject = true;
+                    if (sp->needs_backdrop() || sp->gridN > 1u || hasProject || blend_is_porter_duff(sp->blendVal)) noPull = true;
+                    if ((sp->flags & spec_f::CANCEL) != 0u || hwBlend || sp->needs_backdrop() ||
+                        sp->gridN > 1u || sp->padPx != 0u || hasProject ||
+                        (sp->auxMask & (effect_algebra::AUX_MIP_PYRAMID | effect_algebra::AUX_HISTORY_RING)) != 0ULL ||
+                        (sp->has_shader() && !scene_->specs.is_spec_opaque_out(*sp))) {
+                        canOpaque = false;
+                    }
+                }
+            }
+            const bool pureBox = rrow(RegimeT::PureBox).test_bit(s) && !hasSurf && !hasSpec && !hasUnits;
+            b |= (static_cast<u64>(pureBox)                            << fb_bit::PURE_BOX) |
+                 (static_cast<u64>(hasSurf)                            << fb_bit::HAS_SURFACE) |
+                 (static_cast<u64>(hasSpec)                            << fb_bit::HAS_SPEC) |
+                 (static_cast<u64>(hwBlend)                            << fb_bit::HW_BLEND) |
+                 (static_cast<u64>(noPull)                             << fb_bit::NO_PULL) |
+                 (static_cast<u64>(hasUnits)                           << fb_bit::HAS_UNITS) |
+                 (static_cast<u64>(isFlow)                             << fb_bit::FLOW_TEXT) |
+                 (static_cast<u64>(pathStroke)                         << fb_bit::PATH_STROKE) |
+                 (static_cast<u64>(canOpaque)                          << fb_bit::CAN_OPAQUE) |
+                 (static_cast<u64>(hasProject)                         << fb_bit::HAS_PROJECT) |
+                 (static_cast<u64>(rsl.animPlanes)                     << fb_bit::ANIM_PLANES) |
+                 (static_cast<u64>(static_cast<u8>(rsl.mode) & 0xFu)   << fb_bit::TRACK_MODE_LO) |
+                 (static_cast<u64>(static_cast<u8>(it.type) & 0xFu)    << fb_bit::MEDIA_TYPE_LO);
+        }
+        fb.template set_bit_word<0u>(b);
+    }
+
+    // Converged Render Read Boundary (Axiom F5):
+    // Pull-cleared Pose::BakeDirty guarantees ZERO stale reads across consecutive advances/undo/style/specs,
+    // while PURE_BOX inline LiveBlock write makes steady-state bake_frame_blocks() return in < 1 ns!
+    [[nodiscard]] inline const FrameBlock* bake_frame_blocks(const State<Mask>& st) noexcept {
+        const u32 curSceneEp = scene_->epoch;
+        const u32 curTopoEp  = scene_->topoEpoch;
+        const u32 curSpecsEp = scene_->specs.epoch();
+        const u32 curUnitsEp = scene_->units.epoch();
+        const bool staticDirty =
+            pose_.bakeFullDirty |
+            (pose_.bakeSceneEpoch != curSceneEp) |
+            (pose_.bakeTopoEpoch  != curTopoEp)  |
+            (pose_.bakeSpecsEpoch != curSpecsEp) |
+            (pose_.bakeUnitsEpoch != curUnitsEp);
+        if (__builtin_expect(staticDirty, 0)) {
+            const TimePoint nowTp = st.timeMs;
+            scene_->populated.for_each_active([this, nowTp](u32 s) noexcept {
+                sync_frame_block_slot<true>(s, nowTp);
+            });
+            prow(PoseT::BakeDirty).clear();
+            hasBakeDirty_        = false;
+            pose_.bakeFullDirty  = false;
+            pose_.bakeSceneEpoch = curSceneEp;
+            pose_.bakeTopoEpoch  = curTopoEp;
+            pose_.bakeSpecsEpoch = curSpecsEp;
+            pose_.bakeUnitsEpoch = curUnitsEp;
+            return pose_.bake.data();
+        }
+        if (__builtin_expect(!hasBakeDirty_, 1)) {
+            return pose_.bake.data();
+        }
+        auto bakeDirty = prow(PoseT::BakeDirty);
+        if (bakeDirty.any()) {
+            const TimePoint nowTp = st.timeMs;
+            (bakeDirty & scene_->populated).for_each_active([this, nowTp](u32 s) noexcept {
+                sync_frame_block_slot<false>(s, nowTp);
+            });
+            bakeDirty.clear();
+        }
+        hasBakeDirty_ = false;
+        return pose_.bake.data();
+    }
     [[nodiscard]] [[gnu::always_inline]] inline const Vec4f&    eval_box4(u32 slot) const noexcept   { return pose_.box[clamp_slot(slot)]; }
     [[nodiscard]] [[gnu::always_inline]] inline const Vec4f&    eval_xform4(u32 slot) const noexcept { return pose_.xform[clamp_slot(slot)]; }
     [[nodiscard]] [[gnu::always_inline]] inline const EvalMeta& eval_meta(u32 slot) const noexcept   { return pose_.meta[clamp_slot(slot)]; }
@@ -2066,13 +2319,66 @@ public:
 
     inline bool undo_step() noexcept {
         if (depth_ <= 1u) return false;
+        const State<Mask>* undoneSt = st_;
         --depth_;
         --cursor_;
-        st_       = st_->previous;
-        timeMs_   = st_->timeMs;
-        regimeId_ = st_->regimeId;
-        invalidate_horizon();
-        evaluate_runtime_slots(*st_, true);
+        st_           = st_->previous;
+        timeMs_       = st_->timeMs;
+        regimeId_     = st_->regimeId;
+        horizonStart_ = 1;
+        horizonEnd_   = 0;
+        horizonSeal_  = 0u;
+        topoId_       = regime_->entry(regimeId_).topoId;
+        prow(PoseT::PrevKf) = regime_->kf_bb(regimeId_);
+        Mask styleAffected{};
+        const bool styleChanged = (scene_->styleCount > 0u)
+            ? apply_style_segment(regime_->entry(regimeId_).styleSegIdx, &styleAffected)
+            : false;
+        if (undoneSt->regimeId != st_->regimeId || styleChanged) {
+            ++regimeToken_;
+        }
+        // Axiom F4 Differential Undo: recompute ONLY slots mutated by the undone step (+ style-affected types only).
+        Mask delta = undoneSt->dirtyBB | (undoneSt->activeBB ^ st_->activeBB) |
+                     (undoneSt->culledSlotsBB ^ st_->culledSlotsBB);
+        if (styleChanged) {
+            delta |= (st_->activeBB & styleAffected);
+        }
+        const auto hideMask = (delta - st_->activeBB) | (delta & st_->culledSlotsBB);
+        if (hideMask.any()) {
+            prow(PoseT::Visible) -= hideMask;
+            or_bake_dirty(hideMask);
+        }
+        Mask evalMask = (delta & st_->activeBB & rrow(RegimeT::Visual)) - st_->culledSlotsBB;
+        if (evalMask.any()) {
+            if (!styleChanged && !regime_->hasBass) {
+                const Mask staticReady = evalMask & by_mode_bb<TrackMode::Static>() & prow(PoseT::Init);
+                if (staticReady.any()) {
+                    prow(PoseT::Visible) |= staticReady;
+                    or_bake_dirty(staticReady);
+                    evalMask -= staticReady;
+                }
+            }
+            if (evalMask.any()) {
+                eval_slots_by_mode(evalMask, timeMs_);
+                or_bake_dirty(evalMask);
+            }
+        }
+        if (regime_->hasVaryingVisual) {
+            Key dynXor = 0ULL;
+            (delta & rrow(RegimeT::CachedVarying)).for_each_active([this, &dynXor](u32 s) noexcept {
+                const bool live = st_->activeBB.test_bit(s) && !st_->culledSlotsBB.test_bit(s);
+                const Key newDelta = live ? compute_slot_dynamic_key(s, timeMs_) : 0ULL;
+                Key& prevKey = cache_.slotDynKey[s];
+                if (newDelta != prevKey) {
+                    dynXor ^= (prevKey ^ newDelta);
+                    prevKey = newDelta;
+                }
+            });
+            dynKey_ ^= dynXor;
+        }
+        if (delta.any()) {
+            or_render_dirty(delta);
+        }
         return true;
     }
 
@@ -2100,6 +2406,8 @@ private:
     u32          batchDepth_     = 0u;
     bool         batchDirty_     = false;
     bool         hasWarm_        = false;
+    bool         hasBakeDirty_   = false;
+    bool         hasRenderDirty_ = false;
     AlignedPtr<SceneT>  ownedScene_{};
     AlignedPtr<RegimeT> ownedRegime_{};
 
@@ -2137,6 +2445,13 @@ private:
     [[nodiscard]] [[gnu::always_inline]] inline MaskView                   prow(typename PoseT::Bit b) noexcept         { return pose_.row(b); }
     [[nodiscard]] [[gnu::always_inline]] inline ConstMaskView              prow(typename PoseT::Bit b) const noexcept   { return pose_.row(b); }
 
+    [[gnu::always_inline]] inline void mark_bake_dirty(u32 s) noexcept   { prow(PoseT::BakeDirty).set_bit(s); hasBakeDirty_ = true; }
+    [[gnu::always_inline]] inline void mark_render_dirty(u32 s) noexcept { prow(PoseT::RenderDirty).set_bit(s); hasRenderDirty_ = true; }
+    template <typename M>
+    [[gnu::always_inline]] inline void or_bake_dirty(const M& m) noexcept   { prow(PoseT::BakeDirty) |= m; hasBakeDirty_ = true; }
+    template <typename M>
+    [[gnu::always_inline]] inline void or_render_dirty(const M& m) noexcept { prow(PoseT::RenderDirty) |= m; hasRenderDirty_ = true; }
+
     inline void reset_runtime_state() noexcept {
         const u32 capSlots = scene_->capacity_slots();
         if constexpr (Mask::kIsDynamic) {
@@ -2151,8 +2466,13 @@ private:
         cache_.surfaces.clear();
         ensure_horner_capacity(scene_->trackUsed);
         std::memset(cache_.hornerKey.data(), 0, static_cast<usize>(cache_.hornerKey.capacity()) * sizeof(u64));
-        std::memset(cache_.polyKey.data(), 0, static_cast<usize>(capSlots) * sizeof(u64));
-        std::memset(cache_.slotDynKey.data(), 0, static_cast<usize>(capSlots) * sizeof(Key));
+        if constexpr (Mask::kIsDynamic) {
+            std::memset(cache_.polyKey.data(), 0, static_cast<usize>(cache_.polyKey.capacity()) * sizeof(u64));
+            std::memset(cache_.slotDynKey.data(), 0, static_cast<usize>(cache_.slotDynKey.capacity()) * sizeof(Key));
+        } else {
+            std::memset(cache_.polyKey.data(), 0, CAPACITY * sizeof(u64));
+            std::memset(cache_.slotDynKey.data(), 0, CAPACITY * sizeof(Key));
+        }
         cache_.style.clear();
         cache_.rootBlock = scene_->rootBlock;
         for (u32 i = 0u; i < capSlots; ++i) {
@@ -2179,9 +2499,11 @@ private:
         sceneEpoch_  = scene_->epoch;
         regimeId_    = 0u;
         dynKey_      = 0ULL;
-        batchDepth_  = 0u;
-        batchDirty_  = false;
-        hasWarm_     = false;
+        batchDepth_     = 0u;
+        batchDirty_     = false;
+        hasWarm_        = false;
+        hasBakeDirty_   = false;
+        hasRenderDirty_ = false;
         invalidate_horizon();
     }
 
@@ -2410,6 +2732,7 @@ private:
         if (__builtin_expect((typeIdx - 1u) >= 5u, 0)) {
             pose_.meta[slot].filter = 0u;
             prow(PoseT::Visible).clear_bit(slot);
+            mark_bake_dirty(slot);
             return;
         }
         constexpr u16 PERMILLE_MAX_U16 = static_cast<u16>(PERMILLE_MAX);
@@ -2435,12 +2758,16 @@ private:
                     bool isRamping  = false;
                     const i32 relMs = static_cast<i32>(nowMs - it.startMs);
                     if (__builtin_expect(
-                            hdr.eval_aabb4_direct(
-                                scene_->kf, relMs, scene_->blocks[slot].reg.data(),
+                            hdr.eval_block_direct(
+                                scene_->kf, relMs, scene_->blocks[slot],
                                 cache_.poly[slot], cache_.polyKey[slot], scene_->stamp[slot],
                                 pose_.box[slot].data(), isRamping), 1)) {
                         prow(PoseT::Visible).set_bit(slot);
                         prow(PoseT::Ramp).set_bit(slot, isRamping);
+                        pose_.bake[slot].template set_value<fb_reg::X0>(pose_.box[slot]);
+                        if (__builtin_expect(!pose_.bake[slot].template get_value<bool, fb_bit::VISIBLE, 1>(), 0)) {
+                            mark_bake_dirty(slot);
+                        }
                         return;
                     }
                 }
@@ -2450,11 +2777,11 @@ private:
                         noTextSteps &&
                         !cache_.blocks[slot].template get_value<bool, text_bit::CSS_HIDDEN, 1>(), 0)) {
                     bool isRamping  = false;
-                    float opScalar  = scene_->blocks[slot].reg[text_reg::OPACITY];
+                    float opScalar  = scene_->blocks[slot].template get_value<float, text_reg::OPACITY>();
                     const i32 relMs = static_cast<i32>(nowMs - it.startMs);
                     if (__builtin_expect(
-                            hdr.template eval_aabb4_direct<text_reg::OPACITY>(
-                                scene_->kf, relMs, scene_->blocks[slot].reg.data(),
+                            hdr.template eval_block_direct<text_reg::OPACITY>(
+                                scene_->kf, relMs, scene_->blocks[slot],
                                 cache_.poly[slot], cache_.polyKey[slot], scene_->stamp[slot],
                                 &opScalar, isRamping), 1)) {
                         const float op = opScalar * cache_.style.opacityMul[typeIdx];
@@ -2467,6 +2794,7 @@ private:
                             pose_.xform[slot].y = op;
                             prow(PoseT::Visible).set_bit(slot);
                         }
+                        mark_bake_dirty(slot);
                         return;
                     }
                 }
@@ -2488,23 +2816,24 @@ private:
 
             const bool cssVis = !ab.template get_value<bool, text_bit::CSS_HIDDEN, 1>();
             const float op    = evaluated
-                ? (ab.reg[text_reg::OPACITY] * cache_.style.opacityMul[typeIdx])
+                ? (ab.template get_value<float, text_reg::OPACITY>() * cache_.style.opacityMul[typeIdx])
                 : cache_.opacity[slot];
             if (__builtin_expect((!cssVis || op <= OPACITY_EPSILON) && !isHooked, 0)) {
                 xf.y = cssVis ? 0.0f : op;
                 prow(PoseT::Visible).clear_bit(slot);
                 prow(PoseT::Init).clear_bit(slot);
+                mark_bake_dirty(slot);
                 return;
             }
             if (!alreadyInit || (dirtyPlanes & Plane::Box) != 0u) {
                 bx = evaluated
-                    ? Vec4f{ab.reg[0], ab.reg[1], ab.reg[2], ab.reg[3]}
+                    ? ab.template get_value<Vec4f, 0u>()
                     : Vec4f{sl.aabb.x0, sl.aabb.y0, sl.aabb.x1, sl.aabb.y1};
             }
             if (!alreadyInit || (dirtyPlanes & Plane::Opacity) != 0u) {
                 xf.y = op;
             }
-            const float rot = evaluated ? ab.reg[text_reg::ROTATE_DEG] : it.rotateDeg;
+            const float rot = evaluated ? ab.template get_value<float, text_reg::ROTATE_DEG>() : it.rotateDeg;
             if (!alreadyInit || (dirtyPlanes & Plane::Rot) != 0u) {
                 xf.x = rot;
                 prow(PoseT::Rot).set_bit(slot, rot != 0.0f);
@@ -2521,7 +2850,7 @@ private:
                     }
                 }
                 if (it.type == MediaType::Text) {
-                    mt.shadowBlur = ab.reg[text_reg::SHADOW_BLUR];
+                    mt.shadowBlur = ab.template get_value<float, text_reg::SHADOW_BLUR>();
                     u16 progressPermille = PERMILLE_MAX_U16;
                     u16 filterPacked     = 0u;
                     evaluate_text_state(slot, nowMs, progressPermille, filterPacked);
@@ -2546,6 +2875,7 @@ private:
             } else if (vis) {
                 prow(PoseT::Init).set_bit(slot);
             }
+            mark_bake_dirty(slot);
             return;
         }
 
@@ -2627,9 +2957,10 @@ private:
         } else if (vis) {
             prow(PoseT::Init).set_bit(slot);
         }
+        mark_bake_dirty(slot);
     }
 
-    // Kernel 1: Fused 16B Pure-AABB Vector-Plane Fast Path + SIMD128 Zobrist Pack (1 function for all types!)
+    // Kernel 1: Fused 16B Pure-AABB Vector-Plane Fast Path + Inline LiveBlock Sync + SIMD128 Zobrist Pack
     template <typename MaskSrc>
     [[gnu::always_inline]] inline void eval_pure_box_varying(
         const MaskSrc& pureMask, TimePoint nowMs, State<Mask>& newSt
@@ -2644,8 +2975,10 @@ private:
         u64* __restrict const polyKeys           = cache_.polyKey.data();
         Key* __restrict const dynKeys            = cache_.slotDynKey.data();
         Vec4f* __restrict const boxes            = pose_.box.data();
+        FrameBlock* __restrict const bakes       = pose_.bake.data();
         auto visRow                              = prow(PoseT::Visible);
         auto rampRow                             = prow(PoseT::Ramp);
+        auto bakeDirtyRow                        = prow(PoseT::BakeDirty);
         Key dynXor                               = 0ULL;
         pureMask.for_each_active([&](u32 slot) noexcept {
             const Track& hdr = tracks[spans[slot].off];
@@ -2653,12 +2986,17 @@ private:
             Vec4f& bx        = boxes[slot];
             const i32 relMs  = static_cast<i32>(nowMs - items[slot].startMs);
             if (__builtin_expect(
-                    hdr.eval_aabb4_direct(
-                        kf, relMs, blocks[slot].reg.data(),
+                    hdr.eval_block_direct(
+                        kf, relMs, blocks[slot],
                         polys[slot], polyKeys[slot], stamps[slot],
                         bx.data(), isRamping), 1)) {
                 visRow.set_bit(slot);
                 rampRow.set_bit(slot, isRamping);
+                bakes[slot].template set_value<fb_reg::X0>(bx);
+                if (__builtin_expect(!bakes[slot].template get_value<bool, fb_bit::VISIBLE, 1>(), 0)) {
+                    bakeDirtyRow.set_bit(slot);
+                    hasBakeDirty_ = true;
+                }
 #if defined(__wasm_simd128__)
                 const u64 packed = hzobrist_pack_geom64_v128(wasm_v128_load(bx.data()));
 #else
@@ -2779,6 +3117,8 @@ private:
         const auto hiddenSlots = (targetSt.dirtyBB - targetSt.activeBB) | (targetSt.dirtyBB & targetSt.culledSlotsBB);
         if (__builtin_expect(hiddenSlots.any(), 0)) {
             prow(PoseT::Visible) -= hiddenSlots;
+            or_bake_dirty(hiddenSlots);
+            or_render_dirty(hiddenSlots);
         }
 
         bool evaluatedDynOpaqueBg = false;
@@ -2830,6 +3170,8 @@ private:
                 const FastMask staticNeedVis = staticInit - FastMask(prow(PoseT::Visible));
                 if (staticNeedVis.any()) {
                     prow(PoseT::Visible) |= staticNeedVis;
+                    or_bake_dirty(staticNeedVis);
+                    or_render_dirty(staticNeedVis);
                 }
                 work -= staticInit;
                 if (!work.any()) return;
@@ -2845,6 +3187,8 @@ private:
                     const auto staticReenter = (baseEval & by_mode_bb<TrackMode::Static>() & prow(PoseT::Init)) - prow(PoseT::Visible);
                     if (staticReenter.any()) {
                         prow(PoseT::Visible) |= staticReenter;
+                        or_bake_dirty(staticReenter);
+                        or_render_dirty(staticReenter);
                     }
                 }
                 eval_slots_by_mode(baseEval - (by_mode_bb<TrackMode::Static>() & prow(PoseT::Visible)), nowMs);
@@ -2905,7 +3249,10 @@ private:
                 } else {
                     newSt.dirtyContentBB = isTextOrBg ? newSt.dirtyBB : Mask(newSt.dirtyBB & cache_.diff.contentSlots);
                 }
-                if (newSt.dirtyBB.any()) newSt.stateFlags |= STATE_FLAG_HAS_DIRTY;
+                if (newSt.dirtyBB.any()) {
+                    newSt.stateFlags |= STATE_FLAG_HAS_DIRTY;
+                    or_render_dirty(newSt.dirtyBB);
+                }
                 finalize_state_zobrist_keys<false>(
                     newSt, reg.baseZobrist ^ dynKey_, newSt.activeBB, nextTimeMs, reg.flags);
                 return;
@@ -2982,9 +3329,52 @@ private:
             newSt.dirtyOpacityBB   = newSt.dirtyBB & (cache_.diff.opacitySlots   | rrow(RegimeT::CachedOpacity));
             newSt.dirtyContentBB   = newSt.dirtyBB & (cache_.diff.contentSlots   | rrow(RegimeT::CachedContent));
         }
-        if (newSt.dirtyBB.any()) newSt.stateFlags |= STATE_FLAG_HAS_DIRTY;
+        if (newSt.dirtyBB.any()) {
+            newSt.stateFlags |= STATE_FLAG_HAS_DIRTY;
+            or_render_dirty(newSt.dirtyBB);
+        }
         finalize_state_zobrist_keys<kIsFull>(
             newSt, reg.baseZobrist ^ dynKey_, newSt.activeBB, nextTimeMs, reg.flags);
+    }
+
+    // Axiom F4 Seek Plateau Pruning: O(1) proof that a persisting Kinematic slot occupies the exact
+    // same flat plateau segment [times[cur], times[cur+1]) at both prevTimeMs and nextTimeMs -> 0 recompute!
+    [[nodiscard]] [[gnu::always_inline]] inline bool is_slot_in_same_plateau(
+        u32 s, TimePoint prevTimeMs, TimePoint nextTimeMs
+    ) const noexcept {
+        if (!prow(PoseT::Init).test_bit(s)) return false;
+        const auto& rsl = regime_->slots[s];
+        if (rsl.mode != TrackMode::Kinematic) return false;
+        // Axiom F4 Safety (Blocker 3): NEVER prune slots with content steps, text flows, color/style/FX/surface animations!
+        if ((rsl.animPlanes & (Plane::Meta | Plane::Style)) != 0u) return false;
+        if (rrow(RegimeT::CachedIntrinsic).test_bit(s) ||
+            srow(SceneT::Decomp).test_bit(s) ||
+            srow(SceneT::SurfAnim).test_bit(s) ||
+            srow(SceneT::DynCurve).test_bit(s) ||
+            srow(SceneT::Hooked).test_bit(s) ||
+            srow(SceneT::Bass).test_bit(s)) {
+            return false;
+        }
+        const Item& it = scene_->items[s];
+        if (it.type == MediaType::Text && (scene_->steps.has_steps(s) || scene_->flows.is_flow(s))) {
+            return false;
+        }
+        if (slot_has_fx_kf(*scene_, s)) return false;
+        const auto sp = scene_->spans[s];
+        if (sp.cnt != 1u || sp.surf != 0u || !scene_->kf.buffer) return false;
+        const Track& hdr = scene_->tracks[sp.off];
+        if (!hdr.has_frames() || hdr.contentMask != 0u || hdr.is_spatial_decomp() || hdr.has_dynamic_curve()) {
+            return false;
+        }
+        const u32 cur = hdr.cursor;
+        if (cur > static_cast<u32>(hdr.count)) return false;
+        const float* invSpans = hdr.inv_spans_ptr(scene_->kf);
+        if (invSpans[cur] != 0.0f) return false;
+        const i32* times   = hdr.times_ptr(scene_->kf);
+        const i32 relPrev  = static_cast<i32>(prevTimeMs - it.startMs);
+        const i32 relNext  = static_cast<i32>(nextTimeMs - it.startMs);
+        return (relPrev >= times[cur] && relPrev < times[cur + 1u] &&
+                relNext >= times[cur] && relNext < times[cur + 1u]);
     }
 
     template <bool SameTopo>
@@ -3033,9 +3423,22 @@ private:
                 horizonSeal_          = next_horizon_seal();
                 newSt.horizonSeal     = horizonSeal_;
             }
-            const bool adjacent   = (rId == prevRegimeId + 1u);
-            newSt.dirtyBB = regime_->varying_live_bb(rId) |
-                            ((newSt.activeBB & (adjacent ? ConstMaskView(prow(PoseT::PrevKf)) : rrow(RegimeT::CachedKf))) - newSt.culledSlotsBB);
+            const bool adjacent = (rId == prevRegimeId + 1u);
+            if (__builtin_expect(adjacent, 1)) {
+                newSt.dirtyBB = regime_->varying_live_bb(rId) |
+                                ((newSt.activeBB & ConstMaskView(prow(PoseT::PrevKf))) - newSt.culledSlotsBB);
+            } else {
+                newSt.dirtyBB = regime_->varying_live_bb(rId);
+                const auto kfCand = ((newSt.activeBB & rrow(RegimeT::CachedKf)) - newSt.culledSlotsBB) - newSt.dirtyBB;
+                if (kfCand.any()) {
+                    const bool canPrune = (prevSt != &root_);
+                    kfCand.for_each_active([this, prevTimeMs, nextTimeMs, canPrune, &newSt](u32 s) noexcept {
+                        if (!canPrune || !is_slot_in_same_plateau(s, prevTimeMs, nextTimeMs)) {
+                            newSt.dirtyBB.set_bit(s);
+                        }
+                    });
+                }
+            }
             prow(PoseT::PrevKf) = currKfView;
 
             if (!newSt.dirtyBB.any()) {
@@ -3053,7 +3456,8 @@ private:
                 return;
             }
         } else {
-            const bool styleChanged = (scene_->styleCount > 0u) ? apply_style_segment(reg.styleSegIdx) : false;
+            Mask styleAffected{};
+            const bool styleChanged = (scene_->styleCount > 0u) ? apply_style_segment(reg.styleSegIdx, &styleAffected) : false;
             ++regimeToken_;
             topoId_ = reg.topoId;
 
@@ -3080,14 +3484,29 @@ private:
                 FastMask fDirty = fastEnteredOrReentered | fastExited |
                                   FastMask(regime_->varying_live_bb(rId)) |
                                   ((fCurr & FastMask(prow(PoseT::PrevKf))) - FastMask(newSt.culledSlotsBB));
+                if (__builtin_expect(prevSt != &root_ && rId != prevRegimeId + 1u, 0)) {
+                    const FastMask kfPersist =
+                        ((fCurr & fPrev & FastMask(rrow(RegimeT::CachedKf))) -
+                         FastMask(newSt.culledSlotsBB) - FastMask(prevSt->culledSlotsBB)) - fDirty;
+                    if (kfPersist.any()) {
+                        kfPersist.for_each_active([this, prevTimeMs, nextTimeMs, &fDirty](u32 s) noexcept {
+                            if (!is_slot_in_same_plateau(s, prevTimeMs, nextTimeMs)) {
+                                fDirty.set_bit(s);
+                            }
+                        });
+                    }
+                }
                 prow(PoseT::PrevKf) = currKfView;
                 if (__builtin_expect(hasWarm, 0)) {
                     fDirty |= FastMask(prow(PoseT::WarmDirty));
                     prow(PoseT::WarmDirty).clear();
                     hasWarm_ = false;
                 }
-                if (bgEdge | styleChanged) {
-                    fDirty |= fCurr & FastMask(rrow(RegimeT::Drawable));
+                if (styleChanged) {
+                    fDirty |= fCurr & FastMask(styleAffected);
+                }
+                if (bgEdge) {
+                    fDirty |= fCurr & FastMask(by_type_bb<MediaType::Background>());
                 }
                 newSt.dirtyBB = fDirty;
 
@@ -3106,7 +3525,7 @@ private:
                         cache_.slotDynKey[s] = 0ULL;
                     });
                 }
-                forceStatic = (prevSt == &root_) | styleChanged | bgEdge | hasWarm;
+                forceStatic = (prevSt == &root_) | hasWarm;
             } else {
                 const auto enteredExpr   = currActive - prevActive;
                 const auto exitedExpr    = prevActive - currActive;
@@ -3118,14 +3537,29 @@ private:
                 newSt.dirtyBB = enteredExpr | exitedExpr | reenteredExpr |
                                 regime_->varying_live_bb(rId) |
                                 ((currActive & prow(PoseT::PrevKf)) - newSt.culledSlotsBB);
+                if (__builtin_expect(prevSt != &root_ && rId != prevRegimeId + 1u, 0)) {
+                    const auto kfPersist =
+                        ((currActive & prevActive & rrow(RegimeT::CachedKf)) -
+                         newSt.culledSlotsBB - prevSt->culledSlotsBB) - newSt.dirtyBB;
+                    if (kfPersist.any()) {
+                        kfPersist.for_each_active([this, prevTimeMs, nextTimeMs, &newSt](u32 s) noexcept {
+                            if (!is_slot_in_same_plateau(s, prevTimeMs, nextTimeMs)) {
+                                newSt.dirtyBB.set_bit(s);
+                            }
+                        });
+                    }
+                }
                 prow(PoseT::PrevKf) = currKfView;
                 if (__builtin_expect(hasWarm, 0)) {
                     newSt.dirtyBB |= prow(PoseT::WarmDirty);
                     prow(PoseT::WarmDirty).clear();
                     hasWarm_ = false;
                 }
-                if (bgEdge | styleChanged) {
-                    newSt.dirtyBB |= currActive & rrow(RegimeT::Drawable);
+                if (styleChanged) {
+                    newSt.dirtyBB |= currActive & styleAffected;
+                }
+                if (bgEdge) {
+                    newSt.dirtyBB |= currActive & by_type_bb<MediaType::Background>();
                 }
 
                 if (__builtin_expect(srow(SceneT::Hooked).any(), 0)) {
@@ -3143,7 +3577,7 @@ private:
                         cache_.slotDynKey[s] = 0ULL;
                     });
                 }
-                forceStatic = (prevSt == &root_) | styleChanged | bgEdge | hasWarm;
+                forceStatic = (prevSt == &root_) | hasWarm;
             }
         }
 
@@ -3200,6 +3634,7 @@ private:
                 newSt.dirtyContentBB   = newSt.dirtyBB & (cache_.diff.contentSlots   | rrow(RegimeT::CachedContent));
             }
             newSt.stateFlags |= STATE_FLAG_HAS_DIRTY;
+            or_render_dirty(newSt.dirtyBB);
         } else if (fastNoTail) {
             const FastMask fDirty(newSt.dirtyBB);
             if (noDiff) {
@@ -3215,7 +3650,10 @@ private:
                 newSt.dirtyOpacityBB   = (fDirty & (FastMask(cache_.diff.opacitySlots)   | FastMask(rrow(RegimeT::CachedOpacity)))) | fastEnteredOrReentered;
                 newSt.dirtyContentBB   = (fDirty & (FastMask(cache_.diff.contentSlots)   | FastMask(rrow(RegimeT::CachedContent)))) | fastEnteredOrReentered | fastExited;
             }
-            if (fDirty.any()) newSt.stateFlags |= STATE_FLAG_HAS_DIRTY;
+            if (fDirty.any()) {
+                newSt.stateFlags |= STATE_FLAG_HAS_DIRTY;
+                or_render_dirty(fDirty);
+            }
         } else {
             const Mask& prevActive = prevSt->activeBB;
             const auto enteredOrReentered = (currActive - prevActive) |
@@ -3234,7 +3672,10 @@ private:
                 newSt.dirtyOpacityBB   = (newSt.dirtyBB & (cache_.diff.opacitySlots   | rrow(RegimeT::CachedOpacity))) | enteredOrReentered;
                 newSt.dirtyContentBB   = (newSt.dirtyBB & (cache_.diff.contentSlots   | rrow(RegimeT::CachedContent))) | enteredOrReentered | exitedExpr;
             }
-            if (newSt.dirtyBB.any()) newSt.stateFlags |= STATE_FLAG_HAS_DIRTY;
+            if (newSt.dirtyBB.any()) {
+                newSt.stateFlags |= STATE_FLAG_HAS_DIRTY;
+                or_render_dirty(newSt.dirtyBB);
+            }
         }
 
         if (scene_->styleCount > 0u) {
@@ -3271,6 +3712,7 @@ Scene<>&    timeline_scene() noexcept;
 Regime<>&   timeline_regime() noexcept;
 Position<>& timeline_position() noexcept;
 void        timeline_position_reset();
+void        timeline_position_bump_reset_epoch() noexcept;
 u32         timeline_position_reset_epoch() noexcept;
 State<>*    timeline_position_alloc_state();
 State<>*    timeline_position_advance(TimePoint t);

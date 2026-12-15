@@ -67,6 +67,14 @@ public:
         double stageW = DEFAULT_STAGE_WIDTH,
         double stageH = DEFAULT_STAGE_HEIGHT
     );
+    u32 beginLoadProjectJson(
+        u32 length,
+        double stageW = DEFAULT_STAGE_WIDTH,
+        double stageH = DEFAULT_STAGE_HEIGHT
+    );
+    u32 stepLoadProjectJson(u32 itemBudget);
+    void abortLoadProjectJson() noexcept;
+    const u32* loadProgressPtr() noexcept;
     bool beginTimeline(float stageW, float stageH);
     DurationResult doProjectJsonMove(
         u32 length,

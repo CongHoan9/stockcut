@@ -612,7 +612,7 @@ float FlowArena::eval_span_flow_weight(
     if ((sp.flags & SF_HAS_TRACK) != 0u && sp.trackIdx != INVALID_U32 && tracks_.data()) {
         TextBlock ev;
         if (eval_span_block(gIdx, fs.parentStartMs, nowMs, parentBlock, ev, bass)) {
-            w = ev.reg[text_reg::FLOW_WEIGHT];
+            w = ev.get_value<float, text_reg::FLOW_WEIGHT>();
         }
     }
     if (sp.spanTape != 0u) {
@@ -669,11 +669,13 @@ void FlowArena::eval_span_state(
     if (sp.styleIdx != INVALID_U32 || sp.trackIdx != INVALID_U32) {
         TextBlock ev;
         eval_span_block(gIdx, fs.parentStartMs, nowMs, parentBlock, ev, bass);
-        const float sx = (ev.reg[text_reg::SCALE_X] > 0.001f) ? ev.reg[text_reg::SCALE_X] : 1.0f;
-        const float sy = (ev.reg[text_reg::Y1] > 0.001f) ? ev.reg[text_reg::Y1] : sx;
-        outEval[0] = Vec4f{ ev.reg[text_reg::X0], ev.reg[text_reg::Y0], sx, sy };
-        outEval[1].x = ev.reg[text_reg::ROTATE_DEG] * DEG_TO_RAD_F32;
-        outEval[1].y = clamp(ev.reg[text_reg::OPACITY], 0.0f, 1.0f);
+        const float evSx = ev.get_value<float, text_reg::SCALE_X>();
+        const float evSy = ev.get_value<float, text_reg::Y1>();
+        const float sx = (evSx > 0.001f) ? evSx : 1.0f;
+        const float sy = (evSy > 0.001f) ? evSy : sx;
+        outEval[0] = Vec4f{ ev.get_value<float, text_reg::X0>(), ev.get_value<float, text_reg::Y0>(), sx, sy };
+        outEval[1].x = ev.get_value<float, text_reg::ROTATE_DEG>() * DEG_TO_RAD_F32;
+        outEval[1].y = clamp(ev.get_value<float, text_reg::OPACITY>(), 0.0f, 1.0f);
         deco = ev.get_value<u8, text_bit::DECORATION_UNDERLINE, 3>();
         se_set_color(outEval, ev.get_value<u32, text_reg::COLOR>());
         se_set_bg(outEval, ev.get_value<u32, text_reg::BG_COLOR>());
@@ -686,7 +688,7 @@ void FlowArena::eval_span_state(
         hasColor = static_cast<u8>(((sp.flags & SF_COLOR) != 0u) || trackHasColor);
         hasBg    = static_cast<u8>((sp.flags & SF_BG) != 0u);
         if ((sp.flags & SF_HAS_TRACK) != 0u && trackHasFlow) {
-            outEval[1].z = clamp(ev.reg[text_reg::FLOW_WEIGHT], 0.0f, 1.0f);
+            outEval[1].z = clamp(ev.get_value<float, text_reg::FLOW_WEIGHT>(), 0.0f, 1.0f);
         }
     } else {
         deco = parentBlock.get_value<u8, text_bit::DECORATION_UNDERLINE, 3>();

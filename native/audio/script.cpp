@@ -220,7 +220,10 @@ stockcut::u32 wasm_music_script_bake(
     double hopSec,
     double durationMs
 ) {
-    return stockcut::timeline_position().music_script().bake(levels, hits, sampleCount, hopSec, durationMs) ? 1u : 0u;
+    auto& pos = stockcut::timeline_position();
+    const bool ok = pos.music_script().bake(levels, hits, sampleCount, hopSec, durationMs);
+    pos.notify_audio_mutated();
+    return ok ? 1u : 0u;
 }
 
 WASM_EXPORT(wasm_music_script_get_levels_ptr)
@@ -244,13 +247,18 @@ stockcut::u32 wasm_music_script_bake_inplace(
     double hopSec,
     double durationMs
 ) {
-    auto& script = stockcut::timeline_position().music_script();
-    return script.bake(script.levels_mut(sampleCount), script.hits_mut(sampleCount), sampleCount, hopSec, durationMs) ? 1u : 0u;
+    auto& pos = stockcut::timeline_position();
+    auto& script = pos.music_script();
+    const bool ok = script.bake(script.levels_mut(sampleCount), script.hits_mut(sampleCount), sampleCount, hopSec, durationMs);
+    pos.notify_audio_mutated();
+    return ok ? 1u : 0u;
 }
 
 WASM_EXPORT(wasm_music_script_reset)
 void wasm_music_script_reset() {
-    stockcut::timeline_position().music_script().reset();
+    auto& pos = stockcut::timeline_position();
+    pos.music_script().reset();
+    pos.notify_audio_mutated();
 }
 
 WASM_EXPORT(wasm_music_script_sample_level)

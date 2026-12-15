@@ -870,10 +870,10 @@ void main() {
                 sf.get_value<bool, surf::bit::SHADOW_IN, 1>()) return;
             const u32 sc = sf.get_value<u32, surf::reg::SHADOW_COLOR>();
             if ((sc >> 24) == 0u) return;
-            const float ox = sf.reg[surf::reg::SHADOW_OFF_X];
-            const float oy = sf.reg[surf::reg::SHADOW_OFF_Y];
-            const float bl = max(0.0f, sf.reg[surf::reg::SHADOW_BLUR]);
-            const float sp = sf.reg[surf::reg::SHADOW_SPREAD];
+            const float ox = sf.get_value<float, surf::reg::SHADOW_OFF_X>();
+            const float oy = sf.get_value<float, surf::reg::SHADOW_OFF_Y>();
+            const float bl = max(0.0f, sf.get_value<float, surf::reg::SHADOW_BLUR>());
+            const float sp = sf.get_value<float, surf::reg::SHADOW_SPREAD>();
             const float ext = max(0.0f, sp + bl * 1.6f + 2.0f);
             outL = max(0.0f, ext - ox);
             outR = max(0.0f, ext + ox);
@@ -1775,6 +1775,10 @@ void main() {
         bool sceneFboValid_             = false;
         bool allowDirectToScreen_       = false;
         Key  lastParamKey_              = 0;
+        u64  lastL0RegimeToken_         = 0ULL;
+        u32  lastL0SpecsEpoch_          = 0u;
+        u32  lastL0UnitsEpoch_          = 0u;
+        Key  lastL0VisualExactKey_      = 0ULL;
         u32  mediaEpoch_                = 1u;
         u32  lastW_                     = 0;
         u32  lastH_                     = 0;
@@ -2989,12 +2993,11 @@ void main() {
             const float b = c4.z;
             const float a = c4.w;
 
-            const bool skipSharpBg = (m.slot != ROOT_SLOT_SENTINEL) && pos.has_surface(m.slot);
-            const u32 bgPacked = (m.textBgFlag && !skipSharpBg) ? pos.text_bg_rgba(m.slot) : 0u;
-            const bool hasBg = (bgPacked >> 24) != 0u;
-            if (hasBg && boxW > 0.05f && boxH > 0.05f)
+            const FrameBlock* const fbs = pos.frame_blocks();
+            const bool skipSharpBg = (m.slot != ROOT_SLOT_SENTINEL) && fbs[m.slot].get_value<bool, fb_bit::HAS_SURFACE, 1>();
+            const ColorRGBA bgCol = (m.textBgFlag && !skipSharpBg) ? law::resolve_sharp_text_bg(fbs[m.slot]) : ColorRGBA{0, 0, 0, 0};
+            if (bgCol.w > OPACITY_EPSILON && boxW > 0.05f && boxH > 0.05f)
             {
-                const ColorRGBA bgCol = rgba::from_packed(bgPacked);
                 push_batch_quad(
                     boxX, boxY, boxW, boxH,
                     effPivotX, effPivotY, rotRad,
@@ -3061,7 +3064,7 @@ void main() {
                             decoMinX[l], baseY + underOff, lineW, thick,
                             effPivotX, effPivotY, rotRad,
                             r, g, b, decoAlpha[l],
-                            0, static_cast<float>(QUAD_MODE_COLOR), bgPacked,
+                            0, static_cast<float>(QUAD_MODE_COLOR), 0u,
                             0.0f, 0.0f, 1.0f, 1.0f,
                             whiteTex);
                     }
@@ -3071,7 +3074,7 @@ void main() {
                             decoMinX[l], baseY + strikeOff, lineW, thick,
                             effPivotX, effPivotY, rotRad,
                             r, g, b, decoAlpha[l],
-                            0, static_cast<float>(QUAD_MODE_COLOR), bgPacked,
+                            0, static_cast<float>(QUAD_MODE_COLOR), 0u,
                             0.0f, 0.0f, 1.0f, 1.0f,
                             whiteTex);
                     }
@@ -3107,12 +3110,11 @@ void main() {
             const float b = c4.z;
             const float a = c4.w;
 
-            const bool skipSharpBg = (m.slot != ROOT_SLOT_SENTINEL) && pos.has_surface(m.slot);
-            const u32 bgPacked = (m.textBgFlag && !skipSharpBg) ? pos.text_bg_rgba(m.slot) : 0u;
-            const bool hasBg = (bgPacked >> 24) != 0u;
-            if (hasBg && boxW > 0.05f && boxH > 0.05f)
+            const FrameBlock* const fbs = pos.frame_blocks();
+            const bool skipSharpBg = (m.slot != ROOT_SLOT_SENTINEL) && fbs[m.slot].get_value<bool, fb_bit::HAS_SURFACE, 1>();
+            const ColorRGBA bgCol = (m.textBgFlag && !skipSharpBg) ? law::resolve_sharp_text_bg(fbs[m.slot]) : ColorRGBA{0, 0, 0, 0};
+            if (bgCol.w > OPACITY_EPSILON && boxW > 0.05f && boxH > 0.05f)
             {
-                const ColorRGBA bgCol = rgba::from_packed(bgPacked);
                 push_batch_quad(
                     boxX, boxY, boxW, boxH,
                     effPivotX, effPivotY, rotRad,
@@ -3249,13 +3251,12 @@ void main() {
             const float effPivotX = boxX + boxW * 0.5f;
             const float effPivotY = boxY + boxH * 0.5f;
             const float rotRad = xf.z;
-            const bool skipSharpFlowBg = (m.slot != ROOT_SLOT_SENTINEL) && pos.has_surface(m.slot);
-            const u32 bgPacked = (m.textBgFlag && !skipSharpFlowBg) ? pos.text_bg_rgba(m.slot) : 0u;
-            const bool hasParentBg = (bgPacked >> 24) != 0u;
+            const FrameBlock* const fbs = pos.frame_blocks();
+            const bool skipSharpFlowBg = (m.slot != ROOT_SLOT_SENTINEL) && fbs[m.slot].get_value<bool, fb_bit::HAS_SURFACE, 1>();
+            const ColorRGBA bgCol = (m.textBgFlag && !skipSharpFlowBg) ? law::resolve_sharp_text_bg(fbs[m.slot]) : ColorRGBA{0, 0, 0, 0};
 
-            if (hasParentBg && boxW > 0.05f && boxH > 0.05f)
+            if (bgCol.w > OPACITY_EPSILON && boxW > 0.05f && boxH > 0.05f)
             {
-                const ColorRGBA bgCol = rgba::from_packed(bgPacked);
                 push_batch_quad(
                     boxX, boxY, boxW, boxH,
                     effPivotX, effPivotY, rotRad,
@@ -3294,11 +3295,13 @@ void main() {
                     fa.eval_span_block(globalSpanIdx, fs->parentStartMs, currentFrameNowMs_, parentTb, evBlk);
                     const u32 baseCol = evBlk.get_value<u32, text_reg::COLOR>();
                     pos.fire_hook(m.slot, HK_CHILD, currentFrameNowMs_, &evBlk, c);
-                    const float hsx = (evBlk.reg[text_reg::SCALE_X] > 0.001f) ? evBlk.reg[text_reg::SCALE_X] : 1.0f;
-                    const float hsy = (evBlk.reg[text_reg::Y1] > 0.001f) ? evBlk.reg[text_reg::Y1] : hsx;
-                    ev[0]   = Vec4f{ evBlk.reg[text_reg::X0], evBlk.reg[text_reg::Y0], hsx, hsy };
-                    ev[1].x = evBlk.reg[text_reg::ROTATE_DEG] * DEG_TO_RAD_F32;
-                    ev[1].y = clamp(evBlk.reg[text_reg::OPACITY], 0.0f, 1.0f);
+                    const float rawSx = evBlk.get_value<float, text_reg::SCALE_X>();
+                    const float rawY1 = evBlk.get_value<float, text_reg::Y1>();
+                    const float hsx = (rawSx > 0.001f) ? rawSx : 1.0f;
+                    const float hsy = (rawY1 > 0.001f) ? rawY1 : hsx;
+                    ev[0]   = Vec4f{ evBlk.get_value<float, text_reg::X0>(), evBlk.get_value<float, text_reg::Y0>(), hsx, hsy };
+                    ev[1].x = evBlk.get_value<float, text_reg::ROTATE_DEG>() * DEG_TO_RAD_F32;
+                    ev[1].y = clamp(evBlk.get_value<float, text_reg::OPACITY>(), 0.0f, 1.0f);
                     const u32 hookCol = evBlk.get_value<u32, text_reg::COLOR>();
                     if (hookCol != baseCol) {
                         txt::se_set_color(ev, hookCol);
@@ -3614,8 +3617,8 @@ void main() {
             if (!ta) return;
             const float natW = max(1.0f, ta->nat_width());
             const float natH = max(1.0f, ta->nat_height());
-            const float posX = clamp(sf.reg[surf::reg::OBJ_POS_X], 0.0f, 1.0f);
-            const float posY = clamp(sf.reg[surf::reg::OBJ_POS_Y], 0.0f, 1.0f);
+            const float posX = clamp(sf.get_value<float, surf::reg::OBJ_POS_X>(), 0.0f, 1.0f);
+            const float posY = clamp(sf.get_value<float, surf::reg::OBJ_POS_Y>(), 0.0f, 1.0f);
 
             // Stockfish numeric LUT indexed directly by resolved surf::Fit ordinal (Contain=1, Cover=2, None=3)
             const u32 effOrd = (rawOrd == static_cast<u8>(surf::Fit::ScaleDown))
@@ -3711,10 +3714,11 @@ void main() {
             const u32 vpH = gpuState_.currentViewportH > 0u ? gpuState_.currentViewportH : 1080u;
 
             // CSS Backgrounds & Borders Level 3 proportional corner radius clamp
-            float rTL = max(0.0f, sf.reg[surf::reg::RADIUS_TL]);
-            float rTR = max(0.0f, sf.reg[surf::reg::RADIUS_TR]);
-            float rBR = max(0.0f, sf.reg[surf::reg::RADIUS_BR]);
-            float rBL = max(0.0f, sf.reg[surf::reg::RADIUS_BL]);
+            const Vec4f rad4 = sf.get_value<Vec4f, surf::reg::RADIUS_TL>();
+            float rTL = max(0.0f, rad4.x);
+            float rTR = max(0.0f, rad4.y);
+            float rBR = max(0.0f, rad4.z);
+            float rBL = max(0.0f, rad4.w);
             float fScale = 1.0f;
             if (rTL + rTR > bw) fScale = min(fScale, bw / (rTL + rTR));
             if (rBL + rBR > bw) fScale = min(fScale, bw / (rBL + rBR));
@@ -3752,7 +3756,7 @@ void main() {
 
             const ColorRGBA bc = rgba::premult(rgba::from_packed(sf.get_value<u32, surf::reg::BORDER_COLOR>()), itemOpacity);
             const ColorRGBA sc = rgba::premult(rgba::from_packed(sf.get_value<u32, surf::reg::SHADOW_COLOR>()), itemOpacity);
-            const float bwPx = sf.get_value<bool, surf::bit::HAS_BORDER, 1>() ? max(0.0f, sf.reg[surf::reg::BORDER_WIDTH]) : 0.0f;
+            const float bwPx = sf.get_value<bool, surf::bit::HAS_BORDER, 1>() ? max(0.0f, sf.get_value<float, surf::reg::BORDER_WIDTH>()) : 0.0f;
             const u8 bStyle  = sf.get_value<u8, surf::bit::STROKE_LO, 2>();
             const bool isInset = sf.get_value<bool, surf::bit::SHADOW_IN, 1>();
             const u8 clipK = sf.get_value<bool, surf::bit::HAS_CLIP, 1>() ? sf.get_value<u8, surf::bit::CLIP_LO, 2>() : 0u;
@@ -3774,12 +3778,12 @@ void main() {
             glUniform4f(locCssBorderCol_, bc.x, bc.y, bc.z, bc.w);
             glUniform4f(locCssShadCol_, sc.x, sc.y, sc.z, sc.w);
             glUniform4f(locCssShadGeom_,
-                        sf.reg[surf::reg::SHADOW_OFF_X], sf.reg[surf::reg::SHADOW_OFF_Y],
-                        max(0.0f, sf.reg[surf::reg::SHADOW_BLUR]), sf.reg[surf::reg::SHADOW_SPREAD]);
+                        sf.get_value<float, surf::reg::SHADOW_OFF_X>(), sf.get_value<float, surf::reg::SHADOW_OFF_Y>(),
+                        max(0.0f, sf.get_value<float, surf::reg::SHADOW_BLUR>()), sf.get_value<float, surf::reg::SHADOW_SPREAD>());
             glUniform4f(locCssEdgeParams_, bwPx, static_cast<float>(bStyle), isInset ? 1.0f : 0.0f, static_cast<float>(clipK));
-            glUniform4f(locCssClipGeom_, sf.reg[surf::reg::CLIP_P0], sf.reg[surf::reg::CLIP_P1],
-                        sf.reg[surf::reg::CLIP_P2], sf.reg[surf::reg::CLIP_P3]);
-            glUniform4f(locCssClipExtra_, sf.reg[surf::reg::CLIP_P4], 0.0f, 0.0f, 0.0f);
+            glUniform4f(locCssClipGeom_, sf.get_value<float, surf::reg::CLIP_P0>(), sf.get_value<float, surf::reg::CLIP_P1>(),
+                        sf.get_value<float, surf::reg::CLIP_P2>(), sf.get_value<float, surf::reg::CLIP_P3>());
+            glUniform4f(locCssClipExtra_, sf.get_value<float, surf::reg::CLIP_P4>(), 0.0f, 0.0f, 0.0f);
             glUniform4f(locCssFitUv_, fitUv.x, fitUv.y, fitUv.z, fitUv.w);
             glUniform4f(locCssFitBox_, fitBox.x, fitBox.y, fitBox.z, fitBox.w);
             glUniform4f(locCssUvClamp_, minU, minV, maxU, maxV);
@@ -4011,8 +4015,9 @@ void main() {
                             if (hasSdfEdge) [[unlikely]] {
                                 if (item_fx_batcher().chainCount > 0u) item_fx_batcher().flush_and_reset(*this, whiteTex);
                                 flush_plain_batch_only(whiteTex);
-                                const u32 bgPacked = m.textBgFlag ? pos.text_bg_rgba(m.slot) : 0u;
-                                const float itemOp = pos.eval_xform4(m.slot).y;
+                                const FrameBlock& fbSlot = pos.frame_blocks()[m.slot];
+                                const u32 bgPacked = m.textBgFlag ? fbSlot.get_value<u32, fb_reg::TEXT_BG>() : 0u;
+                                const float itemOp = fbSlot.get_value<float, fb_reg::OPACITY>();
                                 const ColorRGBA bgCol = ((bgPacked >> 24) != 0u)
                                     ? rgba::premult(rgba::from_packed(bgPacked), itemOp)
                                     : ColorRGBA{0, 0, 0, 0};
@@ -4131,7 +4136,7 @@ void main() {
                                 glClear(GL_COLOR_BUFFER_BIT);
                                 gpuState_.set_blend<true>();
                                 apply_blend(Blend::Normal, whiteTex);
-                                const float itemOp = (m.slot != ROOT_SLOT_SENTINEL) ? pos.eval_xform4(m.slot).y : a;
+                                const float itemOp = (m.slot != ROOT_SLOT_SENTINEL) ? pos.frame_blocks()[m.slot].get_value<float, fb_reg::OPACITY>() : a;
                                 draw_css_surface_quad(*surfPtr, 0.0f, 0.0f, boundsW, boundsH, boundsW * 0.5f, boundsH * 0.5f, 0.0f,
                                                       -static_cast<float>(haloU), -static_cast<float>(haloU),
                                                       r, g, b, a, itemOp, texId, m.renderMode, 0u, 0.0f, whiteTex, maskSlab, true);
@@ -4214,7 +4219,7 @@ void main() {
                     {
                         if (item_fx_batcher().chainCount > 0u) item_fx_batcher().flush_and_reset(*this, whiteTex);
                         flush_plain_batch_only(whiteTex);
-                        const float itemOp = (m.slot != ROOT_SLOT_SENTINEL) ? pos.eval_xform4(m.slot).y : a;
+                        const float itemOp = (m.slot != ROOT_SLOT_SENTINEL) ? pos.frame_blocks()[m.slot].get_value<float, fb_reg::OPACITY>() : a;
                         if constexpr (kHasSpec) { if (hwBlend != Blend::Normal) [[unlikely]] apply_blend(hwBlend, whiteTex); }
                         draw_css_surface_quad(*surfPtr, boundsX, boundsY, boundsW, boundsH, pivotX, pivotY, rotRad,
                                               active_origin_x(), active_origin_y(), r, g, b, a, itemOp,
@@ -5274,6 +5279,8 @@ void main() {
         Telemetry &telem = scene_telem();
         telem.mediaVer++;
         lastParamKey_ = 0;
+        lastL0RegimeToken_ = 0ULL;
+        lastL0VisualExactKey_ = 0ULL;
         dirty256_.invalidate_seed();
         gpuSurfaceTT_.invalidate_entries();
         if (itemSpecPlanTT_) itemSpecPlanTT_->invalidate_entries();
@@ -5770,6 +5777,8 @@ void main() {
         if (mgr_) mgr_->gpuQuadStream().reset();
         gpuSurfaceTT_.invalidate_entries();
         lastParamKey_ = 0ULL;
+        lastL0RegimeToken_ = 0ULL;
+        lastL0VisualExactKey_ = 0ULL;
         sceneFboValid_ = false;
         dirty256_.invalidate_seed();
     }
@@ -6034,6 +6043,10 @@ void main() {
         if (itemSpecPlanTT_) itemSpecPlanTT_->invalidate_entries();
         zobristPyramid_.clear();
         lastParamKey_ = 0;
+        lastL0RegimeToken_ = 0ULL;
+        lastL0SpecsEpoch_ = 0u;
+        lastL0UnitsEpoch_ = 0u;
+        lastL0VisualExactKey_ = 0ULL;
         ++mediaEpoch_;
         if (mediaEpoch_ == 0u) mediaEpoch_ = 1u;
         lastW_ = 0;
@@ -7129,9 +7142,10 @@ void main() {
             gpuState_.bind_texture<0>(inTex);
             const u32 kIdx = static_cast<u32>(pass.kernelIndex) & (timeline::runtime::RUNTIME_TIMELINE_CAPACITY - 1u);
             const timeline::runtime::BlurKernel &k = ctx.plan.kernels[kIdx];
-            const u8 clampedTaps = static_cast<u8>(k.tapCount <= timeline::runtime::RUNTIME_BLUR_TAP_CAPACITY ? k.tapCount : timeline::runtime::RUNTIME_BLUR_TAP_CAPACITY);
-            const float w0 = k.weights[0];
-            const float w1 = (clampedTaps >= 1u) ? k.weights[1] : 0.0f;
+            const u8 rawTapCnt = timeline::runtime::bk_tap_count(k);
+            const u8 clampedTaps = static_cast<u8>(rawTapCnt <= timeline::runtime::RUNTIME_BLUR_TAP_CAPACITY ? rawTapCnt : timeline::runtime::RUNTIME_BLUR_TAP_CAPACITY);
+            const float w0 = timeline::runtime::bk_weight(k, 0u);
+            const float w1 = (clampedTaps >= 1u) ? timeline::runtime::bk_weight(k, 1u) : 0.0f;
 
             if (lastBlurW_ != pass.width || lastBlurH_ != pass.height)
             {
@@ -7155,10 +7169,10 @@ void main() {
                 for (i32 t = 1; t <= rawTaps && outTaps < 16; t += 2)
                 {
                     ++outTaps;
-                    const float wt1 = k.weights[t];
+                    const float wt1 = timeline::runtime::bk_weight(k, static_cast<u32>(t));
                     if (t + 1 <= rawTaps)
                     {
-                        const float wt2 = k.weights[t + 1];
+                        const float wt2 = timeline::runtime::bk_weight(k, static_cast<u32>(t + 1));
                         const float wSum = wt1 + wt2;
                         linW[outTaps] = wSum;
                         linOff[outTaps] = (wSum > 1e-7f) ? (static_cast<float>(t) + (wt2 / wSum)) : static_cast<float>(t);
@@ -8761,6 +8775,8 @@ void main() {
         if (itemSpecPlanTT_) itemSpecPlanTT_->invalidate_entries();
             zobristPyramid_.clear();
             lastParamKey_ = 0;
+            lastL0RegimeToken_ = 0ULL;
+            lastL0VisualExactKey_ = 0ULL;
             lastW_ = 0;
             lastH_ = 0;
             lastCmdCount_ = 0;
@@ -8768,8 +8784,6 @@ void main() {
             cachedFboForScissor_ = 0;
             frameDirty_.clear_all();
             dirty256_.invalidate_seed();
-            pos.invalidate_history();
-            quadStream.reset();
         }
         if (isSeeked || sceneValid == 0 || width != lastW_ || height != lastH_)
         {
@@ -8787,14 +8801,14 @@ void main() {
             }
             zobristPyramid_.clear();
             lastParamKey_ = 0;
+            lastL0RegimeToken_ = 0ULL;
+            lastL0VisualExactKey_ = 0ULL;
             lastCmdCount_ = 0;
             prevFrameHadPostFx_ = false;
             sceneFboValid_ = false;
             cachedFboForScissor_ = 0;
             frameDirty_.clear_all();
             dirty256_.invalidate_seed();
-            pos.invalidate_history();
-            quadStream.reset();
             ss.flags &= ~(SHARED_FLAG_SEEKED | SHARED_FLAG_LOOPED);
         }
         // 1. Advance timeline position (stepTo) - O(1) branchless query (5 - 15 nanoseconds)
@@ -8848,7 +8862,12 @@ void main() {
         const bool isStaticTopology = (sceneValid != 0) && (!isSeeked) &&
                                       (width == lastW_) && (height == lastH_) &&
                                       (lastParamKey_ != 0ULL) && (sceneTex_ != 0) &&
-                                      sceneFboValid_ && (nowMs >= lastNowMs_);
+                                      sceneFboValid_ && (nowMs >= lastNowMs_) &&
+                                      (!pos.has_render_dirty()) &&
+                                      (pos.regime_token() == lastL0RegimeToken_) &&
+                                      (pos.specs().epoch() == lastL0SpecsEpoch_) &&
+                                      (pos.units().epoch() == lastL0UnitsEpoch_) &&
+                                      (nextSt.visualExactKey == lastL0VisualExactKey_);
         vsyncPacer_.begin_frame(width, height, gpuTimer_.emaGpuMs);
         const auto activeIntrinsicVis = nextSt.activeBB & pos.template by_dynamic_axis_bb<DynamicAxis::IntrinsicVisual>();
         const auto activeDynamicFxBB = nextSt.activeBB & scene_rt().dynamic_fx_slots_bb();
@@ -9091,6 +9110,10 @@ void main() {
             if (blitToScreen != 0u && sceneValid != 0 && !isSeeked && !hasBassReactiveItem &&
                 sceneFboValid_ && kParam == lastParamKey_ && width == lastW_ && height == lastH_)
             {
+                lastL0RegimeToken_    = pos.regime_token();
+                lastL0SpecsEpoch_     = pos.specs().epoch();
+                lastL0UnitsEpoch_     = pos.units().epoch();
+                lastL0VisualExactKey_ = nextSt.visualExactKey;
                 return presentZobristSkip(kParam, visualLayersCount, fxCount, MIN_SKIP_L2_TIME_MS,
                                           plan.stageFxCount, plan.bloomOpCount, cmdCount, true);
             }
@@ -9319,6 +9342,10 @@ void main() {
                     lastH_ = height;
                     lastCmdCount_ = cmdCount;
                     lastParamKey_ = kLoc;
+                    lastL0RegimeToken_    = pos.regime_token();
+                    lastL0SpecsEpoch_     = pos.specs().epoch();
+                    lastL0UnitsEpoch_     = pos.units().epoch();
+                    lastL0VisualExactKey_ = nextSt.visualExactKey;
                     prevFrameHadPostFx_ = false;
                     lastFrameDirectToScreen_ = false;
                     telem.renderMode = TELEMETRY_MODE_DIRTY;
@@ -9523,6 +9550,10 @@ void main() {
         telem.cpuTimeMs = renderMs;
 
         lastParamKey_ = kParam;
+        lastL0RegimeToken_    = pos.regime_token();
+        lastL0SpecsEpoch_     = pos.specs().epoch();
+        lastL0UnitsEpoch_     = pos.units().epoch();
+        lastL0VisualExactKey_ = nextSt.visualExactKey;
         lastW_ = width;
         lastH_ = height;
         lastCmdCount_ = drawn;

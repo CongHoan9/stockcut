@@ -980,13 +980,13 @@ struct alignas(64) RegimeTable {
         const FxCall& bc = spans[zRank].baseCall;
         const u32 animMask = fxTracks[zRank].animRegMaskLo;
         FxTrackBlock& base = fxBaseStates[zRank];
-        if ((animMask & (1u << 3u)) == 0u) base.reg[3] = bc.env;
-        if ((animMask & (1u << 4u)) == 0u) base.reg[4] = bc.p0;
-        if ((animMask & (1u << 5u)) == 0u) base.reg[5] = bc.p1;
-        if ((animMask & (1u << 6u)) == 0u) base.reg[6] = bc.p2;
-        if ((animMask & (1u << 7u)) == 0u) base.reg[7] = bc.p3;
-        if ((animMask & (1u << 8u)) == 0u) base.reg[8] = bc.extra0;
-        if ((animMask & (1u << 9u)) == 0u) base.reg[9] = bc.extra1;
+        if ((animMask & (1u << 3u)) == 0u) base.set_value<3u>(bc.env);
+        if ((animMask & (1u << 4u)) == 0u) base.set_value<4u>(bc.p0);
+        if ((animMask & (1u << 5u)) == 0u) base.set_value<5u>(bc.p1);
+        if ((animMask & (1u << 6u)) == 0u) base.set_value<6u>(bc.p2);
+        if ((animMask & (1u << 7u)) == 0u) base.set_value<7u>(bc.p3);
+        if ((animMask & (1u << 8u)) == 0u) base.set_value<8u>(bc.extra0);
+        if ((animMask & (1u << 9u)) == 0u) base.set_value<9u>(bc.extra1);
     }
 
     // Attach anonymous Keyframe<FxTrackBlock> directly to an effect span via unified 32B Track!
@@ -1008,8 +1008,8 @@ struct alignas(64) RegimeTable {
         FxTrackBlock base16;
         base16.clear();
         const usize copyN = (TrackBlkT::kFloatCount < 16u) ? TrackBlkT::kFloatCount : 16u;
-        for (usize i = 0u; i < copyN; ++i) base16.reg[i] = baseFx.reg[i];
-        base16.bits.words[0] = baseFx.bits.words[0];
+        for (usize i = 0u; i < copyN; ++i) base16.set_value(i, baseFx.template get_value<float, 4>(i));
+        base16.set_bit_word<0u>(baseFx.template get_bit_word<0u>());
         fxBaseStates.set(zRank, base16);
         sync_fx_base_defaults(zRank);
         return true;
@@ -1290,17 +1290,17 @@ struct alignas(64) RegimeTable {
                 tr.eval_direct(fxKfArena, relMs, fxState);
                 // Zero-Compare Unconditional Store: fxBaseStates[z] holds pre-populated baseCall defaults
                 // for every non-animated register, and eval_direct overwrites only animated channels.
-                call.env    = fxState.reg[3];
-                call.p0     = fxState.reg[4];
-                call.p1     = fxState.reg[5];
-                call.p2     = fxState.reg[6];
-                call.p3     = fxState.reg[7];
-                call.extra0 = fxState.reg[8];
-                call.extra1 = fxState.reg[9];
+                call.env    = fxState.get_value<float, 3u>();
+                call.p0     = fxState.get_value<float, 4u>();
+                call.p1     = fxState.get_value<float, 5u>();
+                call.p2     = fxState.get_value<float, 6u>();
+                call.p3     = fxState.get_value<float, 7u>();
+                call.extra0 = fxState.get_value<float, 8u>();
+                call.extra1 = fxState.get_value<float, 9u>();
                 if (call.instanceSlot != 0xFFFFu && fxArena != nullptr) {
                     const u32 fCount = min<u32>(call.blockFloatCount, 12u);
                     for (u32 k = 0u; k < fCount; ++k) {
-                        fxArena->set_reg_f32(call.instanceSlot, k, fxState.reg[4u + k]);
+                        fxArena->set_reg_f32(call.instanceSlot, k, fxState.get_value<float, 4>(4u + k));
                     }
                 }
             }

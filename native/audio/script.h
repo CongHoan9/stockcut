@@ -69,6 +69,36 @@ public:
     u32                      spectrumSamples_ = 0u;
     u32                      safeSpectrumMod_ = 1u;
 
+    inline void swap_with(AudioMap& o) noexcept {
+        std::swap(durationMs, o.durationMs);
+        std::swap(hopSec, o.hopSec);
+        std::swap(maxMs, o.maxMs);
+        std::swap(invHopMs, o.invHopMs);
+        std::swap(chunkMaxMs, o.chunkMaxMs);
+        std::swap(totalSamples, o.totalSamples);
+        std::swap(safeSampleMod, o.safeSampleMod);
+        std::swap(totalHits, o.totalHits);
+        std::swap(safeTotalHits, o.safeTotalHits);
+        std::swap(chunkCount, o.chunkCount);
+        std::swap(spectrumActive_, o.spectrumActive_);
+        std::swap(levelsBuf_, o.levelsBuf_);
+        std::swap(hitsBuf_, o.hitsBuf_);
+        std::swap(chunksBuf_, o.chunksBuf_);
+        std::swap(spectrumBuf_, o.spectrumBuf_);
+        std::swap(sampleCap_, o.sampleCap_);
+        std::swap(chunkCap_, o.chunkCap_);
+        std::swap(spectrumCap_, o.spectrumCap_);
+        std::swap(spectrumSamples_, o.spectrumSamples_);
+        std::swap(safeSpectrumMod_, o.safeSpectrumMod_);
+        auto reseat = [](AudioMap& a) noexcept {
+            a.levelsPtr_   = (a.totalSamples > 0u && a.levelsBuf_)       ? a.levelsBuf_.get()   : a.emptyLevels_;
+            a.hitsPtr_     = (a.totalSamples > 0u && a.hitsBuf_)         ? a.hitsBuf_.get()     : a.emptyHits_;
+            a.spectrumPtr_ = (a.spectrumActive_ != 0u && a.spectrumBuf_) ? a.spectrumBuf_.get() : a.emptySpectrum_;
+        };
+        reseat(*this);
+        reseat(o);
+    }
+
     void ensure_sample_buffers(u32 needed) noexcept;
     void ensure_chunk_buffer(u32 needed) noexcept;
     void ensure_spectrum_buffer(u32 needed) noexcept;
