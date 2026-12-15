@@ -204,7 +204,7 @@ function ensureEffectIndexReady() {
         })
         .catch(() => null)
         .finally(() => {
-            if (!bridge.isReady || !bridge.isReady()) previewIndexPromise = null;
+            if (!catalogHydratedFromIndex) previewIndexPromise = null;
         });
     return previewIndexPromise;
 }
@@ -551,7 +551,13 @@ function tryStartAllCardThumbnails() {
     renderAllCardThumbnails();
 }
 
-window.addEventListener('wasm-ready', tryStartAllCardThumbnails);
+window.addEventListener('wasm-ready', () => {
+    // Pha 1 (Web Startup): tiền nạp danh mục effects/index.json ngay khi engine sẵn sàng,
+    // tách biệt hoàn toàn với việc mở tab Effect hay nạp JSON dự án.
+    // Thumbnail GPU & DOM VirtualGrid vẫn giữ lười cho tới khi người dùng mở tab Effect.
+    ensureEffectIndexReady();
+    tryStartAllCardThumbnails();
+});
 window.addEventListener('render-worker-ready', tryStartAllCardThumbnails);
 
 function addEffectToTimeline(eff, elItem) {
@@ -602,7 +608,8 @@ function addEffectToTimeline(eff, elItem) {
     }
 }
 
-// Chỉ gắn sự kiện tìm kiếm cực nhẹ lúc tải trang — KHÔNG tạo DOM hay fetch effects/index.json trước khi người dùng mở tab Effect!
+// Gắn sự kiện tìm kiếm cực nhẹ lúc tải trang; danh mục effects/index.json được tiền nạp ở Pha 1 (wasm-ready / startup bootstrap),
+// còn DOM VirtualGrid & GPU thumbnail chỉ khởi tạo lười khi mở tab Effect.
 if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', initEffectSearch, { once: true });
 } else {

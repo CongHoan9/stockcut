@@ -85,7 +85,7 @@ function handleWorkerEngineCall(op, payload = {}) {
         case 'fx.registerGlsl':
         case 'fx.registerZip':
             if (res && res.schemaId > 0 && res.prevMissing > 0) {
-                reloadWorkerProjectAfterFxReg();
+                scheduleWorkerFxProjectReload();
             }
             break;
         case 'font.loadManifest':
@@ -335,12 +335,49 @@ function applyWorkerMusicScript() {
 
 const CHUNKED_INGEST_THRESHOLD_BYTES = 65536;
 const CHUNKED_INGEST_BUDGET = 64;
+const CHUNKED_INGEST_SLICE_MS = 4;
 let workerLoadGen = 0;
 let workerLoadTimerId = 0;
+let workerLoadPumpFn = null;
 let workerPendingLoad = null;
+let workerFxReloadPending = false;
+
+const workerLoadCh = (typeof MessageChannel !== 'undefined') ? new MessageChannel() : null;
+if (workerLoadCh) {
+    workerLoadCh.port1.onmessage = () => {
+        const fn = workerLoadPumpFn;
+        workerLoadPumpFn = null;
+        if (typeof fn === 'function') fn();
+    };
+}
+
+const workerFxReloadCh = (typeof MessageChannel !== 'undefined') ? new MessageChannel() : null;
+if (workerFxReloadCh) {
+    workerFxReloadCh.port1.onmessage = () => {
+        if (!workerFxReloadPending) return;
+        workerFxReloadPending = false;
+        reloadWorkerProjectAfterFxReg();
+    };
+}
+
+function scheduleWorkerFxProjectReload() {
+    if (workerFxReloadPending) return;
+    workerFxReloadPending = true;
+    if (workerFxReloadCh) {
+        workerFxReloadCh.port2.postMessage(0);
+    } else {
+        setTimeout(() => {
+            if (!workerFxReloadPending) return;
+            workerFxReloadPending = false;
+            reloadWorkerProjectAfterFxReg();
+        }, 0);
+    }
+}
 
 function cancelWorkerProjectLoad() {
     workerLoadGen = (workerLoadGen + 1) >>> 0;
+    workerLoadPumpFn = null;
+    workerFxReloadPending = false;
     if (workerLoadTimerId) {
         clearTimeout(workerLoadTimerId);
         workerLoadTimerId = 0;
@@ -394,13 +431,24 @@ function startWorkerProjectLoad(bytes, stageW, stageH, clearPendingImages, rebin
     const beginFn = wasmModule._wasm_manager_begin_load_project;
     const stepFn = wasmModule._wasm_manager_step_load_project;
     const progPtrFn = wasmModule._wasm_manager_get_load_progress_ptr;
-    if (beginFn && stepFn && bytes.length > CHUNKED_INGEST_THRESHOLD_BYTES) {
+    // Only use cooperative time-sliced chunked ingest when a live scene already exists (hot reload / giant paste).
+    // On cold initial boot (!lastWorkerProject), the worker is already off-main-thread with no live playback to protect,
+    // so compiling in 1 pass avoids slice overhead completely.
+    const useChunkedIngest = Boolean(
+        beginFn && stepFn && lastWorkerProject && bytes.length > CHUNKED_INGEST_THRESHOLD_BYTES
+    );
+    if (useChunkedIngest) {
         workerPendingLoad = { bytes, stageW, stageH, clearPendingImages, rebindSlotTextures, onDone };
         beginFn(bytes.length >>> 0, stageW, stageH);
         const pumpSlice = () => {
             workerLoadTimerId = 0;
             if (myGen !== workerLoadGen || !wasmModule) return;
-            const st = stepFn(CHUNKED_INGEST_BUDGET) >>> 0;
+            const t0 = (typeof performance !== 'undefined' && performance.now) ? performance.now() : 0;
+            let st = 0;
+            do {
+                st = stepFn(CHUNKED_INGEST_BUDGET) >>> 0;
+                if (st < 1 || st > 4) break;
+            } while (t0 > 0 && (performance.now() - t0) < CHUNKED_INGEST_SLICE_MS);
             if (progPtrFn) {
                 const idx = (progPtrFn() >>> 0) >>> 2;
                 const u32 = wasmModule.HEAPU32;
@@ -412,7 +460,12 @@ function startWorkerProjectLoad(bytes, stageW, stageH, clearPendingImages, rebin
                 });
             }
             if (st >= 1 && st <= 4) {
-                workerLoadTimerId = setTimeout(pumpSlice, 0);
+                if (workerLoadCh) {
+                    workerLoadPumpFn = pumpSlice;
+                    workerLoadCh.port2.postMessage(0);
+                } else {
+                    workerLoadTimerId = setTimeout(pumpSlice, 0);
+                }
             } else if (st === 5) {
                 workerPendingLoad = null;
                 finalizeWorkerProjectLoad(bytes, stageW, stageH, clearPendingImages, rebindSlotTextures, onDone);

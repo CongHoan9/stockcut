@@ -779,11 +779,28 @@ function setupFallbackFolderInput() {
         };
     }
 }
-// 10. Khởi tạo phiên làm việc song song (Parallel Streaming WASM + ~/.stockcut Single-Trip Bootstrap)
+// 10. Tách biệt 2 pha khởi động:
+//   - Pha 1 (Global Web Startup Resources): tải WASM + disk bootstrap + kho hiệu ứng (effects/index.json) ĐÚNG 1 LẦN khi mở web,
+//     chạy song song và độc lập hoàn toàn với JSON dự án.
+//   - Pha 2 (Project JSON Load): mountProjectPayload chỉ biên dịch JSON & nạp tài nguyên riêng của dự án.
+let _globalWebResourcesBooted = false;
+function bootstrapGlobalWebResources() {
+    if (_globalWebResourcesBooted) return;
+    _globalWebResourcesBooted = true;
+    // Tiền nạp danh mục hiệu ứng toàn cục (effects/index.json) ngay lúc khởi động web — không chặn luồng mở dự án
+    if (window.EffectsCatalog && typeof window.EffectsCatalog.hydrateIndex === 'function') {
+        window.EffectsCatalog.hydrateIndex().catch(() => {});
+    } else if (window.WasmBridge && window.WasmBridge.fxRegistry && typeof window.WasmBridge.fxRegistry.fetchEffectIndex === 'function') {
+        window.WasmBridge.fxRegistry.fetchEffectIndex(false).catch(() => {});
+    }
+}
+
 async function initProjectSession() {
     const bootEpoch = _projectMountEpoch;
     setupDefaultLoadBtn();
     setupFallbackFolderInput();
+    // Pha 1: Khởi chạy nạp tài nguyên toàn cục song song ngay lập tức (tách khỏi load JSON dự án)
+    bootstrapGlobalWebResources();
     const wasmPromise = (window.WasmBridge && window.WasmBridge.whenReady)
         ? window.WasmBridge.whenReady()
         : Promise.resolve(true);
