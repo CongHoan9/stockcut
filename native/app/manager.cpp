@@ -381,6 +381,7 @@ DurationResult EngineManager::doProjectJsonMove(
     // - No timeline_position_reset()
     // - No Render::invalidate_all_text_caches() -> only invalidate exact textShapeDirtyBB!
     // - No nuclear tt_clear() -> bump generation so untouched frames remain 100% TT hits!
+    effect_registry::EffectRegistry::instance().clear_missing();
     const auto patch = timeline::project::patchTimeline(
         normalizedStageW, normalizedStageH);
     NnueBrain::instance().on_delta_move(position);

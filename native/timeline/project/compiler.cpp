@@ -15050,6 +15050,7 @@ void main() {
         ingMgr_ = &mgr;
         ingRender_ = &render;
         ingOutStatus_ = outStatus;
+        effect_registry::EffectRegistry::instance().clear_missing();
         CompileScratch& sc = compile_scratch();
         // Axiom F1: Isolate staging Genesis World (CtrlReg + TemplateArena + Position + Timeline)
         // Live scene, live CtrlReg, and live TemplateArena remain 100% immutable until INGEST_FINALIZING!
@@ -15244,7 +15245,6 @@ void main() {
                 ingStagedMode_ = false;
                 (void)finishApplyPass_<false>();
                 configureCompiledAudioTracks(ingestResult_.duration.durationMs);
-                effect_registry::EffectRegistry::instance().clear_missing();
                 ingRender_->bind_scene(*ingPos_, *ingRt_, *ingMgr_);
                 ingestProg_[0] = INGEST_DONE;
                 ingestProg_[1] = ingTotalSpans_;
