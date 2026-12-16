@@ -183,33 +183,28 @@ async function ensurePreviewSourceTexture(srcUrl, w, h) {
     if (previewSrcTexCache.has(key)) return previewSrcTexCache.get(key);
     if (previewSrcPending.has(key)) return previewSrcPending.get(key);
     const url = resolveWorkerMediaUrl(srcUrl) || srcUrl;
-    if (workerMissingResourceUrls.has(url)) return 0;
-    const p = (async () => {
-        try {
-            const blob = await resolveWorkerDiskOrFetchBlob(srcUrl, url);
-            // Zero-2D-Canvas GPU-native decode & resize directly into ImageBitmap!
-            const resizedBmp = await decodeWorkerBitmap(blob, true, w, h);
-            if (!resizedBmp) return 0;
+    if (!url || workerMissingResourceUrls.has(url)) return 0;
+    const p = new Promise((resolve) => {
+        workerResourceBroker.dispatch(srcUrl, url, 'bitmap', (ok, resizedBmp) => {
+            previewSrcPending.delete(key);
+            if (!ok || !resizedBmp) {
+                workerMissingResourceUrls.add(url);
+                resolve(0);
+                return;
+            }
             const texId = wasmModule._wasm_render_alloc_texture();
             if (!texId) {
                 if (typeof resizedBmp.close === 'function') resizedBmp.close();
-                return 0;
+                resolve(0);
+                return;
             }
             prepareTextureUpload(texId, false, false);
             gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, resizedBmp);
             if (typeof resizedBmp.close === 'function') resizedBmp.close();
             previewSrcTexCache.set(key, texId);
-            return texId;
-        } catch (err) {
-            workerMissingResourceUrls.add(url);
-            const reason = err && err.message ? err.message : String(err);
-            console.warn(`[ResourceSystem] Không tải được tài nguyên (image, preview): "${srcUrl}" -> ${url} (${reason})`);
-            postWorkerMessage('RESOURCE_MISSING', { kind: 'image', src: srcUrl, url, reason });
-            return 0;
-        } finally {
-            previewSrcPending.delete(key);
-        }
-    })();
+            resolve(texId);
+        }, w, h);
+    });
     previewSrcPending.set(key, p);
     return p;
 }
@@ -250,10 +245,16 @@ const workerTelemSnap = {
     backpressureSkips: 0
 };
 
-// Local cache for textures & fonts inside Web Worker WebGL context
+// ============================================================================
+// UNIFIED NON-BLOCKING WORKER RESOURCE BROKER (Load-Once, Parallel, Silent)
+//   - Single intermediary for all image, mask, font & preview texture reads.
+//   - Synchronous non-blocking acquire(): callers never await or check readiness.
+//   - State machine: idle -> loading -> ready | absent (zero retry spam).
+//   - Parallel multi-threaded fetch + decode pool (nested Worker pool + async fallback).
+// ============================================================================
 const workerImageTexByUrl = new Map(); // url -> texId
 const workerImagePending = new Map();  // url -> Array<{ slot, resId }>
-const workerMissingResourceUrls = new Set(); // kind-agnostic failed/deleted URLs (image, mask, font, etc.; logged once)
+const workerMissingResourceUrls = new Set(); // deduplicated absent URLs (silent, 0 retry)
 const workerAssetUrlMap = new Map();   // raw src -> resolved url
 const workerAssetFileMap = new Map();  // raw src -> File | Blob | FileSystemFileHandle (Zero-RAM direct disk)
 const workerVideoDims = new Map();     // texId -> { w, h }
@@ -268,6 +269,290 @@ const workerFetchingFontPaths = new Set();
 let workerFontManifestLoaded = false;
 let slotTexMap = new Uint32Array(256);
 let consumer = null;
+
+const workerResourceBroker = (() => {
+    const MAX_CONCURRENCY = 8;
+    const POOL_SIZE = Math.min(4, Math.max(2, ((typeof navigator !== 'undefined' && navigator.hardwareConcurrency) ? navigator.hardwareConcurrency : 4) >> 1));
+    const queue = [];
+    const pool = [];
+    const inflight = new Map();
+    let nextId = 1;
+    let activeAsync = 0;
+    let poolBooted = false;
+    let poolDisabled = (typeof Worker !== 'function');
+
+    function ensurePool() {
+        if (poolBooted || poolDisabled) return;
+        poolBooted = true;
+        try {
+            const loaderUrl = resolveWorkerScriptUrl('resource-loader-worker.js');
+            for (let i = 0; i < POOL_SIZE; i++) {
+                const w = new Worker(loaderUrl);
+                const slot = { worker: w, busy: false, jobId: 0 };
+                w.onmessage = (e) => {
+                    const msg = e.data || {};
+                    const job = inflight.get(msg.id);
+                    inflight.delete(msg.id);
+                    slot.busy = false;
+                    slot.jobId = 0;
+                    if (job) {
+                        const val = msg.ok ? (msg.bitmap || msg.buffer || null) : null;
+                        job.done(Boolean(msg.ok && val), val, msg.reason || 'unavailable');
+                    }
+                    pump();
+                };
+                w.onerror = () => {
+                    if (slot.jobId) {
+                        const job = inflight.get(slot.jobId);
+                        inflight.delete(slot.jobId);
+                        slot.jobId = 0;
+                        if (job) job.done(false, null, 'worker_error');
+                    }
+                    slot.busy = false;
+                    pump();
+                };
+                pool.push(slot);
+            }
+        } catch (err) {
+            console.warn('[RenderWorker] Parallel loader pool fallback to concurrent async I/O:', err && err.message ? err.message : err);
+            pool.length = 0;
+            poolDisabled = true;
+        }
+    }
+
+    function runDirectJob(job) {
+        activeAsync++;
+        const finish = (ok, val, reason) => {
+            activeAsync = Math.max(0, activeAsync - 1);
+            job.done(ok, val, reason);
+            pump();
+        };
+        const isBlob = typeof Blob !== 'undefined' && (job.fileOrHandle instanceof Blob);
+        const blobPromise = isBlob
+            ? Promise.resolve(job.fileOrHandle)
+            : (job.fileOrHandle && typeof job.fileOrHandle.getFile === 'function')
+                ? job.fileOrHandle.getFile().then(f => f, () => null)
+                : (job.url && typeof fetch === 'function')
+                    ? fetch(job.url).then(r => (r && r.ok) ? r.blob() : null, () => null)
+                    : Promise.resolve(null);
+        blobPromise.then((blob) => {
+            if (!blob) {
+                finish(false, null, 'unavailable');
+                return;
+            }
+            if (job.loadType === 'bitmap') {
+                if (typeof createImageBitmap !== 'function') {
+                    finish(false, null, 'no_bitmap');
+                    return;
+                }
+                decodeWorkerBitmap(blob, job.resizeW > 0 && job.resizeH > 0, job.resizeW, job.resizeH)
+                    .then(
+                        (bmp) => finish(Boolean(bmp), bmp || null, bmp ? '' : 'decode_failed'),
+                        (err) => finish(false, null, (err && err.message) ? err.message : 'decode_failed')
+                    );
+            } else {
+                blob.arrayBuffer().then(
+                    (buf) => finish(Boolean(buf && buf.byteLength > 0), (buf && buf.byteLength > 0) ? buf : null, 'empty'),
+                    (err) => finish(false, null, (err && err.message) ? err.message : 'read_failed')
+                );
+            }
+        }, (err) => finish(false, null, (err && err.message) ? err.message : 'unavailable'));
+    }
+
+    function pump() {
+        if (queue.length === 0) return;
+        ensurePool();
+        if (!poolDisabled && pool.length > 0) {
+            for (let i = 0; i < pool.length && queue.length > 0; i++) {
+                const slot = pool[i];
+                if (slot.busy) continue;
+                const job = queue.shift();
+                if (!job) continue;
+                const canCloneHandle = !job.fileOrHandle ||
+                    (typeof Blob !== 'undefined' && (job.fileOrHandle instanceof Blob)) ||
+                    (typeof FileSystemFileHandle !== 'undefined' && job.fileOrHandle instanceof FileSystemFileHandle);
+                if (!canCloneHandle) {
+                    runDirectJob(job);
+                    continue;
+                }
+                slot.busy = true;
+                slot.jobId = job.id;
+                inflight.set(job.id, job);
+                slot.worker.postMessage({
+                    id: job.id,
+                    loadType: job.loadType,
+                    url: job.url,
+                    fileOrHandle: job.fileOrHandle || null,
+                    resizeW: job.resizeW || 0,
+                    resizeH: job.resizeH || 0
+                });
+            }
+            return;
+        }
+        while (queue.length > 0 && activeAsync < MAX_CONCURRENCY) {
+            const job = queue.shift();
+            if (job) runDirectJob(job);
+        }
+    }
+
+    function dispatch(rawSrc, url, loadType, done, resizeW = 0, resizeH = 0) {
+        const fileOrHandle = lookupWorkerAssetFile(rawSrc) || lookupWorkerAssetFile(url) || null;
+        if (!url && !fileOrHandle) {
+            done(false, null, 'no_link');
+            return;
+        }
+        queue.push({
+            id: nextId++,
+            rawSrc: rawSrc || '',
+            url: url || '',
+            fileOrHandle,
+            loadType: loadType || 'bytes',
+            resizeW: resizeW | 0,
+            resizeH: resizeH | 0,
+            done
+        });
+        pump();
+    }
+
+    function clearQueue() {
+        queue.length = 0;
+    }
+
+    function getStats() {
+        return {
+            readyTextures: workerImageTexByUrl.size,
+            readyFonts: workerLoadedFontPaths.size,
+            absent: workerMissingResourceUrls.size,
+            queued: queue.length,
+            workerThreads: pool.length
+        };
+    }
+
+    return { dispatch, clearQueue, getStats };
+})();
+
+const _workerUtf8Decoder = new TextDecoder();
+function readWasmCstr(ptr) {
+    if (!ptr || !wasmModule || !wasmModule.HEAPU8) return '';
+    const heap = wasmModule.HEAPU8;
+    let end = ptr >>> 0;
+    while (end < heap.length && heap[end] !== 0) ++end;
+    return (end > ptr) ? _workerUtf8Decoder.decode(heap.subarray(ptr >>> 0, end)) : '';
+}
+
+// ============================================================================
+// ZERO-COPY C++ ResReg DEMAND PUMP (HEAPU32 -> Parallel Loader Pool -> Commit)
+//   - C++ Render/Compiler owns 100% of state machine (IDLE->LOADING->READY|ABSENT).
+//   - JS ONLY reads demanded u32 resourceIds from HEAPU32, fetches in parallel
+//     directly from disk/URL, and commits back into WASM/WebGL in 1 call.
+//   - Unloaded/missing files commit mark_absent silently (0 error, 0 retry).
+// ============================================================================
+let workerProjectEpoch = 0;
+function drainCppResourceDemands() {
+    if (!wasmModule || !wasmModule._wasm_res_demand_count || !wasmModule._wasm_res_demand_ptr) return 0;
+    const count = wasmModule._wasm_res_demand_count() >>> 0;
+    if (count === 0) return 0;
+    const reqEpoch = workerProjectEpoch;
+    const baseIdx = (wasmModule._wasm_res_demand_ptr() >>> 0) >>> 2;
+    const ids = new Uint32Array(count);
+    ids.set(wasmModule.HEAPU32.subarray(baseIdx, baseIdx + count));
+    if (wasmModule._wasm_res_demand_clear) wasmModule._wasm_res_demand_clear();
+
+    const getPath = wasmModule._wasm_res_get_entry_path;
+    const getType = wasmModule._wasm_res_get_entry_media_type;
+    const commitTex = wasmModule._wasm_res_commit_texture;
+    const commitFont = wasmModule._wasm_res_commit_font;
+    const markAbsent = wasmModule._wasm_res_mark_absent;
+    const allocTex = wasmModule._wasm_render_alloc_texture;
+
+    for (let i = 0; i < count; ++i) {
+        const resId = ids[i] >>> 0;
+        if (!resId) continue;
+        const rawPath = getPath ? readWasmCstr(getPath(resId) >>> 0) : '';
+        const mediaType = getType ? (getType(resId) >>> 0) : 1;
+        if (!rawPath) {
+            if (markAbsent) markAbsent(resId);
+            continue;
+        }
+        const url = resolveWorkerMediaUrl(rawPath);
+        if (!url && !lookupWorkerAssetFile(rawPath)) {
+            if (markAbsent) markAbsent(resId);
+            continue;
+        }
+        if (mediaType === 1) {
+            // Image / CSS Mask texture
+            if (url && workerImageTexByUrl.has(url)) {
+                const cachedTex = workerImageTexByUrl.get(url);
+                if (commitTex) commitTex(resId, cachedTex >>> 0, 0, 0, 0);
+                markWorkerDirty(true);
+                requestWorkerVsync();
+                continue;
+            }
+            workerResourceBroker.dispatch(rawPath, url, 'bitmap', (ok, bmp) => {
+                if (reqEpoch !== workerProjectEpoch) {
+                    if (bmp && typeof bmp.close === 'function') bmp.close();
+                    return;
+                }
+                if (!ok || !bmp || !gl || !wasmModule || !allocTex) {
+                    if (bmp && typeof bmp.close === 'function') bmp.close();
+                    if (markAbsent) markAbsent(resId);
+                    return;
+                }
+                const texId = allocTex() >>> 0;
+                if (texId) {
+                    prepareTextureUpload(texId, false, false);
+                    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
+                    const bw = bmp.width >>> 0;
+                    const bh = bmp.height >>> 0;
+                    if (wasmModule._wasm_render_register_texture_dims && bw && bh) {
+                        wasmModule._wasm_render_register_texture_dims(texId, bw, bh, 0);
+                    }
+                    if (wasmModule._wasm_render_set_texture_opaque && url && /\.(jpe?g|jfif|bmp)(\?.*)?$/i.test(url)) {
+                        wasmModule._wasm_render_set_texture_opaque(texId, 1);
+                    }
+                    if (url) workerImageTexByUrl.set(url, texId);
+                    if (commitTex) commitTex(resId, texId, bw, bh, (bw * bh * 4) >>> 0);
+                    markWorkerDirty(true);
+                    requestWorkerVsync();
+                } else if (markAbsent) {
+                    markAbsent(resId);
+                }
+                if (typeof bmp.close === 'function') bmp.close();
+            });
+        } else if (mediaType === 3) {
+            // Binary Font file -> zero-copy into WASM FontMap upload buffer
+            workerResourceBroker.dispatch(rawPath, url, 'bytes', (ok, buf) => {
+                if (reqEpoch !== workerProjectEpoch) return;
+                if (!ok || !buf || buf.byteLength === 0 || !wasmModule) {
+                    if (markAbsent) markAbsent(resId);
+                    return;
+                }
+                const u8 = new Uint8Array(buf);
+                const upPtr = wasmModule._wasm_font_map_get_upload_ptr ? (wasmModule._wasm_font_map_get_upload_ptr() >>> 0) : 0;
+                const upCap = wasmModule._wasm_font_map_get_upload_capacity ? (wasmModule._wasm_font_map_get_upload_capacity() >>> 0) : 0;
+                const pathPtr = wasmModule._wasm_res_get_input_buffer_ptr ? (wasmModule._wasm_res_get_input_buffer_ptr() >>> 0) : 0;
+                if (commitFont && upPtr && pathPtr && u8.length <= upCap) {
+                    wasmModule.HEAPU8.set(u8, upPtr);
+                    const pBytes = _workerUtf8Encoder.encode(rawPath);
+                    wasmModule.HEAPU8.set(pBytes, pathPtr);
+                    wasmModule.HEAPU8[pathPtr + pBytes.length] = 0;
+                    const fid = commitFont(resId, pathPtr, pBytes.length >>> 0, u8.length >>> 0) >>> 0;
+                    if (fid > 0) {
+                        workerLoadedFontPaths.add(rawPath);
+                        markWorkerDirty(true);
+                        requestWorkerVsync();
+                    }
+                } else {
+                    const fid = registerFontFileInWorker(rawPath, u8);
+                    if (!fid && markAbsent) markAbsent(resId);
+                }
+            });
+        } else if (markAbsent) {
+            markAbsent(resId);
+        }
+    }
+    return count;
+}
 
 function ensureSlotTexCap(slot) {
     if (slot < slotTexMap.length) return;
@@ -636,7 +921,14 @@ function absorbWorkerAssetContext(baseUrl, rootPath, assetMap, assetFiles, works
             const v = assetMap[k];
             if (v && typeof v === 'string') {
                 const prev = workerAssetUrlMap.get(k);
-                if (prev && prev !== v) workerMissingResourceUrls.delete(normalizeWorkerFetchUrl(prev));
+                if (prev && prev !== v) {
+                    workerMissingResourceUrls.delete(normalizeWorkerFetchUrl(prev));
+                    const rid = computeWorkerResId(k) >>> 0;
+                    if (wasmModule && wasmModule._wasm_res_invalidate) {
+                        wasmModule._wasm_res_invalidate(rid);
+                        if (wasmModule._wasm_res_request_async) wasmModule._wasm_res_request_async(rid);
+                    }
+                }
                 workerMissingResourceUrls.delete(normalizeWorkerFetchUrl(v));
                 workerAssetUrlMap.set(k, v);
                 const cleanK = k.replace(/^\/+/, '');
@@ -653,6 +945,11 @@ function absorbWorkerAssetContext(baseUrl, rootPath, assetMap, assetFiles, works
                 if (cleanK) workerAssetFileMap.set(cleanK, f);
                 const resolvedK = resolveWorkerMediaUrl(k);
                 if (resolvedK) workerMissingResourceUrls.delete(resolvedK);
+                const rid = computeWorkerResId(k) >>> 0;
+                if (wasmModule && wasmModule._wasm_res_invalidate) {
+                    wasmModule._wasm_res_invalidate(rid);
+                    if (wasmModule._wasm_res_request_async) wasmModule._wasm_res_request_async(rid);
+                }
             }
         }
     }
@@ -744,22 +1041,18 @@ function registerFontFileInWorker(fontPath, bytes) {
 
 function fetchFontFileInWorker(fontPath) {
     if (!fontPath || workerLoadedFontPaths.has(fontPath) || workerFetchingFontPaths.has(fontPath)) return;
-    if (typeof fetch !== 'function') return;
     const url = resolveWorkerMediaUrl(fontPath) || (fontPath.startsWith('/') ? fontPath : ('/' + fontPath));
-    if (workerMissingResourceUrls.has(url)) return;
+    if (!url || workerMissingResourceUrls.has(url)) return;
     workerFetchingFontPaths.add(fontPath);
-    resolveWorkerDiskOrFetchBlob(fontPath, url)
-        .then(blob => blob.arrayBuffer())
-        .then(buf => {
-            if (buf && buf.byteLength > 0) registerFontFileInWorker(fontPath, new Uint8Array(buf));
-        })
-        .catch((err) => {
+    workerResourceBroker.dispatch(fontPath, url, 'bytes', (ok, buf, reason) => {
+        workerFetchingFontPaths.delete(fontPath);
+        if (ok && buf && buf.byteLength > 0) {
+            registerFontFileInWorker(fontPath, new Uint8Array(buf));
+        } else {
             workerMissingResourceUrls.add(url);
-            const reason = err && err.message ? err.message : String(err);
-            console.warn(`[ResourceSystem] Không tải được tài nguyên (font, file không tồn tại hoặc đã bị xóa): "${fontPath}" -> ${url} (${reason})`);
-            postWorkerMessage('RESOURCE_MISSING', { kind: 'font', src: fontPath, url, reason });
-        })
-        .finally(() => { workerFetchingFontPaths.delete(fontPath); });
+            postWorkerMessage('RESOURCE_MISSING', { kind: 'font', src: fontPath, url, reason: reason || 'unavailable' });
+        }
+    });
 }
 
 function ensureWorkerFontForItem(it) {
@@ -865,43 +1158,37 @@ function ensureWorkerImageForItem(it, slot) {
     // an old completion must never bind into the new project's reused slots.
     const waiters = [{ slot, resId }];
     workerImagePending.set(url, waiters);
-    resolveWorkerDiskOrFetchBlob(it.src, url)
-        .then(blob => decodeWorkerBitmap(blob, false))
-        .then(bmp => {
-            if (workerImagePending.get(url) !== waiters ||
-                !bmp || !gl || !wasmModule || !wasmModule._wasm_render_alloc_texture) {
-                if (bmp && typeof bmp.close === 'function') bmp.close();
-                return;
-            }
-            const texId = wasmModule._wasm_render_alloc_texture();
-            if (texId) {
-                prepareTextureUpload(texId, false, false);
-                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
-                if (wasmModule._wasm_render_register_texture_dims && bmp.width && bmp.height) {
-                    wasmModule._wasm_render_register_texture_dims(texId, bmp.width >>> 0, bmp.height >>> 0, 0);
-                }
-                if (wasmModule._wasm_render_set_texture_opaque && /\.(jpe?g|jfif|bmp)(\?.*)?$/i.test(url)) {
-                    wasmModule._wasm_render_set_texture_opaque(texId, 1);
-                }
-                workerImageTexByUrl.set(url, texId);
-                for (let w = 0; w < waiters.length; w++) {
-                    bindSlotRes(waiters[w].slot, waiters[w].resId, texId);
-                }
-                markWorkerDirty(true);
-                requestWorkerVsync();
-            }
-            if (typeof bmp.close === 'function') bmp.close();
-        })
-        .catch((err) => {
-            if (workerImagePending.get(url) !== waiters) return;
+    workerResourceBroker.dispatch(it.src, url, 'bitmap', (ok, bmp, reason) => {
+        if (workerImagePending.get(url) !== waiters) {
+            if (bmp && typeof bmp.close === 'function') bmp.close();
+            return;
+        }
+        workerImagePending.delete(url);
+        if (!ok || !bmp || !gl || !wasmModule || !wasmModule._wasm_render_alloc_texture) {
+            if (bmp && typeof bmp.close === 'function') bmp.close();
             workerMissingResourceUrls.add(url);
-            const reason = err && err.message ? err.message : String(err);
-            console.warn(`[ResourceSystem] Không tải được tài nguyên (${resourceKind}, file không tồn tại hoặc đã bị xóa): "${it.src}" -> ${url} (${reason})`);
-            postWorkerMessage('RESOURCE_MISSING', { kind: resourceKind, src: it.src, url, reason });
-        })
-        .finally(() => {
-            if (workerImagePending.get(url) === waiters) workerImagePending.delete(url);
-        });
+            postWorkerMessage('RESOURCE_MISSING', { kind: resourceKind, src: it.src, url, reason: reason || 'unavailable' });
+            return;
+        }
+        const texId = wasmModule._wasm_render_alloc_texture();
+        if (texId) {
+            prepareTextureUpload(texId, false, false);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
+            if (wasmModule._wasm_render_register_texture_dims && bmp.width && bmp.height) {
+                wasmModule._wasm_render_register_texture_dims(texId, bmp.width >>> 0, bmp.height >>> 0, 0);
+            }
+            if (wasmModule._wasm_render_set_texture_opaque && /\.(jpe?g|jfif|bmp)(\?.*)?$/i.test(url)) {
+                wasmModule._wasm_render_set_texture_opaque(texId, 1);
+            }
+            workerImageTexByUrl.set(url, texId);
+            for (let w = 0; w < waiters.length; w++) {
+                bindSlotRes(waiters[w].slot, waiters[w].resId, texId);
+            }
+            markWorkerDirty(true);
+            requestWorkerVsync();
+        }
+        if (typeof bmp.close === 'function') bmp.close();
+    });
 }
 
 // 3. Render a single timeline frame inside Worker (blitToScreen=1 ONLY called from executePresentPass!)
@@ -1054,6 +1341,7 @@ function executeWorkerStep() {
     }
 
     // 3. Render frame into standalone offscreenCanvas back buffer + optional selection outlines
+    //    (PURE READ-ONLY: Render NEVER checks/drains/loads resources!)
     const drawn = renderFrameInWorker(targetMs, w, h, sceneValid, bgR, bgG, bgB, bgA, playing, 1);
     const k = getWorkerKernel();
     let hasSelectionOverlay = false;
@@ -1239,27 +1527,32 @@ function syncWorkerCompiledAssets() {
             (isNear ? nearItems : laterItems).push({ it, slot });
         }
         const ordered = nearItems.concat(laterItems);
+        const cppOwnsResDemands = Boolean(wasmModule._wasm_res_demand_count && wasmModule._wasm_res_demand_ptr);
         for (let k = 0; k < ordered.length; ++k) {
             const { it, slot } = ordered[k];
-            if (it.type === 'text') {
-                ensureWorkerFontForItem(it);
-                if (Array.isArray(it.spans)) {
-                    for (let r = 0; r < it.spans.length; ++r) {
-                        if (it.spans[r] && (it.spans[r].fontFamily || it.spans[r]['font-family'])) {
-                            ensureWorkerFontForItem(it.spans[r]);
+            if (it.type === 'path') {
+                rasterizeWorkerPathNative(it, slot);
+            } else if (!cppOwnsResDemands) {
+                if (it.type === 'text') {
+                    ensureWorkerFontForItem(it);
+                    if (Array.isArray(it.spans)) {
+                        for (let r = 0; r < it.spans.length; ++r) {
+                            if (it.spans[r] && (it.spans[r].fontFamily || it.spans[r]['font-family'])) {
+                                ensureWorkerFontForItem(it.spans[r]);
+                            }
                         }
                     }
+                } else if (it.type === 'image') {
+                    ensureWorkerImageForItem(it, slot);
                 }
-            } else if (it.type === 'image') {
-                ensureWorkerImageForItem(it, slot);
-            } else if (it.type === 'path') {
-                rasterizeWorkerPathNative(it, slot);
             }
         }
-        // SSOT C++ CSS mask-image: url(...) texture preloading (0 JS CSS parsing!)
-        if (wasmModule._wasm_pos_get_mask_url_count &&
-            wasmModule._wasm_pos_get_mask_url_res_id &&
-            wasmModule._wasm_pos_get_mask_url_ptr) {
+        if (cppOwnsResDemands) {
+            // Drain any font/image/mask demands queued internally by C++ during ingest/shaping
+            drainCppResourceDemands();
+        } else if (wasmModule._wasm_pos_get_mask_url_count &&
+                   wasmModule._wasm_pos_get_mask_url_res_id &&
+                   wasmModule._wasm_pos_get_mask_url_ptr) {
             const maskUrlCount = wasmModule._wasm_pos_get_mask_url_count() >>> 0;
             if (maskUrlCount > 0) {
                 const heap = wasmModule.HEAPU8;
@@ -1491,6 +1784,9 @@ self.onmessage = async function (e) {
         case 'LOAD_FONT_MANIFEST': {
             if (data.jsonText) {
                 loadFontManifestInWorker(data.jsonText);
+                if (wasmModule && wasmModule._wasm_res_schedule_project_fonts) {
+                    wasmModule._wasm_res_schedule_project_fonts();
+                }
                 syncWorkerCompiledAssets();
                 markWorkerDirty(true);
                 requestWorkerVsync();
@@ -1507,6 +1803,7 @@ self.onmessage = async function (e) {
         case 'SYNC_ASSET_URLS': {
             absorbWorkerAssetContext(data.baseUrl, data.rootPath, data.assetMap, data.assetFiles, data.workspaceRoot);
             if (lastWorkerProject) {
+                drainCppResourceDemands();
                 syncWorkerCompiledAssets();
                 markWorkerDirty(true);
                 requestWorkerVsync();
@@ -1616,7 +1913,12 @@ self.onmessage = async function (e) {
             break;
         }
         case 'RESET_PROJECT': {
+            workerProjectEpoch = (workerProjectEpoch + 1) >>> 0;
             cancelWorkerProjectLoad();
+            workerResourceBroker.clearQueue();
+            if (wasmModule && wasmModule._wasm_res_clear_project_files) {
+                wasmModule._wasm_res_clear_project_files();
+            }
             lastWorkerProject = null;
             lastWorkerMusicScript = null;
             workerCompiledItems = [];
@@ -1629,12 +1931,23 @@ self.onmessage = async function (e) {
             const resetK = getWorkerKernel();
             if (resetK) resetK.selection.clear();
             if (wasmModule && wasmModule._wasm_render_free_texture) {
+                const freedTex = new Set();
                 for (let s = 0; s < slotTexMap.length; ++s) {
-                    if (slotTexMap[s] !== 0) {
-                        wasmModule._wasm_render_free_texture(slotTexMap[s] >>> 0);
+                    const tid = slotTexMap[s] >>> 0;
+                    if (tid !== 0 && !freedTex.has(tid)) {
+                        freedTex.add(tid);
+                        wasmModule._wasm_render_free_texture(tid);
+                    }
+                }
+                for (const tid of workerImageTexByUrl.values()) {
+                    const t = tid >>> 0;
+                    if (t !== 0 && !freedTex.has(t)) {
+                        freedTex.add(t);
+                        wasmModule._wasm_render_free_texture(t);
                     }
                 }
             }
+            workerImageTexByUrl.clear();
             workerVideoDims.clear();
             slotTexMap.fill(0);
             workerAssetUrlMap.clear();

@@ -261,33 +261,30 @@ async function mountProjectPayload(options) {
     if (typeof refreshTimelineWaveform === 'function') {
         Promise.resolve().then(() => refreshTimelineWaveform()).catch(() => {});
     }
-    // Tiền nạp font nhị phân và tài nguyên media bất đồng bộ có bảo vệ Epoch (Olive CancelAtom)
-    const fontPromise = (window.TimelineEngine && typeof window.TimelineEngine.preloadProjectFonts === 'function')
+    // Tiền nạp font nhị phân và tài nguyên media bất đồng bộ chỉ cho dự án hiện tại (có bảo vệ Epoch).
+    // Khi WorkerPresenter hoạt động, render-worker (workerResourceBroker) tự động nạp song song đa luồng trực tiếp từ ổ đĩa -> không nạp trùng trên Main Thread.
+    const workerOwnsRenderAssets = Boolean(window.CanvasCompositor && window.CanvasCompositor.WorkerPresenter && window.CanvasCompositor.WorkerPresenter.enabled);
+    const fontPromise = (!workerOwnsRenderAssets && window.TimelineEngine && typeof window.TimelineEngine.preloadProjectFonts === 'function')
         ? window.TimelineEngine.preloadProjectFonts(pTimeline, pTemplates, false)
         : Promise.resolve([]);
-    const assetPromise = (window.TimelineEngine && typeof window.TimelineEngine.preloadAssets === 'function')
+    const assetPromise = (!workerOwnsRenderAssets && window.TimelineEngine && typeof window.TimelineEngine.preloadAssets === 'function')
         ? window.TimelineEngine.preloadAssets(dirHandle)
         : Promise.resolve([]);
-    Promise.all([fontPromise, assetPromise]).then(([, missing]) => {
+    Promise.all([fontPromise, assetPromise]).then(() => {
         if (epoch && window.ResourceSystem && window.ResourceSystem.currentProjectEpoch() !== epoch) {
             return;
         }
-        if (missing && missing.length && window.ResourceSystem && typeof window.ResourceSystem.reportMissingResource === 'function') {
-            for (const m of missing) {
-                window.ResourceSystem.reportMissingResource(m, '', 'missing_in_project');
+        if (!workerOwnsRenderAssets) {
+            if (window.WasmBridge && window.WasmBridge.renderer && typeof window.WasmBridge.renderer.invalidateTextCaches === 'function') {
+                window.WasmBridge.renderer.invalidateTextCaches();
             }
+            if (window.CanvasCompositor && CanvasCompositor.invalidateScene) {
+                CanvasCompositor.invalidateScene('PRELOAD_COMPLETE');
+            }
+            const curMs = typeof getAccurateTimeMs === 'function' ? getAccurateTimeMs() : targetMs;
+            updateFrame(curMs);
         }
-        if (window.WasmBridge && window.WasmBridge.renderer && typeof window.WasmBridge.renderer.invalidateTextCaches === 'function') {
-            window.WasmBridge.renderer.invalidateTextCaches();
-        }
-        if (window.CanvasCompositor && CanvasCompositor.invalidateScene) {
-            CanvasCompositor.invalidateScene('PRELOAD_COMPLETE');
-        }
-        const curMs = typeof getAccurateTimeMs === 'function' ? getAccurateTimeMs() : targetMs;
-        updateFrame(curMs);
-    }).catch((err) => {
-        console.warn('[Project] Lỗi preloadAssets:', err);
-    });
+    }).catch(() => {});
     setupDefaultLoadBtn();
 }
 // 5. Mở thư mục bài hát từ DirectoryHandle của File System Access API

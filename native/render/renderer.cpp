@@ -48,6 +48,7 @@
 #endif
 #include "text/flow.h"
 #include "fmap.h"
+#include "io/registry.h"
 #include "render/state.h"
 #include "render/pbo.h"
 #include "render/instancing.h"
@@ -6290,6 +6291,7 @@ void main() {
             });
         }
         if (changed) on_media_bound();
+        if (texId != 0u) resource_registry().commit_texture(resourceId, texId, 0u, 0u, 0u);
     }
     u32 get_resource_texture(u32 resourceId) const noexcept
     {
@@ -6531,6 +6533,41 @@ void main() {
         if (pos_) pos_->flows().invalidate_all();
         on_media_bound();
     }
+    void schedule_project_fonts() noexcept
+    {
+        if (!pos_) return;
+        Position<>& pos = *pos_;
+        auto& fmap = font::FontMap::instance();
+        auto scheduleOne = [&](u16 fid) noexcept {
+            if (fid == 0u || fmap.lookupByFileId(fid).buffer != nullptr) return;
+            if (const font::FontRec* rec = fmap.getFileRecord(fid); rec && rec->path[0]) {
+                if (fmap.loadFontFileDirect(rec->path.data()) == 0u) {
+                    (void)resource_registry().schedule_font_path(rec->path.data());
+                }
+            }
+        };
+        if (!slotTextSourcesPtr_.empty())
+        {
+            activeTextSourcesBB_.for_each_active([&](u32 slot) noexcept
+            {
+                if (slot >= slotTextSourcesPtr_.capacity()) return;
+                const TextSource& src = slotTextSourcesPtr_[slot];
+                TextBlock& tb = pos.slot_block(slot);
+                const char* fam = src.fontFamily[0] ? src.fontFamily.data() : "sans-serif";
+                const u16 fw = static_cast<u16>(tb.get_value<u32, text_reg::FONT_WEIGHT>());
+                const u16 resolvedId = tb.get_value<bool, text_bit::IS_ITALIC, 1>()
+                    ? fmap.resolveFontFileId<true>(fam, fw)
+                    : fmap.resolveFontFileId<false>(fam, fw);
+                if (resolvedId != 0u) {
+                    tb.set_value<text_reg::RESOLVED_FONT_ID>(static_cast<u32>(resolvedId));
+                    pos.base_slot_block(slot).set_value<text_reg::RESOLVED_FONT_ID>(static_cast<u32>(resolvedId));
+                    scheduleOne(resolvedId);
+                }
+            });
+        }
+        const u16 defId = fmap.resolveFontFileId<false>("sans-serif", 400u);
+        if (defId != 0u) scheduleOne(defId);
+    }
     void invalidate_slot_text_cache(u32 slot) noexcept
     {
         if (slot < slotTextSourcesPtr_.capacity() && slotTextSourcesPtr_[slot].utf8Len > 0)
@@ -6634,13 +6671,6 @@ void main() {
                     pos.base_slot_block(slot).set_value<text_reg::RESOLVED_FONT_ID>(static_cast<u32>(resolvedId));
                 }
                 fileId = resolvedId;
-            }
-            if (fileId != 0u && !has_font_buf(fileId))
-            {
-                if (const font::FontRec* rec = fmap.getFileRecord(fileId); rec && rec->path[0])
-                {
-                    fmap.loadFontFileDirect(rec->path.data());
-                }
             }
         }
         bool usedPendingFont = false;
@@ -10179,6 +10209,7 @@ void main() {
     u32 Render::get_slot_glyph_cache(u32 slot) const noexcept { return impl_ ? impl_->get_slot_glyph_cache(slot) : 0u; }
     void Render::set_slot_text_source(u32 slot, const char *utf8, u32 utf8Len, const char *fontFamily) noexcept { ensure_impl().set_slot_text_source(slot, utf8, utf8Len, fontFamily); }
     void Render::invalidate_all_text_caches() noexcept { ensure_impl().invalidate_all_text_caches(); }
+    void Render::schedule_project_fonts() noexcept { ensure_impl().schedule_project_fonts(); }
     void Render::invalidate_slot_text_cache(u32 slot) noexcept { ensure_impl().invalidate_slot_text_cache(slot); }
     void Render::ensure_slot_text_shaped(u32 slot, float sx) noexcept { ensure_impl().ensure_slot_text_shaped(slot, sx); }
     cache::TT<cache::GpuSurface, 4, 4>& Render::get_gpu_surface_tt() noexcept { return ensure_impl().gpuSurfaceTT_; }

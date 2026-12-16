@@ -9665,9 +9665,11 @@ namespace stockcut::timeline::project
                         const u32 cLen = std::min<u32>(uSpan.length, static_cast<u32>(pathBuf.size() - 1u));
                         std::memcpy(pathBuf.data(), uSpan.data, cLen);
                         pathBuf[cLen] = '\0';
-                        u32 resId = hash31_bytes(pathBuf.data(), cLen);
-                        if (ResEntry *res = resource_registry().find(pathBuf.data()))
-                            resId = res->resourceId;
+                        u32 resId = resource_registry().schedule_project_resource(
+                            static_cast<u32>(RegistryMediaType::Image),
+                            StringSpan{pathBuf.data(), cLen},
+                            static_cast<u16>(RES_FLAG_IS_PROJECT | RES_FLAG_MASK));
+                        if (resId == 0u) resId = hash31_bytes(pathBuf.data(), cLen);
                         if (resId != 0u)
                         {
                             layer.set_kind(surf::Kind::Texture);
@@ -12044,6 +12046,13 @@ void main() {
                     const u16 rFontId = runItalic
                         ? font::FontMap::instance().resolveFontFileId<true>(effFamily, runWeight)
                         : font::FontMap::instance().resolveFontFileId<false>(effFamily, runWeight);
+                    if (rFontId != 0u && !font::FontMap::instance().lookupByFileId(rFontId).buffer) {
+                        if (const font::FontRec* fRec = font::FontMap::instance().getFileRecord(rFontId); fRec && fRec->path[0]) {
+                            if (font::FontMap::instance().loadFontFileDirect(fRec->path.data()) == 0u) {
+                                (void)resource_registry().schedule_font_path(fRec->path.data());
+                            }
+                        }
+                    }
                     spanBlock.set_value<text_reg::RESOLVED_FONT_ID>(static_cast<u32>(rFontId));
                     needStyle = true;
                 }
@@ -13708,13 +13717,24 @@ void main() {
             }
             else
             {
-                resourceId = hash31_bytes(source.data(), srcLen);
                 if (srcLen > 0u)
                 {
-                    ResEntry* res = resource_registry().find(source.data());
-                    if (res)
+                    if (mediaType == MediaType::Image || mediaType == MediaType::Video || mediaType == MediaType::Audio)
                     {
-                        resourceId = res->resourceId;
+                        const u32 regType = (mediaType == MediaType::Image)
+                            ? static_cast<u32>(RegistryMediaType::Image)
+                            : ((mediaType == MediaType::Video)
+                                ? static_cast<u32>(RegistryMediaType::Video)
+                                : static_cast<u32>(RegistryMediaType::Audio));
+                        resourceId = resource_registry().schedule_project_resource(regType, StringSpan{source.data(), srcLen});
+                    }
+                    else
+                    {
+                        resourceId = hash31_bytes(source.data(), srcLen);
+                        if (ResEntry* res = resource_registry().find(source.data()))
+                        {
+                            resourceId = res->resourceId;
+                        }
                     }
                 }
             }
@@ -13892,6 +13912,16 @@ void main() {
                     const u16 resolvedFontFileId = isItalic
                                                     ? font::FontMap::instance().resolveFontFileId<true>(fontName.data(), fontWeight)
                                                     : font::FontMap::instance().resolveFontFileId<false>(fontName.data(), fontWeight);
+                    if (resolvedFontFileId != 0u && !font::FontMap::instance().lookupByFileId(resolvedFontFileId).buffer)
+                    {
+                        if (const font::FontRec* fRec = font::FontMap::instance().getFileRecord(resolvedFontFileId); fRec && fRec->path[0])
+                        {
+                            if (font::FontMap::instance().loadFontFileDirect(fRec->path.data()) == 0u)
+                            {
+                                (void)resource_registry().schedule_font_path(fRec->path.data());
+                            }
+                        }
+                    }
                     // text-decoration / vertical-align -> bitmask (không ảnh hưởng tra file font)
                     u8 textDeco = TextDecoration::None;
                     {

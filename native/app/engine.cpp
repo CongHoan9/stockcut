@@ -25,6 +25,8 @@
 // Tra cứu thêm tại: native/phan_loai_nghiep_vu_stockfish.txt (Mục 1 đến Mục 8)
 // ============================================================================
 #include "types.h"
+#include "fmap.h"
+#include "io/registry.h"
 #include "calc.h"
 #include "zobrist.h"
 #include "algebra.h"
@@ -687,6 +689,28 @@ WASM_EXPORT(wasm_render_get_slot_textures_ptr) u32* wasm_render_get_slot_texture
 }
 WASM_EXPORT(wasm_render_set_resource_texture) void wasm_render_set_resource_texture(u32 resourceId, u32 texId) {
     default_render().set_resource_texture(resourceId, texId);
+}
+WASM_EXPORT(wasm_res_commit_texture) void wasm_res_commit_texture(
+    u32 resourceId, u32 texId, u32 width, u32 height, u32 bytes
+) {
+    resource_registry().commit_texture(
+        resourceId, texId, static_cast<u16>(width), static_cast<u16>(height), bytes);
+    default_render().set_resource_texture(resourceId, texId);
+}
+WASM_EXPORT(wasm_res_commit_font) u32 wasm_res_commit_font(
+    u32 resourceId, const char* path, u32 pathLen, u32 byteCount
+) {
+    const u16 fileId = font::FontMap::instance().commitUpload(path, pathLen, byteCount);
+    if (fileId != 0u) {
+        resource_registry().commit_loaded(resourceId, byteCount);
+        default_render().invalidate_all_text_caches();
+    } else {
+        resource_registry().mark_absent(resourceId);
+    }
+    return static_cast<u32>(fileId);
+}
+WASM_EXPORT(wasm_res_schedule_project_fonts) void wasm_res_schedule_project_fonts() {
+    default_render().schedule_project_fonts();
 }
 WASM_EXPORT(wasm_render_calculate_resource_id) u32 wasm_render_calculate_resource_id(const char* src) {
     if (!src || !*src) return 0u;

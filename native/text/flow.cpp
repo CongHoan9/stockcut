@@ -65,12 +65,6 @@ inline u16 resolve_loaded_font_file_id(const char* family, u16 weight, bool isIt
                                  : fm.resolveFontFileId<false>(fam, weight);
         if (rid != 0u) fileId = rid;
     }
-    if (fileId != 0u && !fm.lookupByFileId(fileId).buffer) {
-        const font::FontRec* rec = fm.getFileRecord(fileId);
-        if (rec && rec->path[0]) {
-            fm.loadFontFileDirect(rec->path.data());
-        }
-    }
     if (fileId == 0u || !fm.lookupByFileId(fileId).buffer) {
         for (u32 fi = 1u; fi <= fm.fileCount(); ++fi) {
             if (fm.lookupByFileId(static_cast<u16>(fi)).buffer) {

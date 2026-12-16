@@ -61,6 +61,9 @@ void ResReg::reset() noexcept {
     eventHead_ = 0;
     eventTail_ = 0;
     eventCount_ = 0;
+    demandIds_.clear();
+    demandCount_ = 0;
+    demandGeneration_ = 1;
     currentGeneration_ = 1;
     currentMemoryBytes_ = 0;
 }
@@ -314,6 +317,7 @@ u32 ResReg::enforce_budget(u32 maxBytes) noexcept {
 }
 
 u32 ResReg::clear_project_files() noexcept {
+    demandCount_ = 0u;
     u32 cleared = 0;
     u32 i = 0;
     while (i < count_) {
@@ -325,6 +329,155 @@ u32 ResReg::clear_project_files() noexcept {
         }
     }
     return cleared;
+}
+
+u32 ResReg::read_texture(u32 resourceId) const noexcept {
+    if (resourceId == 0u) return 0u;
+    const ResEntry* e = probe_id(resourceId);
+    return e ? e->textureId : 0u;
+}
+
+u32 ResReg::schedule_project_resource(u32 mediaType, StringSpan src, u16 extraFlags) noexcept {
+    if (src.empty()) return 0u;
+    const u32 resId = hash31_bytes(src.data, src.length);
+    if (resId == 0u) return 0u;
+    ResEntry* entry = probe_id(resId);
+    if (!entry) {
+        const u64 srcH = fnv1a_64_bytes(src.data, src.length);
+        entry = probe(srcH);
+        if (!entry) {
+            if (count_ >= MAX_REGISTRY_RESOURCES) return resId;
+            const u32 index = count_++;
+            const u16 entryIdx = static_cast<u16>(index);
+            entry = &entries_[index];
+            std::memset(entry, 0, sizeof(ResEntry));
+            entry->mediaType = mediaType;
+            entry->flags = static_cast<u16>(RES_FLAG_IS_PROJECT | extraFlags);
+            entry->lruGeneration = currentGeneration_;
+            const u32 copyLen = (src.length < static_cast<u32>(entry->src.size() - 1u))
+                ? src.length
+                : static_cast<u32>(entry->src.size() - 1u);
+            std::memcpy(entry->src.data(), src.data, copyLen);
+            entry->src[copyLen] = '\0';
+            entry->srcHash = srcH;
+            entry->resourceId = resId;
+
+            insert_cluster_slot(entry->srcHash, entry->resourceId, entryIdx);
+            insert_cluster_slot(static_cast<u64>(entry->resourceId), entry->resourceId, entryIdx);
+            if (mediaType < static_cast<u32>(RegistryMediaType::Count)) {
+                u32& tCount = typeCounts_[mediaType];
+                if (tCount < MAX_REGISTRY_RESOURCES) {
+                    typeIndices_[mediaType][tCount++] = entryIdx;
+                }
+            }
+        }
+    }
+    entry->flags |= static_cast<u16>(RES_FLAG_IS_PROJECT | extraFlags);
+    // Load Pipeline schedules async RAM/VRAM load ONCE ONLY for Image/Mask/Font (Video/Audio stream from disk!)
+    if ((mediaType == static_cast<u32>(RegistryMediaType::Image) ||
+         mediaType == static_cast<u32>(RegistryMediaType::Font)) &&
+        entry->textureId == 0u &&
+        (entry->flags & (RES_FLAG_MEMORY_LOADED | RES_FLAG_LOADING | RES_FLAG_ABSENT)) == 0u) {
+        entry->flags |= RES_FLAG_LOADING;
+        if (demandCount_ < MAX_REGISTRY_RESOURCES) {
+            demandIds_[demandCount_++] = entry->resourceId;
+            ++demandGeneration_;
+            if (demandGeneration_ == 0u) demandGeneration_ = 1u;
+        }
+    }
+    return entry->resourceId;
+}
+
+bool ResReg::request_async(u32 resourceId) noexcept {
+    ResEntry* e = probe_id(resourceId);
+    if (!e || e->src[0] == '\0') return false;
+    if (e->textureId != 0u || (e->flags & (RES_FLAG_MEMORY_LOADED | RES_FLAG_LOADING | RES_FLAG_ABSENT)) != 0u) {
+        return false;
+    }
+    e->flags |= RES_FLAG_LOADING;
+    if (demandCount_ < MAX_REGISTRY_RESOURCES) {
+        demandIds_[demandCount_++] = resourceId;
+        ++demandGeneration_;
+        if (demandGeneration_ == 0u) demandGeneration_ = 1u;
+    }
+    return true;
+}
+
+u32 ResReg::schedule_font_path(const char* fontPath) noexcept {
+    if (!fontPath || !fontPath[0]) return 0u;
+    const u32 len = static_cast<u32>(std::strlen(fontPath));
+    return schedule_project_resource(
+        static_cast<u32>(RegistryMediaType::Font),
+        StringSpan{fontPath, len},
+        RES_FLAG_IS_PROJECT
+    );
+}
+
+void ResReg::commit_texture(u32 resourceId, u32 texId, u16 width, u16 height, u32 bytes) noexcept {
+    ResEntry* e = probe_id(resourceId);
+    if (!e) return;
+    e->flags &= static_cast<u16>(~(RES_FLAG_LOADING | RES_FLAG_ABSENT));
+    e->textureId = texId;
+    if (width > 0u) e->width = width;
+    if (height > 0u) e->height = height;
+    if (texId != 0u) {
+        currentMemoryBytes_ += (bytes - e->memoryBytes);
+        e->load_memory(bytes);
+        e->touch(++currentGeneration_);
+        if (currentMemoryBytes_ > maxMemoryBytes_) {
+            enforce_budget(static_cast<u32>(maxMemoryBytes_));
+        }
+    }
+}
+
+void ResReg::commit_loaded(u32 resourceId, u32 bytes) noexcept {
+    ResEntry* e = probe_id(resourceId);
+    if (!e) return;
+    e->flags &= static_cast<u16>(~(RES_FLAG_LOADING | RES_FLAG_ABSENT));
+    currentMemoryBytes_ += (bytes - e->memoryBytes);
+    e->load_memory(bytes);
+    e->touch(++currentGeneration_);
+    if (currentMemoryBytes_ > maxMemoryBytes_) {
+        enforce_budget(static_cast<u32>(maxMemoryBytes_));
+    }
+}
+
+void ResReg::mark_absent(u32 resourceId) noexcept {
+    ResEntry* e = probe_id(resourceId);
+    if (!e) return;
+    e->flags &= static_cast<u16>(~RES_FLAG_LOADING);
+    e->flags |= RES_FLAG_ABSENT;
+}
+
+void ResReg::invalidate(u32 resourceId) noexcept {
+    ResEntry* e = probe_id(resourceId);
+    if (!e) return;
+    if (e->memoryBytes > 0u) {
+        currentMemoryBytes_ -= e->memoryBytes;
+        e->memoryBytes = 0u;
+    }
+    e->textureId = 0u;
+    e->flags &= static_cast<u16>(~(RES_FLAG_LOADING | RES_FLAG_ABSENT | RES_FLAG_MEMORY_LOADED));
+}
+
+u32 ResReg::state_of(u32 resourceId) const noexcept {
+    const ResEntry* e = probe_id(resourceId);
+    return e ? e->load_state() : RES_STATE_IDLE;
+}
+
+void ResReg::get_stats(u32 outStats[5]) const noexcept {
+    u32 ready = 0u, loading = 0u, absent = 0u;
+    for (u32 i = 0u; i < count_; ++i) {
+        const u32 st = entries_[i].load_state();
+        if (st == RES_STATE_READY) ++ready;
+        else if (st == RES_STATE_LOADING) ++loading;
+        else if (st == RES_STATE_ABSENT) ++absent;
+    }
+    outStats[0] = count_;
+    outStats[1] = ready;
+    outStats[2] = loading;
+    outStats[3] = absent;
+    outStats[4] = demandCount_;
 }
 
 void ResReg::push_event(u32 type, u32 resourceId, u32 mediaType) noexcept {
@@ -481,6 +634,47 @@ stockcut::u32 wasm_res_poll_event(stockcut::u32* outType, stockcut::u32* outReso
         return 1u;
     }
     return 0u;
+}
+
+stockcut::u32 wasm_res_demand_count() {
+    return stockcut::resource_registry().demand_count();
+}
+
+const stockcut::u32* wasm_res_demand_ptr() {
+    return stockcut::resource_registry().demand_ids_ptr();
+}
+
+void wasm_res_demand_clear() {
+    stockcut::resource_registry().clear_demands();
+}
+
+stockcut::u32 wasm_res_demand_generation() {
+    return stockcut::resource_registry().demand_generation();
+}
+
+stockcut::u32 wasm_res_get_entry_media_type(stockcut::u32 resourceId) {
+    const stockcut::ResEntry* e = stockcut::resource_registry().find_by_id(resourceId);
+    return e ? e->mediaType : 0u;
+}
+
+stockcut::u32 wasm_res_state_of(stockcut::u32 resourceId) {
+    return stockcut::resource_registry().state_of(resourceId);
+}
+
+void wasm_res_mark_absent(stockcut::u32 resourceId) {
+    stockcut::resource_registry().mark_absent(resourceId);
+}
+
+void wasm_res_invalidate(stockcut::u32 resourceId) {
+    stockcut::resource_registry().invalidate(resourceId);
+}
+
+stockcut::u32 wasm_res_request_async(stockcut::u32 resourceId) {
+    return stockcut::resource_registry().request_async(resourceId) ? 1u : 0u;
+}
+
+void wasm_res_get_stats(stockcut::u32* outStats5) {
+    if (outStats5) stockcut::resource_registry().get_stats(outStats5);
 }
 
 } // extern "C"

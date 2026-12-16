@@ -1812,6 +1812,20 @@
             }
         }
 
+        // Ultra-thin forwarding helpers to C++ ResReg zero-copy intermediary (0 JS state duplication)
+        stateOfResource(resourceId) {
+            const mod = global.WasmBridge && global.WasmBridge.getModule ? global.WasmBridge.getModule() : null;
+            if (!mod || !mod._wasm_res_state_of || !resourceId) return 0;
+            return mod._wasm_res_state_of(resourceId >>> 0) >>> 0;
+        }
+
+        invalidateResource(resourceId) {
+            const mod = global.WasmBridge && global.WasmBridge.getModule ? global.WasmBridge.getModule() : null;
+            if (mod && mod._wasm_res_invalidate && resourceId) {
+                mod._wasm_res_invalidate(resourceId >>> 0);
+            }
+        }
+
         unregisterAsset(pathOrKey) {
             if (!pathOrKey) return false;
             const clean = String(pathOrKey).replace(/^\/+/, '');

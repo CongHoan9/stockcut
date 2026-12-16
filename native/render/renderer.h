@@ -253,6 +253,7 @@ namespace stockcut
         [[nodiscard]] u32 get_slot_glyph_cache(u32 slot) const noexcept;
         void set_slot_text_source(u32 slot, const char *utf8, u32 utf8Len, const char *fontFamily) noexcept;
         void invalidate_all_text_caches() noexcept;
+        void schedule_project_fonts() noexcept;
         void invalidate_slot_text_cache(u32 slot) noexcept;
         void ensure_slot_text_shaped(u32 slot, float sx) noexcept;
         [[nodiscard]] cache::TT<cache::GpuSurface, 4, 4>& get_gpu_surface_tt() noexcept;
