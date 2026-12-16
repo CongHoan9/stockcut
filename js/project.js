@@ -903,10 +903,8 @@ async function initProjectSession() {
     const snapshotPromise = (typeof getSessionProject === 'function')
         ? getSessionProject().catch((err) => { console.warn('[Project] Session snapshot load failed:', err); return null; })
         : Promise.resolve(null);
-    const handlePromise = (typeof getSessionHandle === 'function')
-        ? getSessionHandle().catch((err) => { console.warn('[Project] Session handle load failed:', err); return null; })
-        : Promise.resolve(null);
-    const [boot, snapshot, handle] = await Promise.all([bootPromise, snapshotPromise, handlePromise]);
+    // Start handle lookup lazily only if needed — NEVER block activeProject boot on IndexedDB handle store!
+    const [boot, snapshot] = await Promise.all([bootPromise, snapshotPromise]);
     // Abort auto-boot if a project was already mounted explicitly while awaiting startup I/O
     if (_projectMountEpoch !== bootEpoch) return;
     // Ưu tiên 1: Nạp tức thì từ ~/.stockcut/bootstrap (0 extra HTTP round-trips, đọc thẳng từ ổ cứng)
@@ -930,7 +928,11 @@ async function initProjectSession() {
             return;
         }
     }
-    // Trường hợp 3: Phiên trước mở từ DirectoryHandle
+    // Trường hợp 3: Phiên trước mở từ DirectoryHandle (chỉ tra cứu khi Trường hợp 1 & 2 không khớp)
+    const handle = (typeof getSessionHandle === 'function')
+        ? await getSessionHandle().catch((err) => { console.warn('[Project] Session handle load failed:', err); return null; })
+        : null;
+    if (_projectMountEpoch !== bootEpoch) return;
     if (handle) {
         let perm = 'prompt';
         try {

@@ -385,34 +385,60 @@
                 } catch (_) {}
             }
             let done = false;
-            const finish = (meta) => {
-                if (done) return;
-                done = true;
-                clearTimeout(timer);
-                v.onloadedmetadata = null;
-                v.onseeked = null;
-                v.onerror = null;
-                v.removeAttribute('src');
-                v.load();
-                if (isFileObj) {
-                    try { URL.revokeObjectURL(resolvedUrl); } catch (_) {}
-                }
-                resolve(meta);
-            };
-            v.onloadedmetadata = () => {
-                const dur = v.duration;
-                v.currentTime = Math.min(1.0, dur * 0.2);
-            };
-            v.onseeked = () => {
+            let capturedFallback = null;
+            const captureCurrentFrame = () => {
+                if (v.readyState < 2 || v.videoWidth <= 0 || v.videoHeight <= 0) return null;
                 try {
                     const cv = document.createElement('canvas');
                     cv.width = 160;
                     cv.height = 90;
                     const ctx = cv.getContext('2d');
                     ctx.drawImage(v, 0, 0, cv.width, cv.height);
-                    finish({ duration: v.duration || 0, thumb: cv.toDataURL('image/jpeg', 0.7) });
-                } catch (_) {
-                    finish({ duration: v.duration || 0, thumb: null });
+                    return cv.toDataURL('image/jpeg', 0.72);
+                } catch (drawErr) {
+                    console.warn('[MediaDrawer] Video thumbnail draw skipped:', drawErr);
+                    return null;
+                }
+            };
+            const finish = (meta) => {
+                if (done) return;
+                done = true;
+                clearTimeout(timer);
+                v.onloadedmetadata = null;
+                v.onloadeddata = null;
+                v.onseeked = null;
+                v.onerror = null;
+                v.removeAttribute('src');
+                v.load();
+                if (isFileObj) {
+                    try { URL.revokeObjectURL(resolvedUrl); } catch (revErr) { console.warn('[MediaDrawer] Revoke warning:', revErr); }
+                }
+                resolve(meta);
+            };
+            let seekIssued = false;
+            v.onloadedmetadata = () => {
+                const dur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0;
+                const targetTime = Math.min(0.8, dur * 0.15);
+                if (targetTime > 0.02) {
+                    seekIssued = true;
+                    v.currentTime = targetTime;
+                }
+            };
+            v.onloadeddata = () => {
+                if (!capturedFallback) capturedFallback = captureCurrentFrame();
+                if (!seekIssued && capturedFallback) {
+                    finish({ duration: v.duration || 0, thumb: capturedFallback });
+                }
+            };
+            v.onseeked = () => {
+                const finalizeSeek = () => {
+                    const thumb = captureCurrentFrame() || capturedFallback;
+                    finish({ duration: v.duration || 0, thumb });
+                };
+                if (typeof v.requestVideoFrameCallback === 'function') {
+                    v.requestVideoFrameCallback(finalizeSeek);
+                } else {
+                    finalizeSeek();
                 }
             };
             v.onerror = () => {
@@ -421,7 +447,7 @@
                 }
                 finish({ duration: 0, thumb: null });
             };
-            const timer = setTimeout(() => finish({ duration: 0, thumb: null }), 3000);
+            const timer = setTimeout(() => finish({ duration: v.duration || 0, thumb: capturedFallback || captureCurrentFrame() }), 3500);
             v.src = resolvedUrl;
         });
     }
@@ -487,32 +513,16 @@
     }
 
     // ========================================================================
-    // 4. LAZY METADATA QUEUE (VISIBLE ONLY)
+    // 4. INDEPENDENT PER-TYPE ASYNC METADATA QUEUES (ZERO CROSS-LIST BLOCKING)
     // ========================================================================
-    let mediaStartupSettled = false;
-    let mediaStartupTimer = null;
-    let mediaMetaTaskQueue = null;
+    let mediaStartupSettled = true;
+    const mediaMetaQueues = {
+        video: null,
+        audio: null
+    };
 
     function isElementVisibleInLayout(el) {
         return Boolean(el && el.isConnected && el.offsetParent !== null);
-    }
-
-    function markMediaStartupSettled(delayMs = 450) {
-        if (mediaStartupSettled) return;
-        clearTimeout(mediaStartupTimer);
-        mediaStartupTimer = setTimeout(() => {
-            mediaStartupSettled = true;
-            flushVisibleMediaMeta();
-        }, delayMs);
-    }
-
-    if (typeof window !== 'undefined') {
-        window.addEventListener('project-loaded', () => markMediaStartupSettled(450), { once: true });
-        window.addEventListener('render-worker-ready', () => markMediaStartupSettled(900), { once: true });
-        mediaStartupTimer = setTimeout(() => {
-            mediaStartupSettled = true;
-            flushVisibleMediaMeta();
-        }, 2600);
     }
 
     function isItemMetaReady(item) {
@@ -551,7 +561,12 @@
                 if (meta.thumb && !item.thumb) { item.thumb = meta.thumb; updated = true; }
                 if (updated) {
                     refreshItemInGrid('video', item);
-                    return dbSaveItem(item);
+                    // Persist metadata in background — NEVER block the next video thumbnail slot on disk POST!
+                    if (!item.isAsset) {
+                        dbSaveItem(item).catch((saveErr) => {
+                            console.warn('[MediaDrawer] Background video meta persist warning:', saveErr);
+                        });
+                    }
                 }
             }, (err) => {
                 item._metaLoading = false;
@@ -560,20 +575,26 @@
         }
         if (item.type === 'audio' && (!item.duration || !item.thumb)) {
             item._metaLoading = true;
-            return getAudioDuration(src, item.path).then(dur => {
+            // Probe duration & ID3 cover concurrently (0 serial wait between duration and ID3!)
+            return Promise.all([
+                getAudioDuration(src, item.path),
+                readId3MetaAndPicture(src)
+            ]).then(([dur, meta]) => {
+                item._metaLoading = false;
+                item._metaLoaded = true;
                 if (dur) item.duration = dur;
-                return readId3MetaAndPicture(src).then(meta => {
-                    item._metaLoading = false;
-                    item._metaLoaded = true;
-                    if (meta) {
-                        if (meta.title && (!item.title || item.title === 'Unknown Audio')) item.title = meta.title;
-                        if (meta.artist && (!item.artist || item.artist === 'Unknown Artist')) item.artist = meta.artist;
-                        if (meta.coverUrl && !item.thumb) item.thumb = meta.coverUrl;
-                        prepareSearchFields(item);
-                    }
-                    refreshItemInGrid('audio', item);
-                    return dbSaveItem(item);
-                });
+                if (meta) {
+                    if (meta.title && (!item.title || item.title === 'Unknown Audio')) item.title = meta.title;
+                    if (meta.artist && (!item.artist || item.artist === 'Unknown Artist')) item.artist = meta.artist;
+                    if (meta.coverUrl && !item.thumb) item.thumb = meta.coverUrl;
+                    prepareSearchFields(item);
+                }
+                refreshItemInGrid('audio', item);
+                if (!item.isAsset) {
+                    dbSaveItem(item).catch((saveErr) => {
+                        console.warn('[MediaDrawer] Background audio meta persist warning:', saveErr);
+                    });
+                }
             }, (err) => {
                 item._metaLoading = false;
                 console.warn('[MediaDrawer] Audio meta probe failed:', src, err);
@@ -583,37 +604,53 @@
         return Promise.resolve();
     }
 
-    function ensureMediaMetaQueue() {
-        if (mediaMetaTaskQueue) return mediaMetaTaskQueue;
-        mediaMetaTaskQueue = (typeof window.createVisibleTaskQueue === 'function')
+    function ensureMediaMetaQueue(type) {
+        const lane = (type === 'audio') ? 'audio' : 'video';
+        if (mediaMetaQueues[lane]) return mediaMetaQueues[lane];
+        mediaMetaQueues[lane] = (typeof window.createVisibleTaskQueue === 'function')
             ? window.createVisibleTaskQueue({
-                concurrency: 2,
+                concurrency: 3,
                 rootMargin: '120px 0px',
                 isVisible: (el) => mediaStartupSettled && (!el || isElementVisibleInLayout(el)),
                 isDone: (item) => isItemMetaReady(item),
                 runTask: (item) => runItemMetaProbe(item)
             })
             : null;
-        return mediaMetaTaskQueue;
+        return mediaMetaQueues[lane];
     }
 
     function flushVisibleMediaMeta() {
         if (!mediaStartupSettled) return;
-        const q = ensureMediaMetaQueue();
-        if (q) q.flushDeferred();
+        const vq = ensureMediaMetaQueue('video');
+        if (vq) vq.flushDeferred();
+        const aq = ensureMediaMetaQueue('audio');
+        if (aq) aq.flushDeferred();
     }
 
     function enqueueItemMeta(item, el, highPriority = false) {
         if (isItemMetaReady(item) || item._metaLoading) return;
         if (highPriority) mediaStartupSettled = true;
-        const q = ensureMediaMetaQueue();
+        const q = ensureMediaMetaQueue(item.type);
         if (q) q.enqueue(item, el, highPriority);
         else runItemMetaProbe(item);
     }
 
     // ========================================================================
-    // 5. DEFERRED HYDRATION (ZERO BLOCKING OF COLD STARTUP)
+    // 5. INDEPENDENT NON-BLOCKING HYDRATION (EACH LIST STREAMS IMMEDIATELY!)
     // ========================================================================
+    function syncGlobalUrlsToWorker() {
+        if (window.CanvasCompositor && typeof window.CanvasCompositor.syncAssetUrls === 'function' &&
+            window.ResourceSystem && typeof window.ResourceSystem.getAssetUrlMap === 'function') {
+            const pctx = (window.state && window.state.projectContext) || {};
+            window.CanvasCompositor.syncAssetUrls(
+                window.ResourceSystem.getAssetUrlMap(),
+                pctx.baseUrl || '',
+                pctx.rootPath || '',
+                window.ResourceSystem.getAssetFileMap()
+            );
+        }
+    }
+
     async function loadRootAssetCatalog() {
         if (!window.ResourceSystem) return;
         await window.ResourceSystem.loadManifest('Asset/manifest.json');
@@ -626,7 +663,9 @@
                 if (realType !== type) continue;
                 addItemToStore(asset, false);
             }
+            refreshVirtualTab(type, false);
         });
+        syncGlobalUrlsToWorker();
     }
 
     async function initGlobalMediaStore(force = false) {
@@ -642,9 +681,12 @@
             mediaByPath.audio.clear();
         }
         initStorePromise = (async () => {
+            // Stream A (User Disk Links from T=0 bootstrap) and Stream B (Built-in Asset Catalog)
+            // run in parallel and EACH flushes its own tabs immediately without waiting for the other!
             const dbTask = (async () => {
                 try {
                     const savedItems = await dbGetAllItems();
+                    const touched = new Set();
                     for (let i = 0; i < savedItems.length; i++) {
                         const item = savedItems[i];
                         if (!item || !item.path) continue;
@@ -660,28 +702,16 @@
                         item.url = streamUrl;
                         if (item.type === 'image' && !item.thumb) item.thumb = streamUrl;
                         registerAssetWithEngine(item.path, item.name, streamUrl, { url: streamUrl, isProjectFile: false });
-                        addItemToStore(item, false);
+                        if (addItemToStore(item, false)) touched.add(item.type);
                     }
+                    touched.forEach((t) => refreshVirtualTab(t, false));
+                    if (touched.size > 0) syncGlobalUrlsToWorker();
                 } catch (e) {
                     console.warn('[MediaDrawer] Lỗi nạp store:', e);
                 }
             })();
             const assetTask = loadRootAssetCatalog();
             await Promise.all([dbTask, assetTask]);
-            // Đồng bộ kho global URLs/Files sang RenderWorker ngay khi nạp xong
-            if (window.CanvasCompositor && typeof window.CanvasCompositor.syncAssetUrls === 'function' &&
-                window.ResourceSystem && typeof window.ResourceSystem.getAssetUrlMap === 'function') {
-                const pctx = (window.state && window.state.projectContext) || {};
-                window.CanvasCompositor.syncAssetUrls(
-                    window.ResourceSystem.getAssetUrlMap(),
-                    pctx.baseUrl || '',
-                    pctx.rootPath || '',
-                    window.ResourceSystem.getAssetFileMap()
-                );
-            }
-            refreshVirtualTab('video', false);
-            refreshVirtualTab('image', false);
-            refreshVirtualTab('audio', false);
         })();
         return initStorePromise;
     }
@@ -1508,15 +1538,8 @@
             if (handle) await syncProjectMedia(handle);
         });
 
-        // Deferred idle boot: không chặn WASM + RenderWorker + Active Project khi mở trang!
-        const scheduleIdleHydrate = () => {
-            if (typeof window.requestIdleCallback === 'function') {
-                window.requestIdleCallback(() => { initGlobalMediaStore(false); }, { timeout: 600 });
-            } else {
-                setTimeout(() => { initGlobalMediaStore(false); }, 150);
-            }
-        };
-        scheduleIdleHydrate();
+        // Khởi chạy nạp kho media bất đồng bộ ngay lập tức (dùng lại T=0 bootstrap, KHÔNG chờ 600ms idle hay danh sách khác!)
+        initGlobalMediaStore(false);
 
         if (window.ResourceSystem) {
             window.ResourceSystem.on('add', (desc) => {

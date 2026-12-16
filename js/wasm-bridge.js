@@ -3137,19 +3137,19 @@
                         return null;
                     });
                 _indexPromise = (async () => {
-                    // Static-Web-First: only hit live serve.py endpoint if DiskBridge is confirmed active;
-                    // static hosts (GitHub Pages / Cloudflare / Live Server) reuse T=0 pre-flight effects/index.json (0 extra RTTs!).
+                    // Reuse T=0 pre-flight effects/index.json immediately (0 duplicate RTT on startup!);
+                    // only hit live /@stockcut/effect-index on explicit forceRefresh when DiskBridge is active.
                     const diskLive = Boolean(global.StockCutDiskBridge && typeof global.StockCutDiskBridge.isAvailable === 'function' && global.StockCutDiskBridge.isAvailable());
                     let data = null;
-                    if (diskLive) {
-                        data = await tryUrl('/@stockcut/effect-index', 'no-store');
-                    }
-                    if (!data && !forceRefresh && global.__STOCKCUT_BOOT__ && global.__STOCKCUT_BOOT__.effectIndexPromise) {
+                    if (!forceRefresh && global.__STOCKCUT_BOOT__ && global.__STOCKCUT_BOOT__.effectIndexPromise) {
                         const prefetched = await Promise.resolve(global.__STOCKCUT_BOOT__.effectIndexPromise).then(
                             (d) => (d && d.ok && (d.effects || Array.isArray(d.shards))) ? d : null,
                             () => null
                         );
                         if (prefetched) data = prefetched;
+                    }
+                    if (!data && diskLive) {
+                        data = await tryUrl('/@stockcut/effect-index', 'no-store');
                     }
                     if (!data) {
                         data = await tryUrl('effects/index.json', forceRefresh ? 'no-cache' : 'default') ||
@@ -3249,47 +3249,26 @@
 
             async function ensureEffectNamesLoaded(namesList, onAnyLoaded, onEachLoaded) {
                 if (!Array.isArray(namesList) || namesList.length === 0) return 0;
-                let idx = await fetchEffectIndex(false);
-                let effectsMap = (idx && idx.effects) || {};
-                let aliasesMap = (idx && idx.aliases) || {};
-                // If any requested effect is absent from the cached index (e.g. newly added .zip), refresh once!
-                const hasUnresolved = namesList.some(rawName => {
-                    const rk = canonKey(rawName);
-                    return rk && !effectsMap[rk] && !aliasesMap[rk];
-                });
-                if (hasUnresolved) {
-                    idx = await fetchEffectIndex(true);
-                    effectsMap = (idx && idx.effects) || {};
-                    aliasesMap = (idx && idx.aliases) || {};
+                const idx = await fetchEffectIndex(false);
+                if (!idx || !idx.effects) return 0;
+                const effectsMap = idx.effects;
+                const aliasesMap = idx.aliases || {};
+                const seenResolved = new Set();
+                const targets = [];
+                for (let i = 0; i < namesList.length; i++) {
+                    const rawName = namesList[i];
+                    const reqKey = canonKey(rawName);
+                    if (!reqKey) continue;
+                    const resolvedKey = effectsMap[reqKey] ? reqKey : (aliasesMap[reqKey] || '');
+                    const meta = resolvedKey ? effectsMap[resolvedKey] : null;
+                    if (!meta || !meta.url || seenResolved.has(resolvedKey)) continue;
+                    seenResolved.add(resolvedKey);
+                    targets.push({ rawName, reqKey, resolvedKey, meta });
                 }
+                if (targets.length === 0) return 0;
                 let newlyRegistered = 0;
 
-                await Promise.all(namesList.map(async (rawName) => {
-                    const reqKey = canonKey(rawName);
-                    if (!reqKey) return;
-                    let resolvedKey = effectsMap[reqKey] ? reqKey : (aliasesMap[reqKey] || '');
-                    let meta = resolvedKey ? effectsMap[resolvedKey] : null;
-                    // Tier 3 direct disk probe if both dynamic & static indexes were unavailable
-                    if (!meta || !meta.url) {
-                        const zipUrl = `effects/${reqKey}.zip`;
-                        const glslUrl = `shaders/effects/${reqKey}.glsl`;
-                        try {
-                            const rZip = await fetch(zipUrl, { method: 'HEAD', cache: 'no-store' });
-                            if (rZip && rZip.ok) {
-                                resolvedKey = reqKey;
-                                meta = { name: reqKey, format: 'zip', url: zipUrl, defaults: [] };
-                            } else {
-                                const rGlsl = await fetch(glslUrl, { method: 'HEAD', cache: 'no-store' });
-                                if (rGlsl && rGlsl.ok) {
-                                    resolvedKey = reqKey;
-                                    meta = { name: reqKey, url: glslUrl, defaults: [] };
-                                }
-                            }
-                        } catch (probeErr) {
-                            console.warn('[WasmBridge] Effect schema HEAD probe failed:', reqKey, probeErr);
-                        }
-                    }
-                    if (!meta || !meta.url) return;
+                await Promise.all(targets.map(async ({ rawName, reqKey, resolvedKey, meta }) => {
                     const aliasName = (resolvedKey !== reqKey) ? reqKey : '';
                     const isZip = (meta.format === 'zip') || meta.url.toLowerCase().endsWith('.zip');
 

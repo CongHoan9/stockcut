@@ -608,12 +608,15 @@ function addEffectToTimeline(eff, elItem) {
     }
 }
 
-// Gắn sự kiện tìm kiếm cực nhẹ lúc tải trang; danh mục effects/index.json được tiền nạp ở Pha 1 (wasm-ready / startup bootstrap),
-// còn DOM VirtualGrid & GPU thumbnail chỉ khởi tạo lười khi mở tab Effect.
-if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', initEffectSearch, { once: true });
-} else {
+// Gắn sự kiện tìm kiếm + nạp danh mục effects/index.json độc lập ngay lúc tải trang (tái sử dụng T=0 pre-flight, KHÔNG chờ wasm-ready hay danh sách khác!)
+const bootEffectsCatalog = () => {
     initEffectSearch();
+    ensureEffectIndexReady();
+};
+if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', bootEffectsCatalog, { once: true });
+} else {
+    bootEffectsCatalog();
 }
 
 window.EffectsCatalog = {

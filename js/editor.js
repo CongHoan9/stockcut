@@ -71,12 +71,12 @@ function syncFullProjectFromRam(rawJsonOverride = null, preParsedObj = null) {
     if (state.config && state.config.lyricSize !== undefined) {
         delete state.config.lyricSize;
     }
-    // Lazy tab serialization: format ONLY the active editor tab immediately; inactive tabs format on demand!
+    // Lazy tab serialization: mark initialized BEFORE formatTabSlice() to prevent getTabSlice() re-entrancy!
+    isTabsInitializedFromRam = true;
     tabTextBuffers.config = '';
     tabTextBuffers.controls = '';
     tabTextBuffers.timeline = '';
     tabTextBuffers.style = '';
-    tabTextBuffers[currentJsonTab] = formatTabSlice(currentJsonTab);
     tabHasError.config = false;
     tabHasError.controls = false;
     tabHasError.timeline = false;
@@ -85,7 +85,7 @@ function syncFullProjectFromRam(rawJsonOverride = null, preParsedObj = null) {
     tabFoldedStarts.controls.clear();
     tabFoldedStarts.timeline.clear();
     tabFoldedStarts.style.clear();
-    isTabsInitializedFromRam = true;
+    tabTextBuffers[currentJsonTab] = formatTabSlice(currentJsonTab);
 }
 
 function syncProjectTabsFromRam(rawJsonOverride = null, preParsedObj = null) {

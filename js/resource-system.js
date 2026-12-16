@@ -1573,102 +1573,120 @@
             }
         }
 
-        // --- Manifest Reader (Nạp 1 lần vào C++ Core Engine từ C:/.stockcut + Asset/manifest.json + IndexedDB Profile/Vault) ---
+        // --- Manifest Reader (Nạp bất đồng bộ, tách biệt: KHÔNG chờ IndexedDB Profile hay User Vault!) ---
         async loadManifest(manifestUrl = 'Asset/manifest.json') {
             if (this._isManifestLoaded) {
                 return this.getAudioCatalog();
             }
-            try {
-                let data = null;
-                const [boot] = await Promise.all([
-                    StockCutDiskBridge.bootstrap(),
-                    StockCutProfile.hydrate()
-                ]);
-                if (boot && boot.builtinManifest) {
-                    data = boot.builtinManifest;
-                } else {
-                    const res = await fetch(new URL(manifestUrl, document.baseURI).href);
-                    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-                    data = await res.json();
-                }
-                if (!data) return null;
-                detectWorkspaceRootFromManifest(data, manifestUrl);
-
-                // 1. Đăng ký tài nguyên cấp sẵn (/Asset/... - Built-in Cloud Assets cho GitHub/Render)
-                if (Array.isArray(data.video)) {
-                    for (const v of data.video) {
-                        this.register({ ...v, type: 'video', isAsset: true, scope: 'builtin' });
-                    }
-                }
-                if (Array.isArray(data.image)) {
-                    for (const im of data.image) {
-                        this.register({ ...im, type: 'image', isAsset: true, scope: 'builtin' });
-                    }
-                }
-                if (data.audio) {
-                    let audioConf = Array.isArray(data.audio) ? data.audio[0] : data.audio;
-                    if (audioConf) {
-                        if (Array.isArray(audioConf.type)) this._earlyCatalog.type = audioConf.type;
-                        if (Array.isArray(audioConf.Categories)) this._earlyCatalog.Categories = audioConf.Categories;
-                        if (Array.isArray(audioConf.Recommended)) {
-                            for (const aud of audioConf.Recommended) {
-                                this.register({ ...aud, type: 'audio', isAsset: true, scope: 'builtin' });
-                            }
-                        }
-                    }
-                }
-
-                // 2. Đăng ký các link tuyệt đối của người dùng từ C:/.stockcut/ (kind-agnostic: link_map + media/audio/text)
-                if (boot) {
-                    if (Array.isArray(boot.missingLinks)) {
-                        for (const miss of boot.missingLinks) {
-                            if (miss && miss.path) {
-                                this.reportMissingResource(miss.path, resolveFileUrl(miss.path), 'deleted_on_disk', false, miss.kind || miss.type || '');
-                            }
-                        }
-                    }
-                    if (Array.isArray(boot.media)) {
-                        for (const m of boot.media) {
-                            const p = m && (m.path || m.absPath || m.src);
-                            const kind = inferResourceKind(p, m && (m.kind || m.type));
-                            if (m && m.missingOnDisk) {
-                                this.reportMissingResource(p, resolveFileUrl(p), 'deleted_on_disk', false, kind);
-                                continue;
-                            }
-                            this.register({ ...m, type: kind, isAsset: false, scope: 'local' });
-                            if (p) this._setMapAliases(this._globalAssetUrls, p, resolveFileUrl(p));
-                        }
-                    }
-                    if (Array.isArray(boot.audio)) {
-                        for (const a of boot.audio) {
-                            const p = a && (a.path || a.absPath || a.src);
-                            if (a && a.missingOnDisk) {
-                                this.reportMissingResource(p, resolveFileUrl(p), 'deleted_on_disk', false, 'audio');
-                                continue;
-                            }
-                            this.register({ ...a, type: 'audio', isAsset: false, scope: 'local' });
-                            if (p) this._setMapAliases(this._globalAssetUrls, p, resolveFileUrl(p));
-                        }
-                    }
-                }
-
-                // 3. Đồng bộ linkMap không bị thiếu vào global URL map (hỗ trợ mọi định dạng: font, effect, text, mask, media...)
-                for (const ent of StockCutProfile.linkMap.list()) {
-                    if (!ent || !ent.key || ent.missing) continue;
-                    if (ent.target) this._setMapAliases(this._globalAssetUrls, ent.key, ent.target);
-                }
-
-                // 4. Khôi phục kho handle thư mục/file cục bộ người dùng từ IndexedDB (hoạt động 100% trên web tĩnh!)
-                await this.hydrateUserVault();
-
-                this._isManifestLoaded = true;
-                this.pollEvents();
-                global.AudioCatalog = this.getAudioCatalog();
-                return data;
-            } catch (e) {
-                console.warn('[ResourceAdapter] loadManifest warning:', e);
-                return null;
+            if (this._manifestLoadPromise) {
+                return this._manifestLoadPromise;
             }
+            this._manifestLoadPromise = (async () => {
+                try {
+                    // Kick off IndexedDB profile hydration independently (never stalls media/audio/image lists!)
+                    StockCutProfile.hydrate().then(() => {
+                        for (const ent of StockCutProfile.linkMap.list()) {
+                            if (!ent || !ent.key || ent.missing) continue;
+                            if (ent.target) this._setMapAliases(this._globalAssetUrls, ent.key, ent.target);
+                        }
+                    }, (err) => {
+                        console.warn('[ResourceAdapter] Profile hydrate warning:', err);
+                    });
+
+                    let data = null;
+                    const boot = await StockCutDiskBridge.bootstrap();
+                    if (boot && boot.builtinManifest) {
+                        data = boot.builtinManifest;
+                    } else {
+                        const res = await fetch(new URL(manifestUrl, document.baseURI).href);
+                        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                        data = await res.json();
+                    }
+                    if (!data) return null;
+                    detectWorkspaceRootFromManifest(data, manifestUrl);
+
+                    // 1. Đăng ký tài nguyên cấp sẵn (/Asset/... - Built-in Cloud Assets cho GitHub/Render)
+                    if (Array.isArray(data.video)) {
+                        for (const v of data.video) {
+                            this.register({ ...v, type: 'video', isAsset: true, scope: 'builtin' });
+                        }
+                    }
+                    if (Array.isArray(data.image)) {
+                        for (const im of data.image) {
+                            this.register({ ...im, type: 'image', isAsset: true, scope: 'builtin' });
+                        }
+                    }
+                    if (data.audio) {
+                        let audioConf = Array.isArray(data.audio) ? data.audio[0] : data.audio;
+                        if (audioConf) {
+                            if (Array.isArray(audioConf.type)) this._earlyCatalog.type = audioConf.type;
+                            if (Array.isArray(audioConf.Categories)) this._earlyCatalog.Categories = audioConf.Categories;
+                            if (Array.isArray(audioConf.Recommended)) {
+                                for (const aud of audioConf.Recommended) {
+                                    this.register({ ...aud, type: 'audio', isAsset: true, scope: 'builtin' });
+                                }
+                            }
+                        }
+                    }
+
+                    // 2. Đăng ký các link tuyệt đối của người dùng từ C:/.stockcut/ (kind-agnostic: link_map + media/audio/text)
+                    if (boot) {
+                        if (Array.isArray(boot.missingLinks)) {
+                            for (const miss of boot.missingLinks) {
+                                if (miss && miss.path) {
+                                    this.reportMissingResource(miss.path, resolveFileUrl(miss.path), 'deleted_on_disk', false, miss.kind || miss.type || '');
+                                }
+                            }
+                        }
+                        if (Array.isArray(boot.media)) {
+                            for (const m of boot.media) {
+                                const p = m && (m.path || m.absPath || m.src);
+                                const kind = inferResourceKind(p, m && (m.kind || m.type));
+                                if (m && m.missingOnDisk) {
+                                    this.reportMissingResource(p, resolveFileUrl(p), 'deleted_on_disk', false, kind);
+                                    continue;
+                                }
+                                this.register({ ...m, type: kind, isAsset: false, scope: 'local' });
+                                if (p) this._setMapAliases(this._globalAssetUrls, p, resolveFileUrl(p));
+                            }
+                        }
+                        if (Array.isArray(boot.audio)) {
+                            for (const a of boot.audio) {
+                                const p = a && (a.path || a.absPath || a.src);
+                                if (a && a.missingOnDisk) {
+                                    this.reportMissingResource(p, resolveFileUrl(p), 'deleted_on_disk', false, 'audio');
+                                    continue;
+                                }
+                                this.register({ ...a, type: 'audio', isAsset: false, scope: 'local' });
+                                if (p) this._setMapAliases(this._globalAssetUrls, p, resolveFileUrl(p));
+                            }
+                        }
+                    }
+
+                    // 3. Đồng bộ linkMap sẵn có vào global URL map
+                    for (const ent of StockCutProfile.linkMap.list()) {
+                        if (!ent || !ent.key || ent.missing) continue;
+                        if (ent.target) this._setMapAliases(this._globalAssetUrls, ent.key, ent.target);
+                    }
+
+                    this._isManifestLoaded = true;
+                    this.pollEvents();
+                    global.AudioCatalog = this.getAudioCatalog();
+
+                    // 4. Khôi phục kho handle thư mục/file cục bộ từ IndexedDB chạy độc lập ở nền (KHÔNG chặn danh sách Video/Image/Audio!)
+                    this.hydrateUserVault().catch((vaultErr) => {
+                        console.warn('[ResourceAdapter] Async user_vault hydrate warning:', vaultErr);
+                    });
+
+                    return data;
+                } catch (e) {
+                    console.warn('[ResourceAdapter] loadManifest warning:', e);
+                    return null;
+                } finally {
+                    this._manifestLoadPromise = null;
+                }
+            })();
+            return this._manifestLoadPromise;
         }
 
         // --- Memory Decoded Cache Eviction (Enforced by C++ Aging) ---

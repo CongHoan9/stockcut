@@ -149,6 +149,10 @@ async function testResourceSystemAndUI() {
         clientWidth: 320,
         clientHeight: 500,
         scrollTop: 0,
+        dataset: {},
+        setAttribute() {},
+        getAttribute: () => '',
+        getBoundingClientRect: () => ({ width: 400, height: 400 }),
         addEventListener() {},
         removeEventListener() {}
     };
@@ -393,10 +397,176 @@ async function testAsyncJsToCppPipeline() {
     console.log('PASS: Async JS->C++ pipeline (T=0 bootstrap reuse, 0 Worker JSON.parse, 6-way concurrent loader pool, MISSING_EFFECTS push)');
 }
 
+async function testNonBlockingListsAndEditorInit() {
+    // 1. Editor cold-start syncProjectTabsFromRam must NEVER recurse infinitely (regression for RangeError)
+    const mkEl = () => ({
+        value: '',
+        className: '',
+        innerHTML: '',
+        textContent: '',
+        scrollTop: 0,
+        scrollLeft: 0,
+        style: {},
+        children: [],
+        parentNode: null,
+        closest: () => null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        appendChild(c) { this.children.push(c); c.parentNode = this; return c; },
+        insertBefore(c) { this.children.push(c); c.parentNode = this; return c; },
+        prepend(c) { this.children.unshift(c); c.parentNode = this; },
+        after(c) { if (this.parentNode) this.parentNode.appendChild(c); },
+        append(c) { this.appendChild(c); },
+        remove() {},
+        focus() {},
+        classList: {
+            _set: new Set(),
+            remove(c) { this._set.delete(c); },
+            add(c) { this._set.add(c); },
+            contains(c) { return this._set.has(c); },
+            toggle(c, on) { if (on) this._set.add(c); else this._set.delete(c); }
+        },
+        dataset: {},
+        setAttribute() {},
+        getAttribute: () => '',
+        getBoundingClientRect: () => ({ width: 400, height: 400 }),
+        addEventListener() {}
+    });
+    const editorHost = mkEl();
+    const editorEl = mkEl();
+    editorHost.appendChild(editorEl);
+    const edSandbox = {
+        window: null,
+        self: null,
+        console: { log() {}, warn() {}, error() {} },
+        document: {
+            readyState: 'complete',
+            createElement: () => mkEl(),
+            getElementById: () => null,
+            querySelectorAll: () => [],
+            dataset: {},
+        setAttribute() {},
+        getAttribute: () => '',
+        getBoundingClientRect: () => ({ width: 400, height: 400 }),
+        addEventListener() {}
+        },
+        requestAnimationFrame: () => 0,
+        cancelAnimationFrame: () => {},
+        HTMLTextAreaElement: { prototype: {} },
+        getComputedStyle: () => ({ getPropertyValue: () => '', fontSize: '13px', lineHeight: '20px', paddingTop: '0px', paddingLeft: '0px', fontFamily: 'monospace' }),
+        UI: { jsonEditor: editorEl },
+        state: { config: {}, templates: [], timeline: [], ram: { projectJson: '' } },
+        setTimeout, clearTimeout,
+        Set, Map, Array, Object, JSON, Number, String, Boolean, RegExp, Math, Date, Promise
+    };
+    edSandbox.window = edSandbox;
+    edSandbox.self = edSandbox;
+    edSandbox.addEventListener = () => {};
+    loadScriptInSandbox('js/editor.js', edSandbox);
+    const sampleObj = {
+        config: { aspectRatio: '16:9' },
+        controls: [{ type: 'text', class: 'lyric' }],
+        timeline: [{ type: 'text', content: 'Hello', start: 0, end: 1000 }],
+        style: []
+    };
+    const sampleJson = JSON.stringify(sampleObj);
+    edSandbox.state.ram.projectJson = sampleJson;
+    edSandbox.syncProjectTabsFromRam(sampleJson, sampleObj);
+    assert.ok(editorEl.value.includes('"Hello"'), 'Editor must populate active timeline tab immediately without stack overflow');
+    edSandbox.setJsonEditorTab('controls');
+    assert.ok(editorEl.value.includes('"lyric"'), 'Inactive tab must lazily format on tab switch');
+
+    // 2. ResourceSystem.loadManifest must NEVER wait on slow IndexedDB Profile or User Vault
+    const makeSubSandbox = (extra) => {
+        const sb = {
+            console: { log() {}, warn() {}, error() {} },
+            location: { protocol: 'http:', hostname: '127.0.0.1', href: 'http://127.0.0.1:8080/' },
+            document: { baseURI: 'http://127.0.0.1:8080/', querySelector: () => null },
+            URL, TextEncoder, TextDecoder, Map, Set, WeakSet,
+            Uint8Array, Uint16Array, Uint32Array, Int32Array, Float32Array, Float64Array, DataView,
+            Promise, setTimeout, clearTimeout,
+            addEventListener() {}, dispatchEvent() {},
+            ...extra
+        };
+        sb.window = sb;
+        sb.globalThis = sb;
+        sb.self = sb;
+        return sb;
+    };
+    const neverResolving = new Promise(() => {});
+    const rsSandbox = makeSubSandbox({
+        getProfileItem: () => neverResolving,
+        getVaultEntries: () => neverResolving,
+        fetch: async (url) => {
+            if (String(url).includes('/@stockcut/bootstrap')) {
+                return {
+                    ok: true,
+                    status: 200,
+                    headers: { get: () => 'application/json' },
+                    async json() {
+                        return {
+                            ok: true,
+                            builtinManifest: {
+                                video: [{ name: 'v1.mp4', path: '/Asset/video/v1.mp4' }],
+                                image: [{ name: 'i1.png', path: '/Asset/image/i1.png' }],
+                                audio: { Recommended: [{ name: 'a1.mp3', path: '/Asset/audio/a1.mp3' }] }
+                            },
+                            media: [],
+                            audio: []
+                        };
+                    }
+                };
+            }
+            return { ok: false, status: 404, headers: { get: () => 'text/plain' }, async json() { return {}; } };
+        }
+    });
+    loadScriptInSandbox('js/resource-system.js', rsSandbox);
+    const manifestData = await Promise.race([
+        rsSandbox.ResourceSystem.loadManifest('Asset/manifest.json'),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('loadManifest blocked on IndexedDB!')), 500))
+    ]);
+    assert.ok(manifestData && Array.isArray(manifestData.video), 'loadManifest must resolve immediately without waiting for IndexedDB');
+    assert.strictEqual(rsSandbox.ResourceSystem.list('video').length, 1);
+    assert.strictEqual(rsSandbox.ResourceSystem.list('image').length, 1);
+    assert.strictEqual(rsSandbox.ResourceSystem.list('audio').length, 1);
+
+    // 3. WasmBridge.fxRegistry.preloadEffectNames uses effects/index.json as SSOT (0 hardcoded lists, 0 HEAD 404 fallbacks!)
+    const fxFetches = [];
+    const fxSandbox = makeSubSandbox({
+        __STOCKCUT_BOOT__: {
+            wasmUrl: 'js/stockcut.wasm?v=20261216_v1',
+            wasmModulePromise: new Promise(() => {}),
+            effectIndexPromise: Promise.resolve({
+                ok: true,
+                effects: { glow: { name: 'glow', format: 'zip', url: 'effects/glow.zip', defaults: [] } },
+                aliases: {}
+            })
+        },
+        fetch: async (url, opts) => {
+            fxFetches.push({ url: String(url), method: (opts && opts.method) || 'GET' });
+            if (String(url).includes('effects/glow.zip')) {
+                return { ok: true, status: 200, async arrayBuffer() { return new Uint8Array([80, 75, 3, 4]).buffer; } };
+            }
+            return { ok: false, status: 404 };
+        },
+        CanvasCompositor: { WorkerPresenter: { registerZipEffect() {}, registerGlslEffect() {} } }
+    });
+    loadScriptInSandbox('js/wasm-bridge.js', fxSandbox);
+    fxFetches.length = 0;
+    await fxSandbox.WasmBridge.fxRegistry.preloadEffectNames(['intro', 'outro', 'zoom', 'bloom']);
+    assert.strictEqual(fxFetches.length, 0, `Pure native built-in effects must trigger 0 HTTP requests (got ${JSON.stringify(fxFetches)})`);
+    await fxSandbox.WasmBridge.fxRegistry.preloadEffectNames(['intro', 'outro', 'glow', 'nonexistent_custom']);
+    assert.strictEqual(fxFetches.length, 1, `Authoritative index must only fetch known external glow.zip with 0 HEAD 404 probes (got ${JSON.stringify(fxFetches)})`);
+    assert.ok(fxFetches[0].url.includes('effects/glow.zip'));
+
+    console.log('PASS: Non-blocking list hydration + Editor zero-recursion init + 0 native-effect 404 probes');
+}
+
 (async () => {
     await testResourceSystemAndUI();
     await testWorkerKindAgnosticMissing();
     await testAsyncJsToCppPipeline();
+    await testNonBlockingListsAndEditorInit();
 })().catch((err) => {
     console.error(err);
     process.exit(1);
