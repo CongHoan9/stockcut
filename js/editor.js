@@ -38,26 +38,28 @@ let tabFoldedStarts = {
 };
 let isTabsInitializedFromRam = false;
 
-function syncFullProjectFromRam(rawJsonOverride = null) {
+function syncFullProjectFromRam(rawJsonOverride = null, preParsedObj = null) {
     try {
-        const rawSource = rawJsonOverride !== null ? rawJsonOverride : (state.ram && state.ram.projectJson);
-        if (rawSource) {
-            const parsed = JSON.parse(rawSource);
-            if (parsed && typeof parsed === 'object') {
-                fullProjectData.config = parsed.config || state.config || { aspectRatio: "original" };
-                fullProjectData.controls = Array.isArray(parsed.controls)
-                    ? parsed.controls
-                    : (state.templates || []);
-                fullProjectData.timeline = Array.isArray(parsed.timeline) ? parsed.timeline : (state.timeline || []);
-                fullProjectData.style = Array.isArray(parsed.style) ? parsed.style : [];
-            }
+        let parsed = (preParsedObj && typeof preParsedObj === 'object') ? preParsedObj : null;
+        if (!parsed) {
+            const rawSource = rawJsonOverride !== null ? rawJsonOverride : (state.ram && state.ram.projectJson);
+            if (rawSource) parsed = JSON.parse(rawSource);
+        }
+        if (parsed && typeof parsed === 'object') {
+            fullProjectData.config = parsed.config || state.config || { aspectRatio: "original" };
+            fullProjectData.controls = Array.isArray(parsed.controls)
+                ? parsed.controls
+                : (state.templates || []);
+            fullProjectData.timeline = Array.isArray(parsed.timeline) ? parsed.timeline : (state.timeline || []);
+            fullProjectData.style = Array.isArray(parsed.style) ? parsed.style : [];
         } else {
             fullProjectData.config = state.config || { aspectRatio: "original" };
             fullProjectData.controls = Array.isArray(state.templates) ? state.templates : [];
             fullProjectData.timeline = Array.isArray(state.timeline) ? state.timeline : [];
             fullProjectData.style = [];
         }
-    } catch (_) {
+    } catch (parseErr) {
+        console.warn('[Editor] syncFullProjectFromRam fallback:', parseErr);
         fullProjectData.config = state.config || {};
         fullProjectData.controls = Array.isArray(state.templates) ? state.templates : [];
         fullProjectData.timeline = Array.isArray(state.timeline) ? state.timeline : [];
@@ -69,10 +71,12 @@ function syncFullProjectFromRam(rawJsonOverride = null) {
     if (state.config && state.config.lyricSize !== undefined) {
         delete state.config.lyricSize;
     }
-    tabTextBuffers.config = JSON.stringify(fullProjectData.config || {}, null, " ");
-    tabTextBuffers.controls = JSON.stringify(fullProjectData.controls || [], null, " ");
-    tabTextBuffers.timeline = JSON.stringify(fullProjectData.timeline || [], null, " ");
-    tabTextBuffers.style = JSON.stringify(fullProjectData.style || [], null, " ");
+    // Lazy tab serialization: format ONLY the active editor tab immediately; inactive tabs format on demand!
+    tabTextBuffers.config = '';
+    tabTextBuffers.controls = '';
+    tabTextBuffers.timeline = '';
+    tabTextBuffers.style = '';
+    tabTextBuffers[currentJsonTab] = formatTabSlice(currentJsonTab);
     tabHasError.config = false;
     tabHasError.controls = false;
     tabHasError.timeline = false;
@@ -84,8 +88,8 @@ function syncFullProjectFromRam(rawJsonOverride = null) {
     isTabsInitializedFromRam = true;
 }
 
-function syncProjectTabsFromRam(rawJsonOverride = null) {
-    syncFullProjectFromRam(rawJsonOverride);
+function syncProjectTabsFromRam(rawJsonOverride = null, preParsedObj = null) {
+    syncFullProjectFromRam(rawJsonOverride, preParsedObj);
     if (UI.jsonEditor) {
         UI.jsonEditor.value = tabTextBuffers[currentJsonTab] || formatTabSlice(currentJsonTab);
         UI.jsonEditor.classList.remove('error');

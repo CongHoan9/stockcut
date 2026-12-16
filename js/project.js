@@ -64,12 +64,12 @@ function resetActiveProjectSession(revokeBlobs = true) {
     if (window.CanvasCompositor && CanvasCompositor.resetProject) {
         CanvasCompositor.resetProject();
     }
-    if (window.WasmBridge && window.WasmBridge.manager && window.WasmBridge.manager.resetProjectState) {
+    if (window.WasmBridge && window.WasmBridge.isReady && window.WasmBridge.isReady() && window.WasmBridge.manager && window.WasmBridge.manager.resetProjectState) {
         window.WasmBridge.manager.resetProjectState();
     }
     if (window.EngineClient && window.EngineClient.telemetry) {
         window.EngineClient.telemetry.reset();
-    } else if (window.WasmBridge && window.WasmBridge.resetTelemetry) {
+    } else if (window.WasmBridge && window.WasmBridge.isReady && window.WasmBridge.isReady() && window.WasmBridge.resetTelemetry) {
         window.WasmBridge.resetTelemetry();
     }
     if (window.DebugInspector && window.DebugInspector.reset) {
@@ -126,9 +126,40 @@ function registerProjectBaseUrlAssets(timelineItems, baseUrl, rootPath = '', syn
 }
 let _projectMountEpoch = 0;
 
-// 4. Pipeline nạp dự án hợp nhất (Unified Project Mount Pipeline - Instant Non-Blocking Compile)
+// Extract external effect references from project JSON so .zip/.glsl downloads start at T~5ms
+// IN PARALLEL with WASM boot (eliminating post-compile missing-effect recompile waves!).
+function collectProjectEffectNames(timelineItems, controlsItems) {
+    const names = new Set();
+    const visit = (arr) => {
+        if (!Array.isArray(arr)) return;
+        for (let i = 0; i < arr.length; i++) {
+            const it = arr[i];
+            if (!it || typeof it !== 'object') continue;
+            if (typeof it.effect === 'string' && it.effect.trim()) names.add(it.effect.trim());
+            if (typeof it.transition === 'string' && it.transition.trim()) names.add(it.transition.trim());
+            if (Array.isArray(it.effects)) {
+                for (let j = 0; j < it.effects.length; j++) {
+                    const fx = it.effects[j];
+                    if (typeof fx === 'string' && fx.trim()) names.add(fx.trim());
+                    else if (fx && typeof fx.effect === 'string' && fx.effect.trim()) names.add(fx.effect.trim());
+                }
+            }
+            if (Array.isArray(it.inlines)) visit(it.inlines);
+            if (Array.isArray(it.spans)) visit(it.spans);
+        }
+    };
+    visit(controlsItems);
+    visit(timelineItems);
+    return Array.from(names);
+}
+
+// 4. Pipeline nạp dự án bất đồng bộ (True Zero-Wait Stage-Overlapped JS -> C++ Pipeline):
+//    - Stage A (Immediate, 0 wait on Main WASM): dispatch project bytes + asset URLs + FX preloads
+//      straight into RenderWorker C++ & paint Frame 0 as soon as shared WebAssembly.Module instantiates.
+//    - Stage B (Async overlapped): mirror compile into Main Thread WasmBridge when Main WASM is ready,
+//      without re-resetting or re-compiling RenderWorker!
 async function mountProjectPayload(options) {
-    ++_projectMountEpoch;
+    const myMountEpoch = ++_projectMountEpoch;
     const {
         name = 'Project',
         sourceType = 'demo',
@@ -142,6 +173,7 @@ async function mountProjectPayload(options) {
         lyricsFileHandle = null,
         arrayBuf = null,
         rawText = '',
+        parsedData = null,
         lyricsText = '',
         isJsonDirty = false,
         isLyricsDirty = false,
@@ -169,26 +201,22 @@ async function mountProjectPayload(options) {
     if (aiLyricsTextarea) {
         aiLyricsTextarea.value = state.ram.lyricsTxt;
     }
+    let parsedObj = (parsedData && typeof parsedData === 'object') ? parsedData : null;
     let pTimeline = [];
     let pTemplates = [];
     try {
-        const parsed = JSON.parse(rawText);
-        state.config = parsed.config || {};
-        state.templates = Array.isArray(parsed.controls) ? parsed.controls : [];
-        pTimeline = parsed.timeline || [];
-        pTemplates = state.templates;
-        // Đưa config vào C++ Core Engine quản lý tập trung
-        if (window.WasmBridge && window.WasmBridge.isReady() && window.WasmBridge.config) {
-            if (state.config && Object.keys(state.config).length > 0) {
-                window.WasmBridge.config.setJson(JSON.stringify(state.config));
-            }
+        if (!parsedObj && rawText) {
+            parsedObj = JSON.parse(rawText);
         }
+        state.config = (parsedObj && parsedObj.config) || {};
+        state.templates = (parsedObj && Array.isArray(parsedObj.controls)) ? parsedObj.controls : [];
+        pTimeline = (parsedObj && Array.isArray(parsedObj.timeline)) ? parsedObj.timeline : [];
+        pTemplates = state.templates;
     } catch (parseErr) {
         console.warn('[Project] Failed to parse project JSON:', parseErr);
         state.config = {};
         state.templates = [];
     }
-    // Khôi phục tỉ lệ khung hình (aspect ratio) từ C++ Core hoặc config.json ngay khi mount dự án
     const nativeRatio = (window.WasmBridge && window.WasmBridge.isReady() && window.WasmBridge.config)
         ? window.WasmBridge.config.getStr('aspectRatio')
         : null;
@@ -202,8 +230,7 @@ async function mountProjectPayload(options) {
             o.classList.toggle('active', o.dataset.ratio === initialRatio);
         });
     }
-    buildRenderConfig();
-    // Khôi phục kích thước, vị trí và mức zoom của render-viewport từ config.json
+    buildRenderConfig(parsedObj);
     if (typeof window.restoreViewportFromConfig === 'function') {
         window.restoreViewportFromConfig();
     } else {
@@ -212,9 +239,79 @@ async function mountProjectPayload(options) {
     if (baseUrl || rootPath) {
         registerProjectBaseUrlAssets(pTimeline, baseUrl, rootPath, false);
     }
-    // Compile ngay lập tức vào C++ WASM Core (không chờ mạng tải ảnh/font)
-    const bufToLoad = arrayBuf || new TextEncoder().encode(rawText).buffer;
-    const compiled = TimelineEngine.loadProjectBuffer(bufToLoad);
+    const rc = state.renderConfig || {};
+    const stageW = ((Number(rc.baseW) || (15 << 7)) + 1) & ~1;
+    const stageH = ((Number(rc.baseH) || (135 << 3)) + 1) & ~1;
+    const rawBytes = arrayBuf
+        ? (arrayBuf instanceof Uint8Array ? arrayBuf : new Uint8Array(arrayBuf))
+        : new TextEncoder().encode(rawText);
+    const bufToLoad = rawBytes.buffer;
+
+    // Stage A-1: Pre-fetch external .zip/.glsl effects in parallel BEFORE/ALONGSIDE WASM boot
+    const fxNames = collectProjectEffectNames(pTimeline, pTemplates);
+    if (fxNames.length > 0 && window.WasmBridge && window.WasmBridge.fxRegistry &&
+        typeof window.WasmBridge.fxRegistry.preloadEffectNames === 'function') {
+        window.WasmBridge.fxRegistry.preloadEffectNames(fxNames).catch((fxErr) => {
+            console.warn('[Project] Parallel effect preload warning:', fxErr);
+        });
+    }
+
+    // Stage A-2: Push project directly into Dedicated RenderWorker C++ IMMEDIATELY (0 wait on Main WASM!)
+    let workerDispatched = false;
+    if (window.CanvasCompositor && typeof window.CanvasCompositor.setProjectJson === 'function') {
+        const assetMap = (window.TimelineEngine && typeof window.TimelineEngine.getAssetUrlMap === 'function')
+            ? window.TimelineEngine.getAssetUrlMap()
+            : ((window.ResourceSystem && typeof window.ResourceSystem.getAssetUrlMap === 'function')
+                ? window.ResourceSystem.getAssetUrlMap()
+                : {});
+        const assetFiles = (window.TimelineEngine && typeof window.TimelineEngine.getAssetFileMap === 'function')
+            ? window.TimelineEngine.getAssetFileMap()
+            : ((window.ResourceSystem && typeof window.ResourceSystem.getAssetFileMap === 'function')
+                ? window.ResourceSystem.getAssetFileMap()
+                : {});
+        window.CanvasCompositor.setProjectJson(rawBytes, stageW, stageH, {
+            baseUrl: baseUrl || '',
+            rootPath: rootPath || '',
+            assetMap,
+            assetFiles
+        });
+        workerDispatched = Boolean(window.CanvasCompositor.WorkerPresenter && window.CanvasCompositor.WorkerPresenter.enabled);
+    }
+
+    // Immediate non-blocking UI hydration while Worker compiles & renders Frame 0 on another core
+    const projectTitleEl = document.getElementById('header-project-title');
+    if (projectTitleEl) projectTitleEl.textContent = name;
+    UI.statusText.textContent = `${name}`;
+    UI.exportBtn.disabled = false;
+    const earlyTargetMs = (Number.isFinite(playheadMs) && playheadMs > 0) ? Math.round(playheadMs) : 0;
+    const vc = typeof ensureVirtualClock === 'function' ? ensureVirtualClock() : null;
+    if (vc) vc.baseMs = earlyTargetMs;
+    if (workerDispatched) {
+        updateFrame(earlyTargetMs);
+        UI.timeDisplay.textContent = `${earlyTargetMs} ms`;
+    }
+    if (typeof window.syncProjectTabsFromRam === 'function') {
+        window.syncProjectTabsFromRam(state.ram.projectJson, parsedObj);
+    } else if (UI.jsonEditor) {
+        UI.jsonEditor.value = state.ram.projectJson;
+    }
+
+    // Stage B: Wait for Main Thread WASM asynchronously (already streaming-compiled from T=0!),
+    // then bind Main-Thread mirror state without re-resetting or re-compiling RenderWorker!
+    if (window.WasmBridge && !window.WasmBridge.isReady() && typeof window.WasmBridge.whenReady === 'function') {
+        await window.WasmBridge.whenReady();
+    }
+    if (myMountEpoch !== _projectMountEpoch) return;
+    if (window.WasmBridge && window.WasmBridge.isReady() && window.WasmBridge.config) {
+        if (state.config && Object.keys(state.config).length > 0) {
+            window.WasmBridge.config.setJson(JSON.stringify(state.config));
+        }
+    }
+    const compiled = TimelineEngine.loadProjectBuffer(bufToLoad, stageW, stageH, {
+        skipWorkerProjectPost: workerDispatched,
+        rawJsonText: rawText,
+        suppressProjectLoadedEvent: true
+    });
     state.timeline = compiled.timeline;
     if (window.WasmBridge && window.WasmBridge.renderer && typeof window.WasmBridge.renderer.invalidateTextCaches === 'function') {
         window.WasmBridge.renderer.invalidateTextCaches();
@@ -222,29 +319,22 @@ async function mountProjectPayload(options) {
     if (baseUrl || rootPath) {
         registerProjectBaseUrlAssets(state.timeline, baseUrl, rootPath, true);
     }
-    if (typeof window.syncProjectTabsFromRam === 'function') {
-        window.syncProjectTabsFromRam(state.ram.projectJson);
-    } else if (UI.jsonEditor) {
-        UI.jsonEditor.value = state.ram.projectJson;
-    }
     UI.statusText.textContent = compiled.compileError ? compiled.compileError : `${name}`;
     if (UI.jsonEditor) {
         UI.jsonEditor.classList.toggle('error', Boolean(compiled.compileError));
     }
-    const projectTitleEl = document.getElementById('header-project-title');
-    if (projectTitleEl) projectTitleEl.textContent = name;
-    UI.exportBtn.disabled = false;
     const targetMs = (Number.isFinite(playheadMs) && playheadMs > 0 && (!state.durationMs || playheadMs <= state.durationMs))
         ? Math.round(playheadMs)
         : 0;
-    const vc = typeof ensureVirtualClock === 'function' ? ensureVirtualClock() : null;
     if (vc) vc.baseMs = targetMs;
-    if (window.WasmBridge && window.WasmBridge.clock) {
+    if (window.WasmBridge && window.WasmBridge.isReady() && window.WasmBridge.clock) {
         window.WasmBridge.clock.seek(targetMs);
     }
     resetWaveform();
     if (typeof initVirtualPlayerUI === 'function') initVirtualPlayerUI();
-    updateFrame(targetMs);
+    if (!workerDispatched || targetMs !== earlyTargetMs) {
+        updateFrame(targetMs);
+    }
     UI.timeDisplay.textContent = `${targetMs} ms`;
     persistSessionProject(name, rawText, lyricsText, {
         sourceType,
@@ -261,8 +351,7 @@ async function mountProjectPayload(options) {
     if (typeof refreshTimelineWaveform === 'function') {
         Promise.resolve().then(() => refreshTimelineWaveform()).catch(() => {});
     }
-    // Tiền nạp font nhị phân và tài nguyên media bất đồng bộ chỉ cho dự án hiện tại (có bảo vệ Epoch).
-    // Khi WorkerPresenter hoạt động, render-worker (workerResourceBroker) tự động nạp song song đa luồng trực tiếp từ ổ đĩa -> không nạp trùng trên Main Thread.
+    // Khi WorkerPresenter hoạt động, RenderWorker (C++ ResReg + multi-threaded loader pool) tự động nạp song song -> không nạp trùng trên Main Thread.
     const workerOwnsRenderAssets = Boolean(window.CanvasCompositor && window.CanvasCompositor.WorkerPresenter && window.CanvasCompositor.WorkerPresenter.enabled);
     const fontPromise = (!workerOwnsRenderAssets && window.TimelineEngine && typeof window.TimelineEngine.preloadProjectFonts === 'function')
         ? window.TimelineEngine.preloadProjectFonts(pTimeline, pTemplates, false)
@@ -287,36 +376,39 @@ async function mountProjectPayload(options) {
     }).catch(() => {});
     setupDefaultLoadBtn();
 }
-// 5. Mở thư mục bài hát từ DirectoryHandle của File System Access API
+// 5. Mở thư mục bài hát từ DirectoryHandle của File System Access API (100% Parallel File I/O, Zero WASM Wait!)
 async function loadProjectFromHandle(dirHandle, restoreOptions = null) {
     let rawText = "";
     try {
-        if (window.WasmBridge && window.WasmBridge.whenReady) {
-            await window.WasmBridge.whenReady();
-        }
         resetActiveProjectSession(true);
-        try {
-            await saveSessionHandle(dirHandle);
-        } catch (sessionError) {
-            console.warn('[Project] Không thể lưu handle phiên làm việc:', sessionError);
+        if (typeof saveSessionHandle === 'function') {
+            saveSessionHandle(dirHandle).catch((sessionError) => {
+                console.warn('[Project] Không thể lưu handle phiên làm việc:', sessionError);
+            });
         }
-        const [configHandle, templateHandle, timelineHandle, styleHandle] = await Promise.all([
+        const [configHandle, templateHandle, timelineHandle, styleHandle, lyricsHandle] = await Promise.all([
             dirHandle.getFileHandle('config.json', { create: true }),
             dirHandle.getFileHandle('controls.json', { create: true }),
             dirHandle.getFileHandle('timeline.json', { create: true }),
-            dirHandle.getFileHandle('style.json', { create: true }).catch(() => null)
+            dirHandle.getFileHandle('style.json', { create: true }).catch(() => null),
+            dirHandle.getFileHandle('lyrics.txt', { create: true }).catch((errLyrics) => {
+                console.warn('[Project] Không thể nạp hoặc tạo lyrics.txt:', errLyrics);
+                return null;
+            })
         ]);
-        const [configFile, templateFile, timelineFile, styleFile] = await Promise.all([
+        const [configFile, templateFile, timelineFile, styleFile, lyricsFile] = await Promise.all([
             configHandle.getFile(),
             templateHandle.getFile(),
             timelineHandle.getFile(),
-            styleHandle ? styleHandle.getFile().catch(() => null) : Promise.resolve(null)
+            styleHandle ? styleHandle.getFile().catch(() => null) : Promise.resolve(null),
+            lyricsHandle ? lyricsHandle.getFile().catch(() => null) : Promise.resolve(null)
         ]);
-        const [cfgTxt, tmplTxt, tlTxt, styleTxt] = await Promise.all([
+        const [cfgTxt, tmplTxt, tlTxt, styleTxt, rawLyricsTxt] = await Promise.all([
             configFile.text(),
             templateFile.text(),
             timelineFile.text(),
-            styleFile ? styleFile.text() : Promise.resolve('')
+            styleFile ? styleFile.text() : Promise.resolve(''),
+            lyricsFile ? lyricsFile.text() : Promise.resolve('')
         ]);
         const parseJsonSection = (text, label, defaultVal) => {
             if (!text || !text.trim()) return defaultVal;
@@ -332,48 +424,49 @@ async function loadProjectFromHandle(dirHandle, restoreOptions = null) {
             await w.write(JSON.stringify(fallbackObj, null, " "));
             await w.close();
         };
+        const defaultWrites = [];
         let cfgObj = { aspectRatio: "original" };
         if (cfgTxt.trim()) {
             cfgObj = parseJsonSection(cfgTxt, 'config.json', cfgObj);
             if (cfgObj && cfgObj.lyricSize !== undefined) delete cfgObj.lyricSize;
         } else {
-            await ensureDefaultJson(configHandle, cfgObj);
+            defaultWrites.push(ensureDefaultJson(configHandle, cfgObj));
         }
         let tmplObj = [];
         if (tmplTxt.trim()) tmplObj = parseJsonSection(tmplTxt, 'controls.json', tmplObj);
-        else await ensureDefaultJson(templateHandle, tmplObj);
+        else defaultWrites.push(ensureDefaultJson(templateHandle, tmplObj));
         let tlObj = [];
         if (tlTxt.trim()) tlObj = parseJsonSection(tlTxt, 'timeline.json', tlObj);
-        else await ensureDefaultJson(timelineHandle, tlObj);
+        else defaultWrites.push(ensureDefaultJson(timelineHandle, tlObj));
         let styleObj = [];
         if (styleFile) {
             if (styleTxt.trim()) styleObj = parseJsonSection(styleTxt, 'style.json', styleObj);
-            else await ensureDefaultJson(styleHandle, styleObj);
+            else defaultWrites.push(ensureDefaultJson(styleHandle, styleObj));
+        }
+        let lyricsText = rawLyricsTxt || "";
+        if (lyricsHandle && !lyricsText.trim()) {
+            lyricsText = "Oh ooh\nwhoa\noh whoa\n";
+            defaultWrites.push(
+                lyricsHandle.createWritable().then(async (w) => {
+                    await w.write(lyricsText);
+                    await w.close();
+                }).catch((errLyrics) => console.warn('[Project] Không thể ghi mặc định lyrics.txt:', errLyrics))
+            );
+        }
+        if (defaultWrites.length > 0) {
+            Promise.all(defaultWrites).catch((errW) => console.warn('[Project] Default file write warning:', errW));
         }
         const projectData = { config: cfgObj, controls: tmplObj, timeline: tlObj, style: styleObj };
         rawText = JSON.stringify(projectData, null, " ");
-        let arrayBuf = new TextEncoder().encode(rawText).buffer;
+        let parsedForMount = projectData;
         let isJsonDirty = false;
         if (restoreOptions && restoreOptions.isJsonDirty && typeof restoreOptions.projectJson === 'string') {
             rawText = restoreOptions.projectJson;
-            arrayBuf = new TextEncoder().encode(rawText).buffer;
+            parsedForMount = null;
             isJsonDirty = true;
         }
-        let lyricsHandle = null;
-        let lyricsText = "";
+        const arrayBuf = new TextEncoder().encode(rawText).buffer;
         let isLyricsDirty = false;
-        try {
-            lyricsHandle = await dirHandle.getFileHandle('lyrics.txt', { create: true });
-            lyricsText = await (await lyricsHandle.getFile()).text();
-            if (!lyricsText.trim()) {
-                lyricsText = "Oh ooh\nwhoa\noh whoa\n";
-                const w = await lyricsHandle.createWritable();
-                await w.write(lyricsText);
-                await w.close();
-            }
-        } catch (errLyrics) {
-            console.warn('[Project] Không thể nạp hoặc tạo lyrics.txt:', errLyrics);
-        }
         if (restoreOptions && restoreOptions.isLyricsDirty && typeof restoreOptions.lyricsTxt === 'string') {
             lyricsText = restoreOptions.lyricsTxt;
             isLyricsDirty = true;
@@ -391,6 +484,7 @@ async function loadProjectFromHandle(dirHandle, restoreOptions = null) {
             lyricsFileHandle: lyricsHandle,
             arrayBuf,
             rawText,
+            parsedData: parsedForMount,
             lyricsText,
             isJsonDirty,
             isLyricsDirty,
@@ -444,9 +538,6 @@ async function loadProjectFromFileList(fileList, restoreOptions = null) {
         return;
     }
     try {
-        if (window.WasmBridge && window.WasmBridge.whenReady) {
-            await window.WasmBridge.whenReady();
-        }
         resetActiveProjectSession(true);
         const lyricsFile = files.find(f => f.name.toLowerCase() === 'lyrics.txt');
         const [cfgTxt, tmplTxt, tlTxt, styleTxt, lyricsText] = await Promise.all([
@@ -513,6 +604,7 @@ async function loadProjectFromFileList(fileList, restoreOptions = null) {
             dirHandle: (restoreOptions && restoreOptions.dirHandle) || null,
             arrayBuf,
             rawText,
+            parsedData: projectData,
             lyricsText,
             isJsonDirty: !!(restoreOptions && restoreOptions.isJsonDirty),
             isLyricsDirty: !!(restoreOptions && restoreOptions.isLyricsDirty),
@@ -584,9 +676,11 @@ async function loadProjectFromDiskPayload(diskPayload, restoreOptions = null) {
             style: Array.isArray(diskPayload.style) ? diskPayload.style : []
         };
         let rawText = JSON.stringify(projectData, null, " ");
+        let parsedForMount = projectData;
         let isJsonDirty = false;
         if (restoreOptions && restoreOptions.isJsonDirty && typeof restoreOptions.projectJson === 'string') {
             rawText = restoreOptions.projectJson;
+            parsedForMount = null;
             isJsonDirty = true;
         }
         let lyricsText = typeof diskPayload.lyricsText === 'string' ? diskPayload.lyricsText : '';
@@ -604,6 +698,7 @@ async function loadProjectFromDiskPayload(diskPayload, restoreOptions = null) {
             dirHandle: null,
             arrayBuf,
             rawText,
+            parsedData: parsedForMount,
             lyricsText,
             isJsonDirty,
             isLyricsDirty,
@@ -618,9 +713,10 @@ async function loadProjectFromDiskPayload(diskPayload, restoreOptions = null) {
 // 7b. Khôi phục phiên làm việc từ Snapshot nhẹ (Zero-Blob IndexedDB Fallback)
 async function loadProjectFromSnapshot(snapshot, pendingDirHandle = null) {
     if (!snapshot || typeof snapshot.projectJson !== 'string') return false;
+    let parsedSnapshot = null;
     try {
-        const parsed = JSON.parse(snapshot.projectJson);
-        if (!Array.isArray(parsed.timeline)) return false;
+        parsedSnapshot = JSON.parse(snapshot.projectJson);
+        if (!Array.isArray(parsedSnapshot.timeline)) return false;
     } catch (_) {
         return false;
     }
@@ -639,6 +735,7 @@ async function loadProjectFromSnapshot(snapshot, pendingDirHandle = null) {
             dirHandle: pendingDirHandle || null,
             arrayBuf,
             rawText: snapshot.projectJson,
+            parsedData: parsedSnapshot,
             lyricsText: snapshot.lyricsTxt || '',
             isJsonDirty: !!snapshot.isJsonDirty,
             isLyricsDirty: !!snapshot.isLyricsDirty,
@@ -650,14 +747,10 @@ async function loadProjectFromSnapshot(snapshot, pendingDirHandle = null) {
         return false;
     }
 }
-// 8. Nạp dự án từ thư mục src/ hoặc đường dẫn tuyệt đối trong ~/.stockcut/projects.json
+// 8. Nạp dự án từ thư mục src/ hoặc đường dẫn tuyệt đối trong ~/.stockcut/projects.json (100% Parallel, Zero WASM Wait!)
 async function loadDemoProject(projectName = 'Hotel Room', restoreOptions = null) {
     const loadEpoch = _projectMountEpoch;
     try {
-        if (window.WasmBridge && window.WasmBridge.whenReady) {
-            await window.WasmBridge.whenReady();
-        }
-        if (_projectMountEpoch !== loadEpoch) return;
         // Ưu tiên nạp 1 chạm trực tiếp từ ổ cứng qua StockCutDiskBridge (1 request gộp cả 5 file)
         if (window.StockCutDiskBridge && typeof window.StockCutDiskBridge.loadProject === 'function') {
             const diskProj = await window.StockCutDiskBridge.loadProject(projectName);
@@ -677,11 +770,21 @@ async function loadDemoProject(projectName = 'Hotel Room', restoreOptions = null
             }
             return null;
         };
-        const [cfgObj, tmplObj, tlObj, styleObj] = await Promise.all([
+        const fetchLyrics = async () => {
+            for (const lPath of [`${baseUrl}/lyrics.txt`, `/${baseUrl}/lyrics.txt`]) {
+                try {
+                    const lRes = await fetch(lPath);
+                    if (lRes && lRes.ok) return await lRes.text();
+                } catch (_) {}
+            }
+            return "";
+        };
+        const [cfgObj, tmplObj, tlObj, styleObj, fetchedLyrics] = await Promise.all([
             fetchJson('config.json'),
             fetchJson('controls.json'),
             fetchJson('timeline.json'),
-            fetchJson('style.json')
+            fetchJson('style.json'),
+            fetchLyrics()
         ]);
         if (_projectMountEpoch !== loadEpoch) return;
         if (!cfgObj || !tlObj) {
@@ -695,27 +798,15 @@ async function loadDemoProject(projectName = 'Hotel Room', restoreOptions = null
             style: Array.isArray(styleObj) ? styleObj : []
         };
         let rawText = JSON.stringify(projectData, null, " ");
-        let arrayBuf = new TextEncoder().encode(rawText).buffer;
+        let parsedForMount = projectData;
         let isJsonDirty = false;
         if (restoreOptions && restoreOptions.isJsonDirty && typeof restoreOptions.projectJson === 'string') {
             rawText = restoreOptions.projectJson;
-            arrayBuf = new TextEncoder().encode(rawText).buffer;
+            parsedForMount = null;
             isJsonDirty = true;
         }
-        let lyricsText = "";
-        for (const lPath of [
-            `${baseUrl}/lyrics.txt`,
-            `/${baseUrl}/lyrics.txt`
-        ]) {
-            try {
-                const lRes = await fetch(lPath);
-                if (lRes && lRes.ok) {
-                    lyricsText = await lRes.text();
-                    break;
-                }
-            } catch (_) {}
-        }
-        if (_projectMountEpoch !== loadEpoch) return;
+        const arrayBuf = new TextEncoder().encode(rawText).buffer;
+        let lyricsText = fetchedLyrics || "";
         resetActiveProjectSession(true);
         let isLyricsDirty = false;
         if (restoreOptions && restoreOptions.isLyricsDirty && typeof restoreOptions.lyricsTxt === 'string') {
@@ -730,6 +821,7 @@ async function loadDemoProject(projectName = 'Hotel Room', restoreOptions = null
             dirHandle: null,
             arrayBuf,
             rawText,
+            parsedData: parsedForMount,
             lyricsText,
             isJsonDirty,
             isLyricsDirty,
@@ -797,10 +889,14 @@ async function initProjectSession() {
     setupDefaultLoadBtn();
     setupFallbackFolderInput();
     // Pha 1: Khởi chạy nạp tài nguyên toàn cục song song ngay lập tức (tách khỏi load JSON dự án)
+    // VÀ KHÔNG CHỜ Main Thread WASM trước khi khôi phục phiên -> Worker C++ nhận JSON ngay khi I/O xong (~2-5ms)!
     bootstrapGlobalWebResources();
-    const wasmPromise = (window.WasmBridge && window.WasmBridge.whenReady)
-        ? window.WasmBridge.whenReady()
-        : Promise.resolve(true);
+    if (window.WasmBridge && window.WasmBridge.whenReady) {
+        window.WasmBridge.whenReady().catch((e) => {
+            console.error('[Project] Lỗi khởi tạo WebAssembly:', e);
+            if (UI && UI.statusText) UI.statusText.textContent = `Lỗi khởi tạo engine: ${e.message}`;
+        });
+    }
     const bootPromise = (window.StockCutDiskBridge && typeof window.StockCutDiskBridge.bootstrap === 'function')
         ? window.StockCutDiskBridge.bootstrap().catch((err) => { console.warn('[Project] Disk bootstrap unavailable:', err); return null; })
         : Promise.resolve(null);
@@ -810,19 +906,7 @@ async function initProjectSession() {
     const handlePromise = (typeof getSessionHandle === 'function')
         ? getSessionHandle().catch((err) => { console.warn('[Project] Session handle load failed:', err); return null; })
         : Promise.resolve(null);
-    let boot = null;
-    let snapshot = null;
-    let handle = null;
-    try {
-        const [, bootRes, snapRes, handleRes] = await Promise.all([wasmPromise, bootPromise, snapshotPromise, handlePromise]);
-        boot = bootRes;
-        snapshot = snapRes;
-        handle = handleRes;
-    } catch (e) {
-        console.error('[Project] Lỗi khởi tạo WebAssembly:', e);
-        UI.statusText.textContent = `Lỗi khởi tạo engine: ${e.message}`;
-        return;
-    }
+    const [boot, snapshot, handle] = await Promise.all([bootPromise, snapshotPromise, handlePromise]);
     // Abort auto-boot if a project was already mounted explicitly while awaiting startup I/O
     if (_projectMountEpoch !== bootEpoch) return;
     // Ưu tiên 1: Nạp tức thì từ ~/.stockcut/bootstrap (0 extra HTTP round-trips, đọc thẳng từ ổ cứng)

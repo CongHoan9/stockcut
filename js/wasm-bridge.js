@@ -16,7 +16,7 @@
     }
     // JS tier (0 neutral,1 static,2 finite,3 continuous) -> C++ MediaTier (0 Static,1 Finite,2 Continuous)
     const NATIVE_TIER = Uint8Array.of(0, 0, 1, 2);
-    const ABI_BUILD_VERSION = '20261202_v2';
+    const ABI_BUILD_VERSION = (global.__STOCKCUT_BOOT__ && global.__STOCKCUT_BOOT__.version) || '20261216_v1';
     let telemetryLayout, sharedLayout, audioEnvelopeLayout, audioPointLayout, audioSyncLayout;
     const effectZoomResult = new Float32Array(3);
     const effectShakeResult = new Float32Array(4);
@@ -96,10 +96,53 @@
     }
     // ========================================================================
     // ========================================================================
-    // Load the matching runtime/WASM pair from one versioned asset path.
+    // Load & compile the WASM module ONCE, then share the compiled WebAssembly.Module
+    // between Main Thread and Dedicated RenderWorker (0 re-download, 0 re-compilation!).
     let _initPromise = null;
+    let _compiledModulePromise = null;
+    let _compiledModuleSync = null;
+
+    function compileSharedWasmModule(wasmUrl = `js/stockcut.wasm?v=${ABI_BUILD_VERSION}`) {
+        if (_compiledModulePromise) return _compiledModulePromise;
+        const boot = global.__STOCKCUT_BOOT__;
+        if (boot && boot.wasmModulePromise && (!wasmUrl || wasmUrl === boot.wasmUrl)) {
+            _compiledModulePromise = Promise.resolve(boot.wasmModulePromise).then((mod) => {
+                if (mod) {
+                    _compiledModuleSync = mod;
+                    return mod;
+                }
+                return fetchAndCompileWasm(wasmUrl);
+            });
+            return _compiledModulePromise;
+        }
+        _compiledModulePromise = fetchAndCompileWasm(wasmUrl);
+        return _compiledModulePromise;
+    }
+
+    async function fetchAndCompileWasm(wasmUrl) {
+        const resp = await fetch(wasmUrl);
+        if (!resp || !resp.ok) {
+            throw new Error(`[WasmBridge FATAL] Missing stockcut.wasm binary (${wasmUrl})`);
+        }
+        let mod = null;
+        if (typeof WebAssembly.compileStreaming === 'function') {
+            try {
+                mod = await WebAssembly.compileStreaming(Promise.resolve(resp.clone()));
+            } catch (streamErr) {
+                console.warn('[WasmBridge] compileStreaming fallback to ArrayBuffer:', wasmUrl, streamErr);
+            }
+        }
+        if (!mod) {
+            const buf = await resp.arrayBuffer();
+            mod = await WebAssembly.compile(buf);
+        }
+        _compiledModuleSync = mod;
+        return mod;
+    }
+
     function initWasm(wasmUrl = `js/stockcut.wasm?v=${ABI_BUILD_VERSION}`) {
         if (_initPromise) return _initPromise;
+        const modPromise = compileSharedWasmModule(wasmUrl);
         _initPromise = (async () => {
             try {
                 let runtimeFactory = global.createStockcutModule;
@@ -118,7 +161,6 @@
                         throw new Error(`Emscripten runtime factory is unavailable after loading ${url}.`);
                     }
                 }
-                const candidateUrls = [wasmUrl];
                 let capturedWasmMemory = null;
                 const extractMemory = (instance, imports) => {
                     if (instance && instance.exports) {
@@ -137,31 +179,13 @@
                     noInitialRun: true,
                     instantiateWasm(imports, successCallback) {
                         (async () => {
-                            for (const url of candidateUrls) {
-                                if (!url) continue;
-                                try {
-                                    const resp = await fetch(url);
-                                    if (!resp || !resp.ok) continue;
-                                    if (typeof WebAssembly.instantiateStreaming === 'function') {
-                                        try {
-                                            const streamed = await WebAssembly.instantiateStreaming(Promise.resolve(resp.clone()), imports);
-                                            capturedWasmMemory = extractMemory(streamed.instance, imports);
-                                            successCallback(streamed.instance, streamed.module);
-                                            return;
-                                        } catch (streamErr) {
-                                            console.warn('[WasmBridge] instantiateStreaming fallback to ArrayBuffer:', url, streamErr);
-                                        }
-                                    }
-                                    const buf = await resp.arrayBuffer();
-                                    const inst = await WebAssembly.instantiate(buf, imports);
-                                    capturedWasmMemory = extractMemory(inst.instance, imports);
-                                    successCallback(inst.instance, inst.module);
-                                    return;
-                                } catch (fetchErr) {
-                                    console.error('[WasmBridge] Failed to load WASM binary from', url, fetchErr);
-                                }
+                            const compiledMod = await modPromise;
+                            if (!compiledMod) {
+                                throw new Error('[WasmBridge FATAL] Missing compiled stockcut.wasm module');
                             }
-                            throw new Error('[WasmBridge FATAL] Missing stockcut.wasm binary');
+                            const instance = await WebAssembly.instantiate(compiledMod, imports);
+                            capturedWasmMemory = extractMemory(instance, imports);
+                            successCallback(instance, compiledMod);
                         })().catch(err => console.error('[WasmBridge] instantiateWasm error:', err));
                         return {};
                     }
@@ -549,6 +573,8 @@
     const WasmBridge = {
         init: initWasm,
         whenReady: () => _initPromise || initWasm(),
+        getCompiledModule: () => compileSharedWasmModule(),
+        getCompiledModuleSync: () => _compiledModuleSync,
         isReady: () => STATE.ready,
         STATE: STATE,
         kernel: mainKernel,
@@ -689,9 +715,10 @@
             return fn ? fn() : 0n;
         },
         fontMap: {
-            loadManifest(jsonText) {
+            loadManifest(jsonText, opts = null) {
                 ensureValidMemory();
-                if (typeof window !== 'undefined' && window.CanvasCompositor &&
+                const skipWorker = Boolean(opts && opts.skipWorkerForward);
+                if (!skipWorker && typeof window !== 'undefined' && window.CanvasCompositor &&
                     window.CanvasCompositor.WorkerPresenter &&
                     typeof window.CanvasCompositor.WorkerPresenter.loadFontManifest === 'function') {
                     window.CanvasCompositor.WorkerPresenter.loadFontManifest(jsonText);
@@ -3111,11 +3138,18 @@
                     });
                 _indexPromise = (async () => {
                     // Static-Web-First: only hit live serve.py endpoint if DiskBridge is confirmed active;
-                    // static hosts (GitHub Pages / Cloudflare / Live Server) go straight to effects/index.json (0 404s!).
+                    // static hosts (GitHub Pages / Cloudflare / Live Server) reuse T=0 pre-flight effects/index.json (0 extra RTTs!).
                     const diskLive = Boolean(global.StockCutDiskBridge && typeof global.StockCutDiskBridge.isAvailable === 'function' && global.StockCutDiskBridge.isAvailable());
                     let data = null;
                     if (diskLive) {
                         data = await tryUrl('/@stockcut/effect-index', 'no-store');
+                    }
+                    if (!data && !forceRefresh && global.__STOCKCUT_BOOT__ && global.__STOCKCUT_BOOT__.effectIndexPromise) {
+                        const prefetched = await Promise.resolve(global.__STOCKCUT_BOOT__.effectIndexPromise).then(
+                            (d) => (d && d.ok && (d.effects || Array.isArray(d.shards))) ? d : null,
+                            () => null
+                        );
+                        if (prefetched) data = prefetched;
                     }
                     if (!data) {
                         data = await tryUrl('effects/index.json', forceRefresh ? 'no-cache' : 'default') ||
@@ -3151,31 +3185,34 @@
                 return _indexPromise;
             }
 
-            function registerGlsl(canonicalName, aliasName, glslText, defaultsList = []) {
+            function registerGlsl(canonicalName, aliasName, glslText, defaultsList = [], opts = null) {
+                const skipWorker = Boolean(opts && opts.skipWorkerForward);
+                if (!skipWorker && glslText && global.CanvasCompositor && typeof global.CanvasCompositor.registerExternalEffect === 'function') {
+                    global.CanvasCompositor.registerExternalEffect(canonicalName, aliasName || '', glslText, defaultsList || []);
+                }
                 if (!STATE.ready || !glslText || !mainKernel) return 0;
                 ensureValidMemory();
                 const { schemaId } = mainKernel.fx.registerGlsl(canonicalName, aliasName || '', glslText, defaultsList || []);
-                if (schemaId > 0) {
-                    if (WasmBridge.effectMath) WasmBridge.effectMath._defaultsCache = null;
-                    if (global.CanvasCompositor && typeof global.CanvasCompositor.registerExternalEffect === 'function') {
-                        global.CanvasCompositor.registerExternalEffect(canonicalName, aliasName || '', glslText, defaultsList || []);
-                    }
+                if (schemaId > 0 && WasmBridge.effectMath) {
+                    WasmBridge.effectMath._defaultsCache = null;
                 }
                 return schemaId;
             }
 
-            function registerZip(canonicalName, aliasName, zipBytes) {
-                if (!STATE.ready || !zipBytes || !mainKernel) return 0;
+            function registerZip(canonicalName, aliasName, zipBytes, opts = null) {
+                if (!zipBytes) return 0;
                 const u8 = (zipBytes instanceof Uint8Array) ? zipBytes : new Uint8Array(zipBytes);
                 if (u8.length < 22) return 0;
+                const skipWorker = Boolean(opts && opts.skipWorkerForward);
+                if (!skipWorker && global.CanvasCompositor && typeof global.CanvasCompositor.registerExternalEffectZip === 'function') {
+                    global.CanvasCompositor.registerExternalEffectZip(canonicalName, aliasName || '', u8);
+                }
+                if (!STATE.ready || !mainKernel) return 0;
                 ensureValidMemory();
                 const { schemaId } = mainKernel.fx.registerZip(canonicalName, aliasName || '', u8);
                 ensureValidMemory(); // Re-bind views in case WASM memory grew during alloc!
-                if (schemaId > 0) {
-                    if (WasmBridge.effectMath) WasmBridge.effectMath._defaultsCache = null;
-                    if (global.CanvasCompositor && typeof global.CanvasCompositor.registerExternalEffectZip === 'function') {
-                        global.CanvasCompositor.registerExternalEffectZip(canonicalName, aliasName || '', u8);
-                    }
+                if (schemaId > 0 && WasmBridge.effectMath) {
+                    WasmBridge.effectMath._defaultsCache = null;
                 }
                 return schemaId;
             }
@@ -3295,6 +3332,13 @@
                         const rec = { canonicalName: resolvedKey, aliasName, zipBytes: payload };
                         _loadedSchemas.set(resolvedKey, rec);
                         sid = registerZip(rec.canonicalName, aliasName, rec.zipBytes);
+                        if (sid === 0 && !STATE.ready) {
+                            // Main WASM still booting: already forwarded to Worker; mirror into Main once ready!
+                            WasmBridge.whenReady().then(() => {
+                                registerZip(rec.canonicalName, aliasName, rec.zipBytes, { skipWorkerForward: true });
+                            }, (err) => console.warn('[WasmBridge] Deferred main ZIP effect mirror warning:', err));
+                            newlyRegistered++;
+                        }
                     } else {
                         const rec = {
                             canonicalName: resolvedKey,
@@ -3304,6 +3348,12 @@
                         };
                         _loadedSchemas.set(resolvedKey, rec);
                         sid = registerGlsl(rec.canonicalName, aliasName, rec.glslText, rec.defaults);
+                        if (sid === 0 && !STATE.ready) {
+                            WasmBridge.whenReady().then(() => {
+                                registerGlsl(rec.canonicalName, aliasName, rec.glslText, rec.defaults, { skipWorkerForward: true });
+                            }, (err) => console.warn('[WasmBridge] Deferred main GLSL effect mirror warning:', err));
+                            newlyRegistered++;
+                        }
                     }
                     if (sid > 0) {
                         newlyRegistered++;
@@ -3388,6 +3438,7 @@
                 getMissingCount,
                 getMissingEffects,
                 ensureMissingEffectsLoaded,
+                preloadEffectNames: ensureEffectNamesLoaded,
                 ensureEffectIdsLoaded,
                 getStats,
                 getCachedIndex() { return _indexData; },

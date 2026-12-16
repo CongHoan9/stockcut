@@ -64,6 +64,7 @@ namespace stockcut
         float anchorX;
         float anchorY;
         float supShift;
+        float renderScale;
         u8 decoFlags;
         u8 hasExplicitWidth;
         u8 hasExplicitHeight;
@@ -244,6 +245,8 @@ namespace stockcut
             float vbX, float vbY, float vbW, float vbH,
             u32 fillRgba, u32 strokeRgba, float strokeWidth,
             u32 fillRule, u32 lineCap) noexcept;
+        [[nodiscard]] u32 get_path_raster_dim(u32 slot) const noexcept;
+        bool ensure_path_slot_resolution(u32 slot, float screenW, float screenH) noexcept;
         void set_resource_texture(u32 resourceId, u32 texId) noexcept;
         [[nodiscard]] u32 get_resource_texture(u32 resourceId) const noexcept;
         void set_slot_glyph_cache(u32 slot, u32 cacheSlot) noexcept;

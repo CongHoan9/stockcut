@@ -684,6 +684,12 @@ WASM_EXPORT(wasm_render_rasterize_path_slot) u32 wasm_render_rasterize_path_slot
 {
     return default_render().rasterize_path_slot(slot, cw, ch, vbX, vbY, vbW, vbH, fillRgba, strokeRgba, strokeWidth, fillRule, lineCap);
 }
+WASM_EXPORT(wasm_render_get_path_raster_dim) u32 wasm_render_get_path_raster_dim(u32 slot) {
+    return default_render().get_path_raster_dim(slot);
+}
+WASM_EXPORT(wasm_render_ensure_path_resolution) u32 wasm_render_ensure_path_resolution(u32 slot, float screenW, float screenH) {
+    return default_render().ensure_path_slot_resolution(slot, screenW, screenH) ? 1u : 0u;
+}
 WASM_EXPORT(wasm_render_get_slot_textures_ptr) u32* wasm_render_get_slot_textures_ptr() {
     return default_render().get_slot_textures_ptr();
 }

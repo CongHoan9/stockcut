@@ -275,17 +275,48 @@
             if (_diskBridgeAvailable === false) return null;
             if (_bootstrapCache && !force) return _bootstrapCache;
             if (_bootstrapPromise && !force) return _bootstrapPromise;
-            _bootstrapPromise = _fetchDiskBridgeJson('/@stockcut/bootstrap', { cache: 'no-store' }, null, true)
-                .then((data) => {
-                    if (data && data.anchor && data.anchor.workspaceRoot) {
-                        setWorkspaceRoot(data.anchor.workspaceRoot);
+            // Reuse T=0 <head> pre-flight fetch if already in flight (0ms head-start overlap!)
+            const boot = global.__STOCKCUT_BOOT__;
+            let rawPromise;
+            if (!force && boot && boot.bootstrapPromise) {
+                const prefetchedRespP = boot.bootstrapPromise;
+                boot.bootstrapPromise = null;
+                rawPromise = Promise.resolve(prefetchedRespP).then((resp) => {
+                    if (!resp) {
+                        _diskBridgeAvailable = false;
+                        return null;
                     }
-                    _bootstrapCache = data;
-                    if (data && typeof StockCutProfile !== 'undefined' && StockCutProfile._absorbBootstrap) {
-                        StockCutProfile._absorbBootstrap(data);
+                    if (resp.status === 404 || resp.status === 501 || resp.status === 405) {
+                        _diskBridgeAvailable = false;
+                        return null;
                     }
-                    return data;
+                    if (!resp.ok) {
+                        throw new Error(`[DiskBridge] HTTP ${resp.status} for /@stockcut/bootstrap`);
+                    }
+                    const ct = (resp.headers && resp.headers.get('content-type')) || '';
+                    if (ct && !ct.toLowerCase().includes('json')) {
+                        _diskBridgeAvailable = false;
+                        return null;
+                    }
+                    _diskBridgeAvailable = true;
+                    return resp.json();
+                }, () => {
+                    _diskBridgeAvailable = false;
+                    return null;
                 });
+            } else {
+                rawPromise = _fetchDiskBridgeJson('/@stockcut/bootstrap', { cache: 'no-store' }, null, true);
+            }
+            _bootstrapPromise = rawPromise.then((data) => {
+                if (data && data.anchor && data.anchor.workspaceRoot) {
+                    setWorkspaceRoot(data.anchor.workspaceRoot);
+                }
+                _bootstrapCache = data;
+                if (data && typeof StockCutProfile !== 'undefined' && StockCutProfile._absorbBootstrap) {
+                    StockCutProfile._absorbBootstrap(data);
+                }
+                return data;
+            });
             return _bootstrapPromise;
         },
         async loadProject(pathOrName) {
@@ -1478,10 +1509,10 @@
             try {
                 const entries = await global.getVaultEntries();
                 if (!Array.isArray(entries) || entries.length === 0) return [];
+                // Parallelize handle permission & file probes (O(1) wall time instead of O(N) serial awaits!)
                 const hydrated = [];
-                for (let i = 0; i < entries.length; i++) {
-                    const e = entries[i];
-                    if (!e || !e.path) continue;
+                await Promise.all(entries.map(async (e) => {
+                    if (!e || !e.path) return;
                     const kind = inferResourceKind(e.path, e.type || e.kind || '');
                     let valid = true;
                     let liveFile = null;
@@ -1499,7 +1530,7 @@
                             this.reportMissingResource(e.path, e.url || e.path, handleErr && handleErr.name ? handleErr.name : 'deleted_or_inaccessible', false, kind);
                         }
                     }
-                    if (!valid) continue;
+                    if (!valid) return;
                     if (liveFile) {
                         this._setMapAliases(this._globalAssetFiles, e.path, liveFile);
                     } else if (e.handle) {
@@ -1534,7 +1565,7 @@
                         url: resolvedUrl
                     });
                     hydrated.push(e);
-                }
+                }));
                 return hydrated;
             } catch (err) {
                 console.warn('[ResourceSystem] Không thể đọc user_vault IndexedDB:', err);

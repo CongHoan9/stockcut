@@ -13,7 +13,11 @@
 // ============================================================================
 'use strict';
 
-const WORKER_CACHE_VER = '20261210_v1';
+const WORKER_CACHE_VER = (() => {
+    const search = (typeof self !== 'undefined' && self.location && typeof self.location.search === 'string') ? self.location.search : '';
+    const m = search.match(/[?&]v=([^&]+)/);
+    return m ? m[1] : '20261216_v1';
+})();
 
 function resolveWorkerScriptUrl(filename) {
     const pathname = (typeof self !== 'undefined' && self.location && self.location.pathname) ? self.location.pathname : '';
@@ -21,8 +25,16 @@ function resolveWorkerScriptUrl(filename) {
     return `${prefix}${filename}?v=${WORKER_CACHE_VER}`;
 }
 
-if (typeof self !== 'undefined' && typeof self.EngineKernel === 'undefined' && typeof importScripts === 'function') {
-    importScripts(resolveWorkerScriptUrl('engine-kernel.js'));
+// Single batched parallel importScripts() at worker boot (eliminates 4 serial RTTs inside INIT!)
+if (typeof self !== 'undefined' && typeof importScripts === 'function') {
+    const toImport = [];
+    if (typeof self.StockcutAbi === 'undefined') toImport.push(resolveWorkerScriptUrl('native-abi.js'));
+    if (typeof self.EngineKernel === 'undefined') toImport.push(resolveWorkerScriptUrl('engine-kernel.js'));
+    if (typeof self.SharedChannel === 'undefined') toImport.push(resolveWorkerScriptUrl('shared-channel.js'));
+    if (typeof self.createStockcutModule !== 'function') toImport.push(resolveWorkerScriptUrl('stockcut_runtime.js'));
+    if (toImport.length > 0) {
+        importScripts.apply(self, toImport);
+    }
 }
 
 let gl = null;
@@ -91,7 +103,14 @@ function handleWorkerEngineCall(op, payload = {}) {
         case 'font.loadManifest':
             if (res) {
                 workerFontManifestLoaded = true;
-                syncWorkerCompiledAssets();
+                if (wasmModule && wasmModule._wasm_res_schedule_project_fonts) {
+                    wasmModule._wasm_res_schedule_project_fonts();
+                }
+                if (wasmModule && wasmModule._wasm_res_demand_count && wasmModule._wasm_res_demand_ptr) {
+                    drainCppResourceDemands();
+                } else {
+                    syncWorkerCompiledAssets();
+                }
                 markWorkerDirty(true);
                 requestWorkerVsync();
             }
@@ -264,14 +283,33 @@ let workerProjectRootPath = '';
 let workerDebugListsEnabled = false;
 let workerLastDebugListsSig = '';
 let workerCompiledItems = [];
+let workerCompiledItemsDirty = false;
 const workerLoadedFontPaths = new Set();
 const workerFetchingFontPaths = new Set();
 let workerFontManifestLoaded = false;
 let slotTexMap = new Uint32Array(256);
 let consumer = null;
 
+// Shared WebAssembly.Module handoff from Main Thread (0 re-download, 0 re-compilation!)
+let _sharedWasmModuleResolved = false;
+let _sharedWasmModuleValue = null;
+let _sharedWasmModuleResolveFn = null;
+const _sharedWasmModulePromise = new Promise((resolve) => {
+    _sharedWasmModuleResolveFn = resolve;
+});
+function deliverSharedWasmModule(mod) {
+    if (_sharedWasmModuleResolved) return;
+    _sharedWasmModuleResolved = true;
+    _sharedWasmModuleValue = mod || null;
+    if (_sharedWasmModuleResolveFn) {
+        _sharedWasmModuleResolveFn(_sharedWasmModuleValue);
+        _sharedWasmModuleResolveFn = null;
+    }
+}
+
 const workerResourceBroker = (() => {
-    const MAX_CONCURRENCY = 8;
+    const MAX_CONCURRENCY = 12;
+    const MAX_JOBS_PER_WORKER = 4;
     const POOL_SIZE = Math.min(4, Math.max(2, ((typeof navigator !== 'undefined' && navigator.hardwareConcurrency) ? navigator.hardwareConcurrency : 4) >> 1));
     const queue = [];
     const pool = [];
@@ -288,13 +326,14 @@ const workerResourceBroker = (() => {
             const loaderUrl = resolveWorkerScriptUrl('resource-loader-worker.js');
             for (let i = 0; i < POOL_SIZE; i++) {
                 const w = new Worker(loaderUrl);
-                const slot = { worker: w, busy: false, jobId: 0 };
+                const slot = { worker: w, activeJobs: 0, jobIds: new Set() };
                 w.onmessage = (e) => {
                     const msg = e.data || {};
                     const job = inflight.get(msg.id);
                     inflight.delete(msg.id);
-                    slot.busy = false;
-                    slot.jobId = 0;
+                    if (slot.jobIds.delete(msg.id)) {
+                        slot.activeJobs = Math.max(0, slot.activeJobs - 1);
+                    }
                     if (job) {
                         const val = msg.ok ? (msg.bitmap || msg.buffer || null) : null;
                         job.done(Boolean(msg.ok && val), val, msg.reason || 'unavailable');
@@ -302,13 +341,13 @@ const workerResourceBroker = (() => {
                     pump();
                 };
                 w.onerror = () => {
-                    if (slot.jobId) {
-                        const job = inflight.get(slot.jobId);
-                        inflight.delete(slot.jobId);
-                        slot.jobId = 0;
+                    for (const jid of slot.jobIds) {
+                        const job = inflight.get(jid);
+                        inflight.delete(jid);
                         if (job) job.done(false, null, 'worker_error');
                     }
-                    slot.busy = false;
+                    slot.jobIds.clear();
+                    slot.activeJobs = 0;
                     pump();
                 };
                 pool.push(slot);
@@ -363,9 +402,15 @@ const workerResourceBroker = (() => {
         if (queue.length === 0) return;
         ensurePool();
         if (!poolDisabled && pool.length > 0) {
-            for (let i = 0; i < pool.length && queue.length > 0; i++) {
-                const slot = pool[i];
-                if (slot.busy) continue;
+            while (queue.length > 0) {
+                let bestSlot = null;
+                for (let i = 0; i < pool.length; i++) {
+                    const slot = pool[i];
+                    if (slot.activeJobs < MAX_JOBS_PER_WORKER && (!bestSlot || slot.activeJobs < bestSlot.activeJobs)) {
+                        bestSlot = slot;
+                    }
+                }
+                if (!bestSlot) break;
                 const job = queue.shift();
                 if (!job) continue;
                 const canCloneHandle = !job.fileOrHandle ||
@@ -375,10 +420,10 @@ const workerResourceBroker = (() => {
                     runDirectJob(job);
                     continue;
                 }
-                slot.busy = true;
-                slot.jobId = job.id;
+                bestSlot.activeJobs++;
+                bestSlot.jobIds.add(job.id);
                 inflight.set(job.id, job);
-                slot.worker.postMessage({
+                bestSlot.worker.postMessage({
                     id: job.id,
                     loadType: job.loadType,
                     url: job.url,
@@ -393,6 +438,10 @@ const workerResourceBroker = (() => {
             const job = queue.shift();
             if (job) runDirectJob(job);
         }
+    }
+
+    function prewarm() {
+        ensurePool();
     }
 
     function dispatch(rawSrc, url, loadType, done, resizeW = 0, resizeH = 0) {
@@ -428,7 +477,7 @@ const workerResourceBroker = (() => {
         };
     }
 
-    return { dispatch, clearQueue, getStats };
+    return { dispatch, clearQueue, prewarm, getStats };
 })();
 
 const _workerUtf8Decoder = new TextDecoder();
@@ -596,9 +645,14 @@ function scheduleWorkerStep() {
 }
 
 // Coalesce burst unsolicited asset/font/FX updates (e.g. 10 startup messages in 50ms -> 1 GPU frame!)
+// For the very first frame (lastPublishedSeq === 0), fire immediately (0ms MessageChannel) with zero artificial 16ms stall!
 function scheduleUnsolicitedRedraw() {
     if (!wasmReady || !gl || !offscreenCanvas) return;
     if (workerClockPlaying) return; // Next playback VSync frame will pick up dirty state automatically!
+    if (lastPublishedSeq === 0) {
+        scheduleWorkerStep();
+        return;
+    }
     if (workerStepScheduled || workerUnsolicitedTimer) return;
     workerUnsolicitedTimer = setTimeout(() => {
         workerUnsolicitedTimer = 0;
@@ -673,8 +727,24 @@ function cancelWorkerProjectLoad() {
     }
 }
 
+function notifyMissingEffectsFromWorker() {
+    if (!wasmModule || !wasmModule._wasm_fx_get_missing_count || !wasmModule._wasm_fx_get_missing_name_ptr) return;
+    const missingCnt = wasmModule._wasm_fx_get_missing_count() >>> 0;
+    if (missingCnt === 0) return;
+    const names = [];
+    for (let i = 0; i < missingCnt; ++i) {
+        const ptr = wasmModule._wasm_fx_get_missing_name_ptr(i >>> 0) >>> 0;
+        const name = readWasmCstr(ptr);
+        if (name) names.push(name);
+    }
+    if (names.length > 0) {
+        postWorkerMessage('MISSING_EFFECTS', { names });
+    }
+}
+
 function finalizeWorkerProjectLoad(bytes, stageW, stageH, clearPendingImages, rebindSlotTextures, onDone) {
     lastWorkerProject = { bytes, stageW, stageH };
+    workerCompiledItemsDirty = true;
     if (clearPendingImages) {
         workerImagePending.clear();
     } else {
@@ -690,7 +760,18 @@ function finalizeWorkerProjectLoad(bytes, stageW, stageH, clearPendingImages, re
         }
     }
     applyWorkerMusicScript();
-    syncWorkerCompiledAssets();
+    const cppOwnsResDemands = Boolean(wasmModule && wasmModule._wasm_res_demand_count && wasmModule._wasm_res_demand_ptr);
+    if (cppOwnsResDemands) {
+        // Zero-copy O(demands) HEAPU32 pump directly from C++ ResReg — ZERO TextDecoder, ZERO JSON.parse!
+        drainCppResourceDemands();
+        const pathCount = (wasmModule._wasm_pos_get_path_count) ? (wasmModule._wasm_pos_get_path_count() >>> 0) : 1;
+        if (pathCount > 0 || workerDebugListsEnabled) {
+            syncWorkerCompiledAssets();
+        }
+    } else {
+        syncWorkerCompiledAssets();
+    }
+    notifyMissingEffectsFromWorker();
     markWorkerDirty(true);
     requestWorkerVsync();
     if (typeof onDone === 'function') {
@@ -802,20 +883,23 @@ function reloadWorkerProjectAfterFxReg() {
     );
 }
 
-// 1. Initialize WebAssembly Module in Worker
-async function initWasmInWorker(wasmBinary = null, fontManifest = null) {
+// 1. Initialize WebAssembly Module in Worker (reuses compiled WebAssembly.Module when provided!)
+async function initWasmInWorker(wasmBinary = null, fontManifest = null, compiledWasmModule = null, awaitSharedWasmModule = false) {
     try {
         if (typeof importScripts === 'function') {
-            importScripts(resolveWorkerScriptUrl('native-abi.js'));
-            if (typeof self.EngineKernel === 'undefined') {
-                importScripts(resolveWorkerScriptUrl('engine-kernel.js'));
-            }
-            if (typeof self.createStockcutModule !== 'function') {
-                importScripts(resolveWorkerScriptUrl('stockcut_runtime.js'));
-            }
+            const missing = [];
+            if (typeof self.StockcutAbi === 'undefined') missing.push(resolveWorkerScriptUrl('native-abi.js'));
+            if (typeof self.EngineKernel === 'undefined') missing.push(resolveWorkerScriptUrl('engine-kernel.js'));
+            if (typeof self.createStockcutModule !== 'function') missing.push(resolveWorkerScriptUrl('stockcut_runtime.js'));
+            if (missing.length > 0) importScripts.apply(self, missing);
         }
         if (typeof self.createStockcutModule !== 'function') {
             throw new Error('[RenderWorker] createStockcutModule not found.');
+        }
+
+        let sharedMod = compiledWasmModule || (_sharedWasmModuleResolved ? _sharedWasmModuleValue : null);
+        if (!sharedMod && awaitSharedWasmModule && !wasmBinary) {
+            sharedMod = await _sharedWasmModulePromise;
         }
 
         const config = {
@@ -825,7 +909,18 @@ async function initWasmInWorker(wasmBinary = null, fontManifest = null) {
             print: (text) => console.log('[RenderWorker WASM]', text),
             printErr: (text) => console.warn('[RenderWorker WASM ERR]', text)
         };
-        if (wasmBinary) {
+        if (sharedMod && typeof WebAssembly !== 'undefined' && typeof WebAssembly.instantiate === 'function') {
+            config.instantiateWasm = (imports, successCallback) => {
+                WebAssembly.instantiate(sharedMod, imports).then(
+                    (instance) => successCallback(instance, sharedMod),
+                    (err) => {
+                        console.error('[RenderWorker] Shared WebAssembly.Module instantiate failed:', err);
+                        postWorkerMessage('ERROR', { message: err && err.message ? err.message : 'wasm_instantiate_failed' });
+                    }
+                );
+                return {};
+            };
+        } else if (wasmBinary) {
             config.wasmBinary = wasmBinary;
         }
 
@@ -1474,9 +1569,9 @@ function rasterizeWorkerPathNative(it, slot) {
     if (!(targetW > 1)) targetW = Math.max(w, 512);
     if (!(targetH > 1)) targetH = Math.max(h, 512);
     const longest = Math.max(targetW, targetH);
-    const resScale = Math.min(1024, Math.max(512, Math.ceil(longest))) / longest;
-    const cw = Math.max(4, Math.min(1024, Math.round(targetW * resScale)));
-    const ch = Math.max(4, Math.min(1024, Math.round(targetH * resScale)));
+    const resScale = Math.min(2048, Math.max(512, Math.ceil(longest))) / longest;
+    const cw = Math.max(4, Math.min(2048, Math.round(targetW * resScale)));
+    const ch = Math.max(4, Math.min(2048, Math.round(targetH * resScale)));
 
     const hasStroke = !!(stroke && stroke !== 'none' && strokeWidth > 0);
     const fillRgba = (fill && fill !== 'none')
@@ -1509,10 +1604,11 @@ function syncWorkerCompiledAssets() {
     if (!outPtr || outLen === 0) return;
 
     try {
-        const jsonStr = new TextDecoder().decode(wasmModule.HEAPU8.subarray(outPtr, outPtr + outLen));
+        const jsonStr = _workerUtf8Decoder.decode(wasmModule.HEAPU8.subarray(outPtr, outPtr + outLen));
         const items = JSON.parse(jsonStr);
         if (!Array.isArray(items)) return;
         workerCompiledItems = items;
+        workerCompiledItemsDirty = false;
 
         const nearItems = [];
         const laterItems = [];
@@ -1575,10 +1671,33 @@ function syncWorkerCompiledAssets() {
     }
 }
 
+function ensureWorkerCompiledItemsParsed() {
+    if (!workerCompiledItemsDirty || !wasmModule) return;
+    const getOutPtr = wasmModule._wasm_manager_get_compiled_items_json_ptr;
+    const getOutLen = wasmModule._wasm_manager_get_compiled_items_json_length;
+    if (!getOutPtr || !getOutLen) return;
+    const outPtr = getOutPtr() >>> 0;
+    const outLen = getOutLen() >>> 0;
+    if (!outPtr || outLen === 0) return;
+    try {
+        const jsonStr = _workerUtf8Decoder.decode(wasmModule.HEAPU8.subarray(outPtr, outPtr + outLen));
+        const items = JSON.parse(jsonStr);
+        if (Array.isArray(items)) {
+            workerCompiledItems = items;
+            workerCompiledItemsDirty = false;
+        }
+    } catch (e) {
+        console.warn('[RenderWorker] Lazy compiled items decode warning:', e);
+    }
+}
+
 function extractWorkerDebugLists() {
     const k = getWorkerKernel();
     if (!wasmReady || !wasmModule || !k) {
         return { activeLayersList: [], activeFxList: [] };
+    }
+    if (workerCompiledItemsDirty) {
+        ensureWorkerCompiledItemsParsed();
     }
     const stW = offscreenCanvas ? offscreenCanvas.width : 1920;
     const stH = offscreenCanvas ? offscreenCanvas.height : 1080;
@@ -1602,11 +1721,20 @@ self.onmessage = async function (e) {
     if (!data || !data.type) return;
 
     switch (data.type) {
+        case 'WASM_MODULE': {
+            deliverSharedWasmModule(data.compiledWasmModule || null);
+            break;
+        }
         case 'INIT': {
             if (typeof data.workspaceRoot === 'string' && data.workspaceRoot) {
                 workerWorkspaceRoot = data.workspaceRoot.replace(/\\/g, '/').replace(/\/+$/, '');
             }
+            if (data.compiledWasmModule) {
+                deliverSharedWasmModule(data.compiledWasmModule);
+            }
+            // Pre-warm WebGL2 back buffer + nested loader pool in parallel while shared WebAssembly.Module compiles!
             initCanvas(data.width || 1920, data.height || 1080);
+            workerResourceBroker.prewarm();
             if (data.sab) {
                 if (typeof SharedChannel === 'undefined' && typeof importScripts === 'function') {
                     importScripts(resolveWorkerScriptUrl('shared-channel.js'));
@@ -1615,7 +1743,12 @@ self.onmessage = async function (e) {
                     consumer = new SharedChannel.SharedChannelConsumer(data.sab);
                 }
             }
-            await initWasmInWorker(data.wasmBinary || null, data.fontManifest || null);
+            await initWasmInWorker(
+                data.wasmBinary || null,
+                data.fontManifest || null,
+                data.compiledWasmModule || null,
+                Boolean(data.awaitSharedWasmModule)
+            );
             break;
         }
         case 'WAKE': {
@@ -1787,7 +1920,11 @@ self.onmessage = async function (e) {
                 if (wasmModule && wasmModule._wasm_res_schedule_project_fonts) {
                     wasmModule._wasm_res_schedule_project_fonts();
                 }
-                syncWorkerCompiledAssets();
+                if (wasmModule && wasmModule._wasm_res_demand_count && wasmModule._wasm_res_demand_ptr) {
+                    drainCppResourceDemands();
+                } else {
+                    syncWorkerCompiledAssets();
+                }
                 markWorkerDirty(true);
                 requestWorkerVsync();
             }
@@ -1803,8 +1940,11 @@ self.onmessage = async function (e) {
         case 'SYNC_ASSET_URLS': {
             absorbWorkerAssetContext(data.baseUrl, data.rootPath, data.assetMap, data.assetFiles, data.workspaceRoot);
             if (lastWorkerProject) {
-                drainCppResourceDemands();
-                syncWorkerCompiledAssets();
+                if (wasmModule && wasmModule._wasm_res_demand_count && wasmModule._wasm_res_demand_ptr) {
+                    drainCppResourceDemands();
+                } else {
+                    syncWorkerCompiledAssets();
+                }
                 markWorkerDirty(true);
                 requestWorkerVsync();
             }
@@ -1812,8 +1952,10 @@ self.onmessage = async function (e) {
         }
         case 'SET_PROJECT_JSON': {
             absorbWorkerAssetContext(data.baseUrl, data.rootPath, data.assetMap, data.assetFiles, data.workspaceRoot);
-            if (wasmModule && data.jsonString) {
-                const bytes = _workerUtf8Encoder.encode(data.jsonString);
+            if (wasmModule && (data.jsonBytes || data.jsonString)) {
+                const bytes = (data.jsonBytes instanceof Uint8Array)
+                    ? data.jsonBytes
+                    : _workerUtf8Encoder.encode(data.jsonString);
                 startWorkerProjectLoad(
                     bytes,
                     data.stageW || 1920,
@@ -1922,6 +2064,7 @@ self.onmessage = async function (e) {
             lastWorkerProject = null;
             lastWorkerMusicScript = null;
             workerCompiledItems = [];
+            workerCompiledItemsDirty = false;
             workerLastDebugListsSig = '';
             msgPendingCmd = null;
             workerClockPlaying = false;

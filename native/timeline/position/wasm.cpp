@@ -250,6 +250,10 @@ WASM_EXPORT(wasm_pos_get_path_string_ptr) u32 wasm_pos_get_path_string_ptr(u32 s
     return static_cast<u32>(reinterpret_cast<usize>(
         timeline_position().paths().get_path(slot)));
 }
+// O(1) active SVG Path count so Worker avoids O(N) compiled-JSON decode when 0 paths exist.
+WASM_EXPORT(wasm_pos_get_path_count) u32 wasm_pos_get_path_count() {
+    return timeline_position().paths().active_count();
+}
 // Configures per-slot bass-reactive timing and color count.
 WASM_EXPORT(wasm_pos_set_bass_params) void wasm_pos_set_bass_params(
     u32 slot, float hop, u32 colorCount, u32 isBassActive

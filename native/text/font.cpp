@@ -186,20 +186,21 @@ struct FontAtlas {
             entry.y = 0;
             return true;
         }
-        if (width + 2 >= NATIVE_GLYPH_ATLAS_SIZE || height + 2 >= NATIVE_GLYPH_ATLAS_SIZE) {
+        // 2-pixel zero gutter around every glyph guarantees 0 neighbor bleed under 4-tap bicubic super-resolution
+        if (width + 4 >= NATIVE_GLYPH_ATLAS_SIZE || height + 4 >= NATIVE_GLYPH_ATLAS_SIZE) {
             return false;
         }
-        if (shelfX_ + width + 1 >= NATIVE_GLYPH_ATLAS_SIZE) {
-            shelfX_ = 1;
-            shelfY_ += shelfHeight_ + 1;
+        if (shelfX_ + width + 2 >= NATIVE_GLYPH_ATLAS_SIZE) {
+            shelfX_ = 2;
+            shelfY_ += shelfHeight_ + 2;
             shelfHeight_ = 0;
         }
-        if (shelfY_ + height + 1 >= NATIVE_GLYPH_ATLAS_SIZE) {
+        if (shelfY_ + height + 2 >= NATIVE_GLYPH_ATLAS_SIZE) {
             std::memset(atlas_buf(), 0, static_cast<usize>(NATIVE_GLYPH_ATLAS_SIZE) * NATIVE_GLYPH_ATLAS_SIZE);
             std::memset(cached_glyphs_buf(), 0, sizeof(CachedGlyph) * MAX_CACHED_GLYPHS);
             entry.occupied = 1u;
-            shelfX_ = 1;
-            shelfY_ = 1;
+            shelfX_ = 2;
+            shelfY_ = 2;
             shelfHeight_ = 0;
             include_dirty_rect(0, 0, NATIVE_GLYPH_ATLAS_SIZE, NATIVE_GLYPH_ATLAS_SIZE);
         }
@@ -227,9 +228,9 @@ struct FontAtlas {
         }
         entry.x = x;
         entry.y = y;
-        shelfX_ += width + 1;
+        shelfX_ += width + 2;
         if (height > shelfHeight_) shelfHeight_ = height;
-        include_dirty_rect(x, y, width, height);
+        include_dirty_rect(x > 0u ? (x - 1u) : 0u, y > 0u ? (y - 1u) : 0u, width + 2u, height + 2u);
         return true;
     }
 

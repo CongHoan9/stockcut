@@ -135,7 +135,46 @@ class StockCutDiskRegistry:
         self._file_index_cache = {}
         self._index_built = False
         self._effect_index_cache = None
+        self._json_cache = {}
+        self._path_exists_cache = {}
+        self._bg_stat_lock = threading.Lock()
+        self._bg_stat_running = False
+        self._bg_stat_last_ts = 0.0
+        self._ws_asset_prefix_low = (norm_abs(self.root_dir) + "/asset/").lower()
         self.ensure_initialized()
+
+    def _read_json_cached(self, path: Path, default):
+        try:
+            st = path.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return default
+        key = str(path)
+        hit = self._json_cache.get(key)
+        if hit is not None and hit[0] == sig:
+            return hit[1]
+        val = read_json_safe(path, default)
+        self._json_cache[key] = (sig, val)
+        return val
+
+    def _schedule_bg_disk_stat(self, paths_to_check):
+        now = time.monotonic()
+        with self._bg_stat_lock:
+            if self._bg_stat_running or (now - self._bg_stat_last_ts) < 10.0:
+                return
+            self._bg_stat_running = True
+            self._bg_stat_last_ts = now
+        unique_paths = list(dict.fromkeys(paths_to_check))
+
+        def _worker():
+            try:
+                for disk_p in unique_paths:
+                    self._path_exists_cache[disk_p] = os.path.exists(disk_p)
+            finally:
+                with self._bg_stat_lock:
+                    self._bg_stat_running = False
+
+        threading.Thread(target=_worker, daemon=True, name="stockcut-bg-stat").start()
 
     def get_effect_index(self) -> dict:
         """Scan real disk .zip bundles + .shader.glsl library; auto-invalidates when effects/*.zip changes."""
@@ -743,7 +782,7 @@ class StockCutDiskRegistry:
         }
         write_json_atomic(proj_box_dir / "project.stockcut.json", manifest_payload)
 
-    def read_project_payload(self, project_path_or_name: str):
+    def read_project_payload(self, project_path_or_name: str, register: bool = True):
         if not project_path_or_name:
             return None
         folder = Path(project_path_or_name)
@@ -784,7 +823,8 @@ class StockCutDiskRegistry:
                 lyrics_txt = ""
 
         entry = self._build_project_entry(folder)
-        self.register_project(entry)
+        if register:
+            self.register_project(entry)
         proj_data = {
             "config": cfg if isinstance(cfg, dict) else {"aspectRatio": "original"},
             "controls": ctrls if isinstance(ctrls, list) else [],
@@ -868,8 +908,7 @@ class StockCutDiskRegistry:
         low = p.lower()
         if low.startswith("/asset/") or low.startswith("asset/"):
             return True
-        ws_asset = (norm_abs(self.root_dir) + "/asset/").lower()
-        return low.startswith(ws_asset)
+        return low.startswith(self._ws_asset_prefix_low)
 
     def _to_target_url(self, clean_path: str, is_builtin: bool) -> str:
         if not clean_path:
@@ -878,7 +917,7 @@ class StockCutDiskRegistry:
             return clean_path
         if is_builtin:
             low = clean_path.lower()
-            ws_asset = (norm_abs(self.root_dir) + "/asset/").lower()
+            ws_asset = self._ws_asset_prefix_low
             if low.startswith("/asset/"):
                 return "/Asset/" + clean_path[7:]
             if low.startswith("asset/"):
@@ -1169,14 +1208,37 @@ class StockCutDiskRegistry:
         return ""
 
     def get_bootstrap_bundle(self) -> dict:
-        ws = read_json_safe(self.workspace_file, {})
+        ws = self._read_json_cached(self.workspace_file, {})
         active_path = ws.get("activeProjectPath") or ws.get("activeProjectName") or "Hotel Room"
-        active_proj = self.read_project_payload(active_path)
+        # Pure read-only O(1) bootstrap: ZERO disk writes & ZERO blocking O(N) os.path.exists() on F5 reload!
+        active_proj = self.read_project_payload(active_path, register=False)
         if not active_proj:
-            active_proj = self.read_project_payload("Hotel Room")
+            active_proj = self.read_project_payload("Hotel Room", register=False)
 
-        manifest_data = read_json_safe(self.root_dir / "Asset" / "manifest.json", {})
+        manifest_data = self._read_json_cached(self.root_dir / "Asset" / "manifest.json", {})
         missing_links = []
+        bg_check_paths = []
+
+        def resolve_disk_key(raw_p: str, is_builtin: bool) -> str:
+            if not raw_p or is_builtin:
+                return ""
+            p = str(raw_p).replace("\\", "/")
+            if p.startswith(("http://", "https://", "data:", "blob:")):
+                return ""
+            disk_p = p[5:] if p.startswith("/@fs/") else p
+            if len(disk_p) >= 3 and disk_p[0] == "/" and disk_p[2] == ":":
+                disk_p = disk_p[1:]
+            return disk_p
+
+        def is_known_missing(raw_p: str, is_builtin: bool, persisted_missing: bool = False) -> bool:
+            disk_p = resolve_disk_key(raw_p, is_builtin)
+            if not disk_p:
+                return False
+            bg_check_paths.append(disk_p)
+            cached = self._path_exists_cache.get(disk_p)
+            if cached is not None:
+                return not cached
+            return bool(persisted_missing)
 
         def annotate_disk_links(raw_items):
             out = []
@@ -1185,24 +1247,18 @@ class StockCutDiskRegistry:
                     continue
                 entry = dict(it)
                 p = (entry.get("absPath") or entry.get("path") or entry.get("src") or "").replace("\\", "/")
-                is_builtin = bool(entry.get("isAsset")) or p.startswith("/Asset/") or p.startswith("Asset/")
-                if p and not is_builtin and not p.startswith(("http://", "https://", "data:", "blob:")):
-                    disk_p = p[5:] if p.startswith("/@fs/") else p
-                    if len(disk_p) >= 3 and disk_p[0] == "/" and disk_p[2] == ":":
-                        disk_p = disk_p[1:]
-                    exists = os.path.isfile(disk_p)
-                    entry["missingOnDisk"] = not exists
-                    if not exists:
-                        missing_links.append({"path": p, "type": entry.get("type", "media"), "name": entry.get("name", "")})
-                else:
-                    entry["missingOnDisk"] = False
+                is_builtin = bool(entry.get("isAsset")) or self._is_builtin_asset(p)
+                miss = is_known_missing(p, is_builtin, bool(entry.get("missingOnDisk")))
+                entry["missingOnDisk"] = miss
+                if miss:
+                    missing_links.append({"path": p, "type": entry.get("type", "media"), "name": entry.get("name", "")})
                 out.append(entry)
             return out
 
-        media_items = annotate_disk_links(read_json_safe(self.media_file, {"items": []}).get("items", []))
-        audio_items = annotate_disk_links(read_json_safe(self.audio_file, {"items": []}).get("items", []))
-        text_items = annotate_disk_links(read_json_safe(self.text_file, {"items": []}).get("items", []))
-        link_map_doc = read_json_safe(self.link_map_file, {"version": 1, "entries": {}})
+        media_items = annotate_disk_links(self._read_json_cached(self.media_file, {"items": []}).get("items", []))
+        audio_items = annotate_disk_links(self._read_json_cached(self.audio_file, {"items": []}).get("items", []))
+        text_items = annotate_disk_links(self._read_json_cached(self.text_file, {"items": []}).get("items", []))
+        link_map_doc = self._read_json_cached(self.link_map_file, {"version": 1, "entries": {}})
         link_map_entries = {}
         seen_missing = {m.get("path") for m in missing_links}
         for k, v in (link_map_doc.get("entries", {}) if isinstance(link_map_doc, dict) else {}).items():
@@ -1210,7 +1266,7 @@ class StockCutDiskRegistry:
                 continue
             ent = dict(v)
             is_builtin = ent.get("origin") == "builtin" or self._is_builtin_asset(ent.get("absPath") or k)
-            miss = self._check_disk_missing(ent.get("absPath") or k, is_builtin)
+            miss = is_known_missing(ent.get("absPath") or k, is_builtin, bool(ent.get("missing")))
             ent["missing"] = miss
             link_map_entries[k] = ent
             if miss and k not in seen_missing:
@@ -1221,12 +1277,14 @@ class StockCutDiskRegistry:
                     "type": ent.get("kind", "file"),
                     "name": ent.get("name", ""),
                 })
+        if bg_check_paths:
+            self._schedule_bg_disk_stat(bg_check_paths)
         return {
-            "anchor": read_json_safe(self.anchor_file, {}),
-            "settings": read_json_safe(self.settings_file, {}),
+            "anchor": self._read_json_cached(self.anchor_file, {}),
+            "settings": self._read_json_cached(self.settings_file, {}),
             "workspace": ws,
-            "recent": read_json_safe(self.recent_file, {}),
-            "projects": read_json_safe(self.projects_file, {"items": []}).get("items", []),
+            "recent": self._read_json_cached(self.recent_file, {}),
+            "projects": self._read_json_cached(self.projects_file, {"items": []}).get("items", []),
             "media": media_items,
             "mediaLinks": media_items,
             "audio": audio_items,
@@ -1235,7 +1293,7 @@ class StockCutDiskRegistry:
             "textLinks": text_items,
             "linkMap": link_map_entries,
             "missingLinks": missing_links,
-            "fonts": read_json_safe(self.fonts_file, {"items": []}).get("items", []),
+            "fonts": self._read_json_cached(self.fonts_file, {"items": []}).get("items", []),
             "builtinManifest": manifest_data,
             "activeProject": active_proj,
         }

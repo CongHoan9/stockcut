@@ -46,7 +46,8 @@ class alignas(64) PathArena {
 public:
     AlignedPtr<char[]> stringsPtr;
     MultiArray<u16[], MAX_TIMELINE_SLOTS> lengths;
-    u32 slotCap_ = 0u;
+    u32 slotCap_     = 0u;
+    u32 activeCount_ = 0u;
 
     [[gnu::noinline]] void ensure_slot_capacity(u32 needed) noexcept {
         if (needed <= slotCap_ && stringsPtr) return;
@@ -70,11 +71,14 @@ public:
     }
 
     inline void set_path(u32 slot, const char* str, usize len) noexcept {
+        const u16 prevLen = get_length(slot);
         const usize copyLen = std::min(len, static_cast<usize>(MAX_PATH_STRING_CAP - 1));
         char* dst = slot_buf(slot);
         std::memcpy(dst, str, copyLen);
         dst[copyLen] = '\0';
         lengths[slot] = static_cast<u16>(copyLen);
+        if (prevLen == 0u && copyLen > 0u) ++activeCount_;
+        else if (prevLen > 0u && copyLen == 0u && activeCount_ > 0u) --activeCount_;
     }
 
     [[nodiscard]] inline const char* get_path(u32 slot) const noexcept {
@@ -86,9 +90,16 @@ public:
         return (slot < lengths.capacity()) ? lengths[slot] : 0u;
     }
 
+    [[nodiscard]] inline u32 active_count() const noexcept {
+        return activeCount_;
+    }
+
     inline void clear_slot(u32 slot) noexcept {
         if (stringsPtr && slot < slotCap_) stringsPtr.get()[static_cast<usize>(slot) * MAX_PATH_STRING_CAP] = '\0';
-        if (slot < lengths.capacity()) lengths[slot] = 0u;
+        if (slot < lengths.capacity()) {
+            if (lengths[slot] > 0u && activeCount_ > 0u) --activeCount_;
+            lengths[slot] = 0u;
+        }
     }
 
     inline void reset() noexcept {
@@ -96,6 +107,7 @@ public:
             if (stringsPtr) stringsPtr.get()[static_cast<usize>(i) * MAX_PATH_STRING_CAP] = '\0';
         }
         lengths.clear();
+        activeCount_ = 0u;
     }
 };
 

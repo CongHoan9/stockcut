@@ -271,9 +271,132 @@ async function testWorkerKindAgnosticMissing() {
     console.log('PASS: RenderWorker kind-agnostic missing resources (image, mask, font) + external /Asset/ preservation');
 }
 
+// ---------------------------------------------------------------------------
+// 3. Async JS -> C++ Pipeline Contract:
+//    - T=0 __STOCKCUT_BOOT__.bootstrapPromise reuse (0 duplicate bootstrap HTTP)
+//    - Zero O(N) JSON.parse in Worker when C++ ResReg owns demands & pathCount == 0
+//    - Worker emits MISSING_EFFECTS immediately after C++ compile
+//    - Multi-job concurrent Worker loader pool (saturates > POOL_SIZE jobs in flight)
+// ---------------------------------------------------------------------------
+async function testAsyncJsToCppPipeline() {
+    // 3A. T=0 pre-flight bootstrapPromise reuse (0 extra fetch calls!)
+    let bootFetchCount = 0;
+    const bootSandbox = {
+        console: { log() {}, warn() {}, error() {} },
+        location: { protocol: 'http:', hostname: '127.0.0.1', href: 'http://127.0.0.1:8080/' },
+        document: { baseURI: 'http://127.0.0.1:8080/', querySelector: () => null },
+        __STOCKCUT_BOOT__: {
+            version: '20261216_v1',
+            bootstrapPromise: Promise.resolve({
+                ok: true,
+                status: 200,
+                headers: { get: () => 'application/json' },
+                json: async () => ({ anchor: { workspaceRoot: 'C:/Users/84352/Desktop/Video' }, activeProject: { name: 'Demo', timeline: [] } })
+            })
+        },
+        fetch: async () => { bootFetchCount++; return { ok: false, status: 404, headers: { get: () => 'text/plain' } }; },
+        URL, TextEncoder, TextDecoder, Map, Set, WeakSet, Uint8Array, Float64Array, Promise, setTimeout, clearTimeout
+    };
+    bootSandbox.window = bootSandbox;
+    bootSandbox.globalThis = bootSandbox;
+    bootSandbox.self = bootSandbox;
+    loadScriptInSandbox('js/resource-system.js', bootSandbox);
+    const bootData = await bootSandbox.StockCutDiskBridge.bootstrap();
+    assert.ok(bootData && bootData.activeProject && bootData.activeProject.name === 'Demo', 'Must reuse T=0 pre-flight bootstrap payload');
+    assert.strictEqual(bootFetchCount, 0, 'Must perform ZERO duplicate /@stockcut/bootstrap fetch when __STOCKCUT_BOOT__.bootstrapPromise exists');
+
+    // 3B. Worker finalizeWorkerProjectLoad: 0 JSON.parse + HEAPU32 ResReg demand drain + MISSING_EFFECTS push + multi-job pool
+    const posted = [];
+    const loaderMessages = [];
+    class MockLoaderWorker {
+        constructor(url) { this.url = url; this.onmessage = null; this.onerror = null; }
+        postMessage(msg) { loaderMessages.push({ worker: this, msg }); }
+    }
+    let jsonParseCalls = 0;
+    const origParse = JSON.parse;
+    const trackedJson = {
+        parse(...args) { jsonParseCalls++; return origParse(...args); },
+        stringify: JSON.stringify
+    };
+
+    const heapBuf = new ArrayBuffer(4096);
+    const heapU8 = new Uint8Array(heapBuf);
+    const heapU32 = new Uint32Array(heapBuf);
+    // Write 6 image paths & 1 missing effect name into WASM heap
+    const writeCstr = (offset, str) => {
+        const b = new TextEncoder().encode(str);
+        heapU8.set(b, offset);
+        heapU8[offset + b.length] = 0;
+        return offset;
+    };
+    const pathPtrs = [
+        writeCstr(256, '/Asset/image/a.png'),
+        writeCstr(320, '/Asset/image/b.png'),
+        writeCstr(384, '/Asset/image/c.png'),
+        writeCstr(448, '/Asset/image/d.png'),
+        writeCstr(512, '/Asset/image/e.png'),
+        writeCstr(576, '/Asset/image/f.png')
+    ];
+    const missingFxPtr = writeCstr(640, 'custom_burn');
+    // Demand ring at byte offset 1024 (6 resourceIds: 101..106)
+    const demandOffset = 1024;
+    for (let i = 0; i < 6; i++) heapU32[(demandOffset >>> 2) + i] = 101 + i;
+    let demandCount = 6;
+    const dummyCompiledJsonPtr = writeCstr(1536, '[{"type":"image","src":"/Asset/image/a.png"}]');
+    const dummyCompiledJsonLen = 45;
+
+    const wSandbox = {
+        self: null,
+        console: { log() {}, warn() {}, error() {} },
+        performance: { now: () => 1 },
+        navigator: { hardwareConcurrency: 4 }, // POOL_SIZE = 2, MAX_JOBS_PER_WORKER = 4 -> capacity 8 concurrent!
+        Worker: MockLoaderWorker,
+        JSON: trackedJson,
+        TextEncoder, TextDecoder,
+        Uint8Array, Uint16Array, Uint32Array, Int32Array, Float32Array, Float64Array, DataView,
+        Map, Set, Promise, setTimeout, clearTimeout,
+        importScripts() {}
+    };
+    wSandbox.self = wSandbox;
+    wSandbox.postMessage = (msg) => posted.push(msg);
+    loadScriptInSandbox('js/render-worker.js', wSandbox);
+
+    vm.runInNewContext(`
+        gl = { TEXTURE_2D: 3553, RGBA: 6408, UNSIGNED_BYTE: 5121, texImage2D() {} };
+        offscreenCanvas = { width: 1920, height: 1080, transferToImageBitmap() { return null; } };
+        wasmReady = true;
+        wasmModule = {
+            HEAPU8: heapU8,
+            HEAPU32: heapU32,
+            _wasm_res_demand_count: () => demandCount,
+            _wasm_res_demand_ptr: () => ${demandOffset},
+            _wasm_res_demand_clear: () => { demandCount = 0; },
+            _wasm_res_get_entry_path: (id) => pathPtrs[id - 101] || 0,
+            _wasm_res_get_entry_media_type: () => 1,
+            _wasm_res_commit_texture: () => {},
+            _wasm_res_mark_absent: () => {},
+            _wasm_render_alloc_texture: () => 7,
+            _wasm_pos_get_path_count: () => 0,
+            _wasm_fx_get_missing_count: () => 1,
+            _wasm_fx_get_missing_name_ptr: () => ${missingFxPtr},
+            _wasm_manager_get_compiled_items_json_ptr: () => ${dummyCompiledJsonPtr},
+            _wasm_manager_get_compiled_items_json_length: () => ${dummyCompiledJsonLen}
+        };
+        finalizeWorkerProjectLoad(new Uint8Array([123, 125]), 1920, 1080, true, false, null);
+    `, Object.assign(wSandbox, { heapU8, heapU32, pathPtrs, get demandCount() { return demandCount; }, set demandCount(v) { demandCount = v; } }));
+
+    assert.strictEqual(jsonParseCalls, 0, `Worker must perform ZERO JSON.parse on project load when pathCount == 0 & Debug closed (got ${jsonParseCalls})`);
+    assert.strictEqual(loaderMessages.length, 6, `Multi-job loader pool (2 workers x 4 jobs) must dispatch ALL 6 assets concurrently in 1 wave (got ${loaderMessages.length})`);
+    const fxMsg = posted.find(m => m.type === 'MISSING_EFFECTS');
+    assert.ok(fxMsg && Array.isArray(fxMsg.names) && fxMsg.names[0] === 'custom_burn', 'Worker must push MISSING_EFFECTS immediately after C++ compile');
+
+    console.log('PASS: Async JS->C++ pipeline (T=0 bootstrap reuse, 0 Worker JSON.parse, 6-way concurrent loader pool, MISSING_EFFECTS push)');
+}
+
 (async () => {
     await testResourceSystemAndUI();
     await testWorkerKindAgnosticMissing();
+    await testAsyncJsToCppPipeline();
 })().catch((err) => {
     console.error(err);
     process.exit(1);

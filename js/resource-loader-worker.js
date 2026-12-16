@@ -45,7 +45,7 @@ self.onmessage = async function (e) {
                 self.postMessage({ id, ok: false, reason: 'no_createImageBitmap' });
                 return;
             }
-            const opts = { premultiplyAlpha: 'none', colorSpaceConversion: 'none' };
+            const opts = { premultiplyAlpha: 'premultiply', colorSpaceConversion: 'none' };
             if (resizeW > 0 && resizeH > 0) {
                 opts.resizeWidth = resizeW | 0;
                 opts.resizeHeight = resizeH | 0;

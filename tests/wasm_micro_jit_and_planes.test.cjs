@@ -757,6 +757,84 @@ async function main() {
                 `maxSlice=${maxSliceMs.toFixed(2)}ms | 30-frame Zobrist parity=100% BIT-EXACT`
             );
         }
+
+        // ====================================================================
+        // 9. RESOLUTION-INDEPENDENT SCALE ENGINE (VECTOR PATH TIER UPGRADE + O(1) PATH COUNT)
+        // ====================================================================
+        {
+            const starProj = JSON.stringify({
+                config: { durationMs: 2000, width: 1920, height: 1080 },
+                timeline: [
+                    {
+                        type: 'path',
+                        start: 0,
+                        end: 2000,
+                        left: '50%',
+                        top: '50%',
+                        width: '200px',
+                        height: '200px',
+                        viewBox: '0 0 100 100',
+                        fill: '#F7E091',
+                        d: 'M 50 0 L 61 35 L 98 35 L 68 57 L 79 91 L 50 70 L 21 91 L 32 57 L 2 35 L 39 35 Z',
+                        tracks: {
+                            scale: [
+                                { at: '0%', value: 1 },
+                                { at: '100%', value: 8 }
+                            ]
+                        }
+                    }
+                ]
+            });
+            const pPtr = mod._wasm_manager_get_project_json_ptr() >>> 0;
+            const starBytes = enc.encode(starProj);
+            mod.HEAPU8.set(starBytes, pPtr);
+            mod._wasm_manager_load_project_json(starBytes.length, 1920.0, 1080.0);
+            assert.equal(mod._wasm_manager_get_project_compile_status() >>> 0, 0);
+            assert.equal(mod._wasm_pos_get_path_count() >>> 0, 1, 'Star path project must expose O(1) pathCount === 1');
+
+            const pathSlot = 0;
+            // Initial load-time rasterization at base size (200x200)
+            mod._wasm_render_rasterize_path_slot(pathSlot, 200, 200, 0, 0, 100, 100, 0xFFF7E091 >>> 0, 0, 0, 0, 0);
+            const dim0 = mod._wasm_render_get_path_raster_dim(pathSlot) >>> 0;
+            assert.equal(dim0 >>> 16, 200);
+            assert.equal(dim0 & 0xFFFF, 200);
+
+            // Hysteresis check: 1.1x scale (220px <= 200 * 1.15) must NOT trigger redundant re-raster
+            assert.equal(mod._wasm_render_ensure_path_resolution(pathSlot, 220.0, 220.0) >>> 0, 0);
+            assert.equal((mod._wasm_render_get_path_raster_dim(pathSlot) >>> 16), 200);
+
+            // Mid zoom (scale 2x -> 400px) upgrades cleanly to 512x512 tier
+            assert.equal(mod._wasm_render_ensure_path_resolution(pathSlot, 400.0, 400.0) >>> 0, 1);
+            const dim1 = mod._wasm_render_get_path_raster_dim(pathSlot) >>> 0;
+            assert.equal(dim1 >>> 16, 512);
+            assert.equal(dim1 & 0xFFFF, 512);
+
+            // 4x zoom (800px) upgrades cleanly to 1024x1024 tier
+            assert.equal(mod._wasm_render_ensure_path_resolution(pathSlot, 800.0, 800.0) >>> 0, 1);
+            const dim2 = mod._wasm_render_get_path_raster_dim(pathSlot) >>> 0;
+            assert.equal(dim2 >>> 16, 1024);
+            assert.equal(dim2 & 0xFFFF, 1024);
+
+            // 8x zoom (1600px, matching tracks.scale at 100%) upgrades cleanly to 2048x2048 true vector pixels
+            assert.equal(mod._wasm_render_ensure_path_resolution(pathSlot, 1600.0, 1600.0) >>> 0, 1);
+            const dim3 = mod._wasm_render_get_path_raster_dim(pathSlot) >>> 0;
+            assert.equal(dim3 >>> 16, 2048);
+            assert.equal(dim3 & 0xFFFF, 2048);
+
+            // Idempotent at cap (20x zoom -> 4000px stays at 2048x2048, GPU analytic super-res takes over cleanly)
+            assert.equal(mod._wasm_render_ensure_path_resolution(pathSlot, 4000.0, 4000.0) >>> 0, 0);
+
+            // Non-path project reload resets pathCount to 0 cleanly
+            const imgOnlyBytes = enc.encode(JSON.stringify({
+                config: { durationMs: 1000, width: 1920, height: 1080 },
+                timeline: [{ type: 'image', src: 'a.png', start: 0, end: 1000 }]
+            }));
+            mod.HEAPU8.set(imgOnlyBytes, pPtr);
+            mod._wasm_manager_load_project_json(imgOnlyBytes.length, 1920.0, 1080.0);
+            assert.equal(mod._wasm_pos_get_path_count() >>> 0, 0, 'Non-path project must reset O(1) pathCount === 0');
+
+            console.log('  [RESOLUTION-INDEPENDENT PATH SCALE PASS] 200px -> 512px -> 1024px -> 2048px (hysteresis + cap + O(1) pathCount verified)');
+        }
     }
 
     console.log('PASS: Tier-2 Native WASM 2.0 SIMD128 Micro-JIT + Planes<4096> + Clock SSOT + Unified CSS Law + 4,096-Object Global Pipeline');

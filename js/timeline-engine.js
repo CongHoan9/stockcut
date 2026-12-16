@@ -568,8 +568,9 @@
     }
 
     function syncMedia(nowMs, isPlaying) {
+        if (!window.WasmBridge || !window.WasmBridge.isReady()) return;
         // 0. Điều phối đường ống Streaming Random-Access 1:1 (C++ DemuxPipeline)
-        if (window.WasmBridge && window.WasmBridge.stream) {
+        if (window.WasmBridge.stream) {
             window.WasmBridge.stream.scheduleAt(nowMs, isPlaying);
         }
         // The native contract reserves the final audio slot for external media.
@@ -1027,10 +1028,17 @@
         }
     }
     // [BYPASS 1]: Direct Wasm buffer ingestion without JSON.parse intermediary
-    function loadTimelineProjectBuffer(buffer, stageW, stageH) {
+    function loadTimelineProjectBuffer(buffer, stageW, stageH, opts = null) {
         const rc = state.renderConfig || {};
         const sW = ((Number(stageW || rc.baseW) || (15 << 7)) + 1) & ~1;
         const sH = ((Number(stageH || rc.baseH) || (135 << 3)) + 1) & ~1;
+        const skipWorkerPost = Boolean(opts && opts.skipWorkerProjectPost);
+        const suppressLoadedEvt = Boolean(opts && opts.suppressProjectLoadedEvent);
+        const workerOwnsRenderAssets = Boolean(
+            global.CanvasCompositor &&
+            global.CanvasCompositor.WorkerPresenter &&
+            global.CanvasCompositor.WorkerPresenter.enabled
+        );
         state.bassEnvelope = null;
         _lastBassKey = '';
         _bassPrepGen++;
@@ -1038,7 +1046,7 @@
         if (!bridge || !bridge.isReady() || !bridge.manager) {
             throw new Error('[Timeline Fatal] Native EngineManager is not ready.');
         }
-        if (global.CanvasCompositor && global.CanvasCompositor.resetProject) {
+        if (!skipWorkerPost && global.CanvasCompositor && global.CanvasCompositor.resetProject) {
             global.CanvasCompositor.resetProject();
         }
         const compiled = bridge.manager.loadProjectBuffer(buffer, sW, sH);
@@ -1047,8 +1055,10 @@
         }
         state.durationMs = compiled.durationMs;
         bindCompiledTimeline(compiled.items);
-        const decodedJsonText = new TextDecoder().decode(buffer);
-        if (global.CanvasCompositor && global.CanvasCompositor.setProjectJson) {
+        const decodedJsonText = (opts && typeof opts.rawJsonText === 'string' && opts.rawJsonText.length > 0)
+            ? opts.rawJsonText
+            : new TextDecoder().decode(buffer);
+        if (!skipWorkerPost && global.CanvasCompositor && global.CanvasCompositor.setProjectJson) {
             const pctx = state.projectContext || {};
             global.CanvasCompositor.setProjectJson(decodedJsonText, sW, sH, {
                 baseUrl: pctx.baseUrl || '',
@@ -1082,7 +1092,9 @@
         }
         mediaPool.clear();
         syncNativeBassHits(state.timeline);
-        preloadProjectFonts(state.timeline, state.templates || []);
+        if (!workerOwnsRenderAssets) {
+            preloadProjectFonts(state.timeline, state.templates || []);
+        }
         for (const k in dirtyStats) dirtyStats[k] = 0;
         if (global.EngineClient && global.EngineClient.telemetry) global.EngineClient.telemetry.reset();
         else if (bridge.resetTelemetry) bridge.resetTelemetry();
@@ -1098,7 +1110,9 @@
         const compileError = compiled.compileError || '';
         if (compileError) console.error(compileError);
         window.dispatchEvent(new CustomEvent('project-compile-error', { detail: { message: compileError } }));
-        window.dispatchEvent(new CustomEvent('project-loaded'));
+        if (!suppressLoadedEvt) {
+            window.dispatchEvent(new CustomEvent('project-loaded'));
+        }
         return {
             timeline: state.timeline,
             durationMs: state.durationMs,
@@ -1164,7 +1178,9 @@
         }
         mediaPool.clear();
         syncNativeBassHits(state.timeline);
-        preloadProjectFonts(state.timeline, state.templates || []);
+        if (!(global.CanvasCompositor && global.CanvasCompositor.WorkerPresenter && global.CanvasCompositor.WorkerPresenter.enabled)) {
+            preloadProjectFonts(state.timeline, state.templates || []);
+        }
         for (const k in dirtyStats) dirtyStats[k] = 0;
         if (global.EngineClient && global.EngineClient.telemetry) global.EngineClient.telemetry.reset();
         else if (bridge.resetTelemetry) bridge.resetTelemetry();
@@ -1244,7 +1260,9 @@
                 prepareBass(data);
             }
         }
-        preloadProjectFonts(state.timeline, state.templates || []);
+        if (!(global.CanvasCompositor && global.CanvasCompositor.WorkerPresenter && global.CanvasCompositor.WorkerPresenter.enabled)) {
+            preloadProjectFonts(state.timeline, state.templates || []);
+        }
         if (global.CanvasCompositor && global.CanvasCompositor.invalidateScene) {
             global.CanvasCompositor.invalidateScene('DO_JSON_MOVE');
         }

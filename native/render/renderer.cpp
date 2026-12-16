@@ -148,10 +148,16 @@ namespace stockcut
         using GlyphCacheMask = Mask<u64[], ((MAX_GLYPH_CACHE_SLOTS + 63u) / 64u)>;
         constexpr u32 MAX_DYN_TEX_SLOTS = 4u;
 #if defined(STOCKCUT_HAS_GLES3)
-        // Standard / Transparent Instanced Fragment Shader:
+        // Standard / Transparent Instanced Fragment Shader with Resolution-Independent Analytic Super-Resolution:
         // - 4-Tier GL_TEXTURE_2D_ARRAY (u_texArr0..3 on units 0..3 -> 8,192 distinct textures in 1 draw!)
         // - 4 Dynamic sampler2D slots (u_dynTex0..3 on units 4..7 -> Glyph Atlas, Video, non-square Masked)
-        // - flat integer varyings + mediump FP16 color math + ZERO discard (keeps Hardware Early-Z 100% active!)
+        // - Scale <= 1.1x (texelsPerPx >= 0.90): ZERO-overhead 1-tap hardware texture() fast path!
+        // - Magnified (transform: scale > 1.1x):
+        //   * v_mode == 1 (PNG/JPG/Video/Path): 5-Tap Clamped Premultiplied Catmull-Rom (zero staircasing,
+        //     preserves sharp 36-deg corners, zero ringing, zero dark fringe) + Exact Screen-Space Analytic
+        //     Contour AA on crisp alpha silhouettes & high-contrast graphic edges (soft feathers untouched!).
+        //   * v_mode == 3 (FreeType Text Atlas): 4-Tap Gutter-Safe Bicubic (strict [-1,+1] texel support ->
+        //     0 neighbor-glyph bleed) + Exact Screen-Space 1px Contour AA for infinite razor-sharp text zoom!
         static const char *kBatchFS = R"(#version 300 es
 precision highp float;
 in vec2 v_uv;
@@ -168,6 +174,16 @@ uniform sampler2D u_dynTex1;
 uniform sampler2D u_dynTex2;
 uniform sampler2D u_dynTex3;
 out mediump vec4 outColor;
+vec2 getBatchTexDims(int tier, int slice) {
+    if (tier < 4) {
+        if (tier == 0) return vec2(textureSize(u_texArr0, 0).xy);
+        if (tier == 1) return vec2(textureSize(u_texArr1, 0).xy);
+        if (tier == 2) return vec2(textureSize(u_texArr2, 0).xy);
+        return vec2(textureSize(u_texArr3, 0).xy);
+    }
+    if (slice < 2) return (slice == 0) ? vec2(textureSize(u_dynTex0, 0)) : vec2(textureSize(u_dynTex1, 0));
+    return (slice == 2) ? vec2(textureSize(u_dynTex2, 0)) : vec2(textureSize(u_dynTex3, 0));
+}
 mediump vec4 sampleBatchTex(int tier, int slice, vec2 uv) {
     if (tier < 4) {
         vec3 tc = vec3(uv, float(slice));
@@ -179,22 +195,133 @@ mediump vec4 sampleBatchTex(int tier, int slice, vec2 uv) {
     if (slice < 2) return (slice == 0) ? texture(u_dynTex0, uv) : texture(u_dynTex1, uv);
     return (slice == 2) ? texture(u_dynTex2, uv) : texture(u_dynTex3, uv);
 }
+mediump vec4 sampleBatchLod0(int tier, int slice, vec2 uv) {
+    if (tier < 4) {
+        vec3 tc = vec3(uv, float(slice));
+        if (tier == 0) return textureLod(u_texArr0, tc, 0.0);
+        if (tier == 1) return textureLod(u_texArr1, tc, 0.0);
+        if (tier == 2) return textureLod(u_texArr2, tc, 0.0);
+        return textureLod(u_texArr3, tc, 0.0);
+    }
+    if (slice < 2) return (slice == 0) ? textureLod(u_dynTex0, uv, 0.0) : textureLod(u_dynTex1, uv, 0.0);
+    return (slice == 2) ? textureLod(u_dynTex2, uv, 0.0) : textureLod(u_dynTex3, uv, 0.0);
+}
+mediump vec4 sampleSuperResRGBA(int tier, int slice, vec2 texDims, vec2 texelPos, float texelsPerPx) {
+    vec2 invDims = 1.0 / texDims;
+    vec2 t = texelPos - 0.5;
+    vec2 f = fract(t);
+    vec2 tc = floor(t) + 0.5;
+    vec2 f2 = f * f;
+    vec2 f3 = f2 * f;
+    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    vec2 w1 = 1.0 + f2 * (-2.5 + 1.5 * f);
+    vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    vec2 w3 = f2 * (-0.5 + 0.5 * f);
+    vec2 w12 = w1 + w2;
+    vec2 o12 = w2 / max(w12, vec2(1e-5));
+    vec2 p0  = (tc - 1.0) * invDims;
+    vec2 p3  = (tc + 2.0) * invDims;
+    vec2 p12 = (tc + o12) * invDims;
+    vec4 tC = sampleBatchLod0(tier, slice, p12);
+    vec4 tL = sampleBatchLod0(tier, slice, vec2(p0.x, p12.y));
+    vec4 tR = sampleBatchLod0(tier, slice, vec2(p3.x, p12.y));
+    vec4 tT = sampleBatchLod0(tier, slice, vec2(p12.x, p0.y));
+    vec4 tB = sampleBatchLod0(tier, slice, vec2(p12.x, p3.y));
+    float wc = w12.x * w12.y;
+    float wl = w0.x * w12.y;
+    float wr = w3.x * w12.y;
+    float wt = w12.x * w0.y;
+    float wb = w12.x * w3.y;
+    vec4 cub = (tC * wc + tL * wl + tR * wr + tT * wt + tB * wb) / (wc + wl + wr + wt + wb);
+    vec4 lo5 = min(tC, min(min(tL, tR), min(tT, tB)));
+    vec4 hi5 = max(tC, max(max(tL, tR), max(tT, tB)));
+    cub = clamp(cub, lo5, hi5);
+    float zoomBlend = smoothstep(0.82, 0.40, texelsPerPx);
+    // 1. Alpha silhouette 1-screen-pixel analytic contour AA (crisp PNG/Path edges -> razor sharp; soft feathers untouched)
+    float gradA = max(length(vec2(dFdx(cub.a), dFdy(cub.a))), 1e-5);
+    float texelGradA = gradA / max(texelsPerPx, 1e-5);
+    float crispA = smoothstep(0.10, 0.30, texelGradA) * zoomBlend;
+    float aaAlpha = clamp(0.5 + (cub.a - 0.5) / max(gradA * 1.12, 1e-4), 0.0, 1.0);
+    float finalA = mix(cub.a, aaAlpha, crispA);
+    vec3 straightRgb = clamp(cub.rgb / max(cub.a, 1e-4), vec3(0.0), vec3(1.0));
+    // 2. Opaque / interior high-contrast graphic edge reconstruction (eliminates staircasing on zoomed JPG/PNG graphics!)
+    vec3 sC = clamp(tC.rgb / max(tC.a, 1e-4), vec3(0.0), vec3(1.0));
+    vec3 sL = clamp(tL.rgb / max(tL.a, 1e-4), vec3(0.0), vec3(1.0));
+    vec3 sR = clamp(tR.rgb / max(tR.a, 1e-4), vec3(0.0), vec3(1.0));
+    vec3 sT = clamp(tT.rgb / max(tT.a, 1e-4), vec3(0.0), vec3(1.0));
+    vec3 sB = clamp(tB.rgb / max(tB.a, 1e-4), vec3(0.0), vec3(1.0));
+    const vec3 kLum = vec3(0.2126, 0.7152, 0.0722);
+    float lC = dot(sC, kLum), lL = dot(sL, kLum), lR = dot(sR, kLum), lT = dot(sT, kLum), lB = dot(sB, kLum);
+    vec3 darkRgb = sC; float minL = lC;
+    vec3 brightRgb = sC; float maxL = lC;
+    if (lL < minL) { minL = lL; darkRgb = sL; } if (lL > maxL) { maxL = lL; brightRgb = sL; }
+    if (lR < minL) { minL = lR; darkRgb = sR; } if (lR > maxL) { maxL = lR; brightRgb = sR; }
+    if (lT < minL) { minL = lT; darkRgb = sT; } if (lT > maxL) { maxL = lT; brightRgb = sT; }
+    if (lB < minL) { minL = lB; darkRgb = sB; } if (lB > maxL) { maxL = lB; brightRgb = sB; }
+    float cubL = dot(straightRgb, kLum);
+    float gradL = max(length(vec2(dFdx(cubL), dFdy(cubL))), 1e-5);
+    float texelGradL = gradL / max(texelsPerPx, 1e-5);
+    float lumaSpan = maxL - minL;
+    float crispL = smoothstep(0.22, 0.50, lumaSpan) * smoothstep(0.14, 0.36, texelGradL) * smoothstep(0.65, 0.95, lo5.a) * zoomBlend;
+    float midL = 0.5 * (minL + maxL);
+    float aaL = clamp(0.5 + (cubL - midL) / max(gradL * 1.22, 1e-4), 0.0, 1.0);
+    vec3 finalRgb = mix(straightRgb, mix(darkRgb, brightRgb, aaL), crispL * 0.92);
+    return vec4(finalRgb * finalA, finalA);
+}
+mediump float sampleSuperResGlyph(int tier, int slice, vec2 texDims, vec2 texelPos, float texelsPerPx) {
+    // 4-Tap Hardware Cubic B-Spline (strict [-1, +1] texel reach -> 0 neighbor-glyph bleed in 2px-gutter atlas!)
+    vec2 invDims = 1.0 / texDims;
+    vec2 t = texelPos - 0.5;
+    vec2 f = fract(t);
+    vec2 tc = floor(t) + 0.5;
+    vec2 f2 = f * f;
+    vec2 f3 = f2 * f;
+    vec2 om = 1.0 - f;
+    vec2 w0 = (om * om * om) * (1.0 / 6.0);
+    vec2 w1 = (2.0 / 3.0) - 0.5 * f2 * (2.0 - f);
+    vec2 w2 = (2.0 / 3.0) - 0.5 * (om * om) * (1.0 + f);
+    vec2 w3 = f3 * (1.0 / 6.0);
+    vec2 s0 = w0 + w1;
+    vec2 s1 = w2 + w3;
+    vec2 o0 = -1.0 + w1 / max(s0, vec2(1e-5));
+    vec2 o1 =  1.0 + w3 / max(s1, vec2(1e-5));
+    vec2 uv0 = (tc + o0) * invDims;
+    vec2 uv1 = (tc + o1) * invDims;
+    float c00 = sampleBatchLod0(tier, slice, vec2(uv0.x, uv0.y)).r;
+    float c10 = sampleBatchLod0(tier, slice, vec2(uv1.x, uv0.y)).r;
+    float c01 = sampleBatchLod0(tier, slice, vec2(uv0.x, uv1.y)).r;
+    float c11 = sampleBatchLod0(tier, slice, vec2(uv1.x, uv1.y)).r;
+    float smoothR = mix(mix(c00, c10, s1.x), mix(c01, c11, s1.x), s1.y);
+    float gradR = max(length(vec2(dFdx(smoothR), dFdy(smoothR))), 1e-5);
+    float zoomBlend = smoothstep(0.82, 0.42, texelsPerPx);
+    float aaR = clamp(0.5 + (smoothR - 0.5) / max(gradR * 1.10, 1e-4), 0.0, 1.0);
+    return mix(smoothR, aaR, zoomBlend);
+}
 void main() {
     mediump float opacity = v_color.a;
     if (v_mode == 0) {
         outColor = vec4(v_color.rgb * opacity, opacity);
         return;
     }
-    mediump vec4 col = sampleBatchTex(v_texTier, v_texSlice, v_uv);
+    vec2 texDims = getBatchTexDims(v_texTier, v_texSlice);
+    vec2 texelPos = v_uv * texDims;
+    float texelsPerPx = max(length(dFdx(texelPos)), length(dFdy(texelPos)));
     if (v_mode == 3) {
-        mediump float cov = col.r * opacity;
+        mediump float rCov = (texelsPerPx < 0.90)
+            ? sampleSuperResGlyph(v_texTier, v_texSlice, texDims, texelPos, texelsPerPx)
+            : sampleBatchTex(v_texTier, v_texSlice, v_uv).r;
+        mediump float cov = rCov * opacity;
         outColor = vec4(v_color.rgb * cov, cov);
     } else {
+        mediump vec4 col = (texelsPerPx < 0.90)
+            ? sampleSuperResRGBA(v_texTier, v_texSlice, texDims, texelPos, texelsPerPx)
+            : sampleBatchTex(v_texTier, v_texSlice, v_uv);
         outColor = vec4(col.rgb * v_color.rgb, col.a) * opacity;
     }
 }
 )";
         // Dedicated Hardware Early-Z Front-to-Back Opaque Shader (GL_BLEND=OFF, GL_DEPTH_TEST=ON, ZERO discard!)
+        // Includes Resolution-Independent 5-Tap Catmull-Rom + Clamped High-Contrast Graphic Edge Super-Resolution!
         static const char *kBatchOpaqueFS = R"(#version 300 es
 precision highp float;
 in vec2 v_uv;
@@ -211,6 +338,16 @@ uniform sampler2D u_dynTex1;
 uniform sampler2D u_dynTex2;
 uniform sampler2D u_dynTex3;
 out mediump vec4 outColor;
+vec2 getBatchTexDims(int tier, int slice) {
+    if (tier < 4) {
+        if (tier == 0) return vec2(textureSize(u_texArr0, 0).xy);
+        if (tier == 1) return vec2(textureSize(u_texArr1, 0).xy);
+        if (tier == 2) return vec2(textureSize(u_texArr2, 0).xy);
+        return vec2(textureSize(u_texArr3, 0).xy);
+    }
+    if (slice < 2) return (slice == 0) ? vec2(textureSize(u_dynTex0, 0)) : vec2(textureSize(u_dynTex1, 0));
+    return (slice == 2) ? vec2(textureSize(u_dynTex2, 0)) : vec2(textureSize(u_dynTex3, 0));
+}
 mediump vec4 sampleBatchTex(int tier, int slice, vec2 uv) {
     if (tier < 4) {
         vec3 tc = vec3(uv, float(slice));
@@ -222,13 +359,75 @@ mediump vec4 sampleBatchTex(int tier, int slice, vec2 uv) {
     if (slice < 2) return (slice == 0) ? texture(u_dynTex0, uv) : texture(u_dynTex1, uv);
     return (slice == 2) ? texture(u_dynTex2, uv) : texture(u_dynTex3, uv);
 }
+mediump vec3 sampleBatchLod0RGB(int tier, int slice, vec2 uv) {
+    if (tier < 4) {
+        vec3 tc = vec3(uv, float(slice));
+        if (tier == 0) return textureLod(u_texArr0, tc, 0.0).rgb;
+        if (tier == 1) return textureLod(u_texArr1, tc, 0.0).rgb;
+        if (tier == 2) return textureLod(u_texArr2, tc, 0.0).rgb;
+        return textureLod(u_texArr3, tc, 0.0).rgb;
+    }
+    if (slice < 2) return (slice == 0) ? textureLod(u_dynTex0, uv, 0.0).rgb : textureLod(u_dynTex1, uv, 0.0).rgb;
+    return (slice == 2) ? textureLod(u_dynTex2, uv, 0.0).rgb : textureLod(u_dynTex3, uv, 0.0).rgb;
+}
+mediump vec3 sampleSuperResOpaque(int tier, int slice, vec2 texDims, vec2 texelPos, float texelsPerPx) {
+    vec2 invDims = 1.0 / texDims;
+    vec2 t = texelPos - 0.5;
+    vec2 f = fract(t);
+    vec2 tc = floor(t) + 0.5;
+    vec2 f2 = f * f;
+    vec2 f3 = f2 * f;
+    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    vec2 w1 = 1.0 + f2 * (-2.5 + 1.5 * f);
+    vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    vec2 w3 = f2 * (-0.5 + 0.5 * f);
+    vec2 w12 = w1 + w2;
+    vec2 o12 = w2 / max(w12, vec2(1e-5));
+    vec2 p0  = (tc - 1.0) * invDims;
+    vec2 p3  = (tc + 2.0) * invDims;
+    vec2 p12 = (tc + o12) * invDims;
+    vec3 sC = sampleBatchLod0RGB(tier, slice, p12);
+    vec3 sL = sampleBatchLod0RGB(tier, slice, vec2(p0.x, p12.y));
+    vec3 sR = sampleBatchLod0RGB(tier, slice, vec2(p3.x, p12.y));
+    vec3 sT = sampleBatchLod0RGB(tier, slice, vec2(p12.x, p0.y));
+    vec3 sB = sampleBatchLod0RGB(tier, slice, vec2(p12.x, p3.y));
+    float wc = w12.x * w12.y;
+    float wl = w0.x * w12.y;
+    float wr = w3.x * w12.y;
+    float wt = w12.x * w0.y;
+    float wb = w12.x * w3.y;
+    vec3 cub = (sC * wc + sL * wl + sR * wr + sT * wt + sB * wb) / (wc + wl + wr + wt + wb);
+    vec3 lo5 = min(sC, min(min(sL, sR), min(sT, sB)));
+    vec3 hi5 = max(sC, max(max(sL, sR), max(sT, sB)));
+    cub = clamp(cub, lo5, hi5);
+    const vec3 kLum = vec3(0.2126, 0.7152, 0.0722);
+    float lC = dot(sC, kLum), lL = dot(sL, kLum), lR = dot(sR, kLum), lT = dot(sT, kLum), lB = dot(sB, kLum);
+    vec3 darkRgb = sC; float minL = lC;
+    vec3 brightRgb = sC; float maxL = lC;
+    if (lL < minL) { minL = lL; darkRgb = sL; } if (lL > maxL) { maxL = lL; brightRgb = sL; }
+    if (lR < minL) { minL = lR; darkRgb = sR; } if (lR > maxL) { maxL = lR; brightRgb = sR; }
+    if (lT < minL) { minL = lT; darkRgb = sT; } if (lT > maxL) { maxL = lT; brightRgb = sT; }
+    if (lB < minL) { minL = lB; darkRgb = sB; } if (lB > maxL) { maxL = lB; brightRgb = sB; }
+    float cubL = dot(cub, kLum);
+    float gradL = max(length(vec2(dFdx(cubL), dFdy(cubL))), 1e-5);
+    float texelGradL = gradL / max(texelsPerPx, 1e-5);
+    float zoomBlend = smoothstep(0.82, 0.40, texelsPerPx);
+    float crispL = smoothstep(0.22, 0.50, maxL - minL) * smoothstep(0.14, 0.36, texelGradL) * zoomBlend;
+    float aaL = clamp(0.5 + (cubL - 0.5 * (minL + maxL)) / max(gradL * 1.22, 1e-4), 0.0, 1.0);
+    return mix(cub, mix(darkRgb, brightRgb, aaL), crispL * 0.92);
+}
 void main() {
     if (v_mode == 0) {
         outColor = vec4(v_color.rgb, 1.0);
         return;
     }
-    mediump vec4 col = sampleBatchTex(v_texTier, v_texSlice, v_uv);
-    outColor = vec4(col.rgb * v_color.rgb, 1.0);
+    vec2 texDims = getBatchTexDims(v_texTier, v_texSlice);
+    vec2 texelPos = v_uv * texDims;
+    float texelsPerPx = max(length(dFdx(texelPos)), length(dFdy(texelPos)));
+    mediump vec3 rgb = (texelsPerPx < 0.90)
+        ? sampleSuperResOpaque(v_texTier, v_texSlice, texDims, texelPos, texelsPerPx)
+        : sampleBatchTex(v_texTier, v_texSlice, v_uv).rgb;
+    outColor = vec4(rgb * v_color.rgb, 1.0);
 }
 )";
         static const char *kCopyFS = R"(#version 300 es
@@ -611,26 +810,108 @@ uniform sampler2D u_dynTex0;
 uniform sampler2D u_maskDynTex;
 out mediump vec4 outColor;
 
-mediump vec4 sampleSurfaceTex(int tier, int slice, vec2 uv) {
+vec2 getSurfaceTexDims(int tier, bool isMask) {
+    if (tier < 4) {
+        if (tier == 0) return vec2(textureSize(u_texArr0, 0).xy);
+        if (tier == 1) return vec2(textureSize(u_texArr1, 0).xy);
+        if (tier == 2) return vec2(textureSize(u_texArr2, 0).xy);
+        return vec2(textureSize(u_texArr3, 0).xy);
+    }
+    return isMask ? vec2(textureSize(u_maskDynTex, 0)) : vec2(textureSize(u_dynTex0, 0));
+}
+
+mediump vec4 sampleSurfaceRawLod0(int tier, int slice, vec2 uv, bool isMask) {
     if (tier < 4) {
         vec3 tc = vec3(uv, float(slice));
-        if (tier == 0) return texture(u_texArr0, tc);
-        if (tier == 1) return texture(u_texArr1, tc);
-        if (tier == 2) return texture(u_texArr2, tc);
-        return texture(u_texArr3, tc);
+        if (tier == 0) return textureLod(u_texArr0, tc, 0.0);
+        if (tier == 1) return textureLod(u_texArr1, tc, 0.0);
+        if (tier == 2) return textureLod(u_texArr2, tc, 0.0);
+        return textureLod(u_texArr3, tc, 0.0);
     }
-    return texture(u_dynTex0, uv);
+    return isMask ? textureLod(u_maskDynTex, uv, 0.0) : textureLod(u_dynTex0, uv, 0.0);
+}
+
+mediump vec4 sampleSurfaceSuperRes(int tier, int slice, vec2 uv, vec4 uvClamp, bool isMask) {
+    vec2 texDims = getSurfaceTexDims(tier, isMask);
+    vec2 texelPos = uv * texDims;
+    float texelsPerPx = max(length(dFdx(texelPos)), length(dFdy(texelPos)));
+    if (texelsPerPx >= 0.90) {
+        if (tier < 4) {
+            vec3 tc = vec3(uv, float(slice));
+            if (tier == 0) return texture(u_texArr0, tc);
+            if (tier == 1) return texture(u_texArr1, tc);
+            if (tier == 2) return texture(u_texArr2, tc);
+            return texture(u_texArr3, tc);
+        }
+        return isMask ? texture(u_maskDynTex, uv) : texture(u_dynTex0, uv);
+    }
+    vec2 invDims = 1.0 / texDims;
+    vec2 t = texelPos - 0.5;
+    vec2 f = fract(t);
+    vec2 tc = floor(t) + 0.5;
+    vec2 f2 = f * f;
+    vec2 f3 = f2 * f;
+    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    vec2 w1 = 1.0 + f2 * (-2.5 + 1.5 * f);
+    vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    vec2 w3 = f2 * (-0.5 + 0.5 * f);
+    vec2 w12 = w1 + w2;
+    vec2 o12 = w2 / max(w12, vec2(1e-5));
+    vec2 p0  = clamp((tc - 1.0) * invDims, uvClamp.xy, uvClamp.zw);
+    vec2 p3  = clamp((tc + 2.0) * invDims, uvClamp.xy, uvClamp.zw);
+    vec2 p12 = clamp((tc + o12) * invDims, uvClamp.xy, uvClamp.zw);
+    vec4 tC = sampleSurfaceRawLod0(tier, slice, p12, isMask);
+    vec4 tL = sampleSurfaceRawLod0(tier, slice, vec2(p0.x, p12.y), isMask);
+    vec4 tR = sampleSurfaceRawLod0(tier, slice, vec2(p3.x, p12.y), isMask);
+    vec4 tT = sampleSurfaceRawLod0(tier, slice, vec2(p12.x, p0.y), isMask);
+    vec4 tB = sampleSurfaceRawLod0(tier, slice, vec2(p12.x, p3.y), isMask);
+    float wc = w12.x * w12.y;
+    float wl = w0.x * w12.y;
+    float wr = w3.x * w12.y;
+    float wt = w12.x * w0.y;
+    float wb = w12.x * w3.y;
+    vec4 cub = (tC * wc + tL * wl + tR * wr + tT * wt + tB * wb) / (wc + wl + wr + wt + wb);
+    vec4 lo5 = min(tC, min(min(tL, tR), min(tT, tB)));
+    vec4 hi5 = max(tC, max(max(tL, tR), max(tT, tB)));
+    cub = clamp(cub, lo5, hi5);
+    float zoomBlend = smoothstep(0.82, 0.40, texelsPerPx);
+    float gradA = max(length(vec2(dFdx(cub.a), dFdy(cub.a))), 1e-5);
+    float texelGradA = gradA / max(texelsPerPx, 1e-5);
+    float crispA = smoothstep(0.10, 0.30, texelGradA) * zoomBlend;
+    float aaAlpha = clamp(0.5 + (cub.a - 0.5) / max(gradA * 1.12, 1e-4), 0.0, 1.0);
+    float finalA = mix(cub.a, aaAlpha, crispA);
+    vec3 straightRgb = clamp(cub.rgb / max(cub.a, 1e-4), vec3(0.0), vec3(1.0));
+    if (isMask) {
+        return vec4(straightRgb * finalA, finalA);
+    }
+    vec3 sC = clamp(tC.rgb / max(tC.a, 1e-4), vec3(0.0), vec3(1.0));
+    vec3 sL = clamp(tL.rgb / max(tL.a, 1e-4), vec3(0.0), vec3(1.0));
+    vec3 sR = clamp(tR.rgb / max(tR.a, 1e-4), vec3(0.0), vec3(1.0));
+    vec3 sT = clamp(tT.rgb / max(tT.a, 1e-4), vec3(0.0), vec3(1.0));
+    vec3 sB = clamp(tB.rgb / max(tB.a, 1e-4), vec3(0.0), vec3(1.0));
+    const vec3 kLum = vec3(0.2126, 0.7152, 0.0722);
+    float lC = dot(sC, kLum), lL = dot(sL, kLum), lR = dot(sR, kLum), lT = dot(sT, kLum), lB = dot(sB, kLum);
+    vec3 darkRgb = sC; float minL = lC;
+    vec3 brightRgb = sC; float maxL = lC;
+    if (lL < minL) { minL = lL; darkRgb = sL; } if (lL > maxL) { maxL = lL; brightRgb = sL; }
+    if (lR < minL) { minL = lR; darkRgb = sR; } if (lR > maxL) { maxL = lR; brightRgb = sR; }
+    if (lT < minL) { minL = lT; darkRgb = sT; } if (lT > maxL) { maxL = lT; brightRgb = sT; }
+    if (lB < minL) { minL = lB; darkRgb = sB; } if (lB > maxL) { maxL = lB; brightRgb = sB; }
+    float cubL = dot(straightRgb, kLum);
+    float gradL = max(length(vec2(dFdx(cubL), dFdy(cubL))), 1e-5);
+    float texelGradL = gradL / max(texelsPerPx, 1e-5);
+    float crispL = smoothstep(0.22, 0.50, maxL - minL) * smoothstep(0.14, 0.36, texelGradL) * smoothstep(0.65, 0.95, lo5.a) * zoomBlend;
+    float aaL = clamp(0.5 + (cubL - 0.5 * (minL + maxL)) / max(gradL * 1.22, 1e-4), 0.0, 1.0);
+    vec3 finalRgb = mix(straightRgb, mix(darkRgb, brightRgb, aaL), crispL * 0.92);
+    return vec4(finalRgb * finalA, finalA);
+}
+
+mediump vec4 sampleSurfaceTex(int tier, int slice, vec2 uv) {
+    return sampleSurfaceSuperRes(tier, slice, uv, u_uvClamp, false);
 }
 
 mediump vec4 sampleMaskDynTex(int tier, int slice, vec2 uv) {
-    if (tier < 4) {
-        vec3 tc = vec3(uv, float(slice));
-        if (tier == 0) return texture(u_texArr0, tc);
-        if (tier == 1) return texture(u_texArr1, tc);
-        if (tier == 2) return texture(u_texArr2, tc);
-        return texture(u_texArr3, tc);
-    }
-    return texture(u_maskDynTex, uv);
+    return sampleSurfaceSuperRes(tier, slice, uv, vec4(0.0, 0.0, 1.0, 1.0), true);
 }
 
 float evalMaskStops(int sBeg, int sCnt, float tRaw, bool rep, float fw) {
@@ -909,17 +1190,82 @@ uniform highp vec4 u_grpMod;
 in highp vec2 v_uv;
 in highp vec2 v_localPx;
 out vec4 outColor;
+vec4 sampleGroupSuperRes(highp vec2 uv) {
+    highp vec2 texDims = vec2(textureSize(u_tex, 0));
+    highp vec2 texelPos = uv * texDims;
+    highp float texelsPerPx = max(length(dFdx(texelPos)), length(dFdy(texelPos)));
+    if (texelsPerPx >= 0.90) {
+        return texture(u_tex, uv);
+    }
+    highp vec2 invDims = 1.0 / texDims;
+    highp vec2 t = texelPos - 0.5;
+    highp vec2 f = fract(t);
+    highp vec2 tc = floor(t) + 0.5;
+    highp vec2 f2 = f * f;
+    highp vec2 f3 = f2 * f;
+    highp vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    highp vec2 w1 = 1.0 + f2 * (-2.5 + 1.5 * f);
+    highp vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    highp vec2 w3 = f2 * (-0.5 + 0.5 * f);
+    highp vec2 w12 = w1 + w2;
+    highp vec2 o12 = w2 / max(w12, vec2(1e-5));
+    highp vec2 p0  = (tc - 1.0) * invDims;
+    highp vec2 p3  = (tc + 2.0) * invDims;
+    highp vec2 p12 = (tc + o12) * invDims;
+    vec4 tC = textureLod(u_tex, p12, 0.0);
+    vec4 tL = textureLod(u_tex, vec2(p0.x, p12.y), 0.0);
+    vec4 tR = textureLod(u_tex, vec2(p3.x, p12.y), 0.0);
+    vec4 tT = textureLod(u_tex, vec2(p12.x, p0.y), 0.0);
+    vec4 tB = textureLod(u_tex, vec2(p12.x, p3.y), 0.0);
+    float wc = w12.x * w12.y;
+    float wl = w0.x * w12.y;
+    float wr = w3.x * w12.y;
+    float wt = w12.x * w0.y;
+    float wb = w12.x * w3.y;
+    vec4 cub = (tC * wc + tL * wl + tR * wr + tT * wt + tB * wb) / (wc + wl + wr + wt + wb);
+    vec4 lo5 = min(tC, min(min(tL, tR), min(tT, tB)));
+    vec4 hi5 = max(tC, max(max(tL, tR), max(tT, tB)));
+    cub = clamp(cub, lo5, hi5);
+    highp float zoomBlend = smoothstep(0.82, 0.40, texelsPerPx);
+    highp float gradA = max(length(vec2(dFdx(cub.a), dFdy(cub.a))), 1e-5);
+    highp float texelGradA = gradA / max(texelsPerPx, 1e-5);
+    float crispA = smoothstep(0.10, 0.30, texelGradA) * zoomBlend;
+    float aaAlpha = clamp(0.5 + (cub.a - 0.5) / max(gradA * 1.12, 1e-4), 0.0, 1.0);
+    float finalA = mix(cub.a, aaAlpha, crispA);
+    vec3 straightRgb = clamp(cub.rgb / max(cub.a, 1e-4), vec3(0.0), vec3(1.0));
+    vec3 sC = clamp(tC.rgb / max(tC.a, 1e-4), vec3(0.0), vec3(1.0));
+    vec3 sL = clamp(tL.rgb / max(tL.a, 1e-4), vec3(0.0), vec3(1.0));
+    vec3 sR = clamp(tR.rgb / max(tR.a, 1e-4), vec3(0.0), vec3(1.0));
+    vec3 sT = clamp(tT.rgb / max(tT.a, 1e-4), vec3(0.0), vec3(1.0));
+    vec3 sB = clamp(tB.rgb / max(tB.a, 1e-4), vec3(0.0), vec3(1.0));
+    const vec3 kLum = vec3(0.2126, 0.7152, 0.0722);
+    float lC = dot(sC, kLum), lL = dot(sL, kLum), lR = dot(sR, kLum), lT = dot(sT, kLum), lB = dot(sB, kLum);
+    vec3 darkRgb = sC; float minL = lC;
+    vec3 brightRgb = sC; float maxL = lC;
+    if (lL < minL) { minL = lL; darkRgb = sL; } if (lL > maxL) { maxL = lL; brightRgb = sL; }
+    if (lR < minL) { minL = lR; darkRgb = sR; } if (lR > maxL) { maxL = lR; brightRgb = sR; }
+    if (lT < minL) { minL = lT; darkRgb = sT; } if (lT > maxL) { maxL = lT; brightRgb = sT; }
+    if (lB < minL) { minL = lB; darkRgb = sB; } if (lB > maxL) { maxL = lB; brightRgb = sB; }
+    highp float cubL = dot(straightRgb, kLum);
+    highp float gradL = max(length(vec2(dFdx(cubL), dFdy(cubL))), 1e-5);
+    highp float texelGradL = gradL / max(texelsPerPx, 1e-5);
+    float crispL = smoothstep(0.22, 0.50, maxL - minL) * smoothstep(0.14, 0.36, texelGradL) * smoothstep(0.65, 0.95, lo5.a) * zoomBlend;
+    float aaL = clamp(0.5 + (cubL - 0.5 * (minL + maxL)) / max(gradL * 1.22, 1e-4), 0.0, 1.0);
+    vec3 finalRgb = mix(straightRgb, mix(darkRgb, brightRgb, aaL), crispL * 0.92);
+    return vec4(finalRgb * finalA, finalA);
+}
 void main() {
-    vec4 col = texture(u_tex, v_uv);
+    vec4 col = sampleGroupSuperRes(v_uv);
     float mask = u_grpMod.x;
     if (u_grpMod.z > 0.5) {
-        vec2 cHalf = 0.5 * (u_grpClipRect.zw - u_grpClipRect.xy);
-        vec2 cCenter = 0.5 * (u_grpClipRect.xy + u_grpClipRect.zw);
-        vec2 pRel = abs(v_localPx - cCenter);
-        float r = (u_grpMod.z > 2.5) ? min(cHalf.x, cHalf.y) : min(u_grpMod.y, min(cHalf.x, cHalf.y));
-        vec2 q = pRel - (cHalf - vec2(r));
-        float dist = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;
-        mask *= (1.0 - smoothstep(-0.75, 0.75, dist));
+        highp vec2 cHalf = 0.5 * (u_grpClipRect.zw - u_grpClipRect.xy);
+        highp vec2 cCenter = 0.5 * (u_grpClipRect.xy + u_grpClipRect.zw);
+        highp vec2 pRel = abs(v_localPx - cCenter);
+        highp float r = (u_grpMod.z > 2.5) ? min(cHalf.x, cHalf.y) : min(u_grpMod.y, min(cHalf.x, cHalf.y));
+        highp vec2 q = pRel - (cHalf - vec2(r));
+        highp float dist = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;
+        highp float aaW = max(length(vec2(dFdx(dist), dFdy(dist))) * 0.75, 1e-4);
+        mask *= (1.0 - smoothstep(-aaW, aaW, dist));
     }
     col *= mask;
     if (col.a <= 0.0004 && dot(col.rgb, col.rgb) <= 0.00001) discard;
@@ -1718,9 +2064,14 @@ void main() {
             return *pathScratch_;
         }
 
+        using PathStylePack = MultiArray<u32, 4>; // [0]=fillRgba,[1]=strokeRgba,[2]=bits(strokeW),[3]=(fillRule)|(lineCap<<1)|(valid<<3)
+        using PathResPack   = MultiArray<u32, 2>; // [0]=rasterW, [1]=rasterH
         bool initialized_ = false;
         alignas(64) MultiArray<u32[], MAX_TIMELINE_SLOTS> slotTextures_{};
         alignas(64) MultiArray<u32[], MAX_TIMELINE_SLOTS> slotGlyphCache_{};
+        alignas(64) MultiArray<PathStylePack[], MAX_TIMELINE_SLOTS> slotPathStyle_{};
+        alignas(64) MultiArray<Vec4f[], MAX_TIMELINE_SLOTS>         slotPathVb_{};
+        alignas(64) MultiArray<PathResPack[], MAX_TIMELINE_SLOTS>   slotPathRes_{};
         GLuint instancedProgram_ = 0;
         GLuint instancedOpaqueProgram_ = 0;
         GLuint copyProgram_ = 0;
@@ -3011,9 +3362,10 @@ void main() {
             bool wantDeco) noexcept
         {
             const u32 deco = run.decoFlags;
-            const float supShift = run.supShift;
-            const float ascender = run.ascender;
-            const float baselineOffset = run.resolvedBaselineOffset;
+            const float rs = run.renderScale;
+            const float supShift = run.supShift * rs;
+            const float ascender = run.ascender * rs;
+            const float baselineOffset = run.resolvedBaselineOffset * rs;
             const float rotRad = qp.xform4[idx].z;
             const Vec4f c4 = qp.color4[idx];
             const QuadMeta m = qp.meta[idx];
@@ -3054,10 +3406,10 @@ void main() {
             for (u32 gi = 0; gi < run.glyphCount; ++gi)
             {
                 const GlyphQuad &q = run.glyphs[gi];
-                const float gx = alignBaseX + q.relX;
-                const float gy = baseTopY + q.relY;
-                const float gw = q.gw;
-                const float gh = q.gh;
+                const float gx = alignBaseX + q.relX * rs;
+                const float gy = baseTopY + q.relY * rs;
+                const float gw = q.gw * rs;
+                const float gh = q.gh * rs;
                 if (wantDeco)
                 {
                     const u32 line = q.line;
@@ -3086,7 +3438,7 @@ void main() {
                     const float lineW = decoMaxX[l] - decoMinX[l];
                     if (lineW <= 0.0f || decoAlpha[l] <= OPACITY_EPSILON)
                         continue;
-                    const float baseY = topMargin + static_cast<float>(l) * run.lineHeight + baselineOffset + supShift;
+                    const float baseY = topMargin + static_cast<float>(l) * (run.lineHeight * rs) + baselineOffset + supShift;
                     if (drawUnder)
                     {
                         push_batch_quad(
@@ -3173,20 +3525,23 @@ void main() {
             const float effAlign = (cv.anchorFactor >= 0.0f) ? cv.anchorFactor : run.alignFactor;
             const float parentCos = std::cos(rotRad);
             const float parentSin = std::sin(rotRad);
+            const float rs = run.renderScale;
 
             for (u32 gi = 0u; gi < run.glyphCount; ++gi)
             {
                 const GlyphQuad &q = run.glyphs[gi];
-                const float glyphMidX = q.x + q.gw * 0.5f;
-                const float glyphNormOff = q.y + q.gh * 0.5f;
+                const float gws = q.gw * rs;
+                const float ghs = q.gh * rs;
+                const float glyphMidX = q.x * rs + gws * 0.5f;
+                const float glyphNormOff = q.y * rs + ghs * 0.5f;
                 const curve_path::GlyphPose pl = cv.place_glyph(
-                    glyphMidX, glyphNormOff, q.gw, q.gh,
-                    run.lineWidths[q.line], static_cast<float>(q.line), run.lineHeight,
+                    glyphMidX, glyphNormOff, gws, ghs,
+                    run.lineWidths[q.line] * rs, static_cast<float>(q.line), run.lineHeight * rs,
                     effAlign, liveStartOffPx,
                     contentX, contentY, scaleX, scaleY, invCurveScale,
                     effPivotX, effPivotY, parentCos, parentSin, rotRad);
                 push_batch_quad(
-                    pl[0].x, pl[0].y, q.gw, q.gh,
+                    pl[0].x, pl[0].y, gws, ghs,
                     pl[0].z, pl[0].w, pl[1].x,
                     r, g, b, a * pl[1].y,
                     glyphAtlasTex, static_cast<float>(QUAD_MODE_TEXT), 0u,
@@ -4177,8 +4532,9 @@ void main() {
                     const GlyphRun &run = glyphCachePtr_[m.glyphSlot];
                     if (run.glyphCount == 0 || run.lineCount == 0)
                         return;
-                    const float maxLineWidth = run.maxLineWidth;
-                    const float totalLinesH = run.totalLinesH;
+                    const float rs = run.renderScale;
+                    const float maxLineWidth = run.maxLineWidth * rs;
+                    const float totalLinesH = run.totalLinesH * rs;
                     const bool hasExplicitWidth = run.hasExplicitWidth != 0;
                     const bool hasExplicitHeight = run.hasExplicitHeight != 0;
                     const float anchorX = run.anchorX;
@@ -4200,7 +4556,7 @@ void main() {
                     const float effPivotY = boxY + boxH * 0.5f;
                     const bool wantDecoLines = (run.decoFlags & (TextDecoration::Underline | TextDecoration::Strikethrough)) != 0;
                     const float alignBaseX = rb[1].x + rb[1].z * run.alignFactor;
-                    const float baseTopY = topMargin + run.supShift;
+                    const float baseTopY = topMargin + run.supShift * rs;
 
                     auto emit_non_flow_text = [&](bool forceNormal) noexcept {
                         emit_text_sdf_bg(boxX, boxY, boxW, boxH, effPivotX, effPivotY, forceNormal);
@@ -6133,6 +6489,7 @@ void main() {
         run.alignCode = alignCode;
         run.lineHeight = lineHeight;
         run.baselineOffset = baselineOffset;
+        run.renderScale = 1.0f;
         float maxW = 0.0f;
         for (u32 l = 0; l < cappedLines; ++l)
         {
@@ -6207,17 +6564,29 @@ void main() {
     {
         return (slot < slotTextures_.capacity()) ? slotTextures_[slot] : 0u;
     }
-    u32 rasterize_path_slot(
+        u32 rasterize_path_slot(
         u32 slot, u32 cw, u32 ch,
         float vbX, float vbY, float vbW, float vbH,
         u32 fillRgba, u32 strokeRgba, float strokeWidth,
         u32 fillRule, u32 lineCap) noexcept
     {
+        if (cw == 0u || ch == 0u || !pos_) return 0u;
+        cw = std::clamp(cw, 4u, 2048u);
+        ch = std::clamp(ch, 4u, 2048u);
+        if (slot >= slotPathStyle_.capacity()) [[unlikely]] {
+            const u32 cap = slot + 1u;
+            slotPathStyle_.ensure_zeroed(cap);
+            slotPathVb_.ensure_zeroed(cap);
+            slotPathRes_.ensure_zeroed(cap);
+        }
+        slotPathStyle_[slot] = PathStylePack{{
+            fillRgba, strokeRgba, std::bit_cast<u32>(strokeWidth),
+            (fillRule & 1u) | ((lineCap & 3u) << 1u) | 8u
+        }};
+        slotPathVb_[slot]  = Vec4f{ vbX, vbY, vbW, vbH };
+        slotPathRes_[slot] = PathResPack{{ cw, ch }};
 #if defined(STOCKCUT_HAS_GLES3)
-        if (!initialized_ || cw == 0u || ch == 0u) return 0u;
-        cw = std::clamp(cw, 4u, 1024u);
-        ch = std::clamp(ch, 4u, 1024u);
-        if (!pos_) return 0u;
+        if (!initialized_) return 0u;
         const auto& pathArena = pos_->paths();
         const char* d = pathArena.get_path(slot);
         const u16 len = pathArena.get_length(slot);
@@ -6245,10 +6614,46 @@ void main() {
         set_slot_texture(slot, texId);
         return texId;
 #else
-        (void)slot; (void)cw; (void)ch; (void)vbX; (void)vbY; (void)vbW; (void)vbH;
-        (void)fillRgba; (void)strokeRgba; (void)strokeWidth; (void)fillRule; (void)lineCap;
-        return 0u;
+        return get_slot_texture(slot);
 #endif
+    }
+    // Dynamic Scale-Aware Vector Path Re-Rasterizer:
+    // When transform: scale enlarges a <path> beyond its current rasterized pixel tier (512 -> 1024 -> 2048),
+    // C++ physically increases the vector raster resolution (4x4 supersampled fill + SDF stroke) automatically!
+    bool ensure_path_slot_resolution(u32 slot, float screenW, float screenH) noexcept
+    {
+        if (slot >= slotPathStyle_.capacity() || screenW <= 1.0f || screenH <= 1.0f) return false;
+        const PathStylePack& st = slotPathStyle_[slot];
+        if ((st[3] & 8u) == 0u) return false;
+        const PathResPack& cur = slotPathRes_[slot];
+        const u32 curMax = max(cur[0], cur[1]);
+        if (curMax >= 2048u) return false;
+        const float needMax = max(screenW, screenH);
+        if (needMax <= static_cast<float>(curMax) * 1.15f) return false;
+        const u32 wantLongest = (needMax <= 512.0f) ? 512u
+                              : (needMax <= 1024.0f) ? 1024u
+                              : 2048u;
+        if (wantLongest <= curMax) return false;
+        const float aspect = screenW / screenH;
+        u32 wantW = wantLongest;
+        u32 wantH = wantLongest;
+        if (aspect >= 1.0f) wantH = std::clamp<u32>(static_cast<u32>(static_cast<float>(wantLongest) / aspect + 0.5f), 4u, 2048u);
+        else                wantW = std::clamp<u32>(static_cast<u32>(static_cast<float>(wantLongest) * aspect + 0.5f), 4u, 2048u);
+        if (wantW <= cur[0] && wantH <= cur[1]) return false;
+        const Vec4f& vb = slotPathVb_[slot];
+        (void)rasterize_path_slot(
+            slot, wantW, wantH,
+            vb.x, vb.y, vb.z, vb.w,
+            st[0], st[1], std::bit_cast<float>(st[2]),
+            st[3] & 1u, (st[3] >> 1u) & 3u);
+        gpuSurfaceTT_.invalidate_entries();
+        return true;
+    }
+    [[nodiscard]] u32 get_path_raster_dim(u32 slot) const noexcept
+    {
+        if (slot >= slotPathRes_.capacity()) return 0u;
+        const PathResPack& r = slotPathRes_[slot];
+        return ((r[0] & 0xFFFFu) << 16u) | (r[1] & 0xFFFFu);
     }
     void set_resource_texture(u32 resourceId, u32 texId) noexcept
     {
@@ -6330,12 +6735,17 @@ void main() {
             run.anchorY = tb.get_value<float, text_reg::ANCHOR_Y>();
             run.decoFlags = tb.get_value<u8, text_bit::DECORATION_UNDERLINE, 3>();
             run.supShift = -static_cast<float>((run.decoFlags >> 2) & 1u) * (run.ascender * 0.40f);
+            if (!(run.renderScale > 0.001f) || !std::isfinite(run.renderScale)) run.renderScale = 1.0f;
             const TextSource &ts = slot_text_sources_buf(slot + 1u)[slot];
             const float sx = (ts.lastShapedScaleX > OPACITY_EPSILON) ? ts.lastShapedScaleX : 1.0f;
-            run.pad = box::pad_scaled(pos.text_pad(slot), sx, sx);
+            const float effScale = sx * run.renderScale;
+            run.pad = box::pad_scaled(pos.text_pad(slot), effScale, effScale);
             if (run.glyphCount > 0 && run.lineCount > 0 && run.maxLineWidth > 0.0f && run.totalLinesH > 0.0f)
             {
-                pos.update_slot_text_bounds(slot, run.maxLineWidth / sx, run.totalLinesH / sx);
+                const float rawItemScale = std::fabs(tb.get_value<float, text_reg::SCALE_X>());
+                const float itemScale = (rawItemScale > 0.01f && std::isfinite(rawItemScale)) ? rawItemScale : 1.0f;
+                const float vpScale = max(OPACITY_EPSILON, effScale / itemScale);
+                pos.update_slot_text_bounds(slot, (run.maxLineWidth * run.renderScale) / vpScale, (run.totalLinesH * run.renderScale) / vpScale);
             }
         }
     }
@@ -6418,6 +6828,9 @@ void main() {
         // Preserve resourceTexTable_ so preloaded media resourceId -> texId bindings survive reloads.
         slotTextures_.clear();
         slotGlyphCache_.clear();
+        slotPathStyle_.clear();
+        slotPathVb_.clear();
+        slotPathRes_.clear();
         if (!slotTextSourcesPtr_.empty())
         {
             activeTextSourcesBB_.for_each_active([this](u32 i) noexcept
@@ -6642,15 +7055,46 @@ void main() {
         TextSource &src = slotTextSourcesPtr_[slot];
         if (src.utf8Len == 0)
             return;
+        TextBlock &tb = pos.slot_block(slot);
+        const float tbFontSize = tb.get_value<float, text_reg::FONT_SIZE>();
+        const float rawItemScale = std::fabs(tb.get_value<float, text_reg::SCALE_X>());
+        const float itemScale = (rawItemScale > 0.01f && std::isfinite(rawItemScale)) ? rawItemScale : 1.0f;
+        const float desiredScale = safeSx * itemScale;
+        float rasterScale = desiredScale;
+        float renderScale = 1.0f;
+        if (itemScale > 1.005f)
+        {
+            // Power-of-sqrt(2) FreeType raster tiers up to 384px true pixels -> crisp glyphs + 0 atlas thrashing!
+            constexpr float kMaxAtlasGlyphPx = 384.0f;
+            const float safeFs = std::max(1.0f, tbFontSize);
+            const float maxScaleForAtlas = kMaxAtlasGlyphPx / safeFs;
+            const float rawTier = std::ceil(std::log2(itemScale) * 2.0f);
+            const float quantizedItemScale = std::exp2(rawTier * 0.5f);
+            rasterScale = std::min(safeSx * quantizedItemScale, std::max(safeSx, maxScaleForAtlas));
+            renderScale = desiredScale / std::max(0.01f, rasterScale);
+        }
         const u32 curFontFiles = font::FontMap::instance().loadedFileCount();
+        const u32 existingCache = get_slot_glyph_cache(slot);
         if (!src.dirty &&
-            get_slot_glyph_cache(slot) != 0 &&
-            std::abs(src.lastShapedScaleX - safeSx) < 0.005f &&
+            existingCache != 0 &&
+            std::abs(src.lastShapedScaleX - rasterScale) < 0.005f &&
             src.lastFontFileCount == curFontFiles)
         {
+            if (glyphCachePtr_ && existingCache <= MAX_GLYPH_CACHE_SLOTS)
+            {
+                GlyphRun &run = glyphCachePtr_[existingCache];
+                if (std::abs(run.renderScale - renderScale) > 1e-4f)
+                {
+                    run.renderScale = renderScale;
+                    run.pad = box::pad_scaled(pos.text_pad(slot), desiredScale, desiredScale);
+                    if (run.glyphCount > 0 && run.lineCount > 0 && run.maxLineWidth > 0.0f && run.totalLinesH > 0.0f)
+                    {
+                        pos.update_slot_text_bounds(slot, (run.maxLineWidth * renderScale) / safeSx, (run.totalLinesH * renderScale) / safeSx);
+                    }
+                }
+            }
             return;
         }
-        TextBlock &tb = pos.slot_block(slot);
         auto &fmap = font::FontMap::instance();
         u16 fileId = static_cast<u16>(tb.get_value<u32, text_reg::RESOLVED_FONT_ID>());
         const auto has_font_buf = [&](u16 id) noexcept -> bool {
@@ -6696,11 +7140,10 @@ void main() {
             if (src.utf8[i] == '\n' && lineCount < MAX_LINES_PER_CACHED_RUN)
                 ++lineCount;
         }
-        const float tbFontSize = tb.get_value<float, text_reg::FONT_SIZE>();
         const float tbLineHeight = tb.get_value<float, text_reg::LINE_HEIGHT>();
         assert(tbLineHeight > 0.0f);
-        const float pixelSize = std::max(1.0f, tbFontSize * safeSx);
-        const float lineHeightPx = std::max(1.0f, tbFontSize * tbLineHeight * safeSx);
+        const float pixelSize = std::max(1.0f, tbFontSize * rasterScale);
+        const float lineHeightPx = std::max(1.0f, tbFontSize * tbLineHeight * rasterScale);
         kShapeLinesLut[tb.get_value<u8, text_bit::TEXT_TRANSFORM_LO, 2>()](src, lineCount, pixelSize);
         const float baselineOffset = text_font_get_baseline_offset();
         const u32 cacheSlot = (slot % MAX_GLYPH_CACHE_SLOTS) + 1u;
@@ -6713,7 +7156,11 @@ void main() {
             lineHeightPx,
             tb.get_value<u8, text_bit::TEXT_ALIGN_LO, 2>(),
             baselineOffset);
-        src.lastShapedScaleX = safeSx;
+        if (glyphCachePtr_ && cacheSlot <= MAX_GLYPH_CACHE_SLOTS)
+        {
+            glyphCachePtr_[cacheSlot].renderScale = renderScale;
+        }
+        src.lastShapedScaleX = rasterScale;
         src.lastFontFileCount = font::FontMap::instance().loadedFileCount();
         src.dirty = usedPendingFont;
         set_slot_glyph_cache(slot, cacheSlot);
@@ -9396,6 +9843,24 @@ void main() {
                 quadStream.apply_passthrough_group_transforms(scopes);
             }
         }
+        // Dynamic Scale-Aware Vector <path> Re-Rasterization (O(1) zero-cost skip when 0 paths exist!):
+        // Physically increases vector pixel count (512 -> 1024 -> 2048) whenever transform: scale magnifies a <path>.
+        if (pos.paths().active_count() > 0u) [[unlikely]]
+        {
+            const QuadPlanes qpPath = quadStream.planes();
+            for (u32 ci = 0u; ci < cmdCount; ++ci)
+            {
+                const QuadMeta &pm = qpPath.meta[ci];
+                if (pm.opCode == CMD_DRAW_PATH && pm.visible != 0u && pm.slot != ROOT_SLOT_SENTINEL)
+                {
+                    const Vec4f pr4 = qpPath.rect4[ci];
+                    if (ensure_path_slot_resolution(pm.slot, pr4.z, pr4.w))
+                    {
+                        lastL0VisualExactKey_ = 0ULL;
+                    }
+                }
+            }
+        }
         ss.commandCount = cmdCount;
         const QuadPlanes qp = quadStream.planes();
         const u16 streamCapsMask = quadStream.stream_caps_mask();
@@ -10199,6 +10664,12 @@ void main() {
     u32 Render::get_slot_texture(u32 slot) const noexcept { return impl_ ? impl_->get_slot_texture(slot) : 0u; }
     u32 Render::rasterize_path_slot(u32 slot, u32 cw, u32 ch, float vbX, float vbY, float vbW, float vbH, u32 fillRgba, u32 strokeRgba, float strokeWidth, u32 fillRule, u32 lineCap) noexcept {
         return ensure_impl().rasterize_path_slot(slot, cw, ch, vbX, vbY, vbW, vbH, fillRgba, strokeRgba, strokeWidth, fillRule, lineCap);
+    }
+    u32 Render::get_path_raster_dim(u32 slot) const noexcept {
+        return impl_ ? impl_->get_path_raster_dim(slot) : 0u;
+    }
+    bool Render::ensure_path_slot_resolution(u32 slot, float screenW, float screenH) noexcept {
+        return ensure_impl().ensure_path_slot_resolution(slot, screenW, screenH);
     }
     void Render::set_resource_texture(u32 resourceId, u32 texId) noexcept { ensure_impl().set_resource_texture(resourceId, texId); }
     u32 Render::get_resource_texture(u32 resourceId) const noexcept { return impl_ ? impl_->get_resource_texture(resourceId) : 0u; }

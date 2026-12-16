@@ -61,10 +61,12 @@ const NativeFontAssets = (() => {
             const targetUrl = (window.resolveFileUrl ? window.resolveFileUrl(filePath) : '') ||
                 new URL(filePath, document.baseURI).href;
             try {
-                if (window.WasmBridge && window.WasmBridge.whenReady) {
-                    await window.WasmBridge.whenReady();
-                }
-                const fileResp = await fetch(targetUrl);
+                // Start network fetch immediately in parallel with WASM init (zero serial wait on WASM!)
+                const fetchPromise = fetch(targetUrl);
+                const wasmPromise = (window.WasmBridge && window.WasmBridge.whenReady)
+                    ? window.WasmBridge.whenReady()
+                    : Promise.resolve(true);
+                const fileResp = await fetchPromise;
                 if (!fileResp.ok) {
                     if (window.ResourceSystem && typeof window.ResourceSystem.reportMissingResource === 'function') {
                         window.ResourceSystem.reportMissingResource(filePath, targetUrl, `HTTP ${fileResp.status}`, false, 'font');
@@ -73,8 +75,8 @@ const NativeFontAssets = (() => {
                     }
                     return false;
                 }
+                const [buf] = await Promise.all([fileResp.arrayBuffer(), wasmPromise]);
                 if (window.WasmBridge && window.WasmBridge.fontMap) {
-                    const buf = await fileResp.arrayBuffer();
                     window.WasmBridge.fontMap.registerFile(filePath, new Uint8Array(buf));
                     return true;
                 }
@@ -90,24 +92,37 @@ const NativeFontAssets = (() => {
         binaryFontRequests.set(filePath, req);
         return req;
     };
-    // 1. Chỉ phân tích fonts.json (vài KB), KHÔNG chờ tải toàn bộ kho .ttf
+    // 1. Chỉ phân tích fonts.json (vài KB), KHÔNG chờ tải toàn bộ kho .ttf & KHÔNG chờ Main WASM
     const initFromManifest = async () => {
         try {
-            const manifestUrl = new URL(MANIFEST_PATH, document.baseURI).href;
-            const resp = await fetch(manifestUrl);
-            if (!resp.ok) {
-                console.error(`[NativeFontAssets] Không thể tải ${MANIFEST_PATH}: HTTP ${resp.status}`);
-                return [];
+            let jsonText = '';
+            const boot = window.__STOCKCUT_BOOT__;
+            if (boot && boot.fontManifestPromise) {
+                jsonText = await Promise.resolve(boot.fontManifestPromise).then(t => t || '', () => '');
             }
-            const jsonText = await resp.text();
-            // Đẩy chuỗi JSON vào C++ FontMapRegistry ngay khi Wasm sẵn sàng
+            if (!jsonText) {
+                const manifestUrl = new URL(MANIFEST_PATH, document.baseURI).href;
+                const resp = await fetch(manifestUrl);
+                if (!resp.ok) {
+                    console.error(`[NativeFontAssets] Không thể tải ${MANIFEST_PATH}: HTTP ${resp.status}`);
+                    return [];
+                }
+                jsonText = await resp.text();
+            }
+            // Push manifest straight to RenderWorker IMMEDIATELY (does NOT block on Main Thread WASM!)
+            if (window.CanvasCompositor && window.CanvasCompositor.WorkerPresenter &&
+                typeof window.CanvasCompositor.WorkerPresenter.loadFontManifest === 'function') {
+                window.CanvasCompositor.WorkerPresenter.loadFontManifest(jsonText);
+            }
+            // Mirror asynchronously into Main Thread FontMapRegistry once Main WASM is ready (non-blocking)
             if (window.WasmBridge && window.WasmBridge.whenReady) {
-                try {
-                    await window.WasmBridge.whenReady();
-                    if (window.WasmBridge.fontMap) {
-                        window.WasmBridge.fontMap.loadManifest(jsonText);
+                window.WasmBridge.whenReady().then(() => {
+                    if (window.WasmBridge && window.WasmBridge.fontMap) {
+                        window.WasmBridge.fontMap.loadManifest(jsonText, { skipWorkerForward: true });
                     }
-                } catch (_) {}
+                }, (err) => {
+                    console.warn('[NativeFontAssets] Main WASM font manifest sync warning:', err);
+                });
             }
             const familyList = JSON.parse(jsonText);
             const resultEntries = [];

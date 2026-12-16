@@ -17,7 +17,8 @@
 (function(global) {
     'use strict';
 
-    const WORKER_SCRIPT_URL = 'js/render-worker.js?v=20261202_v3';
+    const WORKER_CACHE_VER = (global.__STOCKCUT_BOOT__ && global.__STOCKCUT_BOOT__.version) || '20261216_v1';
+    const WORKER_SCRIPT_URL = `js/render-worker.js?v=${WORKER_CACHE_VER}`;
 
     let _workerCapabilityChecked = false;
     let _supportsWorkerSurface = false;
@@ -569,6 +570,16 @@
                         }
                         return;
                     }
+                    if (msg.type === 'MISSING_EFFECTS') {
+                        if (Array.isArray(msg.names) && msg.names.length > 0 &&
+                            global.WasmBridge && global.WasmBridge.fxRegistry &&
+                            typeof global.WasmBridge.fxRegistry.preloadEffectNames === 'function') {
+                            global.WasmBridge.fxRegistry.preloadEffectNames(msg.names).catch((fxErr) => {
+                                console.warn('[WorkerPresenter] Async missing-effect preload warning:', fxErr);
+                            });
+                        }
+                        return;
+                    }
                     if (msg.type === 'ENGINE_RESULT') {
                         const waiter = this._engineWaiters && this._engineWaiters.get(msg.reqId);
                         if (waiter) {
@@ -686,9 +697,41 @@
                     this._sentFontManifestInInit = true;
                 } else {
                     this._sentFontManifestInInit = false;
+                    // Stream T=0 pre-flight font manifest directly to Worker as soon as it resolves (0 wait on Main WASM!)
+                    const boot = global.__STOCKCUT_BOOT__;
+                    if (boot && boot.fontManifestPromise) {
+                        Promise.resolve(boot.fontManifestPromise).then((txt) => {
+                            if (txt && !this._pendingFontManifest) {
+                                this.loadFontManifest(txt);
+                            }
+                        }, (err) => {
+                            console.warn('[WorkerPresenter] T=0 font manifest forward warning:', err);
+                        });
+                    }
                 }
                 if (sab) {
                     initPayload.sab = sab;
+                }
+                // Share the single compiled WebAssembly.Module (0 second download, 0 second V8 compile!)
+                const bridge = global.WasmBridge;
+                const syncCompiledMod = (bridge && typeof bridge.getCompiledModuleSync === 'function')
+                    ? bridge.getCompiledModuleSync()
+                    : null;
+                if (syncCompiledMod) {
+                    initPayload.compiledWasmModule = syncCompiledMod;
+                } else if (bridge && typeof bridge.getCompiledModule === 'function') {
+                    initPayload.awaitSharedWasmModule = true;
+                    const targetWorker = this.worker;
+                    bridge.getCompiledModule().then((mod) => {
+                        if (this.worker === targetWorker && targetWorker) {
+                            targetWorker.postMessage({ type: 'WASM_MODULE', compiledWasmModule: mod || null });
+                        }
+                    }, (err) => {
+                        console.warn('[WorkerPresenter] Shared WebAssembly.Module unavailable, Worker will self-fetch:', err);
+                        if (this.worker === targetWorker && targetWorker) {
+                            targetWorker.postMessage({ type: 'WASM_MODULE', compiledWasmModule: null });
+                        }
+                    });
                 }
 
                 this.worker.postMessage(initPayload);
@@ -758,8 +801,11 @@
             if (!this.enabled || !this.worker || !this.ready) return;
             this.worker.postMessage({ type: 'SYNC_ASSET_URLS', ...this._pendingAssetUrls });
         },
-        setProjectJson(jsonString, stageW = 1920, stageH = 1080, projectCtx = null) {
-            if (!jsonString) return;
+        setProjectJson(jsonStringOrBytes, stageW = 1920, stageH = 1080, projectCtx = null) {
+            if (!jsonStringOrBytes) return;
+            if (!this.worker && !this.failed) {
+                ensureWorkerCanvas(stageW, stageH);
+            }
             const baseUrl = (projectCtx && projectCtx.baseUrl) || (this._pendingAssetUrls && this._pendingAssetUrls.baseUrl) || '';
             const rootPath = (projectCtx && projectCtx.rootPath) || (this._pendingAssetUrls && this._pendingAssetUrls.rootPath) || '';
             const workspaceRoot = (global.ResourceSystem && typeof global.ResourceSystem.getWorkspaceRoot === 'function')
@@ -775,7 +821,10 @@
                 this._pendingAssetUrls && this._pendingAssetUrls.assetFiles ? this._pendingAssetUrls.assetFiles : {},
                 projectCtx && projectCtx.assetFiles ? projectCtx.assetFiles : {}
             );
-            const payload = { jsonString, stageW, stageH, baseUrl, rootPath, workspaceRoot, assetMap, assetFiles };
+            const isBytes = (jsonStringOrBytes instanceof Uint8Array);
+            const payload = isBytes
+                ? { jsonBytes: jsonStringOrBytes, stageW, stageH, baseUrl, rootPath, workspaceRoot, assetMap, assetFiles }
+                : { jsonString: jsonStringOrBytes, stageW, stageH, baseUrl, rootPath, workspaceRoot, assetMap, assetFiles };
             if (!this.enabled || !this.worker || !this.ready) {
                 this._pendingProjectJson = payload;
                 return;
@@ -1154,9 +1203,9 @@
             if (height <= 0) height = (baseH > 0 ? baseH : lim.defaultStageH);
 
             const bridge = global.WasmBridge;
-            if (!bridge || !bridge.isReady()) return 0;
-
             const cv = ensureWorkerCanvas(width, height);
+            // Dedicated RenderWorker owns its own WASM + WebGL2 context: NEVER block first frame on Main Thread WASM!
+            if ((!bridge || !bridge.isReady()) && !WorkerPresenter.enabled) return 0;
             if (!cv) return 0;
 
             // Dedicated Export Path: render cleanly into s_sceneFbo -> ImageBitmap WITHOUT touching preview SwapChain!
@@ -1205,17 +1254,20 @@
             if (dimChanged || isSeekJump || (stage && stage.dirty) || !R.sceneValid) {
                 R.sceneValid = false;
                 R.sceneInvalidReason = dimChanged ? 'RESIZE' : isSeekJump ? 'SEEK JUMP' : (stage && stage.dirty) ? 'STAGE CHANGE' : 'SCENE INVALID';
-                const list = Array.isArray(activeList) ? activeList : (global.state && Array.isArray(global.state.timeline) ? global.state.timeline : []);
-                const scanFonts = (arr) => {
-                    for (let i = 0; i < arr.length; i++) {
-                        const it = arr[i];
-                        if (!it) continue;
-                        if (it.type === 'text' || it.fontFamily || it['font-family']) R.ensureFontBytesUploaded(it);
-                        if (Array.isArray(it.spans)) scanFonts(it.spans);
-                        if (Array.isArray(it.inlines)) scanFonts(it.inlines);
-                    }
-                };
-                if (list.length > 0) scanFonts(list);
+                // When RenderWorker owns C++ ResReg, skip O(N) Main-Thread font scan completely!
+                if (!WorkerPresenter.enabled) {
+                    const list = Array.isArray(activeList) ? activeList : (global.state && Array.isArray(global.state.timeline) ? global.state.timeline : []);
+                    const scanFonts = (arr) => {
+                        for (let i = 0; i < arr.length; i++) {
+                            const it = arr[i];
+                            if (!it) continue;
+                            if (it.type === 'text' || it.fontFamily || it['font-family']) R.ensureFontBytesUploaded(it);
+                            if (Array.isArray(it.spans)) scanFonts(it.spans);
+                            if (Array.isArray(it.inlines)) scanFonts(it.inlines);
+                        }
+                    };
+                    if (list.length > 0) scanFonts(list);
+                }
             }
 
             const isPlaying = !!(global.state && global.state.isPlaying);
@@ -1238,7 +1290,7 @@
             NativeResourceAdapter.sceneInvalidReason = 'PROJECT RESET';
             NativeResourceAdapter.lastNowMs = undefined;
             if (bridge && bridge.slotTracker) bridge.slotTracker.reset();
-            if (bridge && bridge.manager && bridge.manager.resetProjectState) {
+            if (bridge && bridge.isReady() && bridge.manager && bridge.manager.resetProjectState) {
                 bridge.manager.resetProjectState();
             }
             WorkerPresenter.resetProject();
