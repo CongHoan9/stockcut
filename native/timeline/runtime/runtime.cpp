@@ -15,7 +15,8 @@
 #include "effect/registry.h"
 #include "effect/arena.h"
 #include "effect/fuse.h"
-#include "json.h"
+#include "lang/doc.h"
+#include "core/manifest_json.h"
 #include "audio/script.h"
 #include "timeline/position.h"
 #include <algorithm>
@@ -27,8 +28,6 @@
 
 namespace stockcut::timeline::runtime {
 namespace {
-using project::JsonSpan;
-
 constexpr u8     PASS_NO_TARGET           = INVALID_U8;
 constexpr double MAX_BLUR_RADIUS          = 1024.0;
 constexpr double MAX_EFFECT_FADE_MS       = 30000.0;
@@ -136,110 +135,79 @@ static_assert(kFxContract.size() == FX_CONTRACT_NB);
 }
 
 bool readProperty(
-    const project::JsonReader& json, u32 objectStart, u32 objectEnd,
-    const char* name, JsonSpan& result
-) {
-    result = {};
-    if (json.field(objectStart, name, result.start, result.end)) {
-        result.found = true;
-        return true;
-    }
-    u32 nestedStart = 0;
-    u32 nestedEnd = 0;
-    if (json.field(objectStart, "css", nestedStart, nestedEnd) &&
-        json.field(nestedStart, name, result.start, result.end)) {
-        result.found = true;
-        return true;
-    }
-    if (json.field(objectStart, "style", nestedStart, nestedEnd) &&
-        json.field(nestedStart, name, result.start, result.end)) {
-        result.found = true;
-        return true;
-    }
-    u32 cursor = objectStart + 1;
-    while (cursor < objectEnd) {
-        u32 keyStart = 0;
-        u32 keyEnd = 0;
-        u32 valueStart = 0;
-        u32 valueEnd = 0;
-        if (!json.nextObjectField(cursor, objectEnd, keyStart, keyEnd,
-                                  valueStart, valueEnd))
-            break;
-        MultiArray<char, 64> key;
-        if (!json.readStringValue(keyStart, keyEnd, key.data(), static_cast<u32>(key.size())))
-            return false;
-        if (cstr_equal(key.data(), name)) {
-            result = {valueStart, valueEnd, true};
-            return true;
-        }
-    }
+    const lang::DocArena& doc, u32 objId, const char* name, u32& outValId
+) noexcept {
+    outValId = INVALID_U32;
+    if (objId == INVALID_U32 || !doc.isObject(objId)) return true;
+    if (doc.field_cstr(objId, name, outValId)) return true;
+    u32 nestedId = INVALID_U32;
+    if (doc.field(objId, "css", nestedId) && doc.field_cstr(nestedId, name, outValId)) return true;
+    if (doc.field(objId, "style", nestedId) && doc.field_cstr(nestedId, name, outValId)) return true;
     return true;
 }
 
 bool readText(
-    const project::JsonReader& json, const JsonSpan& value,
+    const lang::DocArena& doc, u32 valId,
     char* output, u32 capacity, u32* outLen = nullptr
-) {
-    if (!value.found || !capacity) {
+) noexcept {
+    if (valId == INVALID_U32 || !capacity) {
         if (outLen) *outLen = 0u;
         return false;
     }
     u32 len = 0u;
-    const bool ok = json.readStringValue(value.start, value.end, output, capacity, len);
+    const bool ok = doc.readStringValue(valId, output, capacity, len);
     if (outLen) *outLen = ok ? len : 0u;
     return ok;
 }
 
 bool readScalar(
-    const project::JsonReader& json, const JsonSpan& value, double& result
-) {
-    if (!value.found) return false;
-    if (json.valueNumber(value.start, value.end, result))
-        return std::isfinite(result);
+    const lang::DocArena& doc, u32 valId, double& result
+) noexcept {
+    if (valId == INVALID_U32) return false;
+    if (doc.valueNumber(valId, result)) return std::isfinite(result);
     MultiArray<char, 128> text;
-    if (!readText(json, value, text.data(), static_cast<u32>(text.size()))) return false;
+    if (!readText(doc, valId, text.data(), static_cast<u32>(text.size()))) return false;
     char* end = nullptr;
     result = std::strtod(text.data(), &end);
     return end != text.data() && std::isfinite(result);
 }
 
 bool readEffectField(
-    const project::JsonReader& json, u32 itemStart, const JsonSpan& params,
-    const char* name, JsonSpan& outField
-) {
-    outField = {};
-    if (params.found &&
-        !readProperty(json, params.start, params.end, name, outField))
+    const lang::DocArena& doc, u32 itemNodeId, u32 paramsId,
+    const char* name, u32& outValId
+) noexcept {
+    outValId = INVALID_U32;
+    if (paramsId != INVALID_U32 && !readProperty(doc, paramsId, name, outValId))
         return false;
-    if (!outField.found)
-        outField.found = json.field(itemStart, name, outField.start, outField.end);
+    if (outValId == INVALID_U32)
+        (void)doc.field_cstr(itemNodeId, name, outValId);
     return true;
 }
 
 bool readEffectParameter(
-    const project::JsonReader& json, u32 itemStart, const JsonSpan& params,
+    const lang::DocArena& doc, u32 itemNodeId, u32 paramsId,
     const char* name, double& value
-) {
-    JsonSpan field{};
-    if (!readEffectField(json, itemStart, params, name, field))
+) noexcept {
+    u32 fieldId = INVALID_U32;
+    if (!readEffectField(doc, itemNodeId, paramsId, name, fieldId))
         return false;
-    return !field.found || readScalar(json, field, value);
+    return (fieldId == INVALID_U32) || readScalar(doc, fieldId, value);
 }
 
 bool readEffectBassSource(
-    const project::JsonReader& json, u32 itemStart, const JsonSpan& params,
+    const lang::DocArena& doc, u32 itemNodeId, u32 paramsId,
     bool& outBassSource
-) {
-    JsonSpan source{};
-    if (!readEffectField(json, itemStart, params, "source", source))
+) noexcept {
+    u32 sourceId = INVALID_U32;
+    if (!readEffectField(doc, itemNodeId, paramsId, "source", sourceId))
         return false;
-    if (!source.found && params.found)
-        source.found = json.field(params.start, "sourse", source.start, source.end);
-    if (!source.found)
-        source.found = json.field(itemStart, "sourse", source.start, source.end);
-    if (!source.found) return true;
+    if (sourceId == INVALID_U32 && paramsId != INVALID_U32)
+        (void)doc.field(paramsId, "sourse", sourceId);
+    if (sourceId == INVALID_U32)
+        (void)doc.field(itemNodeId, "sourse", sourceId);
+    if (sourceId == INVALID_U32) return true;
     MultiArray<char, 16> sourceName;
-    if (!readText(json, source, sourceName.data(), static_cast<u32>(sourceName.size())))
+    if (!readText(doc, sourceId, sourceName.data(), static_cast<u32>(sourceName.size())))
         return false;
     outBassSource = cstr_iequal(sourceName.data(), "bass");
     return outBassSource || cstr_iequal(sourceName.data(), "cycle");
@@ -255,14 +223,14 @@ bool readEffectBassSource(
 
 template <usize Count>
 bool findFirstEffectField(
-    const project::JsonReader& json, u32 itemStart, const JsonSpan& params,
-    const MultiArray<const char*, Count>& names, JsonSpan& outSpan
-) {
-    outSpan = {};
+    const lang::DocArena& doc, u32 itemNodeId, u32 paramsId,
+    const MultiArray<const char*, Count>& names, u32& outValId
+) noexcept {
+    outValId = INVALID_U32;
     for (const char* const* p = names.begin(), *const* const end = names.end(); p < end; ++p) {
-        if (!readEffectField(json, itemStart, params, *p, outSpan))
+        if (!readEffectField(doc, itemNodeId, paramsId, *p, outValId))
             return false;
-        if (outSpan.found) break;
+        if (outValId != INVALID_U32) break;
     }
     return true;
 }
@@ -283,25 +251,19 @@ bool parseBlurFunction(const char* text, double& radius) {
     return *end++ == ')' && *end == '\0';
 }
 
-[[nodiscard]] inline bool parseBoolSpan(
-    const project::JsonReader& json, const JsonSpan& span, bool defaultVal = true
+[[nodiscard]] inline bool parseBoolNode(
+    const lang::DocArena& doc, u32 valId, bool defaultVal = true
 ) noexcept {
-    if (!span.found) return defaultVal;
-    MultiArray<char, 16> buf;
-    buf[0] = '\0';
-    u32 len = 0;
-    if (json.copySpan(span.start, span.end, buf.data(), static_cast<u32>(buf.size()), len)) {
-        buf[len] = '\0';
-        if (cstr_iequal(buf.data(), "true") || cstr_iequal(buf.data(), "\"true\"") || cstr_equal(buf.data(), "1")) return true;
-        if (cstr_iequal(buf.data(), "false") || cstr_iequal(buf.data(), "\"false\"") || cstr_equal(buf.data(), "0")) return false;
-    }
+    if (valId == INVALID_U32) return defaultVal;
+    bool b = defaultVal;
+    if (doc.valueBool(valId, b)) return b;
     double num = defaultVal ? 1.0 : 0.0;
-    if (readScalar(json, span, num)) return (num >= 0.5);
+    if (readScalar(doc, valId, num)) return (num >= 0.5);
     return defaultVal;
 }
 
 // ============================================================================
-// UNIVERSAL ANONYMOUS JSON-A OPTION PARSER (0 Effect-Specific Hardcode!)
+// UNIVERSAL ANONYMOUS BINARY DOC OPTION PARSER (0 Effect-Specific Hardcode!)
 // Reads any EffectOption (Float/Int/Bool/Vec2..4/Color/Enum/Group) & "inlines"
 // directly into EffectArena::regSlab + bitSlab via schema metadata alone.
 // ============================================================================
@@ -313,21 +275,19 @@ inline float clampOptionVal(const effect_registry::EffectOption& opt, float v) n
 }
 
 void applyOptionValue(
-    const project::JsonReader& json,
-    u32 vStart,
-    u32 vEnd,
+    const lang::DocArena& doc,
+    u32 valId,
     const effect_registry::EffectOption& opt,
     u16 instSlot,
     effect_catalog::FxArena& arena
 ) noexcept {
-    if (opt.regOff == 0xFFFFu) return;
+    if (opt.regOff == 0xFFFFu || valId == INVALID_U32) return;
     const auto& reg = effect_registry::EffectRegistry::instance();
     const auto kind = static_cast<effect_registry::ParamKind>(opt.kind);
-    const JsonSpan span{ vStart, vEnd, true };
     MultiArray<char, 64> valBuf;
 
     if (kind == effect_registry::ParamKind::Bool) {
-        const bool bVal = parseBoolSpan(json, span, false);
+        const bool bVal = parseBoolNode(doc, valId, false);
         arena.set_reg_f32(instSlot, opt.regOff, bVal ? 1.0f : 0.0f);
         if (opt.bitIdx < 64u) arena.set_bit(instSlot, opt.bitIdx, bVal);
         return;
@@ -337,14 +297,14 @@ void applyOptionValue(
         valBuf[0] = '\0';
         float fVal = 0.0f;
         u32 vLen = 0u;
-        if (json.readStringValue(vStart, vEnd, valBuf.data(), static_cast<u32>(valBuf.size()), vLen)) {
+        if (doc.readStringValue(valId, valBuf.data(), static_cast<u32>(valBuf.size()), vLen)) {
             if (reg.resolve_enum(opt, effect_catalog::fnv1a_canon_n(valBuf.data(), vLen), fVal)) {
                 arena.set_reg_f32(instSlot, opt.regOff, clampOptionVal(opt, fVal));
                 return;
             }
         }
         double num = 0.0;
-        if (readScalar(json, span, num)) {
+        if (readScalar(doc, valId, num)) {
             arena.set_reg_f32(instSlot, opt.regOff, clampOptionVal(opt, static_cast<float>(num)));
         }
         return;
@@ -356,12 +316,12 @@ void applyOptionValue(
             rgba[c] = arena.get_reg_f32(instSlot, static_cast<u32>(opt.regOff) + c);
         }
         bool parsed = false;
-        if (json.isArray(vStart, vEnd)) {
-            u32 aPos = vStart + 1u, eS = 0u, eE = 0u;
+        if (doc.isArray(valId)) {
+            u32 cur = doc.first_elem(valId), elemId = INVALID_U32;
             u8 comp = 0u;
-            while (comp < opt.compCount && comp < 4u && json.nextArrayValue(aPos, vEnd, eS, eE)) {
+            while (comp < opt.compCount && comp < 4u && doc.nextArrayValue(cur, elemId)) {
                 double num = 0.0;
-                if (json.valueNumber(eS, eE, num) && std::isfinite(num)) {
+                if (doc.valueNumber(elemId, num) && std::isfinite(num)) {
                     rgba[comp] = clampOptionVal(opt, static_cast<float>(num));
                     parsed = true;
                 }
@@ -370,7 +330,7 @@ void applyOptionValue(
         } else {
             valBuf[0] = '\0';
             u32 vLen = 0u;
-            if (json.readStringValue(vStart, vEnd, valBuf.data(), static_cast<u32>(valBuf.size()), vLen)) {
+            if (doc.readStringValue(valId, valBuf.data(), static_cast<u32>(valBuf.size()), vLen)) {
                 const bool toLin = (opt.flags & effect_registry::opt_f::SRGB_TO_LIN) != 0u;
                 const StringSpan cSpan{valBuf.data(), vLen};
                 const char* fName = reg.param_name(opt);
@@ -391,20 +351,19 @@ void applyOptionValue(
         return;
     }
 
-    if (json.isArray(vStart, vEnd)) {
-        u32 aPos = vStart + 1u, eS = 0u, eE = 0u;
+    if (doc.isArray(valId)) {
+        u32 cur = doc.first_elem(valId), elemId = INVALID_U32;
         u8 comp = 0u;
         float firstVal = 0.0f;
-        while (comp < opt.compCount && json.nextArrayValue(aPos, vEnd, eS, eE)) {
+        while (comp < opt.compCount && doc.nextArrayValue(cur, elemId)) {
             double num = 0.0;
-            if (json.valueNumber(eS, eE, num) && std::isfinite(num)) {
+            if (doc.valueNumber(elemId, num) && std::isfinite(num)) {
                 const float fv = clampOptionVal(opt, static_cast<float>(num));
                 if (comp == 0u) firstVal = fv;
                 arena.set_reg_f32(instSlot, static_cast<u32>(opt.regOff) + comp, fv);
             }
             ++comp;
         }
-        // Broadcast single-element array [x] across remaining lanes (matches NodeVideo vec2 shorthand)
         if (comp == 1u && opt.compCount > 1u) {
             for (u8 c = 1u; c < opt.compCount; ++c) {
                 arena.set_reg_f32(instSlot, static_cast<u32>(opt.regOff) + c, firstVal);
@@ -413,11 +372,10 @@ void applyOptionValue(
         return;
     }
 
-    // Legacy CSS color string on Vec3/Vec4 options from standalone .glsl shaders
     if (opt.compCount >= 3u) {
         valBuf[0] = '\0';
         u32 vLen = 0u;
-        if (json.readStringValue(vStart, vEnd, valBuf.data(), static_cast<u32>(valBuf.size()), vLen)) {
+        if (doc.readStringValue(valId, valBuf.data(), static_cast<u32>(valBuf.size()), vLen)) {
             float rgba[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
             const bool toLin = (opt.flags & effect_registry::opt_f::SRGB_TO_LIN) != 0u;
             const StringSpan cSpan{valBuf.data(), vLen};
@@ -435,7 +393,7 @@ void applyOptionValue(
     }
 
     double num = 0.0;
-    if (readScalar(json, span, num)) {
+    if (readScalar(doc, valId, num)) {
         float fv = static_cast<float>(num);
         if (kind == effect_registry::ParamKind::Int) {
             fv = static_cast<float>(std::lround(num));
@@ -450,74 +408,57 @@ void applyOptionValue(
         return;
     }
 
-    // Fallback: JSON boolean true/false written to an Int/Float toggle uniform (e.g. `_enable_xxx`)
-    u32 rawLen = 0u;
-    if (json.copySpan(vStart, vEnd, valBuf.data(), static_cast<u32>(valBuf.size()), rawLen) &&
-        rawLen < valBuf.size()) {
-        valBuf[rawLen] = '\0';
-        if (cstr_iequal(valBuf.data(), "true")) {
-            arena.set_reg_f32(instSlot, opt.regOff, 1.0f);
-            if (opt.bitIdx < 64u) arena.set_bit(instSlot, opt.bitIdx, true);
-        } else if (cstr_iequal(valBuf.data(), "false")) {
-            arena.set_reg_f32(instSlot, opt.regOff, 0.0f);
-            if (opt.bitIdx < 64u) arena.set_bit(instSlot, opt.bitIdx, false);
-        }
+    bool bVal = false;
+    if (doc.valueBool(valId, bVal)) {
+        arena.set_reg_f32(instSlot, opt.regOff, bVal ? 1.0f : 0.0f);
+        if (opt.bitIdx < 64u) arena.set_bit(instSlot, opt.bitIdx, bVal);
     }
 }
 
 void parseExternalEffectFields(
-    const project::JsonReader& json,
-    u32 objStart,
-    u32 objEnd,
+    const lang::DocArena& doc,
+    u32 objId,
     u16 schemaId,
     u16 instSlot,
     effect_catalog::FxArena& arena,
     u8 groupId = 0xFFu
 ) noexcept {
-    if (objEnd <= objStart + 1u || schemaId == 0u || instSlot == 0xFFFFu) return;
+    if (!doc.isObject(objId) || schemaId == 0u || instSlot == 0xFFFFu) return;
     const auto& reg = effect_registry::EffectRegistry::instance();
 
-    u32 pos = objStart + 1u;
-    u32 kStart = 0u, kEnd = 0u, vStart = 0u, vEnd = 0u;
-    MultiArray<char, 64> keyBuf;
-
-    while (json.nextObjectField(pos, objEnd, kStart, kEnd, vStart, vEnd)) {
-        keyBuf[0] = '\0';
-        u32 kLen = 0u;
-        if (!json.readStringValue(kStart, kEnd, keyBuf.data(), static_cast<u32>(keyBuf.size()), kLen)) continue;
-        const u32 pHash = effect_catalog::fnv1a_canon_n(keyBuf.data(), kLen);
-
-        // Root flat group toggle (e.g. "_enable_static1": true)
+    u32 cur = doc.first_field(objId);
+    StringSpan key{};
+    u32 valId = INVALID_U32;
+    while (doc.nextObjectField(cur, key, valId)) {
+        if (key.empty()) continue;
+        const u32 pHash = effect_catalog::fnv1a_canon_n(key.data, key.length);
         if (groupId == 0xFFu) {
             if (const effect_registry::EffectOption* grp = reg.find_group(schemaId, pHash)) {
                 if (grp->bitIdx < 64u) {
-                    const bool bv = parseBoolSpan(json, JsonSpan{ vStart, vEnd, true }, false);
+                    const bool bv = parseBoolNode(doc, valId, false);
                     arena.set_bit(instSlot, grp->bitIdx, bv);
                 }
                 continue;
             }
         }
-
         const effect_registry::EffectOption* opt = reg.find_option(schemaId, pHash, groupId);
         if (!opt) continue;
-        applyOptionValue(json, vStart, vEnd, *opt, instSlot, arena);
+        applyOptionValue(doc, valId, *opt, instSlot, arena);
     }
 }
 
 void parseExternalInlines(
-    const project::JsonReader& json,
-    u32 inlinesStart,
-    u32 inlinesEnd,
+    const lang::DocArena& doc,
+    u32 inlinesId,
     u16 schemaId,
     u16 instSlot,
     bool hasParentFade,
     double& ioFade,
     effect_catalog::FxArena& arena
 ) noexcept {
-    if (!json.isArray(inlinesStart, inlinesEnd) || schemaId == 0u || instSlot == 0xFFFFu) return;
+    if (!doc.isArray(inlinesId) || schemaId == 0u || instSlot == 0xFFFFu) return;
     const auto& reg = effect_registry::EffectRegistry::instance();
 
-    // Clear all Group bits first: only groups explicitly listed & enabled in "inlines" are active
     u32 optCnt = 0u;
     const effect_registry::EffectOption* opts = reg.schema_params(schemaId, optCnt);
     if (opts) {
@@ -531,45 +472,41 @@ void parseExternalInlines(
     static constexpr MultiArray<const char*, 6> kLayerNameKeys = {{
         "layer", "mode", "name", "id", "effect", "type"
     }};
-    u32 pos = inlinesStart + 1u;
-    u32 cStart = 0u, cEnd = 0u;
-    MultiArray<char, 64> keyBuf;
+    u32 cur = doc.first_elem(inlinesId);
+    u32 childObj = INVALID_U32;
     MultiArray<char, 64> nameBuf;
 
-    while (json.nextArrayValue(pos, inlinesEnd, cStart, cEnd)) {
-        if (!json.isObject(cStart, cEnd)) continue;
-        const JsonSpan noParams{};
+    while (doc.nextArrayValue(cur, childObj)) {
+        if (!doc.isObject(childObj)) continue;
         const effect_registry::EffectOption* grpOpt = nullptr;
         bool grpEnabled = true;
 
-        // 1. Check legacy toggle key directly inside object (e.g. {"rain-trail": false, "scale": 0.1})
-        u32 fPos = cStart + 1u, kS = 0u, kE = 0u, vS = 0u, vE = 0u;
-        while (json.nextObjectField(fPos, cEnd, kS, kE, vS, vE)) {
-            keyBuf[0] = '\0';
-            u32 kLen = 0u;
-            if (!json.readStringValue(kS, kE, keyBuf.data(), static_cast<u32>(keyBuf.size()), kLen)) continue;
-            if (const effect_registry::EffectOption* g = reg.find_group(schemaId, effect_catalog::fnv1a_canon_n(keyBuf.data(), kLen))) {
+        u32 fCur = doc.first_field(childObj);
+        StringSpan fKey{};
+        u32 fVal = INVALID_U32;
+        while (doc.nextObjectField(fCur, fKey, fVal)) {
+            if (fKey.empty()) continue;
+            if (const effect_registry::EffectOption* g = reg.find_group(schemaId, effect_catalog::fnv1a_canon_n(fKey.data, fKey.length))) {
                 grpOpt = g;
-                grpEnabled = parseBoolSpan(json, JsonSpan{ vS, vE, true }, true);
+                grpEnabled = parseBoolNode(doc, fVal, true);
                 break;
             }
         }
 
-        // 2. Clean JSON-A format: {"layer": "static1", "enabled": true, ...}
         if (!grpOpt) {
-            JsonSpan nameSpan{};
-            if (findFirstEffectField(json, cStart, noParams, kLayerNameKeys, nameSpan) && nameSpan.found) {
+            u32 nameId = INVALID_U32;
+            if (findFirstEffectField(doc, childObj, INVALID_U32, kLayerNameKeys, nameId) && nameId != INVALID_U32) {
                 nameBuf[0] = '\0';
                 u32 nLen = 0u;
-                if (readText(json, nameSpan, nameBuf.data(), static_cast<u32>(nameBuf.size()), &nLen)) {
+                if (readText(doc, nameId, nameBuf.data(), static_cast<u32>(nameBuf.size()), &nLen)) {
                     grpOpt = reg.find_group(schemaId, effect_catalog::fnv1a_canon_n(nameBuf.data(), nLen));
                 }
             }
-            JsonSpan enSpan{};
-            if (readEffectField(json, cStart, noParams, "enabled", enSpan) && enSpan.found) {
-                grpEnabled = parseBoolSpan(json, enSpan, true);
-            } else if (readEffectField(json, cStart, noParams, "enable", enSpan) && enSpan.found) {
-                grpEnabled = parseBoolSpan(json, enSpan, true);
+            u32 enId = INVALID_U32;
+            if (readEffectField(doc, childObj, INVALID_U32, "enabled", enId) && enId != INVALID_U32) {
+                grpEnabled = parseBoolNode(doc, enId, true);
+            } else if (readEffectField(doc, childObj, INVALID_U32, "enable", enId) && enId != INVALID_U32) {
+                grpEnabled = parseBoolNode(doc, enId, true);
             }
         }
 
@@ -579,19 +516,18 @@ void parseExternalInlines(
 
         if (!hasParentFade) {
             double childFade = 0.0;
-            if (readEffectParameter(json, cStart, noParams, "fade", childFade) && childFade > 0.0) {
+            if (readEffectParameter(doc, childObj, INVALID_U32, "fade", childFade) && childFade > 0.0) {
                 ioFade = std::max(ioFade, childFade);
             }
         }
-        parseExternalEffectFields(json, cStart, cEnd, schemaId, instSlot, arena, grpOpt->uiOrder);
+        parseExternalEffectFields(doc, childObj, schemaId, instSlot, arena, grpOpt->uiOrder);
     }
 }
 
 template <bool AllocateArena = true>
 bool parseSlotPostFxConfigImpl(
-    const project::JsonReader& json,
-    u32 itemStart,
-    u32 itemEnd,
+    const lang::DocArena& doc,
+    u32 itemNodeId,
     MediaType mediaType,
     const char* filterCStr,
     FxComp& item,
@@ -612,30 +548,26 @@ bool parseSlotPostFxConfigImpl(
         return true;
     }
 
-    JsonSpan effect{};
-    if (!json.field(itemStart, "effect", effect.start, effect.end))
+    u32 effectId = INVALID_U32;
+    if (!doc.field(itemNodeId, "effect", effectId))
         return false;
-    effect.found = true;
     MultiArray<char, 64> effectName;
     u32 effectNameLen = 0u;
-    if (!readText(json, effect, effectName.data(), static_cast<u32>(effectName.size()), &effectNameLen))
+    if (!readText(doc, effectId, effectName.data(), static_cast<u32>(effectName.size()), &effectNameLen))
         return false;
     lower_ascii_inplace(effectName.data());
     item.effect = make_effect_kind(effectName.data());
     if (item.effect == EffectKind::None)
         return false;
 
-    JsonSpan params{};
-    u32 paramsStart = 0;
-    u32 paramsEnd = 0;
-    if (json.field(itemStart, "params", paramsStart, paramsEnd) &&
-        json.isObject(paramsStart, paramsEnd))
-        params = {paramsStart, paramsEnd, true};
+    u32 paramsId = INVALID_U32;
+    if (doc.field(itemNodeId, "params", paramsId) && !doc.isObject(paramsId))
+        paramsId = INVALID_U32;
 
     const auto& def = effect_algebra::fx_default(static_cast<u8>(item.effect));
     double defaultAmount = static_cast<double>(def.amplitude);
-    readEffectParameter(json, itemStart, params, "amount", defaultAmount);
-    readEffectParameter(json, itemStart, params, "intensity", defaultAmount);
+    readEffectParameter(doc, itemNodeId, paramsId, "amount", defaultAmount);
+    readEffectParameter(doc, itemNodeId, paramsId, "intensity", defaultAmount);
     item.effectIntensity = static_cast<float>(defaultAmount);
 
     if (item.effect == EffectKind::Bloom) {
@@ -646,13 +578,13 @@ bool parseSlotPostFxConfigImpl(
         double tolerance = static_cast<double>(def.tilt);
         double fade      = static_cast<double>(def.fade);
         double aa        = static_cast<double>(def.extra0);
-        if (!readEffectParameter(json, itemStart, params, "intensity", intensity) ||
-            !readEffectParameter(json, itemStart, params, "threshold", threshold) ||
-            !readEffectParameter(json, itemStart, params, "radius", radius) ||
-            !readEffectParameter(json, itemStart, params, "bloomFactor", factor) ||
-            !readEffectParameter(json, itemStart, params, "tolerance", tolerance) ||
-            !readEffectParameter(json, itemStart, params, "fade", fade) ||
-            !readEffectParameter(json, itemStart, params, "aa", aa))
+        if (!readEffectParameter(doc, itemNodeId, paramsId, "intensity", intensity) ||
+            !readEffectParameter(doc, itemNodeId, paramsId, "threshold", threshold) ||
+            !readEffectParameter(doc, itemNodeId, paramsId, "radius", radius) ||
+            !readEffectParameter(doc, itemNodeId, paramsId, "bloomFactor", factor) ||
+            !readEffectParameter(doc, itemNodeId, paramsId, "tolerance", tolerance) ||
+            !readEffectParameter(doc, itemNodeId, paramsId, "fade", fade) ||
+            !readEffectParameter(doc, itemNodeId, paramsId, "aa", aa))
             return false;
         item.effectIntensity   = static_cast<float>(std::clamp(intensity, static_cast<double>(def.minAmp), static_cast<double>(def.maxAmp)));
         item.effectThreshold   = static_cast<float>(std::clamp(threshold, 0.0, 1.0));
@@ -665,13 +597,13 @@ bool parseSlotPostFxConfigImpl(
         static constexpr MultiArray<const char*, 4> kBloomColorNames = {{
             "color", "targetColor", "keyColor", "tint"
         }};
-        JsonSpan color{};
-        if (!findFirstEffectField(json, itemStart, params, kBloomColorNames, color))
+        u32 colorId = INVALID_U32;
+        if (!findFirstEffectField(doc, itemNodeId, paramsId, kBloomColorNames, colorId))
             return false;
-        if (color.found) {
+        if (colorId != INVALID_U32) {
             MultiArray<char, 64> colorText;
             u32 colorLen = 0u;
-            if (!readText(json, color, colorText.data(), static_cast<u32>(colorText.size()), &colorLen))
+            if (!readText(doc, colorId, colorText.data(), static_cast<u32>(colorText.size()), &colorLen))
                 return false;
             float linearRgba[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
             if (parse_cold_json_color_f32<true>(StringSpan{colorText.data(), colorLen}, "bloom.color", linearRgba)) {
@@ -679,11 +611,11 @@ bool parseSlotPostFxConfigImpl(
                 item.effectColor[1] = linearRgba[1];
                 item.effectColor[2] = linearRgba[2];
                 const bool isNonWhite = isNonWhiteLinearRgb(item.effectColor);
-                JsonSpan modeSpan{};
-                readEffectField(json, itemStart, params, "mode", modeSpan);
+                u32 modeId = INVALID_U32;
+                readEffectField(doc, itemNodeId, paramsId, "mode", modeId);
                 MultiArray<char, 16> modeBuf;
                 modeBuf[0] = '\0';
-                if (modeSpan.found) readText(json, modeSpan, modeBuf.data(), static_cast<u32>(modeBuf.size()));
+                if (modeId != INVALID_U32) readText(doc, modeId, modeBuf.data(), static_cast<u32>(modeBuf.size()));
                 if (cstr_equal(modeBuf.data(), "color")) {
                     item.set_fx_flag(FX_FLAG_HAS_COLOR, true);
                 } else if (cstr_equal(modeBuf.data(), "bright") || cstr_equal(modeBuf.data(), "luminance")) {
@@ -698,31 +630,31 @@ bool parseSlotPostFxConfigImpl(
 
     if (item.effect == EffectKind::Flicker) {
         bool bassSource = false;
-        if (!readEffectBassSource(json, itemStart, params, bassSource))
+        if (!readEffectBassSource(doc, itemNodeId, paramsId, bassSource))
             return false;
         item.set_fx_flag(FX_FLAG_BASS_SOURCE, bassSource);
-        JsonSpan shape{};
-        if (!readEffectField(json, itemStart, params, "shape", shape))
+        u32 shapeId = INVALID_U32;
+        if (!readEffectField(doc, itemNodeId, paramsId, "shape", shapeId))
             return false;
-        if (shape.found) {
+        if (shapeId != INVALID_U32) {
             MultiArray<char, 16> shapeName;
-            if (!readText(json, shape, shapeName.data(), static_cast<u32>(shapeName.size())))
+            if (!readText(doc, shapeId, shapeName.data(), static_cast<u32>(shapeName.size())))
                 return false;
             item.set_fx_flag(FX_FLAG_SQUARE, cstr_iequal(shapeName.data(), "square"));
         }
         double speed = static_cast<double>(def.speed);
         double brightness = static_cast<double>(bassSource ? def.extra0 : def.amplitude);
         double base = static_cast<double>(def.base);
-        if (!readEffectParameter(json, itemStart, params, "speed", speed))
+        if (!readEffectParameter(doc, itemNodeId, paramsId, "speed", speed))
             return false;
         static constexpr MultiArray<const char*, 2> kFlickerBrightnessNames = {{
             "brightness", "intensity"
         }};
-        JsonSpan value{};
-        if (!findFirstEffectField(json, itemStart, params, kFlickerBrightnessNames, value))
+        u32 valId = INVALID_U32;
+        if (!findFirstEffectField(doc, itemNodeId, paramsId, kFlickerBrightnessNames, valId))
             return false;
-        if (value.found && !readScalar(json, value, brightness)) return false;
-        if (!readEffectParameter(json, itemStart, params, "base", base))
+        if (valId != INVALID_U32 && !readScalar(doc, valId, brightness)) return false;
+        if (!readEffectParameter(doc, itemNodeId, paramsId, "base", base))
             return false;
         item.effectSpeed      = static_cast<float>(std::clamp(speed, static_cast<double>(def.minSpeed), static_cast<double>(def.maxSpeed)));
         item.effectBrightness = static_cast<float>(std::max(brightness, 0.0));
@@ -732,13 +664,11 @@ bool parseSlotPostFxConfigImpl(
 
     if (item.effect == EffectKind::Zoom ||
         item.effect == EffectKind::Shake) {
-        u32 tracksStart = 0;
-        u32 tracksEnd = 0;
-        if (item.effect == EffectKind::Zoom &&
-            json.field(itemStart, "tracks", tracksStart, tracksEnd))
+        u32 tracksId = INVALID_U32;
+        if (item.effect == EffectKind::Zoom && doc.field(itemNodeId, "tracks", tracksId))
             return false;
         bool bassSource = false;
-        if (!readEffectBassSource(json, itemStart, params, bassSource))
+        if (!readEffectBassSource(doc, itemNodeId, paramsId, bassSource))
             return false;
         item.set_fx_flag(FX_FLAG_BASS_SOURCE, bassSource);
         double speed     = static_cast<double>(def.speed);
@@ -747,16 +677,16 @@ bool parseSlotPostFxConfigImpl(
         double phase     = static_cast<double>(def.phase);
         double tilt      = static_cast<double>(def.tilt);
         double fade      = static_cast<double>(def.fade);
-        if (!readEffectParameter(json, itemStart, params, "speed", speed) ||
-            !readEffectParameter(json, itemStart, params, "amplitude", amplitude) ||
-            !readEffectParameter(json, itemStart, params, "tilt", tilt))
+        if (!readEffectParameter(doc, itemNodeId, paramsId, "speed", speed) ||
+            !readEffectParameter(doc, itemNodeId, paramsId, "amplitude", amplitude) ||
+            !readEffectParameter(doc, itemNodeId, paramsId, "tilt", tilt))
             return false;
         if (item.effect == EffectKind::Zoom &&
-            (!readEffectParameter(json, itemStart, params, "phase", phase) ||
-             !readEffectParameter(json, itemStart, params, "base", base)))
+            (!readEffectParameter(doc, itemNodeId, paramsId, "phase", phase) ||
+             !readEffectParameter(doc, itemNodeId, paramsId, "base", base)))
             return false;
         if (item.effect == EffectKind::Shake &&
-            !readEffectParameter(json, itemStart, params, "fade", fade))
+            !readEffectParameter(doc, itemNodeId, paramsId, "fade", fade))
             return false;
         item.effectSpeed     = static_cast<float>(std::clamp(speed, static_cast<double>(def.minSpeed), static_cast<double>(def.maxSpeed)));
         item.effectAmplitude = static_cast<float>(std::clamp(amplitude, static_cast<double>(def.minAmp), static_cast<double>(def.maxAmp)));
@@ -767,24 +697,13 @@ bool parseSlotPostFxConfigImpl(
             ? tilt : std::clamp(tilt, 0.0, static_cast<double>(def.maxTilt)));
         item.effectFade      = static_cast<float>(std::max(fade, 0.0));
         if (item.effect == EffectKind::Zoom) {
-            JsonSpan mirror{};
-            if (!readEffectField(json, itemStart, params, "mirror", mirror))
+            u32 mirrorId = INVALID_U32;
+            if (!readEffectField(doc, itemNodeId, paramsId, "mirror", mirrorId))
                 return false;
-            if (mirror.found) {
-                MultiArray<char, 8> mirrorText;
-                u32 mirrorLength = 0;
-                if (!json.copySpan(
-                        mirror.start, mirror.end, mirrorText.data(),
-                        static_cast<u32>(mirrorText.size()), mirrorLength) ||
-                    mirrorLength >= mirrorText.size())
-                    return false;
-                mirrorText[mirrorLength] = '\0';
-                if (cstr_equal(mirrorText.data(), "true") ||
-                    cstr_equal(mirrorText.data(), "\"true\""))
-                    item.set_fx_flag(FX_FLAG_MIRROR, true);
-                else if (!cstr_equal(mirrorText.data(), "false") &&
-                         !cstr_equal(mirrorText.data(), "\"false\""))
-                    return false;
+            if (mirrorId != INVALID_U32) {
+                bool mv = false;
+                if (!doc.valueBool(mirrorId, mv)) return false;
+                item.set_fx_flag(FX_FLAG_MIRROR, mv);
             }
         }
         return true;
@@ -794,10 +713,10 @@ bool parseSlotPostFxConfigImpl(
         double fade = 0.0;
         bool hasParentFade = false;
         {
-            JsonSpan fadeSpan{};
-            readEffectField(json, itemStart, params, "fade", fadeSpan);
-            if (!fadeSpan.found) readEffectField(json, itemStart, params, "fadeMs", fadeSpan);
-            if (fadeSpan.found && readScalar(json, fadeSpan, fade)) hasParentFade = true;
+            u32 fadeId = INVALID_U32;
+            readEffectField(doc, itemNodeId, paramsId, "fade", fadeId);
+            if (fadeId == INVALID_U32) readEffectField(doc, itemNodeId, paramsId, "fadeMs", fadeId);
+            if (fadeId != INVALID_U32 && readScalar(doc, fadeId, fade)) hasParentFade = true;
         }
 
         const u32 canonHash = effect_catalog::fnv1a_canon_n(effectName.data(), effectNameLen);
@@ -807,7 +726,6 @@ bool parseSlotPostFxConfigImpl(
         const bool hasGlslCode = sc && (sc->glslFnLen > 0u || sc->graphId != 0u ||
             ((sc->flags & effect_registry::SCHEMA_FLAG_MULTI_PASS) != 0u && sc->passCount > 0u));
         if (!hasGlslCode || sc->algebraWord == 0ULL) {
-            // Disk .zip / .glsl not loaded yet -> record once for JS lazy fetch; keep canonHash in GpuFxEntry for auto-rebind!
             reg.record_missing(effectName.data(), canonHash);
             outExtFx = GpuFxEntry{};
             outExtFx.effectHash = canonHash;
@@ -824,15 +742,14 @@ bool parseSlotPostFxConfigImpl(
             auto& arena = *fxArena;
             instSlot = arena.instantiate_from_schema(schemaId);
             if (instSlot != 0xFFFFu) {
-                parseExternalEffectFields(json, itemStart, itemEnd, schemaId, instSlot, arena, 0xFFu);
-                if (params.found) {
-                    parseExternalEffectFields(json, params.start, params.end, schemaId, instSlot, arena, 0xFFu);
+                parseExternalEffectFields(doc, itemNodeId, schemaId, instSlot, arena, 0xFFu);
+                if (paramsId != INVALID_U32) {
+                    parseExternalEffectFields(doc, paramsId, schemaId, instSlot, arena, 0xFFu);
                 }
-                // Anonymous JSON-A "inlines" group array (supports both clean {"layer":"..."} and legacy {"rain-trail":false})
-                JsonSpan inlinesSpan{};
-                if (readEffectField(json, itemStart, params, "inlines", inlinesSpan) &&
-                    inlinesSpan.found && json.isArray(inlinesSpan.start, inlinesSpan.end)) {
-                    parseExternalInlines(json, inlinesSpan.start, inlinesSpan.end, schemaId, instSlot, hasParentFade, fade, arena);
+                u32 inlinesId = INVALID_U32;
+                if (readEffectField(doc, itemNodeId, paramsId, "inlines", inlinesId) &&
+                    inlinesId != INVALID_U32 && doc.isArray(inlinesId)) {
+                    parseExternalInlines(doc, inlinesId, schemaId, instSlot, hasParentFade, fade, arena);
                 }
                 const auto& fxItem = arena.item(instSlot);
                 blockRegOff     = fxItem.roff();
@@ -841,7 +758,6 @@ bool parseSlotPostFxConfigImpl(
         }
         item.effectFade = static_cast<float>(std::clamp(fade, 0.0, MAX_EFFECT_FADE_MS));
         item.effectIntensity = 1.0f;
-        // Single Cold-Path Admission: bake validated GpuFxEntry ONCE (ZERO float->u16 smuggling, ZERO Hot-Path lookup!)
         const u64 abi = effect_algebra::abi_bits(sc->algebraWord);
         const u8 stageOrd = (abi == effect_algebra::ABI_UV) ? 0u
                           : ((abi & effect_algebra::ABI_GEOM) ? 3u
@@ -868,10 +784,10 @@ bool parseSlotPostFxConfigImpl(
         double speed     = static_cast<double>(def.speed);
         double intensity = static_cast<double>(def.amplitude);
         double fade      = static_cast<double>(def.fade);
-        readEffectParameter(json, itemStart, params, "speed", speed);
-        readEffectParameter(json, itemStart, params, "intensity", intensity);
-        readEffectParameter(json, itemStart, params, "fade", fade);
-        readEffectParameter(json, itemStart, params, "fadeMs", fade);
+        readEffectParameter(doc, itemNodeId, paramsId, "speed", speed);
+        readEffectParameter(doc, itemNodeId, paramsId, "intensity", intensity);
+        readEffectParameter(doc, itemNodeId, paramsId, "fade", fade);
+        readEffectParameter(doc, itemNodeId, paramsId, "fadeMs", fade);
         item.effectSpeed      = static_cast<float>(std::clamp(speed, static_cast<double>(def.minSpeed), static_cast<double>(def.maxSpeed)));
         item.effectIntensity  = static_cast<float>(std::clamp(intensity, static_cast<double>(def.minAmp), static_cast<double>(def.maxAmp)));
         item.effectFade       = static_cast<float>(std::clamp(fade, 0.0, MAX_EFFECT_FADE_MS));
@@ -882,42 +798,79 @@ bool parseSlotPostFxConfigImpl(
     }
 
     double radius = 0.0;
-    JsonSpan radiusValue{};
-    radiusValue.found = json.field(itemStart, "radius", radiusValue.start, radiusValue.end);
-    if (!radiusValue.found)
-        radiusValue.found = json.field(itemStart, "blurRadius", radiusValue.start, radiusValue.end);
-    if (params.found && !radiusValue.found) {
-        radiusValue.found = json.field(params.start, "radius", radiusValue.start, radiusValue.end);
-        if (!radiusValue.found)
-            radiusValue.found = json.field(params.start, "blurRadius", radiusValue.start, radiusValue.end);
+    u32 radiusId = INVALID_U32;
+    if (!doc.field(itemNodeId, "radius", radiusId))
+        (void)doc.field(itemNodeId, "blurRadius", radiusId);
+    if (paramsId != INVALID_U32 && radiusId == INVALID_U32) {
+        if (!doc.field(paramsId, "radius", radiusId))
+            (void)doc.field(paramsId, "blurRadius", radiusId);
     }
-    if (!radiusValue.found || !readScalar(json, radiusValue, radius) ||
+    if (radiusId == INVALID_U32 || !readScalar(doc, radiusId, radius) ||
         radius <= 0.0 || radius > MAX_BLUR_RADIUS)
         return false;
     item.effectRadius = static_cast<float>(radius);
 
     double intensity = 1.0;
-    JsonSpan intensityValue{};
-    intensityValue.found = json.field(itemStart, "intensity", intensityValue.start, intensityValue.end);
-    if (params.found && !intensityValue.found)
-        intensityValue.found = json.field(params.start, "intensity", intensityValue.start, intensityValue.end);
-    if (intensityValue.found && (!readScalar(json, intensityValue, intensity) || intensity < 0.0 || intensity > 16.0))
+    u32 intensityId = INVALID_U32;
+    (void)doc.field(itemNodeId, "intensity", intensityId);
+    if (paramsId != INVALID_U32 && intensityId == INVALID_U32)
+        (void)doc.field(paramsId, "intensity", intensityId);
+    if (intensityId != INVALID_U32 && (!readScalar(doc, intensityId, intensity) || intensity < 0.0 || intensity > 16.0))
         return false;
     item.effectIntensity = static_cast<float>(intensity);
     return true;
 }
 
 bool parseSlotPostFxConfig(
-    const project::JsonReader& json,
-    u32 itemStart,
-    u32 itemEnd,
+    const lang::DocArena& doc,
+    u32 itemNodeId,
     MediaType mediaType,
     const char* filterCStr,
     FxComp& item,
     GpuFxEntry& outExtFx,
     effect_catalog::FxArena& fxArena
 ) {
-    return parseSlotPostFxConfigImpl<true>(json, itemStart, itemEnd, mediaType, filterCStr, item, outExtFx, &fxArena);
+    return parseSlotPostFxConfigImpl<true>(doc, itemNodeId, mediaType, filterCStr, item, outExtFx, &fxArena);
+}
+
+// Convert a single internal catalog entry (fx_defaults_json) to binary DocArena for thumbnail preview
+u32 manifest_entry_to_doc(const manifest::ManifestJson& mj, u32 s, u32 e, lang::DocArena& outDoc) noexcept {
+    if (mj.isObject(s, e)) {
+        const u32 obj = outDoc.make_object();
+        u32 cur = s + 1u, ks = 0u, ke = 0u, vs = 0u, ve = 0u;
+        MultiArray<char, 64> kb{};
+        while (mj.nextObjectField(cur, e, ks, ke, vs, ve)) {
+            u32 kl = 0u;
+            if (!mj.readStringValue(ks, ke, kb.data(), static_cast<u32>(kb.size()), kl)) continue;
+            outDoc.set_field(obj, StringSpan{kb.data(), kl}, manifest_entry_to_doc(mj, vs, ve, outDoc));
+        }
+        return obj;
+    }
+    if (mj.isArray(s, e)) {
+        const u32 arr = outDoc.make_array();
+        u32 cur = s + 1u, vs = 0u, ve = 0u;
+        while (mj.nextArrayValue(cur, e, vs, ve)) {
+            outDoc.push_elem(arr, manifest_entry_to_doc(mj, vs, ve, outDoc));
+        }
+        return arr;
+    }
+    double num = 0.0;
+    if (mj.valueNumber(s, e, num) && std::isfinite(num)) {
+        return outDoc.make_number(num);
+    }
+    MultiArray<char, 256> buf{};
+    u32 len = 0u;
+    if (mj.readStringValue(s, e, buf.data(), static_cast<u32>(buf.size()), len)) {
+        return outDoc.make_string(StringSpan{buf.data(), len});
+    }
+    if (mj.copySpan(s, e, buf.data(), static_cast<u32>(buf.size()), len)) {
+        buf[len] = '\0';
+        if (cstr_iequal(buf.data(), "true")) return outDoc.make_bool(true);
+        if (cstr_iequal(buf.data(), "false")) return outDoc.make_bool(false);
+        if (cstr_iequal(buf.data(), "null")) return outDoc.make_null();
+        return outDoc.make_string(StringSpan{buf.data(), len});
+    }
+    return outDoc.make_null();
 }
 
 void bakeSlotPostFxMetadata(
@@ -1779,7 +1732,7 @@ void Timeline<Mask>::begin_slot_stage(
 template <typename Mask>
 RuntimeLoadStatus Timeline<Mask>::stage_slot_fx(
     u32 slot, MediaType type, double startMs, double endMs, i32 zIndex, u32 resourceId,
-    const project::JsonReader& json, u32 itemStart, u32 itemEnd,
+    const lang::DocArena& doc, u32 itemNodeId,
     const char* filterCStr,
     bool isStandaloneEffect,
     i32 orderKey,
@@ -1804,7 +1757,7 @@ RuntimeLoadStatus Timeline<Mask>::stage_slot_fx(
 
     auto& fxArena = active_fx_arena();
     GpuFxEntry extFx{};
-    if (!parseSlotPostFxConfig(json, itemStart, itemEnd, type, filterCStr, it, extFx, fxArena)) {
+    if (!parseSlotPostFxConfig(doc, itemNodeId, type, filterCStr, it, extFx, fxArena)) {
         it = {};
         return RUNTIME_LOAD_UNSUPPORTED_FEATURE;
     }
@@ -3405,65 +3358,54 @@ bool build_standalone_effect_frame(
 
     u32 defsLen = 0u;
     const char* defsJson = effect_algebra::fx_defaults_json(&defsLen);
-    MultiArray<char, 192> fallbackBuf{};
-    const char* jsonSrc = defsJson;
-    u32 jsonLen = defsLen;
     u32 itemS = 0u, itemE = 0u;
+    u32 effectIdLen = 0u;
+    for (u32 i = 0u; i < 128u && effectId[i] != '\0'; ++i) effectIdLen = i + 1u;
 
-    project::JsonReader defsReader(defsJson, defsLen);
+    manifest::ManifestJson defsReader(defsJson, defsLen);
     const bool defsValid = (defsJson != nullptr && defsLen >= 2u && defsReader.isObjectDocument());
     bool foundItem = defsValid && defsReader.field(0u, effectId, itemS, itemE);
     if (!foundItem && defsValid) {
         const auto& reg = effect_registry::EffectRegistry::instance();
-        const u16 sid = reg.find_by_hash(effect_catalog::fnv1a_canon_span(StringSpan::from_cstr(effectId)));
+        const u16 sid = reg.find_by_hash(effect_catalog::fnv1a_canon_n(effectId, effectIdLen));
         const char* canonName = (sid != 0u) ? reg.schema_name(sid) : nullptr;
         if (canonName && canonName[0]) {
             foundItem = defsReader.field(0u, canonName, itemS, itemE);
         }
     }
 
-    project::JsonReader fallbackReader(nullptr, 0u);
-    const project::JsonReader* jrPtr = &defsReader;
-    if (!foundItem) {
-        const int n = std::snprintf(
-            fallbackBuf.data(), fallbackBuf.size(),
-            "{\"type\":\"effect\",\"effect\":\"%s\"}", effectId);
-        if (n <= 0 || static_cast<usize>(n) >= fallbackBuf.size()) return false;
-        jsonSrc = fallbackBuf.data();
-        jsonLen = static_cast<u32>(n);
-        fallbackReader = project::JsonReader(jsonSrc, jsonLen);
-        if (!fallbackReader.isObjectDocument()) return false;
-        itemS = 0u;
-        itemE = jsonLen;
-        jrPtr = &fallbackReader;
+    lang::DocArena previewDoc{};
+    u32 itemNodeId = INVALID_U32;
+    if (foundItem) {
+        itemNodeId = manifest_entry_to_doc(defsReader, itemS, itemE, previewDoc);
+    } else {
+        itemNodeId = previewDoc.make_object();
+        previewDoc.set_field_str(itemNodeId, StringSpan{"type", 4u}, StringSpan{"effect", 6u});
+        previewDoc.set_field_str(itemNodeId, StringSpan{"effect", 6u}, StringSpan{effectId, effectIdLen});
     }
-    const project::JsonReader& jr = *jrPtr;
+    if (!previewDoc.isObject(itemNodeId)) return false;
 
-    u32 typeS = 0u, typeE = 0u;
-    if (jr.field(itemS, "type", typeS, typeE)) {
+    u32 typeId = INVALID_U32;
+    if (previewDoc.field(itemNodeId, "type", typeId)) {
         MultiArray<char, 32> typeBuf{};
-        if (jr.readStringValue(typeS, typeE, typeBuf.data(), static_cast<u32>(typeBuf.size())) &&
+        if (previewDoc.readStringValue(typeId, typeBuf.data(), static_cast<u32>(typeBuf.size())) &&
             cstr_iequal(typeBuf.data(), "background")) {
-            u32 colsS = 0u, colsE = 0u;
-            if (jr.field(itemS, "colors", colsS, colsE) && jr.isArray(colsS, colsE)) {
-                u32 count = 0u;
-                {
-                    u32 p = colsS + 1u, vs = 0u, ve = 0u;
-                    while (jr.nextArrayValue(p, colsE, vs, ve)) ++count;
-                }
+            u32 colsId = INVALID_U32;
+            if (previewDoc.field(itemNodeId, "colors", colsId) && previewDoc.isArray(colsId)) {
+                const u32 count = previewDoc.child_count(colsId);
                 if (count > 0u) {
                     const u32 targetIdx = hitIdx % count;
-                    u32 p = colsS + 1u, vs = 0u, ve = 0u, idx = 0u;
-                    while (jr.nextArrayValue(p, colsE, vs, ve)) {
+                    u32 cur = previewDoc.first_elem(colsId), elemId = INVALID_U32, idx = 0u;
+                    while (previewDoc.nextArrayValue(cur, elemId)) {
                         if (idx == targetIdx) {
-                            u32 cs = 0u, ce = 0u;
-                            if (!jr.field(vs, "background-color", cs, ce)) {
-                                jr.field(vs, "color", cs, ce);
+                            u32 colId = INVALID_U32;
+                            if (!previewDoc.field(elemId, "background-color", colId)) {
+                                (void)previewDoc.field(elemId, "color", colId);
                             }
-                            if (cs < ce) {
+                            if (colId != INVALID_U32) {
                                 MultiArray<char, 64> colBuf{};
                                 u32 colLen = 0u;
-                                if (jr.readStringValue(cs, ce, colBuf.data(), static_cast<u32>(colBuf.size()), colLen)) {
+                                if (previewDoc.readStringValue(colId, colBuf.data(), static_cast<u32>(colBuf.size()), colLen)) {
                                     (void)parse_cold_json_color_f32<false>(
                                         StringSpan{colBuf.data(), colLen}, "bg.color", outBgRgba.data());
                                 }
@@ -3486,7 +3428,7 @@ bool build_standalone_effect_frame(
     meta.active  = 1u;
     meta.zIndex  = 0;
     meta.set_fx_flag(FX_FLAG_STANDALONE_EFFECT, true);
-    if (!parseSlotPostFxConfigImpl<false>(jr, itemS, itemE, MediaType::Video, nullptr, meta, extFx, nullptr)) {
+    if (!parseSlotPostFxConfigImpl<false>(previewDoc, itemNodeId, MediaType::Video, nullptr, meta, extFx, nullptr)) {
         return false;
     }
     if (meta.effect == EffectKind::External && extFx.schemaId == 0u) {

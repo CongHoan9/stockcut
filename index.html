@@ -9,14 +9,14 @@
     <link href="data:," rel="icon"/>
     <!-- Reload Shield: Chống tự động reload khi lưu file project/lyrics trên mọi môi trường -->
     <script src="js/reload-shield.js"></script>
-    <link rel="preload" href="js/stockcut.wasm?v=20261216_v1" as="fetch" crossorigin="anonymous"/>
-    <link rel="preload" href="js/stockcut_runtime.js?v=20261216_v1" as="script"/>
-    <link rel="preload" href="js/render-worker.js?v=20261216_v1" as="script"/>
+    <link rel="preload" href="js/stockcut.wasm?v=20261221_v1" as="fetch" crossorigin="anonymous"/>
+    <link rel="preload" href="js/stockcut_runtime.js?v=20261221_v1" as="script"/>
+    <link rel="preload" href="js/render-worker.js?v=20261221_v1" as="script"/>
     <!-- T=0 Async Pre-Flight: compile stockcut.wasm ONCE (shared Module for Main + Worker) + parallel bootstrap/fonts/effects I/O BEFORE defer scripts finish -->
     <script>
     (function (w) {
         'use strict';
-        var V = '20261216_v1';
+        var V = '20261221_v1';
         var wasmUrl = 'js/stockcut.wasm?v=' + V;
         var isStatic = (w.STOCKCUT_STATIC_ONLY === true) || (w.location && w.location.protocol === 'file:');
         var compileSharedWasm = function () {
@@ -1313,8 +1313,11 @@
 </button>
 <!-- Col 3: 1fr - Vùng trống co giãn tạo khoảng cách đẩy thời gian sang lề phải -->
 <div aria-hidden="true" class="editor-header-spacer"></div>
-<!-- Col 4: max-content - Runtime ms & Status text -->
+<!-- Col 4: max-content - Runtime ms, .STK export & Status text -->
 <div class="editor-header-right">
+<button class="editor-tab-btn dock-sub-btn" id="open-stk-btn" title="Open .stk project archive" type="button">OPEN .STK</button>
+<button class="editor-tab-btn dock-sub-btn" id="export-stk-btn" title="Export single-file .stk archive" type="button">EXPORT .STK</button>
+<input accept=".stk,.html" id="open-stk-input" style="display:none" type="file"/>
 <span class="header-time-chip" id="time-display">0 ms</span>
 <span class="header-status-text" id="status-text" style="display:none;">Ready</span>
 </div>
@@ -1336,13 +1339,14 @@
 </div>
 </div>
 </div>
-<!-- Hàng 2: Các nút tab Config | Template | Timeline | Style -->
+<!-- Hàng 2: 5 Web-Native Tabs: config.html | timeline.html | style.css | main.js | shader.glsl -->
 <div class="editor-tabs-row dock-tabs-row">
 <div class="tab-nav editor-tabs-nav dock-tabs-nav" role="tablist">
-<button aria-selected="false" class="tab-btn editor-tab-btn dock-sub-btn" data-json-tab="config" role="tab" type="button">Config</button>
-<button aria-selected="false" class="tab-btn editor-tab-btn dock-sub-btn" data-json-tab="controls" role="tab" type="button">Controls</button>
-<button aria-selected="true" class="tab-btn editor-tab-btn active dock-sub-btn" data-json-tab="timeline" role="tab" type="button">Timeline</button>
-<button aria-selected="false" class="tab-btn editor-tab-btn dock-sub-btn" data-json-tab="style" role="tab" type="button">Style</button>
+<button aria-selected="false" class="tab-btn editor-tab-btn dock-sub-btn" data-code-tab="config" role="tab" type="button">CONFIG.HTML</button>
+<button aria-selected="true" class="tab-btn editor-tab-btn active dock-sub-btn" data-code-tab="timeline" role="tab" type="button">TIMELINE.HTML</button>
+<button aria-selected="false" class="tab-btn editor-tab-btn dock-sub-btn" data-code-tab="style" role="tab" type="button">STYLE.CSS</button>
+<button aria-selected="false" class="tab-btn editor-tab-btn dock-sub-btn" data-code-tab="js" role="tab" type="button">MAIN.JS</button>
+<button aria-selected="false" class="tab-btn editor-tab-btn dock-sub-btn" data-code-tab="shader" role="tab" type="button">SHADER.GLSL</button>
 </div>
 </div>
 </div>
@@ -1351,7 +1355,7 @@
 <div class="json-gutter-folds" id="json-gutter-folds"><div class="json-gutter-track" id="json-gutter-folds-track"></div></div>
 <div class="json-code-col" id="json-code-col">
 <pre aria-hidden="true" class="json-hl-backdrop"></pre>
-<textarea class="json-hl-textarea" id="json-editor" placeholder="JSON content will be displayed here..." spellcheck="false" wrap="off"></textarea>
+<textarea class="json-hl-textarea" id="json-editor" placeholder="HTML / CSS / JS / GLSL source..." spellcheck="false" wrap="off"></textarea>
 </div>
 </div>
 </div>
@@ -1432,36 +1436,36 @@
 <canvas id="export-canvas"></canvas>
 <!-- JS: engine (không phụ thuộc UI, không chặn CDN ngoài) -->
 <!-- JS: nền tảng ứng dụng & Quản lý tài nguyên tập trung (Parallel download + strict ordered defer execution) -->
-<script defer src="js/resource-system.js?v=20261216_v2"></script> <!-- Trung tâm quản lý tài nguyên toàn hệ thống (Zero-Preload / Unified .stockcut Profile) -->
-<script defer src="js/ui.js?v=20261202_v2"></script> <!-- tham chiếu DOM -->
+<script defer src="js/resource-system.js?v=20261221_v1"></script> <!-- Trung tâm quản lý tài nguyên toàn hệ thống (Zero-Preload / Unified .stockcut Profile) -->
+<script defer src="js/ui.js?v=20261221_v1"></script> <!-- tham chiếu DOM -->
 <script defer src="js/templates.js?v=20261201_v4"></script> <!-- Template engine (.hbs, zero CDN block) -->
-<script defer src="js/state.js?v=20261125_v3"></script> <!-- trạng thái dùng chung -->
+<script defer src="js/state.js?v=20261221_v1"></script> <!-- trạng thái dùng chung -->
 <script defer src="js/session-db.js?v=20261202_v2"></script> <!-- IndexedDB: .stockcut profile mirror, user_vault & cache audio -->
-<script defer src="js/stockcut_runtime.js?v=20261216_v1"></script> <!-- Emscripten Stockcut Runtime Factory -->
+<script defer src="js/stockcut_runtime.js?v=20261221_v1"></script> <!-- Emscripten Stockcut Runtime Factory -->
 <script defer src="js/native-abi.js?v=20261201_v3"></script> <!-- Versioned native memory contract -->
-<script defer src="js/engine-kernel.js?v=20261202_v3"></script> <!-- Single Isomorphic WASM Kernel (Main & Worker shared logic) -->
-<script defer src="js/wasm-bridge.js?v=20261216_v2"></script> <!-- WebAssembly browser adapter -->
-<script defer src="js/fonts.js?v=20261216_v1"></script> <!-- tải font metadata-first + danh sách font -->
-<script defer src="js/render-config.js?v=20261106_v6"></script> <!-- tính renderConfig từ config (Unified Quality & Layout Module) -->
+<script defer src="js/engine-kernel.js?v=20261221_v1"></script> <!-- Single Isomorphic WASM Kernel (Main & Worker shared logic) -->
+<script defer src="js/wasm-bridge.js?v=20261221_v1"></script> <!-- WebAssembly browser adapter -->
+<script defer src="js/fonts.js?v=20261221_v1"></script> <!-- tải font metadata-first + danh sách font -->
+<script defer src="js/render-config.js?v=20261221_v1"></script> <!-- tính renderConfig từ config (Unified Quality & Layout Module) -->
 <script defer src="js/shared-channel.js?v=20261201_v3"></script> <!-- Zero-Allocation Lock-Free Atomic Seqlock Control Mailbox -->
-<script defer src="js/canvas-compositor.js?v=20261216_v1"></script> <!-- Native Canvas Compositor Engine (Unified ImageBitmap VSync) -->
+<script defer src="js/canvas-compositor.js?v=20261221_v1"></script> <!-- Native Canvas Compositor Engine (Unified ImageBitmap VSync) -->
 <script defer src="js/engine-client.js?v=20261202_v3"></script> <!-- Single Unified Engine Contract (WorkerTransport & InlineTransport) -->
-<script defer src="js/timeline-engine.js?v=20261216_v1"></script> <!-- Timeline engine (đọc/ghi state) -->
+<script defer src="js/timeline-engine.js?v=20261221_v1"></script> <!-- Timeline engine (đọc/ghi state) -->
 <!-- JS: tính năng -->
 <script defer src="js/clock.js?v=20261129_v8"></script> <!-- đồng hồ ảo + thanh phát -->
 <script defer src="js/preview.js?v=20261129_v8"></script> <!-- vẽ 1 khung preview -->
-<script defer src="js/viewport.js?v=20261129_v4"></script> <!-- kích thước khung + fullscreen -->
+<script defer src="js/viewport.js?v=20261221_v1"></script> <!-- kích thước khung + fullscreen -->
 <script defer src="js/selection-tool.js?v=20261202_v3"></script> <!-- Chế độ con trỏ chuột Pointer / Marquee Selection & Outline -->
 <script defer src="js/waveform.js?v=20261201_v3"></script> <!-- sóng âm, zoom, tua -->
 <script defer src="js/debug-inspector.js?v=20261202_v3"></script> <!-- Bảng điều khiển debug Stockfish -->
-<script defer src="js/wiki-drawer.js?v=20261204_v1"></script> <!-- Ngăn kéo Wiki tra cứu JSON từ Header -->
-<script defer src="js/tabs.js?v=20261216_v2"></script> <!-- tab Font/Effect (Virtualized 10,000+ catalog) -->
-<script defer src="js/editor.js?v=20261216_v2"></script> <!-- JSON editor + Ctrl+S -->
-<script defer src="js/ai-lyrics.js?v=20261118_v2"></script> <!-- AI tách vocal & sinh lyrics -->
+<script defer src="js/wiki-drawer.js?v=20261221_v1"></script> <!-- Ngăn kéo Wiki tra cứu Web-Native từ Header -->
+<script defer src="js/tabs.js?v=20261221_v1"></script> <!-- tab Font/Effect (Virtualized 10,000+ catalog) -->
+<script defer src="js/editor.js?v=20261221_v1"></script> <!-- O(Delta) Web-Native IDE Editor + Ctrl+S -->
+<script defer src="js/ai-lyrics.js?v=20261221_v1"></script> <!-- AI tách vocal & sinh lyrics -->
 <script defer src="js/export.js?v=20261201_v3"></script> <!-- xuất video (Mediabunny lazy on-demand) -->
-<script defer src="js/media-drawer.js?v=20261216_v2"></script> <!-- kho tài nguyên media (video, image, audio — VirtualGrid) -->
+<script defer src="js/media-drawer.js?v=20261221_v1"></script> <!-- kho tài nguyên media (video, image, audio — VirtualGrid) -->
 <script defer src="js/style-drawer.js?v=20261029_v1"></script> <!-- drawer Font / Effect -->
 <script defer src="js/llm-chat.js?v=20261029_v1"></script> <!-- chat AI qua LLM WASM riêng -->
-<script defer src="js/project.js?v=20261216_v2"></script> <!-- mở dự án + khôi phục phiên (khởi động) -->
+<script defer src="js/project.js?v=20261221_v1"></script> <!-- mở dự án + khôi phục phiên (khởi động) -->
 </body>
 </html>

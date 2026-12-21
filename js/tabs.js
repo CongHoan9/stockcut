@@ -565,27 +565,31 @@ function addEffectToTimeline(eff, elItem) {
     const start = curMs;
     const end = curMs + 1000;
     const newEffect = eff.create(start, end);
-    const rawTimeline = (typeof window.getProjectTabData === 'function')
-        ? window.getProjectTabData('timeline')
-        : (state && Array.isArray(state.timeline) ? state.timeline : []);
-    const timelineList = Array.isArray(rawTimeline) ? [...rawTimeline] : [];
-    let insertIdx = timelineList.length;
-    for (let i = 0; i < timelineList.length; i++) {
-        const it = timelineList[i];
-        const s = (it && typeof it.start === 'number') ? it.start : 0;
-        if (s > start) {
-            insertIdx = i;
-            break;
+    const escAttr = (v) => String(v).replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+    const isBg = String(newEffect.type || '').toLowerCase() === 'background';
+    const attrs = [];
+    if (!isBg && newEffect.effect) attrs.push(`use="${escAttr(newEffect.effect)}"`);
+    attrs.push(`start="${start}"`, `end="${end}"`);
+    const skipKeys = new Set(['type', 'effect', 'start', 'end', 'params', 'inlines']);
+    for (const [k, v] of Object.entries(newEffect)) {
+        if (skipKeys.has(k) || v === undefined || v === null || typeof v === 'object') continue;
+        attrs.push(`${k}="${escAttr(v)}"`);
+    }
+    if (newEffect.params && typeof newEffect.params === 'object') {
+        for (const [k, v] of Object.entries(newEffect.params)) {
+            if (v === undefined || v === null || typeof v === 'object') continue;
+            attrs.push(`${k}="${escAttr(v)}"`);
         }
     }
-    timelineList.splice(insertIdx, 0, newEffect);
+    const snippet = isBg
+        ? `<background ${attrs.join(' ')}></background>`
+        : `<effect ${attrs.join(' ')}></effect>`;
     const targetSnippet = newEffect.effect
-        ? `"effect": "${newEffect.effect}"`
-        : (newEffect.source === 'bass' ? `"source": "bass"` : `"type": "${newEffect.type}"`);
-    if (typeof window.updateProjectTabData === 'function') {
-        window.updateProjectTabData('timeline', timelineList, {
+        ? `use="${newEffect.effect}"`
+        : (newEffect.source === 'bass' ? `source="bass"` : `<background`);
+    if (typeof window.appendToTimelineHtml === 'function') {
+        window.appendToTimelineHtml(snippet, {
             highlightSnippet: targetSnippet,
-            startMs: start,
             focusEditor: false
         });
     }

@@ -626,16 +626,16 @@
                         if (this._pendingAssetUrls) {
                             this.worker.postMessage({ type: 'SYNC_ASSET_URLS', ...this._pendingAssetUrls });
                         }
-                        if (this._pendingProjectJson) {
-                            const pj = this._pendingProjectJson;
-                            this._pendingProjectJson = null;
-                            this.worker.postMessage({ type: 'SET_PROJECT_JSON', ...pj });
+                        if (this._pendingProjectSource) {
+                            const ps = this._pendingProjectSource;
+                            this._pendingProjectSource = null;
+                            this.worker.postMessage({ type: 'SET_PROJECT_SOURCE', ...ps });
                             if (!this._pendingRender) {
                                 const playing = !!(global.state && global.state.isPlaying);
                                 this.renderFrame(
                                     NativeResourceAdapter.lastNowMs || 0,
-                                    this.lastW || pj.stageW || 1920,
-                                    this.lastH || pj.stageH || 1080,
+                                    this.lastW || ps.stageW || 1920,
+                                    this.lastH || ps.stageH || 1080,
                                     0, 0, 0, 0, 1, playing, false
                                 );
                             }
@@ -749,7 +749,7 @@
         _pendingFxGlsl: [],
         _pendingFxZip: [],
         _pendingAssetUrls: null,
-        _pendingProjectJson: null,
+        _pendingProjectSource: null,
         _pendingMusicScript: null,
         _pendingRender: null,
         loadFontManifest(jsonText) {
@@ -801,8 +801,8 @@
             if (!this.enabled || !this.worker || !this.ready) return;
             this.worker.postMessage({ type: 'SYNC_ASSET_URLS', ...this._pendingAssetUrls });
         },
-        setProjectJson(jsonStringOrBytes, stageW = 1920, stageH = 1080, projectCtx = null) {
-            if (!jsonStringOrBytes) return;
+        setProjectSource(sourceStringOrBytes, stageW = 1920, stageH = 1080, projectCtx = null) {
+            if (!sourceStringOrBytes) return;
             if (!this.worker && !this.failed) {
                 ensureWorkerCanvas(stageW, stageH);
             }
@@ -821,17 +821,17 @@
                 this._pendingAssetUrls && this._pendingAssetUrls.assetFiles ? this._pendingAssetUrls.assetFiles : {},
                 projectCtx && projectCtx.assetFiles ? projectCtx.assetFiles : {}
             );
-            const isBytes = (jsonStringOrBytes instanceof Uint8Array);
+            const isBytes = (sourceStringOrBytes instanceof Uint8Array);
             const payload = isBytes
-                ? { jsonBytes: jsonStringOrBytes, stageW, stageH, baseUrl, rootPath, workspaceRoot, assetMap, assetFiles }
-                : { jsonString: jsonStringOrBytes, stageW, stageH, baseUrl, rootPath, workspaceRoot, assetMap, assetFiles };
+                ? { sourceBytes: sourceStringOrBytes, stageW, stageH, baseUrl, rootPath, workspaceRoot, assetMap, assetFiles }
+                : { sourceString: sourceStringOrBytes, stageW, stageH, baseUrl, rootPath, workspaceRoot, assetMap, assetFiles };
             if (!this.enabled || !this.worker || !this.ready) {
-                this._pendingProjectJson = payload;
+                this._pendingProjectSource = payload;
                 return;
             }
-            this._pendingProjectJson = null;
+            this._pendingProjectSource = null;
             this.worker.postMessage({
-                type: 'SET_PROJECT_JSON',
+                type: 'SET_PROJECT_SOURCE',
                 ...payload
             });
         },
@@ -1007,7 +1007,7 @@
             }, [lvlCopy.buffer, hitCopy.buffer]);
         },
         resetProject() {
-            this._pendingProjectJson = null;
+            this._pendingProjectSource = null;
             this._pendingMusicScript = null;
             this._pendingAssetUrls = null;
             this._pendingAnchor = null;
@@ -1301,8 +1301,8 @@
         registerExternalEffectZip(canonicalName, aliasName, zipBytes) {
             WorkerPresenter.registerExternalEffectZip(canonicalName, aliasName, zipBytes);
         },
-        setProjectJson(jsonString, stageW = 1920, stageH = 1080, projectCtx = null) {
-            WorkerPresenter.setProjectJson(jsonString, stageW, stageH, projectCtx);
+        setProjectSource(sourceStringOrBytes, stageW = 1920, stageH = 1080, projectCtx = null) {
+            WorkerPresenter.setProjectSource(sourceStringOrBytes, stageW, stageH, projectCtx);
         },
         setMusicScript(levels, hits, sampleCount, hopSec, durationMs) {
             WorkerPresenter.setMusicScript(levels, hits, sampleCount, hopSec, durationMs);

@@ -273,6 +273,7 @@ void FlowArena::begin_flow(
     fs.dirty         = 1u;
     fs.lastFlowSig   = ~0ULL;
     fs.lastActiveBB  = 0ULL;
+    fs.lastActiveMask.clear();
     fs.dynBegin      = INVALID_U32;
     fs.dynCap        = 0u;
     fs.fontFamily[0] = '\0';
@@ -529,10 +530,28 @@ u64 FlowArena::compute_paint_mask(u32 slot, double nowMs) const noexcept {
     const double relMs = nowMs - fs.parentStartMs;
     u64 mask = 0ULL;
     const SpanMeta* spans = spans_.data() + fs.spanBegin;
-    for (u32 i = 0u; i < fs.spanCount; ++i) {
+    const u32 lim = min<u32>(fs.spanCount, 64u);
+    for (u32 i = 0u; i < lim; ++i) {
         if (relMs >= static_cast<double>(spans[i].startRelMs) &&
             relMs <  static_cast<double>(spans[i].endRelMs)) {
             mask |= (1ULL << i);
+        }
+    }
+    return mask;
+}
+
+Mask<u64[4]> FlowArena::compute_paint_mask_256(u32 slot, double nowMs) const noexcept {
+    Mask<u64[4]> mask{};
+    if (!spans_.data() || slot >= slots_.capacity()) return mask;
+    const FlowSlot& fs = slots_[slot];
+    if (!fs.active || fs.spanCount == 0u) return mask;
+    const double relMs = nowMs - fs.parentStartMs;
+    const SpanMeta* spans = spans_.data() + fs.spanBegin;
+    const u32 lim = min<u32>(fs.spanCount, MAX_SPANS_PER_SLOT);
+    for (u32 i = 0u; i < lim; ++i) {
+        if (relMs >= static_cast<double>(spans[i].startRelMs) &&
+            relMs <  static_cast<double>(spans[i].endRelMs)) {
+            mask.set_bit(i);
         }
     }
     return mask;
@@ -744,18 +763,19 @@ u64 FlowArena::compute_state_hash(u32 slot, double nowMs, const TextBlock& paren
     const FlowSlot& fs = slots_[slot];
     if (!fs.active || fs.spanCount == 0u) return 0ULL;
 
-    const u64 paintBB = compute_paint_mask(slot, nowMs);
-    u64 flowBB = 0ULL;
-    u64 h = mix64(paintBB ^ (static_cast<u64>(fs.spanCount) * 0x517CC1B727220A95ULL));
+    const Mask<u64[4]> paintMask = compute_paint_mask_256(slot, nowMs);
+    Mask<u64[4]> flowMask{};
+    u64 h = mix64(paintMask.words[0] ^ paintMask.words[1] ^ paintMask.words[2] ^ paintMask.words[3] ^
+                  (static_cast<u64>(fs.spanCount) * 0x517CC1B727220A95ULL));
     const SpanMeta* spans = spans_.data() + fs.spanBegin;
     for (u32 i = 0u; i < fs.spanCount; ++i) {
         const SpanMeta& sp = spans[i];
         const float fw = eval_span_flow_weight(slot, i, nowMs, parentBlock, bass);
-        if (fw > 1e-4f) flowBB |= (1ULL << i);
+        if (fw > 1e-4f) flowMask.set_bit(i);
         if (fw > 1e-4f && fw < 0.9999f) {
             h ^= mix64((static_cast<u64>(i) << 32) ^ static_cast<u64>(static_cast<u32>(fw * 1024.0f + 0.5f)));
         }
-        if ((paintBB & (1ULL << i)) != 0ULL && ((sp.flags & SF_HAS_TRACK) != 0u || sp.spanTape != 0u)) {
+        if (paintMask.test_bit(i) && ((sp.flags & SF_HAS_TRACK) != 0u || sp.spanTape != 0u)) {
             SpanEval ev;
             eval_span_state(slot, i, nowMs, parentBlock, bass, ev);
             const u64 q0 = static_cast<u64>(static_cast<i32>(ev[1].y * 1024.0f)) |
@@ -768,7 +788,7 @@ u64 FlowArena::compute_state_hash(u32 slot, double nowMs, const TextBlock& paren
             h ^= mix64(q0 ^ (q1 * 0x9E3779B97F4A7C15ULL) ^ static_cast<u64>(i));
         }
     }
-    return h ^ mix64(flowBB * 0x9E3779B97F4A7C15ULL);
+    return h ^ mix64((flowMask.words[0] ^ (flowMask.words[1] * 3ULL) ^ (flowMask.words[2] * 5ULL) ^ (flowMask.words[3] * 7ULL)) * 0x9E3779B97F4A7C15ULL);
 }
 
 void FlowArena::invalidate_all() noexcept {
@@ -803,23 +823,25 @@ bool FlowArena::solve_flow(
     const float safeSx = (scaleX > 0.01f && std::isfinite(scaleX)) ? scaleX : 1.0f;
     const u32 curFontFiles = font::FontMap::instance().loadedFileCount();
 
-    // Compute per-span continuous flowWeight [0..1] + paintActive + deterministic flowSig
+    // Compute per-span continuous flowWeight [0..1] + paintActive + deterministic flowSig (256 spans!)
     MultiArray<float, MAX_SPANS_PER_SLOT> spanFlow{};
-    const u64 paintBB = compute_paint_mask(slot, nowMs);
-    u64 activeBB = 0ULL;
-    u64 flowPosBB = 0ULL;
+    const Mask<u64[4]> paintMask = compute_paint_mask_256(slot, nowMs);
+    Mask<u64[4]> activeMask{};
+    Mask<u64[4]> flowPosMask{};
     u64 flowSig = 0x243F6A8885A308D3ULL;
     for (u32 c = 0u; c < fs.spanCount; ++c) {
         const float fw = eval_span_flow_weight(slot, c, nowMs, parentBlock, bass);
         spanFlow[c] = fw;
-        const bool isPaint = (paintBB & (1ULL << c)) != 0ULL;
-        if (fw > 1e-4f) flowPosBB |= (1ULL << c);
-        if (fw > 1e-4f || isPaint) activeBB |= (1ULL << c);
+        const bool isPaint = paintMask.test_bit(c);
+        if (fw > 1e-4f) flowPosMask.set_bit(c);
+        if (fw > 1e-4f || isPaint) activeMask.set_bit(c);
         if (fw > 1e-4f && fw < 0.9999f) {
             flowSig ^= mix64((static_cast<u64>(c) << 32) | static_cast<u64>(static_cast<u32>(fw * 1024.0f + 0.5f)));
         }
     }
-    flowSig ^= mix64(activeBB ^ (flowPosBB * 0x517CC1B727220A95ULL));
+    for (u32 w = 0u; w < 4u; ++w) {
+        flowSig ^= mix64(activeMask.words[w] ^ (flowPosMask.words[w] * 0x517CC1B727220A95ULL) ^ (static_cast<u64>(w) << 56));
+    }
 
     // O(1) Cache Hit (0 ns reflow when flow weights & scale unchanged!)
     if (!fs.dirty &&
@@ -1043,7 +1065,7 @@ bool FlowArena::solve_flow(
                             static_cast<u16>(hg.atlasY),
                             static_cast<u16>(hg.atlasWidth),
                             static_cast<u16>(hg.atlasHeight),
-                            gCharIdx,
+                            FlowGlyph::pack_char_span(gCharIdx, ownerSpan),
                             FlowGlyph::pack_meta(0u, ownerSpan, fl)
                         };
                     }
@@ -1065,7 +1087,7 @@ bool FlowArena::solve_flow(
                                 grpBuf[grpGlyphCnt++] = FlowGlyph{
                                     0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
                                     0u, 0u, 0u, 0u,
-                                    globalCharIdx++,
+                                    FlowGlyph::pack_char_span(globalCharIdx++, static_cast<u8>(s)),
                                     FlowGlyph::pack_meta(0u, static_cast<u8>(s), GF_NL)
                                 };
                             }
@@ -1105,7 +1127,7 @@ bool FlowArena::solve_flow(
                             grpBuf[grpGlyphCnt++] = FlowGlyph{
                                 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
                                 0u, 0u, 0u, 0u,
-                                globalCharIdx++,
+                                FlowGlyph::pack_char_span(globalCharIdx++, static_cast<u8>(s)),
                                 FlowGlyph::pack_meta(0u, static_cast<u8>(s), GF_NL)
                             };
                             curChar = globalCharIdx;
@@ -1128,7 +1150,7 @@ bool FlowArena::solve_flow(
                             0u, 0u,
                             isSp ? static_cast<u16>(0u) : static_cast<u16>(gk.pxSize * 0.50f),
                             isSp ? static_cast<u16>(0u) : static_cast<u16>(gk.pxSize * 0.78f),
-                            curChar,
+                            FlowGlyph::pack_char_span(curChar, static_cast<u8>(s)),
                             FlowGlyph::pack_meta(0u, static_cast<u8>(s), fl)
                         };
                     }
@@ -1175,7 +1197,7 @@ bool FlowArena::solve_flow(
     const float wordGapPx = fs.wordGap * safeSx;
 
     for (u32 c = 0u; c < fs.spanCount; ++c) {
-        if ((activeBB & (1ULL << c)) == 0ULL) continue;
+        if (!activeMask.test_bit(c)) continue;
         const SpanMeta& sp = spans[c];
         for (u32 g = 0u; g < sp.glyphCount && flatCount < kMaxFlatGlyphs; ++g) {
             const u32 gIdx = sp.glyphBegin + g;
@@ -1189,7 +1211,8 @@ bool FlowArena::solve_flow(
         fs.resolvedBoxH      = (fs.flowFlags & FLOW_EXPLICIT_H) ? (fs.explicitH * safeSx) : 0.0f;
         fs.resolvedLineCount = 0u;
         fs.lastFlowSig       = flowSig;
-        fs.lastActiveBB      = activeBB;
+        fs.lastActiveBB      = activeMask.words[0];
+        fs.lastActiveMask    = activeMask;
         fs.lastScaleX        = safeSx;
         fs.lastFontFileCount = curFontFiles;
         fs.dirty             = 0u;
@@ -1498,7 +1521,8 @@ bool FlowArena::solve_flow(
     fs.resolvedBoxH      = resolvedBoxH;
     fs.resolvedLineCount = lineCount;
     fs.lastFlowSig       = flowSig;
-    fs.lastActiveBB      = activeBB;
+    fs.lastActiveBB      = activeMask.words[0];
+    fs.lastActiveMask    = activeMask;
     fs.lastScaleX        = safeSx;
     fs.lastFontFileCount = curFontFiles;
     fs.dirty             = 0u;
@@ -1577,10 +1601,10 @@ u32 FlowArena::emit_units(
                 const u8 fl = gl[i].flags();
                 if (!(fl & GF_VIS) || (fl & (GF_SPACE | GF_NL))) { ++i; continue; }
                 const u32 b = i;
-                const u16 cid = gl[i].charIdx;
+                const u16 cid = gl[i].char_index();
                 const u8  l0  = gl[i].line();
                 if (l0 != curLine) { curLine = l0; subInLine = 0u; }
-                while (i < rEnd && gl[i].charIdx == cid && (gl[i].flags() & GF_VIS) && !(gl[i].flags() & (GF_SPACE | GF_NL))) {
+                while (i < rEnd && gl[i].char_index() == cid && (gl[i].flags() & GF_VIS) && !(gl[i].flags() & (GF_SPACE | GF_NL))) {
                     ++i;
                 }
                 const float st = baseStartMs + static_cast<float>(localSub++) * staggerMs;

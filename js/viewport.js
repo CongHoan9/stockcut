@@ -41,27 +41,14 @@ function syncViewportToConfig() {
             window.WasmBridge.config.setDouble('viewport.zoom', typeof zoomPct === 'number' ? zoomPct : 100);
         }
     }
-    // 2. Đồng bộ vào hệ thống Tab JSON chuyên biệt (cập nhật fullProjectData.config, tabTextBuffers['config'], state.ram.projectJson)
-    if (typeof window.updateProjectTabData === 'function') {
-        window.updateProjectTabData('config', state.config, {
-            syncEngine: false,
-            focusEditor: false
-        });
-    } else {
-        if (state.ram && state.ram.projectJson) {
-            try {
-                const data = JSON.parse(state.ram.projectJson);
-                delete data.config.lyricSize;
-                data.config = state.config;
-                state.ram.projectJson = JSON.stringify(data, null, " ");
-            } catch (_) {}
-        }
-        if (typeof currentJsonTab !== 'undefined' && currentJsonTab === 'config' && window.UI && UI.jsonEditor) {
-            UI.jsonEditor.value = JSON.stringify(state.config, null, " ");
-        }
+    // 2. Sync viewport attributes cleanly into Web-Native config.html (ZERO JSON!)
+    if (typeof window.upsertConfigAttr === 'function') {
+        window.upsertConfigAttr('viewport-x', state.config.viewport.x, { syncEngine: false, focusEditor: false });
+        window.upsertConfigAttr('viewport-y', state.config.viewport.y, { syncEngine: false, focusEditor: false });
+        window.upsertConfigAttr('viewport-zoom', zoomPct, { syncEngine: false, focusEditor: false });
     }
-    if (typeof persistSessionProject === 'function' && state.sessionProjectName) {
-        persistSessionProject(state.sessionProjectName, state.ram.projectJson, state.ram.lyricsTxt);
+    if (typeof persistSessionProject === 'function' && state.sessionProjectName && state.ram) {
+        persistSessionProject(state.sessionProjectName, state.ram.tabs, state.ram.lyricsTxt);
     }
 }
 function restoreViewportFromConfig() {

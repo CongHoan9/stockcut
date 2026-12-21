@@ -16,7 +16,7 @@
 #include "manager.h"
 #include "position.h"
 #include "../group.h"
-#include "json.h"
+#include "lang/doc.h"
 #include "text/fmap.h"
 #include "text/flow.h"
 #include "text/preset.h"
@@ -81,8 +81,8 @@ namespace stockcut::timeline::project
             return make_media_type(name.data);
         }
 
-        // Quick scan: does an item JSON object declare per-unit rules (so flat Text enters FlowArena)?
-        [[nodiscard]] inline bool has_unit_rules(const JsonReader& json, u32 itemStart) noexcept {
+        // Quick scan: does an item object declare per-unit rules (so flat Text enters FlowArena)?
+        [[nodiscard]] inline bool has_unit_rules(const lang::DocArena& json, u32 itemStart) noexcept {
             u32 s = 0u, e = 0u;
             if (json.field(itemStart, "onEvalUnit", s, e) || json.field(itemStart, "onEmit", s, e) ||
                 json.field(itemStart, "unitEffects", s, e) || json.field(itemStart, "split", s, e)) {
@@ -90,7 +90,7 @@ namespace stockcut::timeline::project
             }
             u32 fxS = 0u, fxE = 0u;
             if (!json.field(itemStart, "effects", fxS, fxE) || !json.isArray(fxS, fxE)) return false;
-            u32 cur = fxS + 1u, elS = 0u, elE = 0u;
+            u32 cur = json.first_child(fxS), elS = 0u, elE = 0u;
             while (json.nextArrayValue(cur, fxE, elS, elE)) {
                 if (!json.isObject(elS, elE)) continue;
                 if (json.field(elS, "split", s, e) || json.field(elS, "when", s, e) ||
@@ -102,10 +102,8 @@ namespace stockcut::timeline::project
             return false;
         }
 
-        [[nodiscard]] inline u32 jsonContainerBodyStart(const JsonReader& json, u32 s, u32 e) noexcept {
-            const char* d = json.data();
-            while (s < e && curve::is_space_ch(d[s])) ++s;
-            return (s < e) ? (s + 1u) : e;
+        [[nodiscard]] inline u32 jsonContainerBodyStart(const lang::DocArena& doc, u32 s, u32 /*e*/) noexcept {
+            return doc.first_child(s);
         }
 
         // Scoped Declarative Curve Registry ("curves": { "name": "spec" }) with Lexical Inheritance
@@ -150,7 +148,7 @@ namespace stockcut::timeline::project
             }
 
             [[nodiscard]] inline u32 resolveField(
-                KfArena& arena, const JsonReader& json, u32 valStart, u32 valEnd
+                KfArena& arena, const lang::DocArena& json, u32 valStart, u32 valEnd
             ) const noexcept {
                 MultiArray<char, 512> specBuf{};
                 u32 specLen = 0u;
@@ -161,7 +159,7 @@ namespace stockcut::timeline::project
             }
 
             [[nodiscard]] inline bool load(
-                const JsonReader& json, u32 objStart, KfArena& arena
+                const lang::DocArena& json, u32 objStart, KfArena& arena
             ) noexcept {
                 u32 cs = 0u, ce = 0u;
                 if (!json.field(objStart, "curves", cs, ce)) return true;
@@ -222,7 +220,7 @@ namespace stockcut::timeline::project
         }
 
         [[nodiscard]] inline bool resolveTrackAtMs(
-            const JsonReader& json,
+            const lang::DocArena& json,
             u32 atStart,
             u32 atEnd,
             double durationMs,
@@ -257,7 +255,7 @@ namespace stockcut::timeline::project
 
         // Strict single-contract parser for { "at": ..., "value": ..., "curve"?: ..., "outSlope"?: ..., "inSlope"?: ... }
         [[nodiscard]] inline bool parseStrictTrackPoint(
-            const JsonReader& json,
+            const lang::DocArena& json,
             u32 ptStart,
             u32 ptEnd,
             u32 origIdx,
@@ -370,7 +368,7 @@ namespace stockcut::timeline::project
         }
 
         [[nodiscard]] inline bool parseTrackScalarOrPercent(
-            const JsonReader& json,
+            const lang::DocArena& json,
             u32 valStart,
             u32 valEnd,
             bool clampUnit,
@@ -392,7 +390,7 @@ namespace stockcut::timeline::project
         }
 
         [[nodiscard]] inline bool parseTrackAngleDeg(
-            const JsonReader& json,
+            const lang::DocArena& json,
             u32 valStart,
             u32 valEnd,
             double& outDeg
@@ -445,7 +443,7 @@ namespace stockcut::timeline::project
         }
 
         [[nodiscard]] inline bool validateTracksObject(
-            const JsonReader& json,
+            const lang::DocArena& json,
             u32 tracksStart,
             u32 tracksEnd,
             const CurveTable& curves,
@@ -477,7 +475,7 @@ namespace stockcut::timeline::project
         }
 
         [[nodiscard]] inline bool validateValueRecursive(
-            const JsonReader& json,
+            const lang::DocArena& json,
             u32 valStart,
             u32 valEnd,
             const CurveTable& parentCurves,
@@ -535,7 +533,7 @@ namespace stockcut::timeline::project
         }
 
         [[nodiscard]] inline bool validateProjectCurveAndTrackSyntax(
-            const JsonReader& json,
+            const lang::DocArena& json,
             u32 timelineStart,
             u32 timelineEnd
         ) noexcept {
@@ -575,7 +573,7 @@ namespace stockcut::timeline::project
         // Shared parser for "effects": [ "name" | { named OR anonymous 0-prop/N-prop effect + nested sub-effects } ]
         template <typename AttachFn>
         inline void compileEffectsArrayInto(
-            const JsonReader& json,
+            const lang::DocArena& json,
             u32 objStartNode,
             AttachFn&& attachHashFn,
             Position<>& ownerPos,
@@ -599,7 +597,7 @@ namespace stockcut::timeline::project
                 (void)itemCurves.load(json, objStartNode, position->keyframe_arena_mut());
             }
 
-            u32 cursor = fxArrStart + 1u;
+            u32 cursor = json.first_child(fxArrStart);
             u32 elStart = 0u, elEnd = 0u;
             MultiArray<char, MAX_TEMPLATE_EFFECT> fxName;
             MultiArray<char, 64> pKey;
@@ -789,15 +787,19 @@ namespace stockcut::timeline::project
                     objStart = elStart;
                     objEnd   = elEnd;
                     u32 ns = 0u, ne = 0u;
-                    const bool got = json.field(objStart, "type", ns, ne) ||
-                                     json.field(objStart, "effect", ns, ne) ||
-                                     json.field(objStart, "name", ns, ne);
+                    const bool got = json.field(objStart, "effect", ns, ne) ||
+                                     json.field(objStart, "name", ns, ne) ||
+                                     json.field(objStart, "type", ns, ne);
                     u32 fxRawLen = 0u;
                     if (got && json.readStringValue(ns, ne, fxName.data(), static_cast<u32>(fxName.size()), fxRawLen)) {
                         const StringSpan tr = trim_span(StringSpan{fxName.data(), fxRawLen});
                         if (tr.data != fxName.data() && tr.length > 0u) std::memmove(fxName.data(), tr.data, tr.length);
                         fxName[tr.length] = '\0';
                         fxNameLen = tr.length;
+                        if (fxNameLen == 6u && span_equals_icase_n(StringSpan{fxName.data(), 6u}, "effect", 6u)) {
+                            fxName[0] = '\0';
+                            fxNameLen = 0u;
+                        }
                         hasNamedType = (fxNameLen != 0u);
                     }
                 } else {
@@ -816,7 +818,7 @@ namespace stockcut::timeline::project
                     u32   initPCnt = 0u;
                     u32 pArrS = 0u, pArrE = 0u;
                     if (json.field(objStart, "p", pArrS, pArrE) && json.isArray(pArrS, pArrE)) {
-                        u32 pc = pArrS + 1u, ps = 0u, pe = 0u;
+                        u32 pc = json.first_child(pArrS), ps = 0u, pe = 0u;
                         while (initPCnt < vm::MAX_PARAMS && json.nextArrayValue(pc, pArrE, ps, pe)) {
                             double d = 0.0;
                             if (json.valueNumber(ps, pe, d)) initP[initPCnt++] = static_cast<float>(d);
@@ -826,7 +828,7 @@ namespace stockcut::timeline::project
                     if (parentFxSlot == effect_catalog::FxArena::kInvalidSlot &&
                         curFxIdx == 0u && objStartNode != objStart &&
                         json.field(objStartNode, "p", pArrS, pArrE) && json.isArray(pArrS, pArrE)) {
-                        u32 pc = pArrS + 1u, ps = 0u, pe = 0u, k = 0u;
+                        u32 pc = json.first_child(pArrS), ps = 0u, pe = 0u, k = 0u;
                         while (k < vm::MAX_PARAMS && json.nextArrayValue(pc, pArrE, ps, pe)) {
                             double d = 0.0;
                             if (json.valueNumber(ps, pe, d)) initP[k] = static_cast<float>(d);
@@ -869,7 +871,7 @@ namespace stockcut::timeline::project
                         splitCode = unit::split_from_hash(json.hash_canon_value(fs, fe));
                     }
                     if (json.field(objStart, "grid", fs, fe) && json.isArray(fs, fe)) {
-                        u32 gc = fs + 1u, gs = 0u, ge = 0u;
+                        u32 gc = json.first_child(fs), gs = 0u, ge = 0u;
                         double v0 = 1.0, v1 = 1.0;
                         if (json.nextArrayValue(gc, fe, gs, ge)) json.valueNumber(gs, ge, v0);
                         if (json.nextArrayValue(gc, fe, gs, ge)) json.valueNumber(gs, ge, v1);
@@ -905,7 +907,7 @@ namespace stockcut::timeline::project
                     if (json.field(objStart, "logic", fs, fe) && json.readStringValue(fs, fe, logicBuf, kLogicBufCap, logicLen)) {
                         // auto-infer hook
                     } else {
-                        u32 hc = objStart + 1u, ks = 0u, ke = 0u, vs = 0u, ve = 0u;
+                        u32 hc = json.first_child(objStart), ks = 0u, ke = 0u, vs = 0u, ve = 0u;
                         while (json.nextObjectField(hc, objEnd, ks, ke, vs, ve)) {
                             const Hook hk = hook_from_hash(json.hash_canon_value(ks, ke));
                             if (hk < HK_NB && json.readStringValue(vs, ve, logicBuf, kLogicBufCap, logicLen)) {
@@ -1023,7 +1025,7 @@ namespace stockcut::timeline::project
 
                     u32 ueS = 0u, ueE = 0u;
                     if (targetSlot != INVALID_U32 && json.field(objStart, "unitEffects", ueS, ueE) && json.isArray(ueS, ueE)) {
-                        u32 uc = ueS + 1u, uelS = 0u, uelE = 0u;
+                        u32 uc = json.first_child(ueS), uelS = 0u, uelE = 0u;
                         while (json.nextArrayValue(uc, ueE, uelS, uelE)) {
                             if (!json.isObject(uelS, uelE)) continue;
                             unit::Rule ur{};
@@ -1072,7 +1074,7 @@ namespace stockcut::timeline::project
                 if (fxSlot == effect_catalog::FxArena::kInvalidSlot || objStart == 0u) continue;
 
                 auto applyObjParams = [&](u32 oStart, u32 oEnd) noexcept {
-                    u32 oc = oStart + 1u;
+                    u32 oc = json.first_child(oStart);
                     u32 ks = 0u, ke = 0u, vs = 0u, ve = 0u;
                     while (json.nextObjectField(oc, oEnd, ks, ke, vs, ve)) {
                         u32 pKeyLen = 0u;
@@ -1092,7 +1094,7 @@ namespace stockcut::timeline::project
                         } else if (json.isArray(vs, ve)) {
                             float v[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
                             u8 cnt = 0u;
-                            u32 ac = vs + 1u, as = 0u, ae = 0u;
+                            u32 ac = json.first_child(vs), as = 0u, ae = 0u;
                             while (cnt < 4u && json.nextArrayValue(ac, ve, as, ae)) {
                                 double d = 0.0;
                                 if (json.valueNumber(as, ae, d)) v[cnt++] = static_cast<float>(d);
@@ -1167,7 +1169,7 @@ namespace stockcut::timeline::project
 
         // Compile direct inline item lifecycle hook overrides (single-pass O(1) parse_hook dispatch, zero hardcoded list)
         inline void compile_hooks(
-            const JsonReader& json,
+            const lang::DocArena& json,
             u32 itemStart,
             u32 itemEnd,
             u32 slot,
@@ -1194,7 +1196,7 @@ namespace stockcut::timeline::project
 
             u32 detS = 0u, detE = 0u;
             if (json.field(itemStart, "detach", detS, detE) && json.isArray(detS, detE)) {
-                u32 dc = detS + 1u, ds = 0u, de = 0u;
+                u32 dc = json.first_child(detS), ds = 0u, de = 0u;
                 while (json.nextArrayValue(dc, detE, ds, de)) {
                     const Hook hk = hook_from_hash(json.hash_canon_value(ds, de));
                     if (hk < HK_NB) {
@@ -1215,7 +1217,7 @@ namespace stockcut::timeline::project
                 }
             }
 
-            u32 ic = itemStart + 1u, ks = 0u, ke = 0u, hs = 0u, he = 0u;
+            u32 ic = json.first_child(itemStart), ks = 0u, ke = 0u, hs = 0u, he = 0u;
             while (json.nextObjectField(ic, itemEnd, ks, ke, hs, he)) {
                 const Hook hk = hook_from_hash(json.hash_canon_value(ks, ke));
                 if (hk >= HK_NB) continue;
@@ -1250,7 +1252,7 @@ namespace stockcut::timeline::project
                         ur.split = unit::split_from_hash(json.hash_canon_value(spS, spE));
                     }
                     if (json.field(itemStart, "grid", spS, spE) && json.isArray(spS, spE)) {
-                        u32 gc = spS + 1u, gs = 0u, ge = 0u;
+                        u32 gc = json.first_child(spS), gs = 0u, ge = 0u;
                         double v0 = 1.0, v1 = 1.0;
                         if (json.nextArrayValue(gc, spE, gs, ge)) json.valueNumber(gs, ge, v0);
                         if (json.nextArrayValue(gc, spE, gs, ge)) json.valueNumber(gs, ge, v1);
@@ -1312,7 +1314,7 @@ namespace stockcut::timeline::project
                         splitCode = unit::split_from_hash(json.hash_canon_value(spS, spE));
                     }
                     if (json.field(itemStart, "grid", spS, spE) && json.isArray(spS, spE)) {
-                        u32 gc = spS + 1u, gs = 0u, ge = 0u;
+                        u32 gc = json.first_child(spS), gs = 0u, ge = 0u;
                         double v0 = 1.0, v1 = 1.0;
                         if (json.nextArrayValue(gc, spE, gs, ge)) json.valueNumber(gs, ge, v0);
                         if (json.nextArrayValue(gc, spE, gs, ge)) json.valueNumber(gs, ge, v1);
@@ -1350,7 +1352,7 @@ namespace stockcut::timeline::project
 
         // Parse optional "effects" + inline hooks directly into pos.effects(slot) or pos.stage_effects()
         inline void compileCtrlEffectsArray(
-            const JsonReader& json,
+            const lang::DocArena& json,
             u32 itemStart,
             u32 itemEnd,
             u32 slot,
@@ -1805,25 +1807,14 @@ namespace stockcut::timeline::project
         MultiArray<CompNode[], 0> sceneNodes;
         MultiArray<SceneLayout[], 0> sceneLayouts;
         MultiArray<SceneGroupContext[], 0> sceneGroupContexts;
-        MultiArray<char[], 65536> outputJson; // Dynamic 64KB -> 4MB (saves ~4 MB static BSS!)
+        lang::DocArena sourceDoc_{};
+        lang::DocArena compiledDoc_{};
         MultiArray<TemplateSpec[], 0> templates;
-        u32 outputLength = 0;
-        bool outputCapacityExceeded_ = false;
         inline void ensureCompilerScratch() noexcept {
             if (!sceneNodes.data())         [[unlikely]] sceneNodes.ensure_zeroed(PROJECT_COMPILE_MAX_SCENE_LEAVES);
             if (!sceneLayouts.data())       [[unlikely]] sceneLayouts.ensure_zeroed(PROJECT_COMPILE_MAX_SCENE_LEAVES);
             if (!sceneGroupContexts.data()) [[unlikely]] sceneGroupContexts.ensure_capacity(64u, make_scene_group_default());
             if (!templates.data())          [[unlikely]] templates.ensure_zeroed(PROJECT_COMPILE_MAX_TEMPLATES);
-        }
-        inline bool ensureOutputCapacity(u32 needed) noexcept {
-            if (needed > PROJECT_COMPILE_OUTPUT_CAPACITY) {
-                outputCapacityExceeded_ = true;
-                return false;
-            }
-            if (needed > outputJson.capacity()) [[unlikely]] {
-                outputJson.ensure_capacity(needed);
-            }
-            return outputJson.data() != nullptr;
         }
         u32 templateLength = 0;
         u32 sceneNodeCount = 0;
@@ -1831,7 +1822,7 @@ namespace stockcut::timeline::project
         u32 sceneLeafCount = 0;
         u32 sceneGroupContextCount = 0;
         bool readStringField(
-            const JsonReader &json,
+            const lang::DocArena &json,
             u32 objectStart,
             const char *fieldName,
             char *output,
@@ -1851,7 +1842,7 @@ namespace stockcut::timeline::project
             return ok;
         }
         bool readFirstStringField(
-            const JsonReader &json,
+            const lang::DocArena &json,
             u32 objectStart,
             const char *first,
             const char *second,
@@ -1880,15 +1871,10 @@ namespace stockcut::timeline::project
         static constexpr usize MAX_TEMPORAL_STYLE_SCOPES = 16;
         MultiArray<TemporalStyleScope, MAX_TEMPORAL_STYLE_SCOPES> styleScopes_;
         u32 styleScopeCount_ = 0;
-        const char* sourceJsonPtr_ = nullptr;
-        u32 sourceJsonLen_ = 0;
-        MultiArray<char[], 0> desugaredJson_{};
-        u32 desugaredLen_ = 0u;
-        MultiArray<char[], 0> ingestSourceBuf_{};
 
         // Single-Codepath Chunked Progressive Ingestion State (0 duplicate paths; sync = budget 0xFFFFFFFFu)
         IngestProgress ingestProg_{{ INGEST_IDLE, 0u, 0u, 0u }};
-        CompileResult ingestResult_{ {-1.0, 0, 0}, PROJECT_COMPILE_INVALID_JSON, 0, 0, 0 };
+        CompileResult ingestResult_{ {-1.0, 0, 0}, PROJECT_COMPILE_INVALID_SOURCE, 0, 0, 0 };
         Position<DefaultSlotMask>* ingPos_ = nullptr;
         runtime::Timeline<DefaultSlotMask>* ingRt_ = nullptr;
         EngineManager* ingMgr_ = nullptr;
@@ -2009,14 +1995,25 @@ namespace stockcut::timeline::project
         static constexpr usize kCrOutCS    = 20u;
         static constexpr usize kCrOutCE    = 21u;
 
-        [[nodiscard]] static bool containsSequenceOrTransition(const char *src, u32 len) noexcept
+        [[nodiscard]] static bool hasSequenceOrTransition(
+            const lang::DocArena &doc, u32 arrId, u32 depth = 0u) noexcept
         {
-            if (!src || len < 10u) return false;
-            for (u32 i = 0u; i + 8u <= len; ++i)
+            if (!doc.isArray(arrId) || depth > 16u) return false;
+            u32 cur = doc.first_elem(arrId);
+            u32 elId = INVALID_U32;
+            while (doc.nextArrayValue(cur, elId))
             {
-                const char c = src[i];
-                if (c == 's' && std::memcmp(src + i, "sequence", 8u) == 0) return true;
-                if (c == 't' && i + 10u <= len && std::memcmp(src + i, "transition", 10u) == 0) return true;
+                if (!doc.isObject(elId)) continue;
+                if (doc.stringFieldEquals(elId, "type", "sequence") ||
+                    doc.stringFieldEquals(elId, "type", "transition"))
+                    return true;
+                u32 tmp = INVALID_U32;
+                if (doc.field(elId, "transitionOut", tmp) || doc.field(elId, "transitionIn", tmp))
+                    return true;
+                u32 inlId = INVALID_U32;
+                if (doc.field(elId, "inlines", inlId) && doc.isArray(inlId) &&
+                    hasSequenceOrTransition(doc, inlId, depth + 1u))
+                    return true;
             }
             return false;
         }
@@ -2079,84 +2076,81 @@ namespace stockcut::timeline::project
         }
 
         [[nodiscard]] bool parseTransitionSpecStrict(
-            const JsonReader &json,
-            const char *src,
-            u32 valStart,
-            u32 valEnd,
+            const lang::DocArena &doc,
+            u32 valId,
             TransStream &out,
             u32 &outStatus) noexcept
         {
             out.clear();
             out.set_value<kTrAlOrT1>(0.5);
-            if (json.isObject(valStart, valEnd))
+            out.set_value<kTrObjS>(INVALID_U32);
+            out.set_value<kTrCurveS>(INVALID_U32);
+            if (doc.isObject(valId))
             {
-                out.set_value<kTrObjS>(valStart);
-                out.set_value<kTrObjE>(valEnd);
-                u32 efS = 0u, efE = 0u;
-                if ((!json.field(valStart, "effect", efS, efE) && !json.field(valStart, "name", efS, efE)) ||
-                    efE <= efS + 2u || src[efS] != '"' || src[efE - 1u] != '"')
+                out.set_value<kTrObjS>(valId);
+                out.set_value<kTrObjE>(valId + 1u);
+                u32 efId = INVALID_U32;
+                if (!doc.field(valId, "effect", efId) && !doc.field(valId, "name", efId))
                 {
                     outStatus = PROJECT_COMPILE_INVALID_SYNTAX;
                     return false;
                 }
-                const u32 nStart = efS + 1u;
-                const u32 nLen   = (efE - efS) - 2u;
-                if (nLen == 0u)
+                const StringSpan nSp = doc.valueSpan(efId);
+                if (nSp.empty())
                 {
                     outStatus = PROJECT_COMPILE_INVALID_SYNTAX;
                     return false;
                 }
-                out.set_value<kTrNameS>(nStart);
-                out.set_value<kTrNameL>(nLen);
-                u32 durS = 0u, durE = 0u;
+                out.set_value<kTrNameS>(efId);
+                out.set_value<kTrNameL>(nSp.length);
+                u32 durId = INVALID_U32;
                 double durMs = 0.0;
-                if (!json.field(valStart, "duration", durS, durE) ||
-                    json.valueIsPercent(durS, durE) ||
-                    !json.timeValue(durS, durE, durMs) ||
+                if (!doc.field(valId, "duration", durId) ||
+                    doc.valueIsPercent(durId) ||
+                    !doc.timeValue(durId, durMs) ||
                     !std::isfinite(durMs) || durMs <= 0.0)
                 {
                     outStatus = PROJECT_COMPILE_INVALID_TIMELINE_TIME;
                     return false;
                 }
                 out.set_value<kTrDurOrT0>(durMs);
-                u32 alS = 0u, alE = 0u;
-                if (json.field(valStart, "align", alS, alE))
+                u32 alId = INVALID_U32;
+                if (doc.field(valId, "align", alId))
                 {
                     double al = 0.5;
-                    if (!json.valueNumber(alS, alE, al) || !std::isfinite(al) || al < 0.0 || al > 1.0)
+                    if (!doc.valueNumber(alId, al) || !std::isfinite(al) || al < 0.0 || al > 1.0)
                     {
                         outStatus = PROJECT_COMPILE_INVALID_TIMELINE_TIME;
                         return false;
                     }
                     out.set_value<kTrAlOrT1>(al);
                 }
-                u32 cS = 0u, cE = 0u;
-                if (json.field(valStart, "curve", cS, cE))
+                u32 cId = INVALID_U32;
+                if (doc.field(valId, "curve", cId))
                 {
-                    out.set_value<kTrCurveS>(cS);
-                    out.set_value<kTrCurveE>(cE);
+                    out.set_value<kTrCurveS>(cId);
+                    out.set_value<kTrCurveE>(cId + 1u);
                 }
-                const u8 kind = classifyTransitionKind(src + nStart, nLen);
+                const u8 kind = classifyTransitionKind(nSp.data, nSp.length);
                 out.set_value<kTbKind, 4>(kind);
                 return kind != kTkNone;
             }
-            if (valEnd <= valStart + 2u || src[valStart] != '"' || src[valEnd - 1u] != '"')
+            const StringSpan rawSpan = doc.valueSpan(valId);
+            if (rawSpan.empty())
             {
                 outStatus = PROJECT_COMPILE_INVALID_SYNTAX;
                 return false;
             }
             StringSpan toks[4]{};
-            const StringSpan rawSpan{ src + valStart + 1u, (valEnd - valStart) - 2u };
             const u32 tc = box::split_css_shorthand_tokens(rawSpan, toks);
             if (tc < 2u || toks[0].empty())
             {
                 outStatus = PROJECT_COMPILE_INVALID_TIMELINE_TIME;
                 return false;
             }
-            const u32 nStart = static_cast<u32>(toks[0].data - src);
-            const u32 nLen   = toks[0].length;
-            out.set_value<kTrNameS>(nStart);
-            out.set_value<kTrNameL>(nLen);
+            const u32 nOff = static_cast<u32>(toks[0].data - doc.str_data());
+            out.set_value<kTrNameS>(lang::DOC_KEY_REF_BIT | nOff);
+            out.set_value<kTrNameL>(toks[0].length);
             double durMs = 0.0;
             if (!parseDurationShorthandToken(toks[1], durMs))
             {
@@ -2174,7 +2168,7 @@ namespace stockcut::timeline::project
                 }
                 out.set_value<kTrAlOrT1>(al);
             }
-            const u8 kind = classifyTransitionKind(src + nStart, nLen);
+            const u8 kind = classifyTransitionKind(toks[0].data, toks[0].length);
             if (kind == kTkNone)
             {
                 outStatus = PROJECT_COMPILE_INVALID_SYNTAX;
@@ -2182,42 +2176,6 @@ namespace stockcut::timeline::project
             }
             out.set_value<kTbKind, 4>(kind);
             return true;
-        }
-
-        [[nodiscard]] bool ensureDesugarCap(u32 needed) noexcept
-        {
-            if (needed <= desugaredJson_.capacity()) return true;
-            u32 cap = (desugaredJson_.capacity() > 0u) ? desugaredJson_.capacity() : 8192u;
-            while (cap < needed)
-            {
-                if (cap >= PROJECT_COMPILE_OUTPUT_CAPACITY) { cap = PROJECT_COMPILE_OUTPUT_CAPACITY; break; }
-                cap *= 2u;
-            }
-            if (needed > cap) return false;
-            desugaredJson_.ensure_capacity(cap, '\0');
-            return desugaredJson_.capacity() >= needed;
-        }
-
-        bool dWriteBytes(const char *p, u32 n) noexcept
-        {
-            if (!ensureDesugarCap(desugaredLen_ + n + 1u)) return false;
-            if (n > 0u) std::memcpy(desugaredJson_.data() + desugaredLen_, p, n);
-            desugaredLen_ += n;
-            desugaredJson_[desugaredLen_] = '\0';
-            return true;
-        }
-        bool dWriteChar(char c) noexcept { return dWriteBytes(&c, 1u); }
-        bool dWriteLit(StringSpan s) noexcept { return dWriteBytes(s.data, s.length); }
-        bool dWriteNum(double v) noexcept
-        {
-            char buf[48]{};
-            const double rounded = std::round(v);
-            int n = 0;
-            if (std::fabs(v - rounded) < 1e-6 && std::fabs(rounded) < 1e15)
-                n = std::snprintf(buf, sizeof(buf), "%.0f", rounded);
-            else
-                n = std::snprintf(buf, sizeof(buf), "%.6g", v);
-            return (n > 0) && dWriteBytes(buf, static_cast<u32>(n));
         }
 
         static constexpr u8 kTrPropOpacity    = 1u << 0;
@@ -2247,71 +2205,64 @@ namespace stockcut::timeline::project
             }
         }
 
-        bool dWriteTrackPt(
-            const char *src,
+        static u32 docMakeTrackPt(
+            lang::DocArena &doc,
             double atMs,
-            StringSpan valJson,
-            u32 curveStart,
-            u32 curveEnd,
-            bool &firstPt) noexcept
+            u8 propBit,
+            StringSpan valStr,
+            double valNum,
+            u32 curveId) noexcept
         {
-            if (!firstPt && !dWriteChar(',')) return false;
-            firstPt = false;
-            if (!dWriteLit("{\"at\":") || !dWriteNum(std::max(0.0, atMs)) ||
-                !dWriteLit(",\"value\":") || !dWriteLit(valJson))
-                return false;
-            if (curveEnd > curveStart)
-            {
-                if (!dWriteLit(",\"curve\":") || !dWriteBytes(src + curveStart, curveEnd - curveStart))
-                    return false;
-            }
-            return dWriteChar('}');
+            const u32 pt = doc.make_object();
+            doc.set_field_num(pt, StringSpan{"at", 2u}, std::max(0.0, atMs));
+            if (propBit == kTrPropOpacity || propBit == kTrPropScale)
+                doc.set_field_num(pt, StringSpan{"value", 5u}, valNum);
+            else
+                doc.set_field_str(pt, StringSpan{"value", 5u}, valStr);
+            if (curveId != INVALID_U32)
+                doc.set_field(pt, StringSpan{"curve", 5u}, curveId);
+            return pt;
         }
 
-        bool dEmitTransitionTrackProp(
-            const char *src,
+        static void docEmitTransitionTrackProp(
+            lang::DocArena &doc,
+            u32 tracksObj,
             const ClipStream &clip,
             u8 propBit,
-            StringSpan propName,
-            bool &firstTrack) noexcept
+            StringSpan propName) noexcept
         {
             const u8 inKind  = clip.get_value<u8, kCbInKind, 4>();
             const u8 outKind = clip.get_value<u8, kCbOutKind, 4>();
             const bool inHits  = clip.get_value<bool, kCbHasIn>()  && ((transPropMask(inKind,  true)  & propBit) != 0u);
             const bool outHits = clip.get_value<bool, kCbHasOut>() && ((transPropMask(outKind, false) & propBit) != 0u);
-            if (!inHits && !outHits) return true;
+            if (!inHits && !outHits) return;
 
-            StringSpan restVal = "1";
-            if (propBit == kTrPropTranslateX || propBit == kTrPropTranslateY) restVal = "\"0%\"";
-            else if (propBit == kTrPropClipPath) restVal = "\"inset(0% 0% 0% 0%)\"";
+            StringSpan restStr = StringSpan{"0%", 2u};
+            double restNum = 1.0;
+            if (propBit == kTrPropClipPath) restStr = StringSpan{"inset(0% 0% 0% 0%)", 17u};
 
-            auto edgeVal = [&](u8 k, bool isIn) noexcept -> StringSpan {
-                if (propBit == kTrPropOpacity) return "0";
+            auto edgeStr = [&](u8 k, bool isIn) noexcept -> StringSpan {
                 if (propBit == kTrPropTranslateX)
-                    return (k == kTkSlideLeft) ? (isIn ? StringSpan{"\"100%\""} : StringSpan{"\"-100%\""})
-                                               : (isIn ? StringSpan{"\"-100%\""} : StringSpan{"\"100%\""});
+                    return (k == kTkSlideLeft) ? (isIn ? StringSpan{"100%", 4u} : StringSpan{"-100%", 5u})
+                                               : (isIn ? StringSpan{"-100%", 5u} : StringSpan{"100%", 4u});
                 if (propBit == kTrPropTranslateY)
-                    return (k == kTkSlideUp)   ? (isIn ? StringSpan{"\"100%\""} : StringSpan{"\"-100%\""})
-                                               : (isIn ? StringSpan{"\"-100%\""} : StringSpan{"\"100%\""});
-                if (propBit == kTrPropScale)
-                    return (k == kTkZoomIn)    ? (isIn ? StringSpan{"0.75"} : StringSpan{"1.35"})
-                                               : (isIn ? StringSpan{"1.35"} : StringSpan{"0.75"});
-                if (k == kTkWipeLeft)  return "\"inset(0% 0% 0% 100%)\"";
-                if (k == kTkWipeRight) return "\"inset(0% 100% 0% 0%)\"";
-                if (k == kTkWipeUp)    return "\"inset(100% 0% 0% 0%)\"";
-                return "\"inset(0% 0% 100% 0%)\"";
+                    return (k == kTkSlideUp)   ? (isIn ? StringSpan{"100%", 4u} : StringSpan{"-100%", 5u})
+                                               : (isIn ? StringSpan{"-100%", 5u} : StringSpan{"100%", 4u});
+                if (k == kTkWipeLeft)  return StringSpan{"inset(0% 0% 0% 100%)", 19u};
+                if (k == kTkWipeRight) return StringSpan{"inset(0% 100% 0% 0%)", 19u};
+                if (k == kTkWipeUp)    return StringSpan{"inset(100% 0% 0% 0%)", 19u};
+                return StringSpan{"inset(0% 0% 100% 0%)", 19u};
+            };
+            auto edgeNum = [&](u8 k, bool isIn) noexcept -> double {
+                if (propBit == kTrPropOpacity) return 0.0;
+                return (k == kTkZoomIn) ? (isIn ? 0.75 : 1.35) : (isIn ? 1.35 : 0.75);
             };
 
-            if (!firstTrack && !dWriteChar(',')) return false;
-            firstTrack = false;
-            if (!dWriteChar('"') || !dWriteLit(propName) || !dWriteLit("\":[")) return false;
-            bool firstPt = true;
+            const u32 arr = doc.make_array();
             double lastAt = -1.0;
             const double effStart = clip.get_value<double, kCrEffS>();
-            const u32 inCS  = clip.get_value<u32, kCrInCS>();
-            const u32 inCE  = clip.get_value<u32, kCrInCE>();
-            const u32 outCS = clip.get_value<u32, kCrOutCS>();
-            const u32 outCE = clip.get_value<u32, kCrOutCE>();
+            const u32 inC  = clip.get_value<u32, kCrInCS>();
+            const u32 outC = clip.get_value<u32, kCrOutCS>();
 
             if (inHits)
             {
@@ -2319,13 +2270,8 @@ namespace stockcut::timeline::project
                 const double a1 = std::max(a0,  clip.get_value<double, kCrInT1>() - effStart);
                 const double o0Preview = outHits ? std::max(0.0, clip.get_value<double, kCrOutT0>() - effStart) : 1e18;
                 const bool touchBackToBack = outHits && (o0Preview <= a1 + 0.5);
-                if (!dWriteTrackPt(src, a0, edgeVal(inKind, true), inCS, inCE, firstPt))
-                    return false;
-                if (!dWriteTrackPt(src, a1, restVal,
-                                   touchBackToBack ? outCS : 0u,
-                                   touchBackToBack ? outCE : 0u,
-                                   firstPt))
-                    return false;
+                doc.push_elem(arr, docMakeTrackPt(doc, a0, propBit, edgeStr(inKind, true), edgeNum(inKind, true), inC));
+                doc.push_elem(arr, docMakeTrackPt(doc, a1, propBit, restStr, restNum, touchBackToBack ? outC : INVALID_U32));
                 lastAt = a1;
             }
             if (outHits)
@@ -2334,18 +2280,16 @@ namespace stockcut::timeline::project
                 const double o1 = std::max(o0,  clip.get_value<double, kCrOutT1>() - effStart);
                 if (!inHits && o0 > 0.5)
                 {
-                    if (!dWriteTrackPt(src, 0.0, restVal, 0u, 0u, firstPt)) return false;
+                    doc.push_elem(arr, docMakeTrackPt(doc, 0.0, propBit, restStr, restNum, INVALID_U32));
                     lastAt = 0.0;
                 }
                 if (o0 > lastAt + 0.5 || !inHits)
                 {
-                    if (!dWriteTrackPt(src, o0, restVal, outCS, outCE, firstPt))
-                        return false;
+                    doc.push_elem(arr, docMakeTrackPt(doc, o0, propBit, restStr, restNum, outC));
                 }
-                if (!dWriteTrackPt(src, o1, edgeVal(outKind, false), 0u, 0u, firstPt))
-                    return false;
+                doc.push_elem(arr, docMakeTrackPt(doc, o1, propBit, edgeStr(outKind, false), edgeNum(outKind, false), INVALID_U32));
             }
-            return dWriteChar(']');
+            doc.set_field(tracksObj, propName, arr);
         }
 
         static void pushOverlayBlock(
@@ -2426,19 +2370,19 @@ namespace stockcut::timeline::project
         }
 
         [[nodiscard]] static bool readOptionalClipTime(
-            const JsonReader &json,
-            u32 objStart,
+            const lang::DocArena &doc,
+            u32 objId,
             double &outStart,
             double &outEnd) noexcept
         {
-            u32 sS = 0u, sE = 0u, eS = 0u, eE = 0u, dS = 0u, dE = 0u;
+            u32 sId = INVALID_U32, eId = INVALID_U32, dId = INVALID_U32;
             double s = 0.0, e = 0.0, d = 0.0;
-            const bool hasS = json.field(objStart, "start", sS, sE) &&
-                              !json.valueIsPercent(sS, sE) && json.timeValue(sS, sE, s) && std::isfinite(s);
-            const bool hasE = json.field(objStart, "end", eS, eE) &&
-                              !json.valueIsPercent(eS, eE) && json.timeValue(eS, eE, e) && std::isfinite(e);
-            const bool hasD = json.field(objStart, "duration", dS, dE) &&
-                              !json.valueIsPercent(dS, dE) && json.timeValue(dS, dE, d) && std::isfinite(d) && d > 0.0;
+            const bool hasS = doc.field(objId, "start", sId) &&
+                              !doc.valueIsPercent(sId) && doc.timeValue(sId, s) && std::isfinite(s);
+            const bool hasE = doc.field(objId, "end", eId) &&
+                              !doc.valueIsPercent(eId) && doc.timeValue(eId, e) && std::isfinite(e);
+            const bool hasD = doc.field(objId, "duration", dId) &&
+                              !doc.valueIsPercent(dId) && doc.timeValue(dId, d) && std::isfinite(d) && d > 0.0;
             if (hasS && hasE && e > s) { outStart = s; outEnd = e; return true; }
             if (hasS && hasD)          { outStart = s; outEnd = s + d; return true; }
             if (!hasS && hasE && e > 0.0) { outStart = 0.0; outEnd = e; return true; }
@@ -2446,225 +2390,183 @@ namespace stockcut::timeline::project
             return false;
         }
 
-        bool dEmitClipObject(
-            const JsonReader &json,
-            const char *src,
+        bool docEmitClipObject(
+            lang::DocArena &doc,
             const ClipStream &clip,
             bool &didRewrite,
             u32 &outStatus,
-            u32 depth) noexcept
+            u32 depth,
+            u32 &outObjId) noexcept
         {
-            const u32 objStart = clip.get_value<u32, kCrObjS>();
-            const u32 objEnd   = clip.get_value<u32, kCrObjE>();
-            const bool ovTime  = clip.get_value<bool, kCbOverride>();
+            const u32 objId   = clip.get_value<u32, kCrObjS>();
+            const bool ovTime = clip.get_value<bool, kCbOverride>();
             const bool needTracks =
                 (clip.get_value<bool, kCbHasIn>()  && transPropMask(clip.get_value<u8, kCbInKind, 4>(),  true)  != 0u) ||
                 (clip.get_value<bool, kCbHasOut>() && transPropMask(clip.get_value<u8, kCbOutKind, 4>(), false) != 0u);
-            const bool isDiv = json.stringFieldEquals(objStart, "type", "div");
-            if (!ovTime && !needTracks && !isDiv)
+            const bool isDiv = doc.stringFieldEquals(objId, "type", "div");
+            u32 tmpTr = INVALID_U32;
+            const bool hasTrField = doc.field(objId, "transitionOut", tmpTr) || doc.field(objId, "transitionIn", tmpTr);
+            u32 inlId = INVALID_U32;
+            const bool divNeedsDesugar = isDiv && doc.field(objId, "inlines", inlId) && doc.isArray(inlId) &&
+                                         depth < 16u && hasSequenceOrTransition(doc, inlId, depth + 1u);
+            if (!ovTime && !needTracks && !hasTrField && !divNeedsDesugar)
             {
-                u32 ts = 0u, te = 0u;
-                const bool hasTrField = json.field(objStart, "transitionOut", ts, te) ||
-                                        json.field(objStart, "transitionIn", ts, te);
-                if (!hasTrField)
-                    return dWriteBytes(src + objStart, objEnd - objStart);
+                outObjId = objId;
+                return true;
             }
-            if (!dWriteChar('{')) { outStatus = PROJECT_COMPILE_OUTPUT_CAPACITY_EXCEEDED; return false; }
-            bool wroteField = false;
-            u32 existingTracksS = 0u, existingTracksE = 0u;
-            bool hasExistingTracks = false;
-            u32 cur = objStart + 1u;
-            u32 ks = 0u, ke = 0u, vs = 0u, ve = 0u;
-            MultiArray<char, 64> keyBuf{};
-            while (json.nextObjectField(cur, objEnd, ks, ke, vs, ve))
+            didRewrite = true;
+            const u32 dstObj = doc.make_object();
+            u32 existingTracksId = INVALID_U32;
+            u32 cur = doc.first_field(objId);
+            StringSpan ks{};
+            u32 fv = INVALID_U32;
+            while (doc.nextObjectField(cur, ks, fv))
             {
-                if (!json.readStringValue(ks, ke, keyBuf.data(), static_cast<u32>(keyBuf.size()))) continue;
-                if (cstr_equal(keyBuf.data(), "transitionOut") || cstr_equal(keyBuf.data(), "transitionIn"))
+                if (span_equals_n(ks, "transitionOut", 13u) || span_equals_n(ks, "transitionIn", 12u))
+                    continue;
+                if (ovTime && (span_equals_n(ks, "start", 5u) || span_equals_n(ks, "end", 3u) || span_equals_n(ks, "duration", 8u)))
+                    continue;
+                if (needTracks && span_equals_n(ks, "tracks", 6u) && doc.isObject(fv))
                 {
-                    didRewrite = true;
+                    existingTracksId = fv;
                     continue;
                 }
-                if (ovTime &&
-                    (cstr_equal(keyBuf.data(), "start") ||
-                     cstr_equal(keyBuf.data(), "end") ||
-                     cstr_equal(keyBuf.data(), "duration")))
+                if (isDiv && span_equals_n(ks, "inlines", 7u) && doc.isArray(fv) && depth < 16u)
                 {
-                    continue;
-                }
-                if (needTracks && cstr_equal(keyBuf.data(), "tracks") && json.isObject(vs, ve))
-                {
-                    existingTracksS = vs;
-                    existingTracksE = ve;
-                    hasExistingTracks = true;
-                    continue;
-                }
-                if (wroteField && !dWriteChar(',')) { outStatus = PROJECT_COMPILE_OUTPUT_CAPACITY_EXCEEDED; return false; }
-                wroteField = true;
-                if (!dWriteBytes(src + ks, ke - ks) || !dWriteChar(':'))
-                {
-                    outStatus = PROJECT_COMPILE_OUTPUT_CAPACITY_EXCEEDED;
-                    return false;
-                }
-                if (isDiv && cstr_equal(keyBuf.data(), "inlines") && json.isArray(vs, ve) && depth < 16u)
-                {
-                    if (!desugarArrayItems(json, src, vs, ve, didRewrite, outStatus, depth + 1u))
+                    u32 newInl = INVALID_U32;
+                    if (!desugarArrayItems(doc, fv, didRewrite, outStatus, depth + 1u, newInl))
                         return false;
+                    doc.append_field(dstObj, ks, newInl);
                 }
                 else
                 {
-                    if (!dWriteBytes(src + vs, ve - vs))
-                    {
-                        outStatus = PROJECT_COMPILE_OUTPUT_CAPACITY_EXCEEDED;
-                        return false;
-                    }
+                    doc.append_field(dstObj, ks, fv);
                 }
             }
             if (ovTime)
             {
-                didRewrite = true;
-                if (wroteField && !dWriteChar(',')) { outStatus = PROJECT_COMPILE_OUTPUT_CAPACITY_EXCEEDED; return false; }
-                wroteField = true;
-                if (!dWriteLit("\"start\":") || !dWriteNum(clip.get_value<double, kCrEffS>()) ||
-                    !dWriteLit(",\"end\":") || !dWriteNum(clip.get_value<double, kCrEffE>()))
-                {
-                    outStatus = PROJECT_COMPILE_OUTPUT_CAPACITY_EXCEEDED;
-                    return false;
-                }
+                doc.set_field_num(dstObj, StringSpan{"start", 5u}, clip.get_value<double, kCrEffS>());
+                doc.set_field_num(dstObj, StringSpan{"end", 3u},   clip.get_value<double, kCrEffE>());
             }
             if (needTracks)
             {
-                didRewrite = true;
-                if (wroteField && !dWriteChar(',')) { outStatus = PROJECT_COMPILE_OUTPUT_CAPACITY_EXCEEDED; return false; }
-                wroteField = true;
-                if (!dWriteLit("\"tracks\":{")) { outStatus = PROJECT_COMPILE_OUTPUT_CAPACITY_EXCEEDED; return false; }
-                bool firstTr = true;
+                const u32 trObj = doc.make_object();
                 u8 userMask = 0u;
-                if (hasExistingTracks)
+                if (existingTracksId != INVALID_U32)
                 {
-                    u32 tc = existingTracksS + 1u, tks = 0u, tke = 0u, tvs = 0u, tve = 0u;
-                    MultiArray<char, 64> tKey{};
-                    while (json.nextObjectField(tc, existingTracksE, tks, tke, tvs, tve))
+                    u32 tc = doc.first_field(existingTracksId);
+                    StringSpan tks{};
+                    u32 tfv = INVALID_U32;
+                    while (doc.nextObjectField(tc, tks, tfv))
                     {
-                        if (json.readStringValue(tks, tke, tKey.data(), static_cast<u32>(tKey.size())))
-                        {
-                            if (cstr_equal(tKey.data(), "opacity"))    userMask |= kTrPropOpacity;
-                            if (cstr_equal(tKey.data(), "translateX") || cstr_equal(tKey.data(), "translate-x")) userMask |= kTrPropTranslateX;
-                            if (cstr_equal(tKey.data(), "translateY") || cstr_equal(tKey.data(), "translate-y")) userMask |= kTrPropTranslateY;
-                            if (cstr_equal(tKey.data(), "scale"))      userMask |= kTrPropScale;
-                            if (cstr_equal(tKey.data(), "clip-path") || cstr_equal(tKey.data(), "clipPath")) userMask |= kTrPropClipPath;
-                        }
-                        if (!firstTr && !dWriteChar(',')) { outStatus = PROJECT_COMPILE_OUTPUT_CAPACITY_EXCEEDED; return false; }
-                        firstTr = false;
-                        if (!dWriteBytes(src + tks, tke - tks) || !dWriteChar(':') || !dWriteBytes(src + tvs, tve - tvs))
-                        {
-                            outStatus = PROJECT_COMPILE_OUTPUT_CAPACITY_EXCEEDED;
-                            return false;
-                        }
+                        if (span_equals_n(tks, "opacity", 7u)) userMask |= kTrPropOpacity;
+                        if (span_equals_n(tks, "translateX", 10u) || span_equals_n(tks, "translate-x", 11u)) userMask |= kTrPropTranslateX;
+                        if (span_equals_n(tks, "translateY", 10u) || span_equals_n(tks, "translate-y", 11u)) userMask |= kTrPropTranslateY;
+                        if (span_equals_n(tks, "scale", 5u)) userMask |= kTrPropScale;
+                        if (span_equals_n(tks, "clip-path", 9u) || span_equals_n(tks, "clipPath", 8u)) userMask |= kTrPropClipPath;
+                        doc.append_field(trObj, tks, tfv);
                     }
                 }
-                if (((userMask & kTrPropOpacity)    == 0u) && !dEmitTransitionTrackProp(src, clip, kTrPropOpacity,    "opacity",    firstTr)) { outStatus = PROJECT_COMPILE_OUTPUT_CAPACITY_EXCEEDED; return false; }
-                if (((userMask & kTrPropTranslateX) == 0u) && !dEmitTransitionTrackProp(src, clip, kTrPropTranslateX, "translateX", firstTr)) { outStatus = PROJECT_COMPILE_OUTPUT_CAPACITY_EXCEEDED; return false; }
-                if (((userMask & kTrPropTranslateY) == 0u) && !dEmitTransitionTrackProp(src, clip, kTrPropTranslateY, "translateY", firstTr)) { outStatus = PROJECT_COMPILE_OUTPUT_CAPACITY_EXCEEDED; return false; }
-                if (((userMask & kTrPropScale)      == 0u) && !dEmitTransitionTrackProp(src, clip, kTrPropScale,      "scale",      firstTr)) { outStatus = PROJECT_COMPILE_OUTPUT_CAPACITY_EXCEEDED; return false; }
-                if (((userMask & kTrPropClipPath)   == 0u) && !dEmitTransitionTrackProp(src, clip, kTrPropClipPath,   "clip-path",  firstTr)) { outStatus = PROJECT_COMPILE_OUTPUT_CAPACITY_EXCEEDED; return false; }
-                if (!dWriteChar('}')) { outStatus = PROJECT_COMPILE_OUTPUT_CAPACITY_EXCEEDED; return false; }
+                if ((userMask & kTrPropOpacity)    == 0u) docEmitTransitionTrackProp(doc, trObj, clip, kTrPropOpacity,    StringSpan{"opacity", 7u});
+                if ((userMask & kTrPropTranslateX) == 0u) docEmitTransitionTrackProp(doc, trObj, clip, kTrPropTranslateX, StringSpan{"translateX", 10u});
+                if ((userMask & kTrPropTranslateY) == 0u) docEmitTransitionTrackProp(doc, trObj, clip, kTrPropTranslateY, StringSpan{"translateY", 10u});
+                if ((userMask & kTrPropScale)      == 0u) docEmitTransitionTrackProp(doc, trObj, clip, kTrPropScale,      StringSpan{"scale", 5u});
+                if ((userMask & kTrPropClipPath)   == 0u) docEmitTransitionTrackProp(doc, trObj, clip, kTrPropClipPath,   StringSpan{"clip-path", 9u});
+                doc.set_field(dstObj, StringSpan{"tracks", 6u}, trObj);
             }
-            if (!dWriteChar('}')) { outStatus = PROJECT_COMPILE_OUTPUT_CAPACITY_EXCEEDED; return false; }
+            outObjId = dstObj;
             return true;
         }
 
-        bool dEmitOverlayObject(const JsonReader &json, const char *src, const TransStream &ov, u32 &outStatus) noexcept
+        static u32 docEmitOverlayObject(lang::DocArena &doc, const TransStream &ov) noexcept
         {
             const double t0 = ov.get_value<double, kTrDurOrT0>();
             const double t1 = ov.get_value<double, kTrAlOrT1>();
+            const u32 obj = doc.make_object();
             if (ov.get_value<bool, kTbWhite>())
             {
                 const double half = std::max(0.0, 0.5 * (t1 - t0));
                 const double span = std::max(0.0, t1 - t0);
-                if (!dWriteLit("{\"type\":\"background\",\"background\":\"#ffffff\",\"z-index\":9999,\"start\":") ||
-                    !dWriteNum(t0) || !dWriteLit(",\"end\":") || !dWriteNum(t1) ||
-                    !dWriteLit(",\"tracks\":{\"opacity\":[{\"at\":0,\"value\":0},{\"at\":") ||
-                    !dWriteNum(half) || !dWriteLit(",\"value\":1},{\"at\":") ||
-                    !dWriteNum(span) || !dWriteLit(",\"value\":0}]}}"))
-                {
-                    outStatus = PROJECT_COMPILE_OUTPUT_CAPACITY_EXCEEDED;
-                    return false;
-                }
-                return true;
+                doc.set_field_str(obj, StringSpan{"type", 4u}, StringSpan{"background", 10u});
+                doc.set_field_str(obj, StringSpan{"background", 10u}, StringSpan{"#ffffff", 7u});
+                doc.set_field_num(obj, StringSpan{"z-index", 7u}, 9999.0);
+                doc.set_field_num(obj, StringSpan{"start", 5u}, t0);
+                doc.set_field_num(obj, StringSpan{"end", 3u}, t1);
+                const u32 trObj = doc.make_object();
+                const u32 opArr = doc.make_array();
+                doc.push_elem(opArr, docMakeTrackPt(doc, 0.0,  kTrPropOpacity, StringSpan{}, 0.0, INVALID_U32));
+                doc.push_elem(opArr, docMakeTrackPt(doc, half, kTrPropOpacity, StringSpan{}, 1.0, INVALID_U32));
+                doc.push_elem(opArr, docMakeTrackPt(doc, span, kTrPropOpacity, StringSpan{}, 0.0, INVALID_U32));
+                doc.set_field(trObj, StringSpan{"opacity", 7u}, opArr);
+                doc.set_field(obj, StringSpan{"tracks", 6u}, trObj);
+                return obj;
             }
-            const u32 nS = ov.get_value<u32, kTrNameS>();
-            const u32 nL = ov.get_value<u32, kTrNameL>();
-            if (!dWriteLit("{\"type\":\"effect\",\"effect\":\"") ||
-                !dWriteBytes(src + nS, nL) ||
-                !dWriteLit("\",\"start\":") || !dWriteNum(t0) ||
-                !dWriteLit(",\"end\":") || !dWriteNum(t1))
+            const u32 nameRef = ov.get_value<u32, kTrNameS>();
+            const u32 nameLen = ov.get_value<u32, kTrNameL>();
+            StringSpan fxName{};
+            if ((nameRef & lang::DOC_KEY_REF_BIT) != 0u)
+                fxName = StringSpan{doc.str_data() + (nameRef & ~lang::DOC_KEY_REF_BIT), nameLen};
+            else
+                fxName = doc.valueSpan(nameRef);
+            doc.set_field_str(obj, StringSpan{"type", 4u}, StringSpan{"effect", 6u});
+            doc.set_field_str(obj, StringSpan{"effect", 6u}, fxName);
+            doc.set_field_num(obj, StringSpan{"start", 5u}, t0);
+            doc.set_field_num(obj, StringSpan{"end", 3u}, t1);
+            const u32 srcObj = ov.get_value<u32, kTrObjS>();
+            if (srcObj != INVALID_U32 && doc.isObject(srcObj))
             {
-                outStatus = PROJECT_COMPILE_OUTPUT_CAPACITY_EXCEEDED;
-                return false;
-            }
-            const u32 oS = ov.get_value<u32, kTrObjS>();
-            const u32 oE = ov.get_value<u32, kTrObjE>();
-            if (oE > oS && json.isObject(oS, oE))
-            {
-                u32 cur = oS + 1u, ks = 0u, ke = 0u, vs = 0u, ve = 0u;
-                MultiArray<char, 64> keyBuf{};
-                while (json.nextObjectField(cur, oE, ks, ke, vs, ve))
+                u32 cur = doc.first_field(srcObj);
+                StringSpan ks{};
+                u32 fv = INVALID_U32;
+                while (doc.nextObjectField(cur, ks, fv))
                 {
-                    if (!json.readStringValue(ks, ke, keyBuf.data(), static_cast<u32>(keyBuf.size()))) continue;
-                    if (cstr_equal(keyBuf.data(), "type") || cstr_equal(keyBuf.data(), "effect") ||
-                        cstr_equal(keyBuf.data(), "name") || cstr_equal(keyBuf.data(), "duration") ||
-                        cstr_equal(keyBuf.data(), "align") || cstr_equal(keyBuf.data(), "start") ||
-                        cstr_equal(keyBuf.data(), "end"))
+                    if (span_equals_n(ks, "type", 4u) || span_equals_n(ks, "effect", 6u) ||
+                        span_equals_n(ks, "name", 4u) || span_equals_n(ks, "duration", 8u) ||
+                        span_equals_n(ks, "align", 5u) || span_equals_n(ks, "start", 5u) ||
+                        span_equals_n(ks, "end", 3u))
                         continue;
-                    if (!dWriteChar(',') || !dWriteBytes(src + ks, ke - ks) || !dWriteChar(':') ||
-                        !dWriteBytes(src + vs, ve - vs))
-                    {
-                        outStatus = PROJECT_COMPILE_OUTPUT_CAPACITY_EXCEEDED;
-                        return false;
-                    }
+                    doc.append_field(obj, ks, fv);
                 }
             }
-            if (!dWriteChar('}')) { outStatus = PROJECT_COMPILE_OUTPUT_CAPACITY_EXCEEDED; return false; }
-            return true;
+            return obj;
         }
 
         bool desugarArrayItems(
-            const JsonReader &json,
-            const char *src,
-            u32 arrStart,
-            u32 arrEnd,
+            lang::DocArena &doc,
+            u32 arrId,
             bool &didRewrite,
             u32 &outStatus,
-            u32 depth) noexcept
+            u32 depth,
+            u32 &outNewArrId) noexcept
         {
             MultiArray<ClipStream[], 0> clips{};
             MultiArray<TransStream[], 0> overlays{};
             u32 clipCount = 0u;
             u32 overlayCount = 0u;
 
-            u32 cur = arrStart + 1u;
-            u32 elS = 0u, elE = 0u;
-            while (json.nextArrayValue(cur, arrEnd, elS, elE))
+            u32 cur = doc.first_elem(arrId);
+            u32 elId = INVALID_U32;
+            while (doc.nextArrayValue(cur, elId))
             {
-                if (json.isObject(elS, elE) && json.stringFieldEquals(elS, "type", "transition"))
+                if (doc.isObject(elId) && doc.stringFieldEquals(elId, "type", "transition"))
                 {
                     outStatus = PROJECT_COMPILE_INVALID_SYNTAX;
                     return false;
                 }
-                if (json.isObject(elS, elE) && json.stringFieldEquals(elS, "type", "sequence"))
+                if (doc.isObject(elId) && doc.stringFieldEquals(elId, "type", "sequence"))
                 {
                     didRewrite = true;
-                    u32 inlS = 0u, inlE = 0u;
-                    if (!json.field(elS, "inlines", inlS, inlE) || !json.isArray(inlS, inlE))
+                    u32 inlId = INVALID_U32;
+                    if (!doc.field(elId, "inlines", inlId) || !doc.isArray(inlId))
                     {
                         outStatus = PROJECT_COMPILE_INVALID_SYNTAX;
                         return false;
                     }
                     double seqCursor = 0.0;
-                    u32 stS = 0u, stE = 0u;
-                    if (json.field(elS, "start", stS, stE))
+                    u32 stId = INVALID_U32;
+                    if (doc.field(elId, "start", stId))
                     {
-                        if (json.valueIsPercent(stS, stE) || !json.timeValue(stS, stE, seqCursor) || !std::isfinite(seqCursor))
+                        if (doc.valueIsPercent(stId) || !doc.timeValue(stId, seqCursor) || !std::isfinite(seqCursor))
                         {
                             outStatus = PROJECT_COMPILE_INVALID_TIMELINE_TIME;
                             return false;
@@ -2673,41 +2575,41 @@ namespace stockcut::timeline::project
                     i32 prevClipIdx = -1;
                     bool hasPendingTr = false;
                     TransStream pendingTr{};
-                    u32 sc = inlS + 1u, cs = 0u, ce = 0u;
-                    while (json.nextArrayValue(sc, inlE, cs, ce))
+                    u32 sc = doc.first_elem(inlId), csId = INVALID_U32;
+                    while (doc.nextArrayValue(sc, csId))
                     {
-                        if (!json.isObject(cs, ce))
+                        if (!doc.isObject(csId))
                         {
                             outStatus = PROJECT_COMPILE_INVALID_SYNTAX;
                             return false;
                         }
-                        if (json.stringFieldEquals(cs, "type", "transition"))
+                        if (doc.stringFieldEquals(csId, "type", "transition"))
                         {
                             if (prevClipIdx < 0 || hasPendingTr)
                             {
                                 outStatus = PROJECT_COMPILE_INVALID_SYNTAX;
                                 return false;
                             }
-                            if (!parseTransitionSpecStrict(json, src, cs, ce, pendingTr, outStatus))
+                            if (!parseTransitionSpecStrict(doc, csId, pendingTr, outStatus))
                                 return false;
                             hasPendingTr = true;
                             continue;
                         }
                         double cStart = seqCursor;
                         double cEnd   = seqCursor;
-                        u32 dS = 0u, dE = 0u, bS = 0u, bE = 0u, eS = 0u, eE = 0u;
-                        if (json.field(cs, "start", bS, bE))
+                        u32 dId = INVALID_U32, bId = INVALID_U32, eId = INVALID_U32;
+                        if (doc.field(csId, "start", bId))
                         {
-                            if (json.valueIsPercent(bS, bE) || !json.timeValue(bS, bE, cStart) || !std::isfinite(cStart))
+                            if (doc.valueIsPercent(bId) || !doc.timeValue(bId, cStart) || !std::isfinite(cStart))
                             {
                                 outStatus = PROJECT_COMPILE_INVALID_TIMELINE_TIME;
                                 return false;
                             }
                         }
-                        if (json.field(cs, "duration", dS, dE))
+                        if (doc.field(csId, "duration", dId))
                         {
                             double durMs = 0.0;
-                            if (json.valueIsPercent(dS, dE) || !json.timeValue(dS, dE, durMs) ||
+                            if (doc.valueIsPercent(dId) || !doc.timeValue(dId, durMs) ||
                                 !std::isfinite(durMs) || durMs <= 0.0)
                             {
                                 outStatus = PROJECT_COMPILE_INVALID_TIMELINE_TIME;
@@ -2715,9 +2617,9 @@ namespace stockcut::timeline::project
                             }
                             cEnd = cStart + durMs;
                         }
-                        else if (json.field(cs, "end", eS, eE))
+                        else if (doc.field(csId, "end", eId))
                         {
-                            if (json.valueIsPercent(eS, eE) || !json.timeValue(eS, eE, cEnd) ||
+                            if (doc.valueIsPercent(eId) || !doc.timeValue(eId, cEnd) ||
                                 !std::isfinite(cEnd) || cEnd <= cStart)
                             {
                                 outStatus = PROJECT_COMPILE_INVALID_TIMELINE_TIME;
@@ -2735,8 +2637,10 @@ namespace stockcut::timeline::project
                         const u32 curIdx = clipCount++;
                         ClipStream &curB = clips[curIdx];
                         curB.clear();
-                        curB.set_value<kCrObjS>(cs);
-                        curB.set_value<kCrObjE>(ce);
+                        curB.set_value<kCrObjS>(csId);
+                        curB.set_value<kCrObjE>(csId + 1u);
+                        curB.set_value<kCrInCS>(INVALID_U32);
+                        curB.set_value<kCrOutCS>(INVALID_U32);
                         curB.set_value<kCrBaseS>(cStart);
                         curB.set_value<kCrBaseE>(cEnd);
                         curB.set_value<kCrEffS>(cStart);
@@ -2770,15 +2674,17 @@ namespace stockcut::timeline::project
                     clips.ensure_capacity(clipCount + 8u, ClipStream{});
                 ClipStream &dc = clips[clipCount++];
                 dc.clear();
-                dc.set_value<kCrObjS>(elS);
-                dc.set_value<kCrObjE>(elE);
-                if (json.isObject(elS, elE) &&
-                    !json.stringFieldEquals(elS, "type", "style") &&
-                    !json.stringFieldEquals(elS, "type", "effect"))
+                dc.set_value<kCrObjS>(elId);
+                dc.set_value<kCrObjE>(elId + 1u);
+                dc.set_value<kCrInCS>(INVALID_U32);
+                dc.set_value<kCrOutCS>(INVALID_U32);
+                if (doc.isObject(elId) &&
+                    !doc.stringFieldEquals(elId, "type", "style") &&
+                    !doc.stringFieldEquals(elId, "type", "effect"))
                 {
                     dc.set_value<kCbVisual>(true);
                     double bS = 0.0, bE = 0.0;
-                    if (readOptionalClipTime(json, elS, bS, bE))
+                    if (readOptionalClipTime(doc, elId, bS, bE))
                     {
                         dc.set_value<kCbHasTime>(true);
                         dc.set_value<kCrBaseS>(bS);
@@ -2794,13 +2700,13 @@ namespace stockcut::timeline::project
             {
                 ClipStream &cA = clips[i];
                 if (!cA.get_value<bool, kCbVisual>()) continue;
-                const u32 aObjS = cA.get_value<u32, kCrObjS>();
-                u32 toS = 0u, toE = 0u;
-                if (json.field(aObjS, "transitionOut", toS, toE))
+                const u32 aObjId = cA.get_value<u32, kCrObjS>();
+                u32 toId = INVALID_U32;
+                if (doc.field(aObjId, "transitionOut", toId))
                 {
                     didRewrite = true;
                     TransStream sp{};
-                    if (!parseTransitionSpecStrict(json, src, toS, toE, sp, outStatus))
+                    if (!parseTransitionSpecStrict(doc, toId, sp, outStatus))
                         return false;
                     if (!cA.get_value<bool, kCbHasTime>())
                     {
@@ -2851,12 +2757,12 @@ namespace stockcut::timeline::project
                         }
                     }
                 }
-                u32 tiS = 0u, tiE = 0u;
-                if (!cA.get_value<bool, kCbHasIn>() && json.field(aObjS, "transitionIn", tiS, tiE))
+                u32 tiId = INVALID_U32;
+                if (!cA.get_value<bool, kCbHasIn>() && doc.field(aObjId, "transitionIn", tiId))
                 {
                     didRewrite = true;
                     TransStream sp{};
-                    if (!parseTransitionSpecStrict(json, src, tiS, tiE, sp, outStatus))
+                    if (!parseTransitionSpecStrict(doc, tiId, sp, outStatus))
                         return false;
                     if (!cA.get_value<bool, kCbHasTime>())
                     {
@@ -2885,69 +2791,49 @@ namespace stockcut::timeline::project
                 }
             }
 
-            if (!dWriteChar('[')) { outStatus = PROJECT_COMPILE_OUTPUT_CAPACITY_EXCEEDED; return false; }
-            bool firstEl = true;
+            outNewArrId = doc.make_array();
             for (u32 i = 0u; i < clipCount; ++i)
             {
-                if (!firstEl && !dWriteChar(',')) { outStatus = PROJECT_COMPILE_OUTPUT_CAPACITY_EXCEEDED; return false; }
-                firstEl = false;
-                const u32 oS = clips[i].get_value<u32, kCrObjS>();
-                const u32 oE = clips[i].get_value<u32, kCrObjE>();
-                if (json.isObject(oS, oE))
+                const u32 oId = clips[i].get_value<u32, kCrObjS>();
+                if (doc.isObject(oId))
                 {
-                    if (!dEmitClipObject(json, src, clips[i], didRewrite, outStatus, depth))
+                    u32 emittedId = INVALID_U32;
+                    if (!docEmitClipObject(doc, clips[i], didRewrite, outStatus, depth, emittedId))
                         return false;
+                    doc.push_elem(outNewArrId, emittedId);
                 }
                 else
                 {
-                    if (!dWriteBytes(src + oS, oE - oS))
-                    {
-                        outStatus = PROJECT_COMPILE_OUTPUT_CAPACITY_EXCEEDED;
-                        return false;
-                    }
+                    doc.push_elem(outNewArrId, oId);
                 }
             }
             for (u32 oi = 0u; oi < overlayCount; ++oi)
             {
                 didRewrite = true;
-                if (!firstEl && !dWriteChar(',')) { outStatus = PROJECT_COMPILE_OUTPUT_CAPACITY_EXCEEDED; return false; }
-                firstEl = false;
-                if (!dEmitOverlayObject(json, src, overlays[oi], outStatus))
-                    return false;
+                doc.push_elem(outNewArrId, docEmitOverlayObject(doc, overlays[oi]));
             }
-            if (!dWriteChar(']')) { outStatus = PROJECT_COMPILE_OUTPUT_CAPACITY_EXCEEDED; return false; }
             return true;
         }
 
         bool desugarProjectSequencesAndTransitions(
-            const JsonReader &rawJson,
-            const char *src,
-            u32 len,
-            u32 rawTlS,
-            u32 rawTlE,
+            lang::DocArena &doc,
+            u32 rawTlId,
             bool &didRewrite,
             u32 &outStatus) noexcept
         {
-            desugaredLen_ = 0u;
             didRewrite = false;
             outStatus = PROJECT_COMPILE_OK;
-            // Copy everything before timeline array verbatim, desugar timeline array, copy tail verbatim!
-            if (!dWriteBytes(src, rawTlS))
+            u32 newTlArr = INVALID_U32;
+            if (!desugarArrayItems(doc, rawTlId, didRewrite, outStatus, 0u, newTlArr))
+                return false;
+            if (didRewrite)
             {
-                outStatus = PROJECT_COMPILE_OUTPUT_CAPACITY_EXCEEDED;
-                return false;
-            }
-            if (!desugarArrayItems(rawJson, src, rawTlS, rawTlE, didRewrite, outStatus, 0u))
-                return false;
-            if (rawTlE < len && !dWriteBytes(src + rawTlE, len - rawTlE))
-            {
-                outStatus = PROJECT_COMPILE_OUTPUT_CAPACITY_EXCEEDED;
-                return false;
+                doc.set_field(doc.root(), StringSpan{"timeline", 8u}, newTlArr);
             }
             return true;
         }
 
-        void parseSingleRoleScope(const JsonReader &json, u32 itStart, u32 itEnd)
+        void parseSingleRoleScope(const lang::DocArena &json, u32 itStart, u32 itEnd)
         {
             if (styleScopeCount_ >= MAX_TEMPORAL_STYLE_SCOPES) return;
             double sMs = 0.0, eMs = 0.0;
@@ -2990,8 +2876,8 @@ namespace stockcut::timeline::project
             if (json.field(itStart, "set", setStart, setEnd) &&
                 json.isArray(setStart, setEnd))
             {
-                u32 ruleCursor = setStart + 1;
-                while (ruleCursor < setEnd)
+                u32 ruleCursor = json.first_child(setStart);
+                while (ruleCursor != INVALID_U32)
                 {
                     u32 rStart = 0, rEnd = 0;
                     if (!json.nextArrayValue(ruleCursor, setEnd, rStart, rEnd) || !json.isObject(rStart, rEnd))
@@ -3015,7 +2901,7 @@ namespace stockcut::timeline::project
             }
         }
 
-        void extractTemporalStyleScopes(const JsonReader &json, u32 /*timelineStart*/, u32 /*timelineEnd*/)
+        void extractTemporalStyleScopes(const lang::DocArena &json, u32 /*timelineStart*/, u32 /*timelineEnd*/)
         {
             styleScopeCount_ = 0;
             // Single canonical root contract: "style": [ ... ] (zero legacy aliases/fallbacks)
@@ -3023,8 +2909,8 @@ namespace stockcut::timeline::project
             if (json.field(0, "style", styleStart, styleEnd) &&
                 json.isArray(styleStart, styleEnd))
             {
-                u32 cursor = styleStart + 1;
-                while (cursor < styleEnd && styleScopeCount_ < MAX_TEMPORAL_STYLE_SCOPES)
+                u32 cursor = json.first_child(styleStart);
+                while (cursor != INVALID_U32 && styleScopeCount_ < MAX_TEMPORAL_STYLE_SCOPES)
                 {
                     u32 itStart = 0, itEnd = 0;
                     if (!json.nextArrayValue(cursor, styleEnd, itStart, itEnd) || !json.isObject(itStart, itEnd))
@@ -3078,7 +2964,7 @@ namespace stockcut::timeline::project
             }
             return false;
         }
-        bool objectHasBassSource(const JsonReader &json, u32 objStart)
+        bool objectHasBassSource(const lang::DocArena &json, u32 objStart)
         {
             MultiArray<char, MAX_TEMPLATE_NAME> source;
             if (readFirstStringField(json, objStart, "source", "sourse", source.data(), static_cast<u32>(source.size())) &&
@@ -3088,7 +2974,7 @@ namespace stockcut::timeline::project
             }
             return false;
         }
-        bool isBassItem(const JsonReader &json, u32 itemStart)
+        bool isBassItem(const lang::DocArena &json, u32 itemStart)
         {
             if (objectHasBassSource(json, itemStart))
                 return true;
@@ -3106,7 +2992,7 @@ namespace stockcut::timeline::project
             return tr.length;
         }
         bool readTemplateName(
-            const JsonReader &json,
+            const lang::DocArena &json,
             u32 objectStart,
             const char *mapName,
             char *output,
@@ -3130,7 +3016,7 @@ namespace stockcut::timeline::project
             return tl > 0u;
         }
         bool addTemplate(
-            const JsonReader &json,
+            const lang::DocArena &json,
             u32 start,
             u32 end,
             const char *mapName)
@@ -3189,7 +3075,7 @@ namespace stockcut::timeline::project
                 if (node)
                 {
                     entry.propNodeIdx = static_cast<u16>(node->uid);
-                    u32 cursor = start + 1;
+                    u32 cursor = json.first_child(start);
                     while (cursor < end)
                     {
                         u32 kStart = 0, kEnd = 0, vStart = 0, vEnd = 0;
@@ -3243,7 +3129,7 @@ namespace stockcut::timeline::project
         }
         // Shared Cold-Path parser for JSON "onAdd" spec (used by both controls.json & inline timeline text)
         inline bool parseJsonOnAddSpec(
-            const JsonReader &json,
+            const lang::DocArena &json,
             u32 valStart,
             u32 valEnd,
             CtrlAddDefaults &outDef,
@@ -3374,7 +3260,7 @@ namespace stockcut::timeline::project
         // "inDuration"/"inDur", "outDuration"/"outDur", "spanKeyframes", and built-in "class" tokens).
         // Unknown explicit preset slugs surface immediately via JsonColorDiag (0 silent swallow!).
         inline PresetParseMask parsePresetMotionFields(
-            const JsonReader &json,
+            const lang::DocArena &json,
             u32 objStart,
             u32 objEnd,
             CtrlAddDefaults &ioDef,
@@ -3504,12 +3390,55 @@ namespace stockcut::timeline::project
             Position<> &ownerPos) noexcept
         {
             if (!vp || !vp->effectsJson || !vp->effectsJson[0]) return;
-            MultiArray<char, 1024> fxWrap{};
-            const int n = std::snprintf(fxWrap.data(), fxWrap.size(), "{\"effects\":%s}", vp->effectsJson);
-            if (n <= 0 || static_cast<u32>(n) >= fxWrap.size()) return;
-            const JsonReader fxJr(fxWrap.data(), static_cast<u32>(n));
+            lang::DocArena fxDoc{};
+            const u32 root = fxDoc.make_object();
+            const u32 arr  = fxDoc.make_array();
+            const u32 obj  = fxDoc.make_object();
+            const char* s = vp->effectsJson;
+            u32 i = 0u;
+            while (s[i]) {
+                if (s[i] == '"' && s[i + 1u] == 'p' && s[i + 2u] == '"') {
+                    i += 3u;
+                    while (s[i] && s[i] != '[') ++i;
+                    if (s[i] == '[') {
+                        ++i;
+                        const u32 pArr = fxDoc.make_array();
+                        while (s[i] && s[i] != ']') {
+                            while (s[i] == ' ' || s[i] == ',' || s[i] == '\t') ++i;
+                            if (s[i] == ']' || !s[i]) break;
+                            char* endp = nullptr;
+                            const double v = std::strtod(s + i, &endp);
+                            if (endp == s + i) break;
+                            fxDoc.push_elem(pArr, fxDoc.make_number(v));
+                            i = static_cast<u32>(endp - s);
+                        }
+                        fxDoc.set_field(obj, StringSpan{"p", 1u}, pArr);
+                    }
+                } else if (s[i] == '"' && s[i + 1u] == 'l' && s[i + 2u] == 'o' &&
+                           s[i + 3u] == 'g' && s[i + 4u] == 'i' && s[i + 5u] == 'c' && s[i + 6u] == '"') {
+                    i += 7u;
+                    while (s[i] && s[i] != ':') ++i;
+                    if (s[i] == ':') ++i;
+                    while (s[i] && s[i] != '"') ++i;
+                    if (s[i] == '"') {
+                        ++i;
+                        MultiArray<char, 2048> lBuf{};
+                        u32 lLen = 0u;
+                        while (s[i] && s[i] != '"' && lLen + 1u < static_cast<u32>(lBuf.size())) {
+                            if (s[i] == '\\' && s[i + 1u]) ++i;
+                            lBuf[lLen++] = s[i++];
+                        }
+                        fxDoc.set_field_str(obj, StringSpan{"logic", 5u}, StringSpan{lBuf.data(), lLen});
+                    }
+                } else {
+                    ++i;
+                }
+            }
+            fxDoc.push_elem(arr, obj);
+            fxDoc.set_field(root, StringSpan{"effects", 7u}, arr);
+            fxDoc.set_root(root);
             auto &fxArena = ownerPos.fx_arena();
-            compileEffectsArrayInto(fxJr, 0u, [&](u32 h) noexcept -> u16 {
+            compileEffectsArrayInto(fxDoc, root, [&](u32 h) noexcept -> u16 {
                 const u16 fxSlot = fxArena.instantiate_by_hash(h);
                 if (fxSlot != effect_catalog::FxArena::kInvalidSlot)
                 {
@@ -3520,7 +3449,7 @@ namespace stockcut::timeline::project
         }
 
         bool buildTemplateIndex(
-            const JsonReader &json,
+            const lang::DocArena &json,
             u32 projectStart,
             u32 &count)
         {
@@ -3536,8 +3465,8 @@ namespace stockcut::timeline::project
             }
             if (json.isArray(controlsStart, controlsEnd))
             {
-                u32 cursor = controlsStart + 1;
-                while (cursor < controlsEnd)
+                u32 cursor = json.first_child(controlsStart);
+                while (cursor != INVALID_U32)
                 {
                     u32 valueStart = 0;
                     u32 valueEnd = 0;
@@ -3549,8 +3478,8 @@ namespace stockcut::timeline::project
             }
             else if (json.isObject(controlsStart, controlsEnd))
             {
-                u32 cursor = controlsStart + 1;
-                while (cursor < controlsEnd)
+                u32 cursor = json.first_child(controlsStart);
+                while (cursor != INVALID_U32)
                 {
                     u32 keyStart = 0;
                     u32 keyEnd = 0;
@@ -3635,7 +3564,7 @@ namespace stockcut::timeline::project
                 u32 detS = 0u, detE = 0u;
                 if (json.field(entry.start, "detach", detS, detE) && json.isArray(detS, detE))
                 {
-                    u32 dc = detS + 1u, ds = 0u, de = 0u;
+                    u32 dc = json.first_child(detS), ds = 0u, de = 0u;
                     while (json.nextArrayValue(dc, detE, ds, de))
                     {
                         const Hook hk = hook_from_hash(json.hash_canon_value(ds, de));
@@ -3656,7 +3585,7 @@ namespace stockcut::timeline::project
                 MultiArray<char, 2048> ctrlUnitLogicPtr;
                 ctrlSpanLogicPtr[0] = '\0';
                 ctrlUnitLogicPtr[0] = '\0';
-                u32 ic = entry.start + 1u, ks = 0u, ke = 0u, hs = 0u, he = 0u;
+                u32 ic = json.first_child(entry.start), ks = 0u, ke = 0u, hs = 0u, he = 0u;
                 while (json.nextObjectField(ic, entry.end, ks, ke, hs, he))
                 {
                     const Hook hk = hook_from_hash(json.hash_canon_value(ks, ke));
@@ -3753,7 +3682,7 @@ namespace stockcut::timeline::project
             return true;
         }
         bool readItemType(
-            const JsonReader &json,
+            const lang::DocArena &json,
             u32 itemStart,
             char *output,
             u32 capacity,
@@ -3770,7 +3699,7 @@ namespace stockcut::timeline::project
             return true;
         }
         bool readItemEffect(
-            const JsonReader &json,
+            const lang::DocArena &json,
             u32 itemStart,
             char *output,
             u32 capacity)
@@ -3831,28 +3760,24 @@ namespace stockcut::timeline::project
             return -1;
         }
         bool keyEquals(
-            const JsonReader &json,
+            const lang::DocArena &json,
             const FieldSpan &field,
             const char *name)
         {
             return json.stringValueEquals(field[0], field[1], name);
         }
         bool sameKey(
-            const JsonReader &json,
+            const lang::DocArena &json,
             const FieldSpan &left,
             u32 rightStart,
-            u32 rightEnd)
+            u32 /*rightEnd*/)
         {
-            MultiArray<char, MAX_KEY_TEXT> leftKey;
-            MultiArray<char, MAX_KEY_TEXT> rightKey;
-            return json.readStringValue(
-                       left[0], left[1], leftKey.data(), static_cast<u32>(leftKey.size())) &&
-                   json.readStringValue(
-                       rightStart, rightEnd, rightKey.data(), static_cast<u32>(rightKey.size())) &&
-                   cstr_equal(leftKey.data(), rightKey.data());
+            const StringSpan lk = json.keyOrValueSpan(left[0]);
+            const StringSpan rk = json.keyOrValueSpan(rightStart);
+            return lk.length == rk.length && (lk.length == 0u || std::memcmp(lk.data, rk.data, lk.length) == 0);
         }
         i32 findFieldIndex(
-            const JsonReader &json,
+            const lang::DocArena &json,
             FieldSpan *fields,
             u32 count,
             u32 keyStart,
@@ -3864,30 +3789,19 @@ namespace stockcut::timeline::project
             return -1;
         }
         [[nodiscard]] inline bool isJsonSpanImportant(
-            const JsonReader &json,
+            const lang::DocArena &json,
             u32 valueStart,
-            u32 valueEnd) noexcept
+            u32 /*valueEnd*/) noexcept
         {
-            if (valueEnd <= valueStart + 10u) return false;
-            const char *src = json.data();
-            if (!src || src[valueStart] != '"') return false;
-            MultiArray<char, 512> buf;
-            u32 bLen = 0u;
-            if ((valueEnd - valueStart) < buf.size() &&
-                json.readStringValue(valueStart, valueEnd, buf.data(), static_cast<u32>(buf.size()), bLen))
-            {
-                bool imp = false;
-                (void)strip_important_suffix(StringSpan{buf.data(), bLen}, imp);
-                return imp;
-            }
-            const u32 rawInnerEnd = (src[valueEnd - 1u] == '"') ? (valueEnd - 1u) : valueEnd;
-            const u32 tailLen = (rawInnerEnd - valueStart > 64u) ? 64u : (rawInnerEnd - valueStart);
+            if (json.isImportant(valueStart)) return true;
+            const StringSpan sp = json.valueSpan(valueStart);
+            if (sp.length < 10u) return false;
             bool imp = false;
-            (void)strip_important_suffix(StringSpan{src + rawInnerEnd - tailLen, tailLen}, imp);
+            (void)strip_important_suffix(sp, imp);
             return imp;
         }
         inline void assignFieldCascade(
-            const JsonReader &json,
+            const lang::DocArena &json,
             FieldSpan &dst,
             u32 valueStart,
             u32 valueEnd) noexcept
@@ -3904,7 +3818,7 @@ namespace stockcut::timeline::project
         }
         template <bool StripIdentity>
         bool mergeObjectFields(
-            const JsonReader &json,
+            const lang::DocArena &json,
             u32 objectStart,
             u32 objectEnd,
             FieldSpan *fields,
@@ -3912,8 +3826,8 @@ namespace stockcut::timeline::project
         {
             if (!json.isObject(objectStart, objectEnd))
                 return true;
-            u32 cursor = objectStart + 1;
-            while (cursor < objectEnd)
+            u32 cursor = json.first_child(objectStart);
+            while (cursor != INVALID_U32)
             {
                 u32 keyStart = 0;
                 u32 keyEnd = 0;
@@ -3945,7 +3859,7 @@ namespace stockcut::timeline::project
             return true;
         }
         bool mergeNestedField(
-            const JsonReader &json,
+            const lang::DocArena &json,
             FieldSpan &rootField,
             FieldSpan *nestedFields,
             u32 &nestedCount,
@@ -3968,7 +3882,7 @@ namespace stockcut::timeline::project
         }
         template <bool StripCtrlDefMeta = false>
         bool mergeLayer(
-            const JsonReader &json,
+            const lang::DocArena &json,
             u32 objectStart,
             u32 objectEnd,
             FieldSpan *rootFields,
@@ -3982,8 +3896,8 @@ namespace stockcut::timeline::project
         {
             if (!json.isObject(objectStart, objectEnd))
                 return true;
-            u32 cursor = objectStart + 1;
-            while (cursor < objectEnd)
+            u32 cursor = json.first_child(objectStart);
+            while (cursor != INVALID_U32)
             {
                 u32 keyStart = 0;
                 u32 keyEnd = 0;
@@ -4044,7 +3958,7 @@ namespace stockcut::timeline::project
             return true;
         }
         bool mergeStyleRule(
-            const JsonReader &json,
+            const lang::DocArena &json,
             u32 ruleStart,
             u32 ruleEnd,
             FieldSpan *rootFields,
@@ -4058,8 +3972,8 @@ namespace stockcut::timeline::project
         {
             if (!json.isObject(ruleStart, ruleEnd))
                 return true;
-            u32 cursor = ruleStart + 1;
-            while (cursor < ruleEnd)
+            u32 cursor = json.first_child(ruleStart);
+            while (cursor != INVALID_U32)
             {
                 u32 keyStart = 0;
                 u32 keyEnd = 0;
@@ -4111,7 +4025,7 @@ namespace stockcut::timeline::project
             return true;
         }
         bool mergeTemplateHierarchy(
-            const JsonReader &json,
+            const lang::DocArena &json,
             i32 templateIndex,
             FieldSpan *rootFields,
             u32 &rootCount,
@@ -4145,7 +4059,7 @@ namespace stockcut::timeline::project
             return true;
         }
         const FieldSpan *findMergedField(
-            const JsonReader &json,
+            const lang::DocArena &json,
             const FieldSpan *fields,
             u32 count,
             const char *name)
@@ -4182,21 +4096,14 @@ namespace stockcut::timeline::project
             MultiArray<InheritedStyleState, INHERITED_STYLE_COUNT> styles; // KHONG CO {} (guarded by bitmasks)
         };
         bool spanIsNull(
-            const JsonReader &json,
+            const lang::DocArena &json,
             u32 start,
-            u32 end)
+            u32 /*end*/)
         {
-            MultiArray<char, 16> value;
-            u32 used = 0;
-            if (!json.copySpan(start, end, value.data(), static_cast<u32>(value.size()), used) ||
-                used >= value.size())
-                return false;
-            value[used] = '\0';
-            trim_cstr_inplace(value.data());
-            return cstr_equal(value.data(), "null");
+            return json.node_kind(start) == lang::DN_NULL;
         }
         bool findStyleField(
-            const JsonReader &json,
+            const lang::DocArena &json,
             u32 objectStart,
             u32 objectEnd,
             stockcut::prop::Key propId,
@@ -4233,8 +4140,8 @@ namespace stockcut::timeline::project
                         continue;
                     }
                 }
-                u32 cursor = containerStart + 1;
-                while (cursor < containerEnd)
+                u32 cursor = json.first_child(containerStart);
+                while (cursor != INVALID_U32)
                 {
                     u32 keyStart = 0;
                     u32 keyEnd = 0;
@@ -4256,7 +4163,7 @@ namespace stockcut::timeline::project
             return found;
         }
         bool setMergedField(
-            const JsonReader &json,
+            const lang::DocArena &json,
             FieldSpan *fields,
             u32 &count,
             const FieldSpan &incoming)
@@ -4274,7 +4181,7 @@ namespace stockcut::timeline::project
             return true;
         }
         void estimateTextDimensions(
-            const JsonReader &json,
+            const lang::DocArena &json,
             u32 start,
             u32 end,
             double stageW,
@@ -5063,7 +4970,7 @@ namespace stockcut::timeline::project
         }
 
         inline bool hasAnimatedDisplayOrLayout(
-            const JsonReader &json,
+            const lang::DocArena &json,
             u32 objectStart,
             prop::Bag & /*tmpBag*/,
             bool displayOnly) noexcept
@@ -5627,7 +5534,7 @@ namespace stockcut::timeline::project
 
         // Dynamic Bitmask Grid Solver (O(1) multi-word >64 col bitmask occupancy, dense auto-flow, minmax, fit-content, named areas, W3C fr freeze loop)
         inline void solveGridLayout(
-            const JsonReader &json,
+            const lang::DocArena &json,
             const prop::Bag &divBag,
             double contentX, double contentY, double contentW, double contentH,
             double stageW, double stageH,
@@ -6181,7 +6088,7 @@ namespace stockcut::timeline::project
             return true;
         }
         bool sceneGeometry(
-            const JsonReader &json,
+            const lang::DocArena &json,
             u32 objectStart,
             u32 objectEnd,
             const SceneEntry &frame,
@@ -6270,7 +6177,7 @@ namespace stockcut::timeline::project
             return std::clamp(opacity, 0.0, 1.0);
         }
         double sceneOpacity(
-            const JsonReader &json,
+            const lang::DocArena &json,
             u32 objectStart,
             u32 objectEnd)
         {
@@ -6280,7 +6187,7 @@ namespace stockcut::timeline::project
         }
         // Resolve deterministic Per-Scope LocalOrderKey (NEVER adds child zIndex to parent zIndex!)
         LocalOrderKey resolveNodeLocalOrderKey(
-            const JsonReader &json,
+            const lang::DocArena &json,
             u32 objStart,
             u32 objEnd,
             u16 sourceOrder) noexcept
@@ -6343,7 +6250,7 @@ namespace stockcut::timeline::project
             return make_order_key(static_cast<i32>(z), phase, sourceOrder);
         }
         bool collectGroupInheritance(
-            const JsonReader &json,
+            const lang::DocArena &json,
             u32 groupContext,
             GroupInheritance &inheritance)
         {
@@ -6408,7 +6315,7 @@ namespace stockcut::timeline::project
         // Anonymous group time window: [0]=flags(b0=hasStart,b1=hasEnd), [1]=startStart, [2]=startEnd, [3]=endStart, [4]=endEnd.
         using GroupTimeWindow = MultiArray<u32, 5>;
         bool collectGroupTimeWindow(
-            const JsonReader &json,
+            const lang::DocArena &json,
             u32 groupContext,
             GroupTimeWindow &window)
         {
@@ -6435,7 +6342,7 @@ namespace stockcut::timeline::project
             return true;
         }
         DurationResult computeExpandedSceneDuration(
-            const JsonReader &json)
+            const lang::DocArena &json)
         {
             DurationResult result{-1.0, 0, 0};
             u32 configStart = 0;
@@ -6499,7 +6406,7 @@ namespace stockcut::timeline::project
                         continue;
                     }
                     double value = 0.0;
-                    if (!json.valueNumber(valueStart, valueEnd, value) ||
+                    if (!json.timeValue(valueStart, valueEnd, value) ||
                         value <= 0.0 || value >= PROJECT_TIME_SENTINEL_MS)
                         continue;
                     double &maximum = audio ? maxAudio : maxItem;
@@ -6542,7 +6449,7 @@ namespace stockcut::timeline::project
             return result;
         }
         bool applyGroupInheritedStyles(
-            const JsonReader &json,
+            const lang::DocArena &json,
             u32 itemStart,
             u32 itemEnd,
             FieldSpan *rootFields,
@@ -6568,7 +6475,7 @@ namespace stockcut::timeline::project
             return true;
         }
         bool fieldExists(
-            const JsonReader &json,
+            const lang::DocArena &json,
             u32 objectStart,
             const char *name)
         {
@@ -6576,36 +6483,30 @@ namespace stockcut::timeline::project
             u32 valueEnd = 0;
             return json.field(objectStart, name, valueStart, valueEnd);
         }
-        bool writeSignedInteger(i64 value)
+        static inline void setPxField(lang::DocArena &dst, u32 objId, StringSpan name, double value) noexcept
         {
-            MultiArray<char, 24> digits;
-            u32 count = 0;
-            const bool negative = value < 0;
-            u64 magnitude = negative
-                                ? static_cast<u64>(-(value + 1)) + 1
-                                : static_cast<u64>(value);
-            do
-            {
-                digits[count++] = static_cast<char>('0' + magnitude % 10);
-                magnitude /= 10;
-            } while (magnitude);
-            if (negative && !writeChar('-'))
-                return false;
-            while (count)
-                if (!writeChar(digits[--count]))
-                    return false;
-            return true;
+            MultiArray<char, MAX_TOKEN_TEXT> text;
+            const int length = std::snprintf(text.data(), text.size(), "%.17gpx", value);
+            if (length > 0 && static_cast<u32>(length) < text.size())
+                dst.set_field_str(objId, name, StringSpan{text.data(), static_cast<u32>(length)});
         }
-        bool writeJsonNumber(double value)
+        static inline u32 makeSurfaceIdNode(lang::DocArena &dst, const lang::DocArena &src, u32 itemStart) noexcept
         {
-            MultiArray<char, MAX_SHORT_TEXT> text;
-            const int length = std::snprintf(text.data(), text.size(), "%.17g", value);
-            if (length < 0 || static_cast<u32>(length) >= text.size())
-                return false;
-            for (int index = 0; index < length; ++index)
-                if (!writeChar(text[index]))
-                    return false;
-            return true;
+            MultiArray<char, MAX_TEMPLATE_NAME> base;
+            u32 idStart = 0u, idEnd = 0u, baseLength = 0u;
+            if (src.field(itemStart, "id", idStart, idEnd))
+            {
+                const StringSpan sp = src.valueSpan(idStart);
+                baseLength = (sp.length + 9u < base.size()) ? sp.length : static_cast<u32>(base.size() - 9u);
+                if (baseLength > 0u) std::memcpy(base.data(), sp.data, baseLength);
+            }
+            else
+            {
+                std::memcpy(base.data(), "group", 5u);
+                baseLength = 5u;
+            }
+            std::memcpy(base.data() + baseLength, "_surface", 8u);
+            return dst.make_string(StringSpan{base.data(), baseLength + 8u});
         }
         static consteval prop::Bits makeLayoutPropMask() noexcept
         {
@@ -6624,7 +6525,7 @@ namespace stockcut::timeline::project
             return b;
         }
         bool sceneLayoutKey(
-            const JsonReader &json,
+            const lang::DocArena &json,
             const FieldSpan &field)
         {
             MultiArray<char, 64> keyBuf{};
@@ -6699,50 +6600,14 @@ namespace stockcut::timeline::project
                 --written;
             output[written] = '\0';
         }
-        bool writePxField(const char *name, double value)
-        {
-            MultiArray<char, MAX_TOKEN_TEXT> text;
-            const int length = std::snprintf(text.data(), text.size(), "%.17gpx", value);
-            return length >= 0 && static_cast<u32>(length) < text.size() &&
-                   writeJsonString(name) && writeChar(':') && writeJsonString(text.data());
-        }
-        bool writeSurfaceId(const JsonReader &json, u32 itemStart)
-        {
-            MultiArray<char, MAX_TEMPLATE_NAME> base;
-            u32 idStart = 0;
-            u32 idEnd = 0;
-            u32 baseLength = 0u;
-            if (json.field(itemStart, "id", idStart, idEnd))
-            {
-                if (!json.readStringValue(idStart, idEnd, base.data(), static_cast<u32>(base.size()), baseLength))
-                {
-                    if (!json.copySpan(idStart, idEnd, base.data(), static_cast<u32>(base.size()), baseLength) ||
-                        baseLength >= base.size())
-                        return false;
-                    base[baseLength] = '\0';
-                }
-            }
-            else
-            {
-                std::memcpy(base.data(), "group", 6u);
-                baseLength = 5u;
-            }
-            constexpr const char *suffix = "_surface";
-            constexpr u32 suffixLength = 8u;
-            if (baseLength + suffixLength >= base.size())
-                baseLength = static_cast<u32>(base.size()) - suffixLength - 1u;
-            for (u32 index = 0; index < suffixLength; ++index)
-                base[baseLength + index] = suffix[index];
-            base[baseLength + suffixLength] = '\0';
-            return writeJsonString(base.data());
-        }
-        bool writeSceneLayoutFields(
+        void writeSceneLayoutFields(
+            u32 dstObj,
             const SceneLayout &layout,
             StringSpan transform,
             StringSpan translate,
             bool isText = false,
             bool explicitWidth = true,
-            bool explicitHeight = true)
+            bool explicitHeight = true) noexcept
         {
             MultiArray<char, MAX_STYLE_VALUE_TEXT> strippedTransform;
             const bool isSurf = sl_surface(layout);
@@ -6765,23 +6630,21 @@ namespace stockcut::timeline::project
                     hasTranslatePercent = true;
 
             const bool preserveTranslate = isText && (!explicitWidth || !explicitHeight) && !isTL;
-            const char *outTranslate = (isSurf || isTL)
-                ? "0 0"
-                : ((hasTranslatePercent && !preserveTranslate) ? "" : translateSpan.data);
+            StringSpan outTranslateSpan = (isSurf || isTL)
+                ? StringSpan{"0 0", 3u}
+                : ((hasTranslatePercent && !preserveTranslate) ? StringSpan{} : translateSpan);
 
-            bool ok = writePxField("left", sl_x(layout)) && writeChar(',') &&
-                      writePxField("top", sl_y(layout)) && writeChar(',') &&
-                      writePxField("width", sl_w(layout)) && writeChar(',') &&
-                      writePxField("height", sl_h(layout));
-            return ok && writeChar(',') &&
-                   writeJsonString("transform") && writeChar(':') &&
-                   writeJsonString(!transform.empty() && !isSurf
-                                       ? strippedTransform.data()
-                                       : "") &&
-                   writeChar(',') && writeJsonString("translate") && writeChar(':') &&
-                   writeJsonString(outTranslate);
+            setPxField(compiledDoc_, dstObj, StringSpan{"left", 4u},   sl_x(layout));
+            setPxField(compiledDoc_, dstObj, StringSpan{"top", 3u},    sl_y(layout));
+            setPxField(compiledDoc_, dstObj, StringSpan{"width", 5u},  sl_w(layout));
+            setPxField(compiledDoc_, dstObj, StringSpan{"height", 6u}, sl_h(layout));
+            u32 stLen = 0u;
+            if (!transform.empty() && !isSurf)
+                while (stLen + 1u < strippedTransform.size() && strippedTransform[stLen] != '\0') ++stLen;
+            compiledDoc_.set_field_str(dstObj, StringSpan{"transform", 9u}, StringSpan{strippedTransform.data(), stLen});
+            compiledDoc_.set_field_str(dstObj, StringSpan{"translate", 9u}, outTranslateSpan);
         }
-        double parseIntegerPrefix(const JsonReader &json, const FieldSpan *field)
+        double parseIntegerPrefix(const lang::DocArena &json, const FieldSpan *field)
         {
             if (!field)
                 return 0.0;
@@ -6815,7 +6678,7 @@ namespace stockcut::timeline::project
             return hasDigits ? sign * result : 0.0;
         }
         bool resolveTimelineField(
-            const JsonReader &json,
+            const lang::DocArena &json,
             const FieldSpan *field,
             double projectDurationMs,
             double missingValue,
@@ -6839,7 +6702,7 @@ namespace stockcut::timeline::project
             return true;
         }
         bool resolveItemOrder(
-            const JsonReader &json,
+            const lang::DocArena &json,
             const FieldSpan *fields,
             u32 count,
             StringSpan type,
@@ -6882,87 +6745,15 @@ namespace stockcut::timeline::project
                 zIndex = parseIntegerPrefix(json, explicitZ);
             return true;
         }
-        bool writeChar(char value)
-        {
-            if (!ensureOutputCapacity(outputLength + 1u))
-                return false;
-            outputJson[outputLength++] = value;
-            return true;
-        }
-        bool writeJsonString(const char *value)
-        {
-            static constexpr const char *hex = "0123456789abcdef";
-            if (!writeChar('"'))
-                return false;
-            for (u32 i = 0; value[i]; ++i)
-            {
-                const u8 ch = static_cast<u8>(value[i]);
-                if (ch == '"' || ch == '\\')
-                {
-                    if (!writeChar('\\') || !writeChar(static_cast<char>(ch)))
-                        return false;
-                }
-                else if (ch == '\b')
-                {
-                    if (!writeChar('\\') || !writeChar('b'))
-                        return false;
-                }
-                else if (ch == '\f')
-                {
-                    if (!writeChar('\\') || !writeChar('f'))
-                        return false;
-                }
-                else if (ch == '\n')
-                {
-                    if (!writeChar('\\') || !writeChar('n'))
-                        return false;
-                }
-                else if (ch == '\r')
-                {
-                    if (!writeChar('\\') || !writeChar('r'))
-                        return false;
-                }
-                else if (ch == '\t')
-                {
-                    if (!writeChar('\\') || !writeChar('t'))
-                        return false;
-                }
-                else if (ch < 0x20)
-                {
-                    if (!writeChar('\\') || !writeChar('u') ||
-                        !writeChar('0') || !writeChar('0') ||
-                        !writeChar(hex[ch >> 4]) || !writeChar(hex[ch & 0x0f]))
-                        return false;
-                }
-                else if (!writeChar(static_cast<char>(ch)))
-                {
-                    return false;
-                }
-            }
-            return writeChar('"');
-        }
-        bool writeSpan(
-            const JsonReader &json,
-            u32 start,
-            u32 end)
-        {
-            const u32 spanLen = (end > start) ? (end - start) : 0u;
-            if (!ensureOutputCapacity(outputLength + spanLen + 1u))
-                return false;
-            return json.copySpan(
-                start, end, outputJson.data(), outputJson.capacity(), outputLength);
-        }
         template <bool StripOpacity>
-        bool writeObjectFields(
-            const JsonReader &json,
+        u32 buildObjectFieldsNode(
+            const lang::DocArena &json,
             FieldSpan *fields,
             u32 count,
             const InheritMask &appliedInheritedMask,
-            const SceneLayout &sceneLayout)
+            const SceneLayout &sceneLayout) noexcept
         {
-            if (!writeChar('{'))
-                return false;
-            bool wroteField = false;
+            const u32 objId = compiledDoc_.make_object();
             for (u32 i = 0; i < count; ++i)
             {
                 if constexpr (StripOpacity)
@@ -6985,126 +6776,98 @@ namespace stockcut::timeline::project
                 }
                 if (stripStyle)
                     continue;
-                if (wroteField && !writeChar(','))
-                    return false;
-                if (!writeSpan(json, fields[i][0], fields[i][1]) ||
-                    !writeChar(':') ||
-                    !writeSpan(json, fields[i][2], fields[i][3]))
-                    return false;
-                wroteField = true;
+                compiledDoc_.append_field(
+                    objId,
+                    json.keyOrValueSpan(fields[i][0]),
+                    compiledDoc_.clone_subtree(json, fields[i][2]));
             }
-            return writeChar('}');
+            return objId;
         }
-        bool writeNativeOverrides(
-            const JsonReader &json,
+        void writeNativeOverrides(
+            const lang::DocArena &json,
+            u32 dstItemObj,
             const GroupInheritance &inheritance,
             const SceneLayout &layout,
             StringSpan transform,
             StringSpan translate,
             double opacity,
             MediaType itemMediaType = MediaType::None,
-            double startMs = 0.0)
+            double startMs = 0.0) noexcept
         {
-            if (!writeJsonString("_nativeOverrides") || !writeChar(':') ||
-                !writeChar('{'))
-                return false;
-            bool wroteField = false;
+            const u32 ovObj = compiledDoc_.make_object();
             if (sl_has_geom(layout))
             {
-                if (!writeSceneLayoutFields(layout, transform, translate))
-                    return false;
-                wroteField = true;
+                writeSceneLayoutFields(ovObj, layout, transform, translate);
             }
             if (inheritance.hasGroups)
             {
-                if ((wroteField && !writeChar(',')) ||
-                    !writeJsonString("opacity") || !writeChar(':') ||
-                    !writeJsonNumber(opacity))
-                    return false;
-                wroteField = true;
+                compiledDoc_.set_field_num(ovObj, StringSpan{"opacity", 7u}, opacity);
             }
             InheritMask appMask = inheritance.appliedMask;
             while (appMask.any())
             {
                 const u32 index = appMask.pop_lsb();
-                if ((wroteField && !writeChar(',')) ||
-                    !writeJsonString(scenePropertyByEnum[static_cast<u32>(stockcut::prop::kInheritablePropIds[index])].kebab) || !writeChar(':'))
-                    return false;
+                const char *kebab = scenePropertyByEnum[static_cast<u32>(stockcut::prop::kInheritablePropIds[index])].kebab;
+                u32 kLen = 0u;
+                while (kLen < 64u && kebab[kLen] != '\0') ++kLen;
                 if (inheritance.sourceOwnedMask.test_bit(index))
                 {
-                    if (!writeJsonString(inheritance.styles[index].sourceText.data()))
-                        return false;
+                    const char *st = inheritance.styles[index].sourceText.data();
+                    u32 sLen = 0u;
+                    while (sLen + 1u < MAX_STYLE_VALUE_TEXT && st[sLen] != '\0') ++sLen;
+                    compiledDoc_.set_field_str(ovObj, StringSpan{kebab, kLen}, StringSpan{st, sLen});
                 }
-                else if (!writeSpan(
-                             json, inheritance.styles[index].source[2],
-                             inheritance.styles[index].source[3]))
+                else
                 {
-                    return false;
+                    compiledDoc_.set_field(
+                        ovObj, StringSpan{kebab, kLen},
+                        compiledDoc_.clone_subtree(json, inheritance.styles[index].source[2]));
                 }
-                wroteField = true;
             }
             const StyleRuleTargetOffset* matchedRule = (itemMediaType != MediaType::None) ? findMatchingStyleRule(itemMediaType, startMs) : nullptr;
-            if (matchedRule != nullptr && sourceJsonPtr_ != nullptr && sourceJsonLen_ > 0)
+            if (matchedRule != nullptr && sourceDoc_.isObject((*matchedRule)[0]))
             {
-                const JsonReader srcJson(sourceJsonPtr_, sourceJsonLen_);
-                u32 cursor = (*matchedRule)[0] + 1;
-                u32 keyStart = 0, keyEnd = 0, valStart = 0, valEnd = 0;
-                while (cursor < (*matchedRule)[1] && srcJson.nextObjectField(cursor, (*matchedRule)[1], keyStart, keyEnd, valStart, valEnd))
+                u32 cur = sourceDoc_.first_field((*matchedRule)[0]);
+                StringSpan rKey{};
+                u32 rValId = INVALID_U32;
+                while (sourceDoc_.nextObjectField(cur, rKey, rValId))
                 {
-                    const u32 keyLen = (keyEnd > keyStart) ? (keyEnd - keyStart) : 0;
-                    if (keyLen == 6 && std::memcmp(sourceJsonPtr_ + keyStart, "\"type\"", 6) == 0)
-                    {
-                        continue;
-                    }
-                    if (wroteField && !writeChar(',')) return false;
-                    if (!writeSpan(srcJson, keyStart, keyEnd) || !writeChar(':') || !writeSpan(srcJson, valStart, valEnd))
-                        return false;
-                    wroteField = true;
+                    if (span_equals_n(rKey, "type", 4u)) continue;
+                    const u32 clonedVal = compiledDoc_.clone_subtree(sourceDoc_, rValId);
+                    compiledDoc_.set_field(ovObj, rKey, clonedVal);
 
-                    // Emit camelCase alias if key contains hyphen (e.g., "stroke-width" -> "strokeWidth")
-                    const u32 rawKeyLen = (keyLen > 2) ? (keyLen - 2) : 0;
-                    if (rawKeyLen > 0 && rawKeyLen < 60)
+                    if (rKey.length > 0u && rKey.length < 60u)
                     {
-                        const char* keyChars = sourceJsonPtr_ + keyStart + 1;
                         bool hasHyphen = false;
-                        for (u32 k = 0; k < rawKeyLen; ++k)
+                        for (u32 k = 0u; k < rKey.length; ++k)
                         {
-                            if (keyChars[k] == '-') { hasHyphen = true; break; }
+                            if (rKey.data[k] == '-') { hasHyphen = true; break; }
                         }
                         if (hasHyphen)
                         {
-                            MultiArray<char, 64> camelBuf;
-                            camelBuf[0] = '\0';
-                            u32 cOut = 0;
+                            MultiArray<char, 64> camelBuf{};
+                            u32 cOut = 0u;
                             bool cap = false;
-                            for (u32 k = 0; k < rawKeyLen && cOut + 1 < camelBuf.size(); ++k)
+                            for (u32 k = 0u; k < rKey.length && cOut + 1u < camelBuf.size(); ++k)
                             {
-                                if (keyChars[k] == '-')
-                                {
-                                    cap = true;
-                                }
+                                if (rKey.data[k] == '-') { cap = true; }
                                 else
                                 {
-                                    if (cap && keyChars[k] >= 'a' && keyChars[k] <= 'z')
-                                        camelBuf[cOut++] = static_cast<char>(keyChars[k] - 'a' + 'A');
-                                    else
-                                        camelBuf[cOut++] = keyChars[k];
+                                    camelBuf[cOut++] = (cap && rKey.data[k] >= 'a' && rKey.data[k] <= 'z')
+                                        ? static_cast<char>(rKey.data[k] - 'a' + 'A')
+                                        : rKey.data[k];
                                     cap = false;
                                 }
                             }
-                            camelBuf[cOut] = '\0';
-                            if (wroteField && !writeChar(',')) return false;
-                            if (!writeJsonString(camelBuf.data()) || !writeChar(':') || !writeSpan(srcJson, valStart, valEnd))
-                                return false;
-                            wroteField = true;
+                            compiledDoc_.set_field(ovObj, StringSpan{camelBuf.data(), cOut}, clonedVal);
                         }
                     }
                 }
             }
-            return writeChar('}');
+            compiledDoc_.set_field(dstItemObj, StringSpan{"_nativeOverrides", 16u}, ovObj);
         }
         bool writeMergedItem(
-            const JsonReader &json,
+            const lang::DocArena &json,
             u32 itemStart,
             u32 itemEnd,
             StringSpan type,
@@ -7115,9 +6878,11 @@ namespace stockcut::timeline::project
             double &startMs,
             double &endMs,
             double &zIndex,
-            bool &invalidTimelineTime)
+            bool &invalidTimelineTime,
+            u32 &outItemObjId)
         {
             invalidTimelineTime = false;
+            outItemObjId = INVALID_U32;
             MultiArray<FieldSpan, MAX_OBJECT_FIELDS> rootFields;  // KHONG CO {}
             MultiArray<FieldSpan, MAX_OBJECT_FIELDS> cssFields;   // KHONG CO {}
             MultiArray<FieldSpan, MAX_OBJECT_FIELDS> styleFields; // KHONG CO {}
@@ -7155,7 +6920,6 @@ namespace stockcut::timeline::project
                                             paramsFields.data(), paramsCount))
                     return false;
             }
-            // Custom named Control in "controls" referenced directly via "type": "<ControlName>"
             const i32 namedCtrlIndex = findGeneralTemplate(type);
             if (namedCtrlIndex >= 0)
             {
@@ -7257,10 +7021,9 @@ namespace stockcut::timeline::project
             const StyleRuleTargetOffset* matchedStyleRule = (itemMediaType != MediaType::None)
                 ? findMatchingStyleRule(itemMediaType, startMs)
                 : nullptr;
-            if (matchedStyleRule != nullptr && sourceJsonPtr_ != nullptr && sourceJsonLen_ > 0)
+            if (matchedStyleRule != nullptr && sourceDoc_.isObject((*matchedStyleRule)[0]))
             {
-                const JsonReader srcJson(sourceJsonPtr_, sourceJsonLen_);
-                if (!mergeStyleRule(srcJson, (*matchedStyleRule)[0], (*matchedStyleRule)[1],
+                if (!mergeStyleRule(sourceDoc_, (*matchedStyleRule)[0], (*matchedStyleRule)[1],
                                     rootFields.data(), rootCount,
                                     cssFields.data(), cssCount,
                                     styleFields.data(), styleCount,
@@ -7273,13 +7036,11 @@ namespace stockcut::timeline::project
             }
             else if (groupInheritance.hasGroups && sl_mgc(sceneLayout) != INVALID_U32)
             {
-                // Scoped Stacking Context: outermost div's Stage Z (NEVER additive!)
                 zIndex = static_cast<double>(groupInheritance.rootZIndex);
             }
             if (!std::isfinite(zIndex))
                 zIndex = 0.0;
             zIndex = std::clamp(std::trunc(zIndex), -MAX_SAFE_Z_INDEX, MAX_SAFE_Z_INDEX);
-            // Single-pass prop::Bag replaces 5 redundant findSceneStyleProperty JSON rescans!
             prop::Bag itemBag{};
             scanScenePropsSinglePass<false>(json, itemStart, itemEnd, itemBag);
             double opacity = groupInheritance.opacity * opacityFromBag(itemBag);
@@ -7295,52 +7056,31 @@ namespace stockcut::timeline::project
                     hasClassField = true;
                 else if (keyEquals(json, rootFields[i], "id"))
                     hasIdField = true;
-            if (!writeChar('{'))
-                return false;
-            bool wroteField = false;
+
+            const u32 itemObj = compiledDoc_.make_object();
             if (hasSyntheticClass && !hasClassField)
             {
-                if (!writeJsonString("class") || !writeChar(':') ||
-                    !writeJsonString(syntheticClass.data()))
-                    return false;
-                wroteField = true;
+                u32 scLen = 0u;
+                while (scLen + 1u < MAX_TEMPLATE_NAME && syntheticClass[scLen] != '\0') ++scLen;
+                compiledDoc_.set_field_str(itemObj, StringSpan{"class", 5u}, StringSpan{syntheticClass.data(), scLen});
             }
             if (sl_surface(sceneLayout) && !hasIdField)
             {
-                if ((wroteField && !writeChar(',')) ||
-                    !writeJsonString("id") || !writeChar(':') ||
-                    !writeSurfaceId(json, itemStart))
-                    return false;
-                wroteField = true;
+                compiledDoc_.set_field(itemObj, StringSpan{"id", 2u}, makeSurfaceIdNode(compiledDoc_, json, itemStart));
             }
-            if ((wroteField && !writeChar(',')) ||
-                !writeJsonString("start") || !writeChar(':') ||
-                !writeJsonNumber(startMs) || !writeChar(',') ||
-                !writeJsonString("end") || !writeChar(':') ||
-                !writeJsonNumber(endMs) || !writeChar(',') ||
-                !writeJsonString("durationMs") || !writeChar(':') ||
-                !writeJsonNumber(endMs - startMs))
-                return false;
-            wroteField = true;
-            if ((wroteField && !writeChar(',')) || !writeJsonString("z-index") ||
-                !writeChar(':') || !writeSignedInteger(static_cast<i64>(zIndex)))
-                return false;
-            wroteField = true;
-            if ((sl_surface(sceneLayout) || sl_force_bg(sceneLayout)) &&
-                (!writeChar(',') || !writeJsonString("_divSurface") || !writeChar(':') ||
-                 !writeSignedInteger(1)))
-                return false;
-            if (groupInheritance.hasGroups &&
-                (!writeChar(',') || !writeJsonString("opacity") ||
-                 !writeChar(':') || !writeJsonNumber(opacity)))
-                return false;
+            compiledDoc_.set_field_num(itemObj, StringSpan{"start", 5u}, startMs);
+            compiledDoc_.set_field_num(itemObj, StringSpan{"end", 3u}, endMs);
+            compiledDoc_.set_field_num(itemObj, StringSpan{"durationMs", 10u}, endMs - startMs);
+            compiledDoc_.set_field_num(itemObj, StringSpan{"z-index", 7u}, zIndex);
+            if (sl_surface(sceneLayout) || sl_force_bg(sceneLayout))
+                compiledDoc_.set_field_num(itemObj, StringSpan{"_divSurface", 11u}, 1.0);
+            if (groupInheritance.hasGroups)
+                compiledDoc_.set_field_num(itemObj, StringSpan{"opacity", 7u}, opacity);
             if (sl_has_geom(sceneLayout))
             {
                 const bool isText = (itemMediaType == MediaType::Text);
-                if (!writeChar(',') ||
-                    !writeSceneLayoutFields(sceneLayout, transform, translate,
-                                           isText, itemBag.has(prop::PROP_WIDTH), itemBag.has(prop::PROP_HEIGHT)))
-                    return false;
+                writeSceneLayoutFields(itemObj, sceneLayout, transform, translate,
+                                       isText, itemBag.has(prop::PROP_WIDTH), itemBag.has(prop::PROP_HEIGHT));
             }
             static constexpr MultiArray<const char *, 12> kSurfaceStripKeys = {{
                 "inlines", "effects", "tracks", "curves", "filter", "overflow",
@@ -7362,72 +7102,45 @@ namespace stockcut::timeline::project
                      keyEquals(json, rootFields[i], "opacity")) ||
                     (sl_has_geom(sceneLayout) && sceneLayoutKey(json, rootFields[i])))
                     continue;
-                if (wroteField && !writeChar(','))
-                    return false;
-                if (!writeSpan(json, rootFields[i][0], rootFields[i][1]) ||
-                    !writeChar(':'))
-                    return false;
-                wroteField = true;
-                if (keyEquals(json, rootFields[i], "type") &&
-                    sl_force_bg(sceneLayout))
+                const StringSpan kSp = json.keyOrValueSpan(rootFields[i][0]);
+                if (keyEquals(json, rootFields[i], "type") && sl_force_bg(sceneLayout))
                 {
-                    if (!writeJsonString("background"))
-                        return false;
+                    compiledDoc_.set_field_str(itemObj, kSp, StringSpan{"background", 10u});
                 }
-                else if (keyEquals(json, rootFields[i], "id") &&
-                         sl_surface(sceneLayout))
+                else if (keyEquals(json, rootFields[i], "id") && sl_surface(sceneLayout))
                 {
-                    if (!writeSurfaceId(json, itemStart))
-                        return false;
+                    compiledDoc_.set_field(itemObj, kSp, makeSurfaceIdNode(compiledDoc_, json, itemStart));
                 }
                 else if (rootFields[i][4] != 1u)
                 {
-                    if (!writeSpan(
-                            json, rootFields[i][2], rootFields[i][3]))
-                        return false;
+                    compiledDoc_.set_field(itemObj, kSp, compiledDoc_.clone_subtree(json, rootFields[i][2]));
                 }
                 else
                 {
                     FieldSpan *fields = nullptr;
                     u32 fieldCount = 0;
-                    if (keyEquals(json, rootFields[i], "css"))
-                    {
-                        fields = cssFields.data();
-                        fieldCount = cssCount;
-                    }
-                    else if (keyEquals(json, rootFields[i], "style"))
-                    {
-                        fields = styleFields.data();
-                        fieldCount = styleCount;
-                    }
-                    else
-                    {
-                        fields = paramsFields.data();
-                        fieldCount = paramsCount;
-                    }
+                    if (keyEquals(json, rootFields[i], "css"))       { fields = cssFields.data();    fieldCount = cssCount; }
+                    else if (keyEquals(json, rootFields[i], "style")) { fields = styleFields.data();  fieldCount = styleCount; }
+                    else                                              { fields = paramsFields.data(); fieldCount = paramsCount; }
                     const bool isStyleMap =
                         keyEquals(json, rootFields[i], "css") ||
                         keyEquals(json, rootFields[i], "style");
                     const SceneLayout emptyLayout = make_scene_layout_default();
                     const InheritMask emptyMask{};
                     const InheritMask &appliedMask = isStyleMap ? groupInheritance.appliedMask : emptyMask;
-                    const SceneLayout &targetLayout =
-                        isStyleMap ? sceneLayout : emptyLayout;
-                    const bool ok = (isStyleMap && groupInheritance.hasGroups)
-                                        ? writeObjectFields<true>(json, fields, fieldCount, appliedMask, targetLayout)
-                                        : writeObjectFields<false>(json, fields, fieldCount, appliedMask, targetLayout);
-                    if (!ok)
-                        return false;
+                    const SceneLayout &targetLayout = isStyleMap ? sceneLayout : emptyLayout;
+                    const u32 subObj = (isStyleMap && groupInheritance.hasGroups)
+                                           ? buildObjectFieldsNode<true>(json, fields, fieldCount, appliedMask, targetLayout)
+                                           : buildObjectFieldsNode<false>(json, fields, fieldCount, appliedMask, targetLayout);
+                    compiledDoc_.set_field(itemObj, kSp, subObj);
                 }
             }
-            if (wroteField && !writeChar(','))
-                return false;
-            if (!writeNativeOverrides(
-                    json, groupInheritance, sceneLayout,
-                    transform, translate, opacity,
-                    itemMediaType, startMs))
-                return false;
-            return writeChar('}');
+            writeNativeOverrides(
+                json, itemObj, groupInheritance, sceneLayout,
+                transform, translate, opacity,
+                itemMediaType, startMs);
+            outItemObjId = itemObj;
+            return true;
         }
         static bool outputItemBefore(const OutputItemSpan &left, const OutputItemSpan &right)
         {
@@ -7437,7 +7150,7 @@ namespace stockcut::timeline::project
             return static_cast<u16>(left[6] & 0xFFFFULL) < static_cast<u16>(right[6] & 0xFFFFULL);
         }
         // Anonymous 64B (1 cacheline) compiled span stream:
-        // [0..3]=bit_cast<u64>(gx,gy,gw,gh), [4]=(u64(end)<<32)|start,
+        // [0..3]=bit_cast<u64>(gx,gy,gw,gh), [4]=(u64(itemObjId+1)<<32)|itemObjId,
         // [5]=(u64(bit_cast<u32>(ownOpacity))<<32)|u32(stageRootZ),
         // [6]=u64(zRank)|(u64(u16(groupId))<<16)|(u64(flags)<<32)|(u64(compositeOp)<<40),
         // [7]=(u64(bit_cast<u32>(anchorY))<<32)|bit_cast<u32>(anchorX).
@@ -7463,24 +7176,17 @@ namespace stockcut::timeline::project
         [[nodiscard]] [[gnu::always_inline]] static inline bool cs_is_auto_w(const CompiledSpan &c) noexcept { return (cs_flags(c) & 16u) != 0u; }
         [[nodiscard]] [[gnu::always_inline]] static inline bool cs_is_auto_h(const CompiledSpan &c) noexcept { return (cs_flags(c) & 32u) != 0u; }
         MultiArray<CompiledSpan[], 0> compiledSpans_{};
-        MultiArray<char[], 0> sortedScratchJson_{};
         u32 compiledItemCount_ = 0u;
         u32 compiledAudioVideoCount_ = 0u;
-        bool beginEmitItems_(u32 &status)
+        bool beginEmitItems_(u32 &/*status*/) noexcept
         {
-            outputLength = 0;
-            outputCapacityExceeded_ = false;
+            compiledDoc_.clear();
+            compiledItemCount_ = 0u;
             compiledAudioVideoCount_ = 0u;
-            if (!writeChar('['))
-            {
-                outputLength = 0u;
-                status = PROJECT_COMPILE_OUTPUT_CAPACITY_EXCEEDED;
-                return false;
-            }
             return true;
         }
         bool stepEmitItems_(
-            const JsonReader &json,
+            const lang::DocArena &json,
             double projectDurationMs,
             u32 budget,
             u32 &emitIdx,
@@ -7526,30 +7232,19 @@ namespace stockcut::timeline::project
                 }
                 if (sl_has_geom(sceneLayout))
                     groupInheritance.hasGroups = true;
-                const u32 itemStart = outputLength;
                 bool invalidTimelineTime = false;
+                u32 itemObjId = INVALID_U32;
                 if (!writeMergedItem(
                         json, node[0], node[1],
                         StringSpan{type.data(), typeLen}, effect.data(), projectDurationMs, groupInheritance,
                         sceneLayout, timelineStart, timelineEnd, zIndex,
-                        invalidTimelineTime))
+                        invalidTimelineTime, itemObjId))
                 {
                     status = invalidTimelineTime
                                  ? PROJECT_COMPILE_INVALID_TIMELINE_TIME
-                             : outputCapacityExceeded_
-                                 ? PROJECT_COMPILE_OUTPUT_CAPACITY_EXCEEDED
                                  : PROJECT_COMPILE_FIELD_CAPACITY_EXCEEDED;
-                    outputLength = 0u;
                     return false;
                 }
-                if (!writeChar(','))
-                {
-                    outputLength = 0u;
-                    status = PROJECT_COMPILE_OUTPUT_CAPACITY_EXCEEDED;
-                    return false;
-                }
-                // Single Source of Truth hierarchical paint order: sceneNodes[i] is ALREADY
-                // emitted in exact Per-Scope Tree Sort order -> zRank = i (ZERO GROUP_SUB_Z_STEP!)
                 const i32 groupId = (memberGc != INVALID_U32)
                                         ? static_cast<i32>(memberGc)
                                         : -1;
@@ -7567,10 +7262,9 @@ namespace stockcut::timeline::project
                     (((node[4] > 0u) || (groupId >= 0 && !sl_surface(sceneLayout))) ? 8u : 0u) |
                     (sl_auto_w(sceneLayout) ? 16u : 0u) |
                     (sl_auto_h(sceneLayout) ? 32u : 0u);
-                // Direct raw u64 lane transfer: sceneLayout[0..3] -> outputItems[i][0..3], sceneLayout[6] -> outputItems[i][9]
                 outputItems[i] = {{
                     sceneLayout[0], sceneLayout[1], sceneLayout[2], sceneLayout[3],
-                    (static_cast<u64>(outputLength) << 32) | static_cast<u64>(itemStart),
+                    (static_cast<u64>(itemObjId + 1u) << 32) | static_cast<u64>(itemObjId),
                     (static_cast<u64>(std::bit_cast<u32>(ownOpacity)) << 32) | static_cast<u64>(static_cast<u32>(stageRootZ)),
                     static_cast<u64>(static_cast<u16>(i)) |
                         (static_cast<u64>(static_cast<u16>(static_cast<i16>(groupId))) << 16) |
@@ -7585,82 +7279,48 @@ namespace stockcut::timeline::project
             emitIdx = limit;
             return true;
         }
-        bool finishEmitItems_(u32 &status, CompileScratch &scratch)
+        bool finishEmitItems_(u32 &/*status*/, CompileScratch &scratch) noexcept
         {
             auto &outputItems = scratch.outputItems;
+            const u32 rootArr = compiledDoc_.make_array();
+            compiledDoc_.set_root(rootArr);
             if (sceneNodeCount == 0u)
             {
-                if (!writeChar(']'))
-                {
-                    status = PROJECT_COMPILE_OUTPUT_CAPACITY_EXCEEDED;
-                    return false;
-                }
                 compiledItemCount_ = 0u;
                 return true;
             }
-            // O(N log N) metadata-only sort (replaces O(N^2) in-place byte-reversal bubble sort!)
             std::sort(outputItems.data(), outputItems.data() + sceneNodeCount, outputItemBefore);
-
-            // Single O(bytes) forward gather + native metadata tag injection + CompiledSpan recording (reused scratch!)
-            const u32 worstNeeded = outputLength + sceneNodeCount * 128u + 4u;
-            if (worstNeeded > sortedScratchJson_.capacity()) [[unlikely]]
-            {
-                sortedScratchJson_.ensure_capacity(worstNeeded, '\0');
-            }
             compiledItemCount_ = sceneNodeCount;
             if (sceneNodeCount > compiledSpans_.capacity()) [[unlikely]]
             {
                 compiledSpans_.ensure_capacity(sceneNodeCount, CompiledSpan{});
             }
-            char *const dst = sortedScratchJson_.data();
-            const char *const src = outputJson.data();
-            u32 dstPos = 0u;
-            dst[dstPos++] = '[';
             for (u32 i = 0u; i < sceneNodeCount; ++i)
             {
                 const OutputItemSpan &it = outputItems[i];
-                const u32 itStart = static_cast<u32>(it[4]);
-                const u32 itEnd   = static_cast<u32>(it[4] >> 32);
+                const u32 itemObj = static_cast<u32>(it[4]);
                 const u32 itZRank = static_cast<u32>(static_cast<u16>(it[6] & 0xFFFFULL));
                 const i32 itGid   = static_cast<i32>(static_cast<i16>(static_cast<u16>((it[6] >> 16) & 0xFFFFULL)));
                 const u8  itFlags = static_cast<u8>((it[6] >> 32) & 0xFFULL);
                 const u32 itTop   = static_cast<u32>(it[8]);
-                const u32 bodyLen = (itEnd - 2u) - itStart;
-                const u32 spanStart = dstPos;
-                std::memcpy(dst + dstPos, src + itStart, bodyLen);
-                dstPos += bodyLen;
-                const int tagLen = std::snprintf(
-                    dst + dstPos, 128u,
-                    ",\"_nativeSlot\":%u,\"_topLevelIndex\":%u,\"_isGroupChild\":%u,\"_zRank\":%u,\"_groupId\":%d}",
-                    i, itTop, (itFlags & 8u) ? 1u : 0u, itZRank, itGid);
-                if (tagLen <= 0 || static_cast<u32>(tagLen) >= 128u)
-                {
-                    status = PROJECT_COMPILE_OUTPUT_CAPACITY_EXCEEDED;
-                    return false;
-                }
-                dstPos += static_cast<u32>(tagLen);
-                const u32 spanEnd = dstPos;
-                dst[dstPos++] = (i + 1u < sceneNodeCount) ? ',' : ']';
+                compiledDoc_.set_field_num(itemObj, StringSpan{"_nativeSlot", 11u},    static_cast<double>(i));
+                compiledDoc_.set_field_num(itemObj, StringSpan{"_topLevelIndex", 14u}, static_cast<double>(itTop));
+                compiledDoc_.set_field_num(itemObj, StringSpan{"_isGroupChild", 13u},  (itFlags & 8u) ? 1.0 : 0.0);
+                compiledDoc_.set_field_num(itemObj, StringSpan{"_zRank", 6u},          static_cast<double>(itZRank));
+                compiledDoc_.set_field_num(itemObj, StringSpan{"_groupId", 8u},        static_cast<double>(itGid));
+                compiledDoc_.push_elem(rootArr, itemObj);
                 compiledSpans_[i] = {{
                     it[0], it[1], it[2], it[3],
-                    (static_cast<u64>(spanEnd) << 32) | static_cast<u64>(spanStart),
+                    (static_cast<u64>(itemObj + 1u) << 32) | static_cast<u64>(itemObj),
                     it[5],
                     it[6] & ~(8ULL << 32),
                     it[9]
                 }};
             }
-            if (!ensureOutputCapacity(dstPos + 1u))
-            {
-                status = PROJECT_COMPILE_OUTPUT_CAPACITY_EXCEEDED;
-                return false;
-            }
-            std::memcpy(outputJson.data(), dst, dstPos);
-            outputJson[dstPos] = '\0';
-            outputLength = dstPos;
             return true;
         }
         bool emitCompiledItems(
-            const JsonReader &json,
+            const lang::DocArena &json,
             double projectDurationMs,
             u32 &status,
             CompileScratch &scratch)
@@ -7672,14 +7332,14 @@ namespace stockcut::timeline::project
             return finishEmitItems_(status, scratch);
         }
         bool countArrayValues(
-            const JsonReader &json,
+            const lang::DocArena &json,
             u32 start,
             u32 end,
             u32 &count)
         {
             if (!json.isArray(start, end))
                 return false;
-            u32 cursor = start + 1;
+            u32 cursor = json.first_child(start);
             count = 0;
             while (cursor < end)
             {
@@ -7712,7 +7372,7 @@ namespace stockcut::timeline::project
             return true;
         }
         void beginExpandSceneGroups_(
-            const JsonReader &json,
+            const lang::DocArena &json,
             u32 timelineStart,
             u32 timelineEnd,
             double stageW,
@@ -7729,9 +7389,9 @@ namespace stockcut::timeline::project
             sceneNodeCount = 0;
             sceneLeafCount = 0;
             sceneGroupContextCount = 0;
-            u32 cursor = timelineStart + 1;
+            u32 cursor = json.first_child(timelineStart);
             u32 rawIndex = 0;
-            while (cursor < timelineEnd)
+            while (cursor != INVALID_U32)
             {
                 u32 itemStart = 0;
                 u32 itemEnd = 0;
@@ -7770,7 +7430,7 @@ namespace stockcut::timeline::project
                 stack[stackSize++] = roots[--rootCount];
         }
         bool stepExpandSceneGroups_(
-            const JsonReader &json,
+            const lang::DocArena &json,
             double stageW,
             double stageH,
             u32 budget,
@@ -7938,17 +7598,22 @@ namespace stockcut::timeline::project
                 }
                 double bx = sl_x(box), by = sl_y(box);
                 const double bw = sl_w(box), bh = sl_h(box);
-                if (se_resolved(entry) && se_centered(entry))
+                double staticDivTx = 0.0, staticDivTy = 0.0;
+                if (se_resolved(entry))
                 {
-                    double anchorX = 0.5, anchorY = 0.5, txPx = 0.0, tyPx = 0.0;
+                    double anchorX = se_centered(entry) ? 0.5 : 0.0;
+                    double anchorY = se_centered(entry) ? 0.5 : 0.0;
                     if (scratch.divBag.has(prop::PROP_TRANSLATE))
-                        parse_css_translate_property(scratch.divBag.span(prop::PROP_TRANSLATE), anchorX, anchorY, &txPx, &tyPx, stageW, stageH);
+                        parse_css_translate_property(scratch.divBag.span(prop::PROP_TRANSLATE), anchorX, anchorY, &staticDivTx, &staticDivTy, stageW, stageH);
                     if (scratch.divBag.has(prop::PROP_TRANSFORM))
-                        parse_css_transform_translate(scratch.divBag.span(prop::PROP_TRANSFORM), anchorX, anchorY, &txPx, &tyPx, stageW, stageH);
-                    bx = bx - anchorX * bw + txPx;
-                    by = by - anchorY * bh + tyPx;
-                    box[0] = std::bit_cast<u64>(bx);
-                    box[1] = std::bit_cast<u64>(by);
+                        parse_css_transform_translate(scratch.divBag.span(prop::PROP_TRANSFORM), anchorX, anchorY, &staticDivTx, &staticDivTy, stageW, stageH);
+                    if (se_centered(entry) || anchorX != 0.0 || anchorY != 0.0 || staticDivTx != 0.0 || staticDivTy != 0.0)
+                    {
+                        bx = bx - anchorX * bw + staticDivTx;
+                        by = by - anchorY * bh + staticDivTy;
+                        box[0] = std::bit_cast<u64>(bx);
+                        box[1] = std::bit_cast<u64>(by);
+                    }
                 }
 
                 // Resolve padding via unified cascade helper before storing padding box on SceneGroupContext
@@ -8085,8 +7750,22 @@ namespace stockcut::timeline::project
                 {
                     const bool hasR = scratch.divBag.has(prop::PROP_ROTATE);
                     const bool hasS = scratch.divBag.has(prop::PROP_SCALE);
+                    double txChk = staticDivTx, tyChk = staticDivTy;
+                    if (!se_resolved(entry))
+                    {
+                        double ax = 0.0, ay = 0.0;
+                        if (scratch.divBag.has(prop::PROP_TRANSLATE))
+                            parse_css_translate_property(scratch.divBag.span(prop::PROP_TRANSLATE), ax, ay, &txChk, &tyChk, stageW, stageH);
+                        if (scratch.divBag.has(prop::PROP_TRANSFORM))
+                            parse_css_transform_translate(scratch.divBag.span(prop::PROP_TRANSFORM), ax, ay, &txChk, &tyChk, stageW, stageH);
+                    }
+                    const bool hasStaticT = (std::fabs(txChk) > 1e-4) || (std::fabs(tyChk) > 1e-4);
                     const StringSpan xfS = scratch.divBag.span(prop::PROP_TRANSFORM);
-                    if (hasR || hasS || (!xfS.empty() && (span_contains_icase(xfS, "rotate", 6u) || span_contains_icase(xfS, "scale", 5u))))
+                    if (hasR || hasS || hasStaticT ||
+                        (!xfS.empty() && (span_contains_icase(xfS, "rotate", 6u) ||
+                                          span_contains_icase(xfS, "scale", 5u) ||
+                                          span_contains_icase(xfS, "skew", 4u) ||
+                                          span_contains_icase(xfS, "matrix", 6u))))
                         sg_or_extra(gctx, GRP_EX_HAS_STATIC_XFORM);
                 }
 
@@ -8168,7 +7847,7 @@ namespace stockcut::timeline::project
                 auto &children = scratch.children;
                 MultiArray<u32, 16, 2> iterStack{};
                 u32 iterTop = 0u;
-                iterStack[iterTop][0] = childrenStart + 1u;
+                iterStack[iterTop][0] = json.first_child(childrenStart);
                 iterStack[iterTop][1] = childrenEnd;
                 ++iterTop;
                 while (iterTop > 0u)
@@ -8196,7 +7875,7 @@ namespace stockcut::timeline::project
                         u32 subS = 0u, subE = 0u;
                         if (json.field(childStart, "inlines", subS, subE) && json.isArray(subS, subE))
                         {
-                            iterStack[iterTop][0] = subS + 1u;
+                            iterStack[iterTop][0] = json.first_child(subS);
                             iterStack[iterTop][1] = subE;
                             ++iterTop;
                             continue;
@@ -8425,7 +8104,7 @@ namespace stockcut::timeline::project
             return true;
         }
         bool expandSceneGroups(
-            const JsonReader &json,
+            const lang::DocArena &json,
             u32 timelineStart,
             u32 timelineEnd,
             double stageW,
@@ -8460,7 +8139,7 @@ namespace stockcut::timeline::project
             return end && end != text.data() && !*end && std::isfinite(result);
         }
         // Authoring values are normalized once, before configuring audio slots.
-        static bool readAudioVolumeValue(const JsonReader& json, u32 start, u32 end, double& value)
+        static bool readAudioVolumeValue(const lang::DocArena& json, u32 start, u32 end, double& value)
         {
             if (json.valueIsPercent(start, end))
             {
@@ -8504,7 +8183,7 @@ namespace stockcut::timeline::project
             if (percent && valid) value *= 0.01;
         }
         static bool readInlineVolume(
-            const JsonReader &json,
+            const lang::DocArena &json,
             u32 valueStart,
             u32 valueEnd,
             bool &found,
@@ -8550,7 +8229,7 @@ namespace stockcut::timeline::project
             return true;
         }
         static bool readStyleVolume(
-            const JsonReader &json,
+            const lang::DocArena &json,
             u32 objectStart,
             const char *styleField,
             bool &found,
@@ -8576,7 +8255,7 @@ namespace stockcut::timeline::project
             return readInlineVolume(json, styleStart, styleEnd, found, valid, value);
         }
         static bool readKeyframeVolume(
-            const JsonReader &json,
+            const lang::DocArena &json,
             u32 keyframeStart,
             bool &hasVolume,
             double &volume)
@@ -8611,7 +8290,7 @@ namespace stockcut::timeline::project
             return !hasVolume || valid;
         }
         static bool readAudioTracks(
-            const JsonReader &json,
+            const lang::DocArena &json,
             u32 itemStart,
             double durationMs,
             const CurveTable &parentCurves,
@@ -8657,7 +8336,7 @@ namespace stockcut::timeline::project
             return true;
         }
         static bool readOptionalNumber(
-            const JsonReader &json,
+            const lang::DocArena &json,
             u32 objectStart,
             const char *field,
             double defaultValue,
@@ -8674,7 +8353,7 @@ namespace stockcut::timeline::project
                    std::isfinite(value);
         }
         static bool collectAudioTrackSetup(
-            const JsonReader &json,
+            const lang::DocArena &json,
             u32 itemStart,
             u32 slot,
             const CurveTable &parentCurves,
@@ -8748,7 +8427,7 @@ namespace stockcut::timeline::project
             return parse_cold_json_color(clean, fieldName, fallback);
         }
         void resolveItemFontFamily(
-            const JsonReader &json,
+            const lang::DocArena &json,
             u32 itemStart,
             StringSpan fontFamilySpan,
             bool hasFontFamily,
@@ -10505,7 +10184,7 @@ void main() {
 
         struct KeyframeCompileContext
         {
-            const JsonReader &json;
+            const lang::DocArena &json;
             u32 itemStart = 0;
             u32 tracksStart = 0;
             u32 tracksEnd = 0;
@@ -10543,43 +10222,24 @@ void main() {
         };
 
         inline void storeSceneJsonSpanFactored(
-            const JsonReader &json,
+            const lang::DocArena &json,
             u32 valueStart,
-            u32 valueEnd,
+            u32 /*valueEnd*/,
             prop::KeyPack kp,
             prop::Bag &out,
             u8 origin)
         {
-            if (kp == prop::kEmptyPack || spanIsNull(json, valueStart, valueEnd))
+            if (kp == prop::kEmptyPack || json.node_kind(valueStart) == lang::DN_NULL)
                 return;
-            constexpr u32 kStackTmp = 2048u;
-            MultiArray<char, kStackTmp> tmp;
-            u32 sLen = 0u;
-            if (valueStart < valueEnd && json.readStringValue(valueStart, valueEnd, tmp.data(), kStackTmp, sLen))
+            const u8 k = json.node_kind(valueStart);
+            if (k == lang::DN_STRING || k == lang::DN_NUMBER || k == lang::DN_BOOL)
             {
-                out.set_factored(kp, StringSpan{tmp.data(), sLen}, origin);
-                return;
+                out.set_factored(kp, json.valueSpan(valueStart), origin);
             }
-            const u32 spanLen = (valueEnd > valueStart) ? (valueEnd - valueStart) : 0u;
-            if (spanLen >= kStackTmp) [[unlikely]]
-            {
-                bigSpanScratch_.ensure_capacity(spanLen + 1u);
-                char *const big = bigSpanScratch_.data();
-                if (big && json.readStringValue(valueStart, valueEnd, big, spanLen + 1u, sLen))
-                {
-                    out.set_factored(kp, StringSpan{big, sLen}, origin);
-                    return;
-                }
-            }
-            u32 used = 0u;
-            if (!json.copySpan(valueStart, valueEnd, tmp.data(), kStackTmp, used) || used >= kStackTmp)
-                return;
-            tmp[used] = '\0';
-            out.set_factored(kp, StringSpan{tmp.data(), used}, origin);
         }
 
         inline void storeSceneJsonSpanValue(
-            const JsonReader &json,
+            const lang::DocArena &json,
             u32 valueStart,
             u32 valueEnd,
             prop::Id propId,
@@ -10592,16 +10252,16 @@ void main() {
 
         template <bool RootPass, bool CaptureMeta, u8 Origin>
         void scanSceneObjectFields(
-            const JsonReader &json,
+            const lang::DocArena &json,
             u32 objectStart,
             u32 objectEnd,
             prop::Bag &out)
         {
             if (!json.isObject(objectStart, objectEnd))
                 return;
-            u32 cursor = objectStart + 1;
+            u32 cursor = json.first_child(objectStart);
             MultiArray<char, MAX_TOKEN_TEXT> keyBuf;
-            while (cursor < objectEnd)
+            while (cursor != INVALID_U32)
             {
                 u32 ks = 0, ke = 0, vs = 0, ve = 0;
                 if (!json.nextObjectField(cursor, objectEnd, ks, ke, vs, ve))
@@ -10677,7 +10337,7 @@ void main() {
 
         template <u8 Origin>
         void scanSceneCssDeclarations(
-            const JsonReader &json,
+            const lang::DocArena &json,
             u32 valueStart,
             u32 valueEnd,
             prop::Bag &out)
@@ -10748,7 +10408,7 @@ void main() {
 
         template <bool CaptureMeta, u8 BaseOrigin = prop::ORIGIN_ITEM>
         inline void scanScenePropsSinglePass(
-            const JsonReader &json,
+            const lang::DocArena &json,
             u32 objectStart,
             u32 objectEnd,
             prop::Bag &out)
@@ -10787,7 +10447,7 @@ void main() {
         }
 
         [[nodiscard]] inline bool checkObjectTracksHaveSpatial(
-            const JsonReader &json,
+            const lang::DocArena &json,
             u32 tracksStart,
             u32 tracksEnd) noexcept
         {
@@ -11527,8 +11187,8 @@ void main() {
         //   3. Every builder.add() applies CtrlAddDefaults (JSON "onAdd") + fires C++ HK_ADD(SpanMeta&)
         //   4. Fires HK_READY once spans are finalized (ZERO layoutMode, ZERO legacy inlines/charRanges!)
         u32 compileTextFlow(
-            const JsonReader &json,
-            const JsonReader &sourceJson,
+            const lang::DocArena &json,
+            const lang::DocArena &sourceJson,
             u32 itemStart,
             u32 itemEnd,
             u32 slot,
@@ -11609,7 +11269,7 @@ void main() {
             builder.addDefaults = addDefaults;
 
             // Span start/end are PARENT-RELATIVE from 0 (i32 ms):
-            auto resolveSpanRelMs = [&](const JsonReader &jr, u32 objStart, const char *fieldName, i32 defaultRelMs) noexcept -> i32 {
+            auto resolveSpanRelMs = [&](const lang::DocArena &jr, u32 objStart, const char *fieldName, i32 defaultRelMs) noexcept -> i32 {
                 u32 vs = 0u, ve = 0u;
                 if (!jr.field(objStart, fieldName, vs, ve))
                     return defaultRelMs;
@@ -11667,7 +11327,7 @@ void main() {
 
             // Shared Span Tracks compiler (used for per-span "tracks" AND inherited "spanTracks")
             auto compileSpanTracksObject = [&](
-                const JsonReader &trJr, u32 trObjS, u32 trObjE,
+                const lang::DocArena &trJr, u32 trObjS, u32 trObjE,
                 const CurveTable &scopeCurves,
                 const TextBlock &baseSpanBlock, const prop::Bag &runProps,
                 float baseTx, float baseTy, double rDur,
@@ -11852,7 +11512,7 @@ void main() {
             };
 
             // Single shared Span JSON object compiler (reused by both item."spans" AND control."onInit" array!)
-            auto addJsonSpanObject = [&](const JsonReader &jr, u32 rStart, u32 rEnd) noexcept -> bool {
+            auto addJsonSpanObject = [&](const lang::DocArena &jr, u32 rStart, u32 rEnd) noexcept -> bool {
                 if (!jr.isObject(rStart, rEnd)) return false;
 
                 // 1. Verbatim UTF-8 text (ZERO auto-space!)
@@ -12265,7 +11925,7 @@ void main() {
                 }
                 else if (hasInheritedSpanTr)
                 {
-                    const JsonReader &kfSrcJr = ((itemPresetMask & 64u) != 0u) ? json : sourceJson;
+                    const lang::DocArena &kfSrcJr = ((itemPresetMask & 64u) != 0u) ? json : sourceJson;
                     const CurveTable &inhCurves = ((itemPresetMask & 64u) != 0u) ? itemCurves : rootCurves;
                     compileSpanTracksObject(kfSrcJr, addDefaults.spanTracksJsonStart, addDefaults.spanTracksJsonEnd,
                                             inhCurves, spanBlock, runProps, rTx, rTy, rDur, targetLocalIdx);
@@ -12274,10 +11934,10 @@ void main() {
             };
 
             // Cold-Path executor for JSON "onInit": supports BOTH array of Span objects AND DSL "add('for', 0); add('get', 350);"
-            auto executeJsonOnInit = [&](const JsonReader &jr, u32 initStart, u32 initEnd) noexcept {
+            auto executeJsonOnInit = [&](const lang::DocArena &jr, u32 initStart, u32 initEnd) noexcept {
                 if (jr.isArray(initStart, initEnd))
                 {
-                    u32 cur = initStart + 1u;
+                    u32 cur = jr.first_child(initStart);
                     u32 s = 0u, e = 0u;
                     while (jr.nextArrayValue(cur, initEnd, s, e) && builder.span_count() < txt::MAX_SPANS_PER_SLOT)
                     {
@@ -12364,8 +12024,8 @@ void main() {
                 json.isArray(spansStart, spansEnd);
             if (hasSpans)
             {
-                u32 cursor = spansStart + 1u;
-                while (cursor < spansEnd && builder.span_count() < txt::MAX_SPANS_PER_SLOT)
+                u32 cursor = json.first_child(spansStart);
+                while (cursor != INVALID_U32 && builder.span_count() < txt::MAX_SPANS_PER_SLOT)
                 {
                     u32 rStart = 0u, rEnd = 0u;
                     if (!json.nextArrayValue(cursor, spansEnd, rStart, rEnd) || !json.isObject(rStart, rEnd))
@@ -12430,7 +12090,7 @@ void main() {
                 const u32 implGIdx = builder.add(d);
                 if (implGIdx != INVALID_U32 && hasInheritedImplTr)
                 {
-                    const JsonReader &kfSrcJr = ((itemPresetMask & 64u) != 0u) ? json : sourceJson;
+                    const lang::DocArena &kfSrcJr = ((itemPresetMask & 64u) != 0u) ? json : sourceJson;
                     const CurveTable &inhCurves = ((itemPresetMask & 64u) != 0u) ? itemCurves : rootCurves;
                     const prop::Bag emptySpanProps{};
                     compileSpanTracksObject(
@@ -12443,97 +12103,60 @@ void main() {
             (void)itemEnd;
             return builder.span_count();
         }
-    bool prepareCompile_(
-        const char *source,
-        u32 length,
+    bool prepareCompiledDoc_(
         const CompileOptions &options,
-        bool ownSourceCopy,
         CompileResult &result,
         u32 &outTimelineStart,
         u32 &outTimelineEnd,
         double &outStageW,
         double &outStageH)
     {
-        result = {{-1.0, 0, 0}, PROJECT_COMPILE_INVALID_JSON, 0, 0, 0};
-        ensureCompilerScratch();
-        outputLength = 0;
-        templateLength = 0;
-        sceneNodeCount = 0;
-        sceneRootCount = 0;
-        sceneLeafCount = 0;
-        sceneGroupContextCount = 0;
-        if (!source || !length)
+        if (!sourceDoc_.isObjectDocument())
             return false;
-        const char *activeSource = source;
-        u32 activeLength = length;
-        bool didRewrite = false;
-        if (containsSequenceOrTransition(source, length))
-        {
-            const JsonReader rawJson(source, length);
-            if (!rawJson.isObjectDocument())
-                return false;
-            u32 rawTlS = 0u, rawTlE = 0u;
-            if (!rawJson.field(0, "timeline", rawTlS, rawTlE))
-            {
-                result.status = PROJECT_COMPILE_MISSING_TIMELINE;
-                return false;
-            }
-            if (!rawJson.isArray(rawTlS, rawTlE))
-            {
-                result.status = PROJECT_COMPILE_INVALID_TIMELINE;
-                return false;
-            }
-            u32 desugarStatus = PROJECT_COMPILE_OK;
-            if (!desugarProjectSequencesAndTransitions(rawJson, source, length, rawTlS, rawTlE, didRewrite, desugarStatus))
-            {
-                result.status = desugarStatus;
-                return false;
-            }
-            if (didRewrite)
-            {
-                activeSource = desugaredJson_.data();
-                activeLength = desugaredLen_;
-            }
-        }
-        if (ownSourceCopy && !didRewrite)
-        {
-            if (activeLength + 1u > ingestSourceBuf_.capacity()) [[unlikely]]
-                ingestSourceBuf_.ensure_capacity(activeLength + 1u, '\0');
-            std::memcpy(ingestSourceBuf_.data(), activeSource, activeLength);
-            ingestSourceBuf_[activeLength] = '\0';
-            activeSource = ingestSourceBuf_.data();
-        }
-        const JsonReader json(activeSource, activeLength);
-        if (!json.isObjectDocument())
-            return false;
-        u32 timelineStart = 0;
-        u32 timelineEnd = 0;
-        if (!json.field(0, "timeline", timelineStart, timelineEnd))
+        u32 timelineStart = 0u, timelineEnd = 0u;
+        if (!sourceDoc_.field(sourceDoc_.root(), "timeline", timelineStart, timelineEnd))
         {
             result.status = PROJECT_COMPILE_MISSING_TIMELINE;
             return false;
         }
-        if (!countArrayValues(
-                json, timelineStart, timelineEnd, result.topLevelItemCount))
+        if (!sourceDoc_.isArray(timelineStart, timelineEnd))
         {
             result.status = PROJECT_COMPILE_INVALID_TIMELINE;
             return false;
         }
-        if (!validateProjectCurveAndTrackSyntax(json, timelineStart, timelineEnd))
+        if (hasSequenceOrTransition(sourceDoc_, timelineStart))
+        {
+            bool didRewrite = false;
+            u32 desugarStatus = PROJECT_COMPILE_OK;
+            if (!desugarProjectSequencesAndTransitions(sourceDoc_, timelineStart, didRewrite, desugarStatus))
+            {
+                result.status = desugarStatus;
+                return false;
+            }
+            if (didRewrite && !sourceDoc_.field(sourceDoc_.root(), "timeline", timelineStart, timelineEnd))
+            {
+                result.status = PROJECT_COMPILE_INVALID_TIMELINE;
+                return false;
+            }
+        }
+        if (!countArrayValues(sourceDoc_, timelineStart, timelineEnd, result.topLevelItemCount))
+        {
+            result.status = PROJECT_COMPILE_INVALID_TIMELINE;
+            return false;
+        }
+        if (!validateProjectCurveAndTrackSyntax(sourceDoc_, timelineStart, timelineEnd))
         {
             result.status = PROJECT_COMPILE_INVALID_SYNTAX;
             return false;
         }
-        sourceJsonPtr_ = activeSource;
-        sourceJsonLen_ = activeLength;
-        extractTemporalStyleScopes(json, timelineStart, timelineEnd);
+        extractTemporalStyleScopes(sourceDoc_, timelineStart, timelineEnd);
         outStageW = std::isfinite(options[0]) && options[0] > 0.0 ? options[0] : DEFAULT_STAGE_WIDTH;
         outStageH = std::isfinite(options[1]) && options[1] > 0.0 ? options[1] : DEFAULT_STAGE_HEIGHT;
         CompileScratch &scratch = compile_scratch();
         scratch.workBag.reset();
         scratch.divBag.reset();
         scratch.effBag.reset();
-        if (!buildTemplateIndex(json, 0, result.templateCount))
+        if (!buildTemplateIndex(sourceDoc_, sourceDoc_.root(), result.templateCount))
         {
             result.status = PROJECT_COMPILE_TEMPLATE_CAPACITY_EXCEEDED;
             return false;
@@ -12542,55 +12165,122 @@ void main() {
         outTimelineEnd = timelineEnd;
         return true;
     }
-    CompileResult compileProject(
+    bool prepareCompile_(
         const char *source,
         u32 length,
-        const CompileOptions &options)
+        const CompileOptions &options,
+        bool /*ownSourceCopy*/,
+        CompileResult &result,
+        u32 &outTimelineStart,
+        u32 &outTimelineEnd,
+        double &outStageW,
+        double &outStageH)
     {
-        CompileResult result{{-1.0, 0, 0}, PROJECT_COMPILE_INVALID_JSON, 0, 0, 0};
-        u32 timelineStart = 0u, timelineEnd = 0u;
-        double stageWidth = DEFAULT_STAGE_WIDTH, stageHeight = DEFAULT_STAGE_HEIGHT;
-        if (!prepareCompile_(source, length, options, false, result, timelineStart, timelineEnd, stageWidth, stageHeight))
-            return result;
-        const JsonReader json(sourceJsonPtr_, sourceJsonLen_);
+        result = {{-1.0, 0, 0}, PROJECT_COMPILE_INVALID_SOURCE, 0, 0, 0};
+        ensureCompilerScratch();
+        compiledDoc_.clear();
+        compiledItemCount_ = 0u;
+        templateLength = 0;
+        sceneNodeCount = 0;
+        sceneRootCount = 0;
+        sceneLeafCount = 0;
+        sceneGroupContextCount = 0;
+        if (!source || !length)
+            return false;
+        lang::LangDiag diag{};
+        MultiArray<char, 256> diagMsg{};
+        if (!lang::compile_project_source(source, length, sourceDoc_, diag, diagMsg.data(), static_cast<u32>(diagMsg.size())))
+        {
+            result.status = (diag[0] == lang::LANG_ERR_HTML_SYNTAX || diag[0] == lang::LANG_ERR_CSS_SYNTAX ||
+                             diag[0] == lang::LANG_ERR_JS_SYNTAX   || diag[0] == lang::LANG_ERR_SHADER)
+                                ? PROJECT_COMPILE_INVALID_SYNTAX
+                                : PROJECT_COMPILE_INVALID_SOURCE;
+            return false;
+        }
+        return prepareCompiledDoc_(options, result, outTimelineStart, outTimelineEnd, outStageW, outStageH);
+    }
+    CompileResult finishCompileFromSourceDoc_(
+        u32 timelineStart,
+        u32 timelineEnd,
+        double stageWidth,
+        double stageHeight,
+        CompileResult &result)
+    {
         CompileScratch &scratch = *compileScratch_;
         if (!expandSceneGroups(
-                json, timelineStart, timelineEnd,
+                sourceDoc_, timelineStart, timelineEnd,
                 stageWidth, stageHeight,
                 result.sceneLeafCount, scratch))
         {
             result.status = PROJECT_COMPILE_SCENE_CAPACITY_EXCEEDED;
             return result;
         }
-        result.duration = computeExpandedSceneDuration(json);
+        result.duration = computeExpandedSceneDuration(sourceDoc_);
         if (result.duration.durationMs < 0.0)
         {
             result.status = PROJECT_COMPILE_INVALID_TIMELINE;
             return result;
         }
         if (!emitCompiledItems(
-                json, result.duration.durationMs, result.status, scratch))
+                sourceDoc_, result.duration.durationMs, result.status, scratch))
             return result;
-        if (ensureOutputCapacity(outputLength + 1u))
-            outputJson[outputLength] = '\0';
         result.status = PROJECT_COMPILE_OK;
         return result;
+    }
+    CompileResult compileProject(
+        const char *source,
+        u32 length,
+        const CompileOptions &options)
+    {
+        CompileResult result{{-1.0, 0, 0}, PROJECT_COMPILE_INVALID_SOURCE, 0, 0, 0};
+        u32 timelineStart = 0u, timelineEnd = 0u;
+        double stageWidth = DEFAULT_STAGE_WIDTH, stageHeight = DEFAULT_STAGE_HEIGHT;
+        if (!prepareCompile_(source, length, options, false, result, timelineStart, timelineEnd, stageWidth, stageHeight))
+            return result;
+        return finishCompileFromSourceDoc_(timelineStart, timelineEnd, stageWidth, stageHeight, result);
+    }
+    CompileResult compileIdeTabs(bool forceFull, const CompileOptions &options)
+    {
+        CompileResult result{{-1.0, 0, 0}, PROJECT_COMPILE_INVALID_SOURCE, 0, 0, 0};
+        ensureCompilerScratch();
+        lang::LangDiag diag{};
+        MultiArray<char, 256> diagMsg{};
+        if (!lang::ide_compile_active_tabs(sourceDoc_, diag, diagMsg.data(), static_cast<u32>(diagMsg.size()), forceFull))
+        {
+            result.status = (diag[0] == lang::LANG_ERR_HTML_SYNTAX || diag[0] == lang::LANG_ERR_CSS_SYNTAX ||
+                             diag[0] == lang::LANG_ERR_JS_SYNTAX   || diag[0] == lang::LANG_ERR_SHADER)
+                                ? PROJECT_COMPILE_INVALID_SYNTAX
+                                : PROJECT_COMPILE_INVALID_SOURCE;
+            return result;
+        }
+        compiledDoc_.clear();
+        compiledItemCount_ = 0u;
+        templateLength = 0;
+        sceneNodeCount = 0;
+        sceneRootCount = 0;
+        sceneLeafCount = 0;
+        sceneGroupContextCount = 0;
+        u32 timelineStart = 0u, timelineEnd = 0u;
+        double stageWidth = DEFAULT_STAGE_WIDTH, stageHeight = DEFAULT_STAGE_HEIGHT;
+        if (!prepareCompiledDoc_(options, result, timelineStart, timelineEnd, stageWidth, stageHeight))
+            return result;
+        return finishCompileFromSourceDoc_(timelineStart, timelineEnd, stageWidth, stageHeight, result);
     }
     const CompNode *compiledSceneNodes() const noexcept
     {
         return sceneNodes.data();
     }
-    const char *compiledItemsJson() const noexcept
+    const lang::DocArena &compiledDoc() const noexcept
     {
-        return outputJson.data() ? outputJson.data() : "";
+        return compiledDoc_;
     }
-    u32 compiledItemsJsonLength() const noexcept
+    u32 compiledItemCount() const noexcept
     {
-        return outputLength;
+        return compiledItemCount_;
     }
     void configureCompiledAudioTracks(double projectDurationMs) const
     {
-        if (!outputLength || !std::isfinite(projectDurationMs) ||
+        if (!compiledDoc_.isArray(compiledDoc_.root()) || !std::isfinite(projectDurationMs) ||
             projectDurationMs < 0.0 ||
             projectDurationMs > static_cast<double>(std::numeric_limits<i64>::max()))
             return;
@@ -12600,15 +12290,13 @@ void main() {
                                   : static_cast<i64>(DEFAULT_DURATION_1H_MS);
         audio_track_configure<MediaType::Audio>(
             MAX_AUDIO_TRACKS - 1, 0, masterEnd, 0.0f, 1.0f, 0);
-        // O(1) Existence-Driven Bypass: 0 audio/video clips -> ZERO outputJson re-parse!
         if (compiledAudioVideoCount_ == 0u) return;
 
-        const JsonReader json(outputJson.data(), outputLength);
+        const lang::DocArena &json = compiledDoc_;
         CurveTable rootCurves(nullptr);
-        if (sourceJsonPtr_ && sourceJsonLen_ > 0u)
+        if (sourceDoc_.isObjectDocument())
         {
-            const JsonReader srcJson(sourceJsonPtr_, sourceJsonLen_);
-            (void)rootCurves.load(srcJson, 0u, audio_kf_arena());
+            (void)rootCurves.load(sourceDoc_, sourceDoc_.root(), audio_kf_arena());
         }
         MultiArray<CompiledAudioTrackSetup, MAX_COMPILED_AUDIO_CLIPS> setups;
         u32 setupCount = 0;
@@ -12673,11 +12361,8 @@ void main() {
     {
         ingApplyActive_ = false;
         ingReport_ = PatchInfo{};
-        if (!outputLength || !std::isfinite(stageWidth) ||
+        if (!compiledDoc_.isArray(compiledDoc_.root()) || !std::isfinite(stageWidth) ||
             !std::isfinite(stageHeight) || stageWidth <= 0.0 || stageHeight <= 0.0)
-            return false;
-        const JsonReader json(outputJson.data(), outputLength);
-        if (!json.isArray(0, outputLength))
             return false;
         ingApplyPos_ = &posRef;
         ingApplyRt_ = &rtRef;
@@ -12689,7 +12374,7 @@ void main() {
         PatchInfo &report = ingReport_;
         Position<> *position = &posRef;
         char *setupInput = manager.timelineSetupInputBuffer();
-        const JsonReader sourceJson(sourceJsonPtr_ ? sourceJsonPtr_ : outputJson.data(), sourceJsonPtr_ ? sourceJsonLen_ : outputLength);
+        const lang::DocArena &sourceJson = sourceDoc_;
         u64 styleContextHash = hzobrist_mix64(
             static_cast<u64>(__builtin_bit_cast(u32, static_cast<float>(stageWidth))) ^
             (static_cast<u64>(__builtin_bit_cast(u32, static_cast<float>(stageHeight))) << 32)
@@ -12830,29 +12515,21 @@ void main() {
                     impBitMasks.data());
             }
         }
-        // Mix EffectRegistry generation + raw "controls" JSON content into styleContextHash so late .zip/.glsl
-        // or controls.json edits force clean recompilation while pure timeline edits preserve Incremental Merkle-AST!
-        const u32 fxRegGen = effect_registry::EffectRegistry::instance().generation();
-        styleContextHash = hzobrist_mix64(styleContextHash ^ (static_cast<u64>(fxRegGen) * 0xD6E8FEB86659FD93ULL));
-        if (sourceJsonPtr_ != nullptr && sourceJsonLen_ > 0u)
+        // Mix EffectRegistry generation + @hook hash + binary "controls"/"curves" subtrees into styleContextHash
+        const auto &fxRegInst = effect_registry::EffectRegistry::instance();
+        styleContextHash = hzobrist_mix64(styleContextHash ^ (static_cast<u64>(fxRegInst.generation()) * 0xD6E8FEB86659FD93ULL));
+        styleContextHash = hzobrist_mix64(styleContextHash ^ fxRegInst.project_hook_hash());
+        if (sourceDoc_.isObjectDocument())
         {
-            u32 ctrlS = 0u, ctrlE = 0u;
-            if (sourceJson.field(0u, "controls", ctrlS, ctrlE) && ctrlE > ctrlS && ctrlE <= sourceJsonLen_)
-            {
-                styleContextHash = MerkleDiff<MAX_TIMELINE_SLOTS>::hash_span_64(
-                    sourceJsonPtr_ + ctrlS, ctrlE - ctrlS, styleContextHash);
-            }
-            u32 curvesS = 0u, curvesE = 0u;
-            if (sourceJson.field(0u, "curves", curvesS, curvesE) && curvesE > curvesS && curvesE <= sourceJsonLen_)
-            {
-                styleContextHash = MerkleDiff<MAX_TIMELINE_SLOTS>::hash_span_64(
-                    sourceJsonPtr_ + curvesS, curvesE - curvesS, styleContextHash);
-            }
+            u32 ctrlId = INVALID_U32;
+            if (sourceDoc_.field(sourceDoc_.root(), "controls", ctrlId))
+                styleContextHash = sourceDoc_.hashSubtree(ctrlId, styleContextHash);
+            u32 curvesId = INVALID_U32;
+            if (sourceDoc_.field(sourceDoc_.root(), "curves", curvesId))
+                styleContextHash = sourceDoc_.hashSubtree(curvesId, styleContextHash);
         }
-        // Mix composite div group topology & source spans into styleContextHash so any div edit
-        // (opacity/effects/overflow/mix-blend-mode/transform/keyframes/z-index) triggers clean ScopeArena rebuild!
         styleContextHash = hzobrist_mix64(styleContextHash ^ (static_cast<u64>(sceneGroupContextCount) * SPLITMIX_MUL1));
-        if (sourceJsonPtr_ != nullptr && sourceJsonLen_ > 0u)
+        if (sourceDoc_.isObjectDocument())
         {
             for (u32 g = 0u; g < sceneGroupContextCount; ++g)
             {
@@ -12865,11 +12542,8 @@ void main() {
                     (static_cast<u64>(sg_child_comp(gc)) << 24) ^
                     static_cast<u64>(static_cast<u8>(sg_clip(gc))));
                 styleContextHash = hzobrist_mix64(styleContextHash ^ gHash);
-                if (sg_src_end(gc) > sg_src_start(gc) && sg_src_end(gc) <= sourceJsonLen_)
-                {
-                    styleContextHash = MerkleDiff<MAX_TIMELINE_SLOTS>::hash_span_64(
-                        sourceJsonPtr_ + sg_src_start(gc), sg_src_end(gc) - sg_src_start(gc), styleContextHash);
-                }
+                if (sourceDoc_.valid_node(sg_src_start(gc)))
+                    styleContextHash = sourceDoc_.hashSubtree(sg_src_start(gc), styleContextHash);
             }
         }
 
@@ -12929,9 +12603,9 @@ void main() {
         position->begin_batch();
         ingRootCurves_.count = 0u;
         ingRootCurves_.parent = nullptr;
-        if (sourceJsonPtr_ != nullptr && sourceJsonLen_ > 0u)
+        if (sourceDoc_.isObjectDocument())
         {
-            (void)ingRootCurves_.load(sourceJson, 0u, position->keyframe_arena_mut());
+            (void)ingRootCurves_.load(sourceDoc_, sourceDoc_.root(), position->keyframe_arena_mut());
         }
         ingSpanIdx_ = 0u;
         ingSlot_ = 0u;
@@ -12943,8 +12617,8 @@ void main() {
     void stepApplySlots_(u32 budget)
     {
         if (!ingApplyActive_) return;
-        const JsonReader json(outputJson.data(), outputLength);
-        const JsonReader sourceJson(sourceJsonPtr_ ? sourceJsonPtr_ : outputJson.data(), sourceJsonPtr_ ? sourceJsonLen_ : outputLength);
+        const lang::DocArena &json = compiledDoc_;
+        const lang::DocArena &sourceJson = sourceDoc_;
         Position<> *position = ingApplyPos_;
         runtime::Timeline<DefaultSlotMask> &rtRef = *ingApplyRt_;
         EngineManager &manager = *ingApplyMgr_;
@@ -12985,12 +12659,10 @@ void main() {
                 break;
             }
 
-            // PHA 2: INCREMENTAL MERKLE-AST O(1) SPAN HASH CHECK (0 nextArrayValue scan, 0 re-parse for unchanged slots!)
+            // PHA 2: INCREMENTAL MERKLE-AST O(1) BINARY SUBTREE HASH CHECK (0 re-parse for unchanged slots!)
             MerkleDiff<MAX_TIMELINE_SLOTS>& activeMerkle = ingStagedMode_ ? compileScratch_->stagingMerkle : slotMerkle_;
             auto& activeTextHash = ingStagedMode_ ? stagingTextContentHash_ : slotTextContentHash_;
-            const u64 spanHash = MerkleDiff<MAX_TIMELINE_SLOTS>::hash_span_64(
-                outputJson.data() + itemStart, itemEnd - itemStart, styleContextHash
-            );
+            const u64 spanHash = compiledDoc_.hashSubtree(itemStart, styleContextHash);
             const bool slotChanged = activeMerkle.update_slot(slot, spanHash);
             if (canSkipUnchanged && !slotChanged)
             {
@@ -13212,8 +12884,8 @@ void main() {
                 u32 spansS = 0u, spansE = 0u;
                 if (json.field(itemStart, "spans", spansS, spansE) && json.isArray(spansS, spansE))
                 {
-                    u32 rCur = spansS + 1u;
-                    while (rCur < spansE && spanItemCount < txt::MAX_SPANS_PER_SLOT)
+                    u32 rCur = json.first_child(spansS);
+                    while (rCur != INVALID_U32 && spanItemCount < txt::MAX_SPANS_PER_SLOT)
                     {
                         u32 rs = 0u, re = 0u;
                         if (!json.nextArrayValue(rCur, spansE, rs, re) || !json.isObject(rs, re))
@@ -14329,8 +14001,8 @@ void main() {
             {
                 prop::Bag bassColBag;
                 u32 colorCount = 0;
-                u32 colCursor = colorsStart + 1;
-                while (colCursor < colorsEnd && colorCount < MAX_BASS_COLORS)
+                u32 colCursor = json.first_child(colorsStart);
+                while (colCursor != INVALID_U32 && colorCount < MAX_BASS_COLORS)
                 {
                     u32 cStart = 0, cEnd = 0;
                     if (!json.nextArrayValue(colCursor, colorsEnd, cStart, cEnd) || !json.isObject(cStart, cEnd))
@@ -14421,7 +14093,7 @@ void main() {
                     const auto st = rtRef.stage_slot_fx(
                         slot, mediaType, startMs, finalEndMs,
                         static_cast<i32>(zValue), resourceId,
-                        json, itemStart, itemEnd, filterText, isEffect,
+                        json, itemStart, filterText, isEffect,
                         cs_order_key(cSpan), true);
                     if (st != timeline::runtime::RUNTIME_LOAD_OK)
                         fxStatus = st;
@@ -14500,7 +14172,7 @@ void main() {
     {
         if (!ingApplyActive_) return ingReport_;
         ingApplyActive_ = false;
-        const JsonReader sourceJson(sourceJsonPtr_ ? sourceJsonPtr_ : outputJson.data(), sourceJsonPtr_ ? sourceJsonLen_ : outputLength);
+        const lang::DocArena &sourceJson = sourceDoc_;
         Position<DefaultSlotMask> &posRef = *ingApplyPos_;
         Position<> *position = ingApplyPos_;
         runtime::Timeline<DefaultSlotMask> &rtRef = *ingApplyRt_;
@@ -14532,7 +14204,6 @@ void main() {
                 });
             }
         }
-        position->end_batch();
         if (fxStageBegun || report.removedSlotsBB.any())
         {
             if (!fxStageBegun)
@@ -14588,8 +14259,7 @@ void main() {
                     (static_cast<Key>(gd.blendMode) << 16) ^
                     static_cast<Key>(static_cast<u8>(gd.clipShape)));
 
-                const bool hasDivSrc = (sourceJsonPtr_ != nullptr && sourceJsonLen_ > 0u &&
-                                        sg_src_end(gc) > sg_src_start(gc) && sg_src_end(gc) <= sourceJsonLen_);
+                const bool hasDivSrc = sourceDoc_.isObject(sg_src_start(gc));
                 const bool divHasFx    = (gd.isoFlags & timeline::GRP_ISO_HAS_FX) != 0u;
                 const bool divHasXform = (gd.isoFlags & timeline::GRP_ISO_DYNAMIC_XFORM) != 0u ||
                                          (gd.extraFlags & timeline::GRP_EX_HAS_STATIC_XFORM) != 0u;
@@ -14844,9 +14514,8 @@ void main() {
                                     if (parseTrackScalarOrPercent(sourceJson, vs, ve, true, op))
                                     {
                                         gKfs[ki].state.set_value<5u>(static_cast<float>(op));
-                                        if (op < 0.9999)
-                                            scopeArena.desc[addedGid].isoFlags |= timeline::GRP_ISO_OPACITY_LT_1;
                                     }
+                                    scopeArena.desc[addedGid].isoFlags |= timeline::GRP_ISO_OPACITY_LT_1;
                                     gMask.set_bit(5u);
                                 }
                             }
@@ -14941,6 +14610,7 @@ void main() {
 
             position->set_non_occluder_mask(scopeArena.isolatedLeafSlotsBB);
             // Atomic Opacity Resolution: prevent double-multiplying opacity for leaves inside Tier 1/2 groups!
+            bool atomicOpChanged = false;
             if (scopeArena.hasAnyIsolatedGroup != 0u)
             {
                 for (u32 s = 0u; s < slot; ++s)
@@ -14962,8 +14632,16 @@ void main() {
                     }
                     const CompiledSpan &cs = compiledSpans_[slotToCompiledSpan[s]];
                     const float atomicOp = clamp(cs_own_opacity(cs) * tier0AncMul, 0.0f, 1.0f);
-                    position->mutate_slot_reg_f32(s, 6u, atomicOp);
+                    if (abs_val(position->base_slot_block(s).get_value<float, text_reg::OPACITY>() - atomicOp) > 1e-6f)
+                    {
+                        position->mutate_slot_reg_f32(s, 6u, atomicOp);
+                        atomicOpChanged = true;
+                    }
                 }
+            }
+            if (atomicOpChanged)
+            {
+                position->touch();
             }
 
             if (scopeArena.groupCount > 0u || prevGroupCount > 0u)
@@ -14971,6 +14649,7 @@ void main() {
                 rtRef.invalidate_plan_epoch();
             }
         }
+        position->end_batch();
         for (u32 s = 0u; s < slot; ++s)
         {
             if (cn::has_hook(position->ctrl(s), HK_READY))
@@ -14983,8 +14662,9 @@ void main() {
             // Nướng lại toàn bộ allDependentSlotsBB khi cấu trúc template/slot thay đổi
             template_arena().bake_all_templates();
             position->set_top_level_count(sceneRootCount);
-            position->update_style_environment(0);
         }
+        // beginApplyPass_ unconditionally rebuilt style segments; re-sync active style env cleanly!
+        position->update_style_environment(0);
         return report;
     }
 
@@ -15076,6 +14756,7 @@ void main() {
         ingStagedMode_  = false;
         ++ingestProg_[3];
         ingPos_ = &pos;
+        ingStagedMode_ = false;
         ingRt_ = &rt;
         ingMgr_ = &mgr;
         ingRender_ = &render;
@@ -15098,8 +14779,7 @@ void main() {
             ingestProg_[2] = 0u;
             return ingestProg_[3];
         }
-        const JsonReader json(sourceJsonPtr_, sourceJsonLen_);
-        beginExpandSceneGroups_(json, ingTimelineStart_, ingTimelineEnd_,
+        beginExpandSceneGroups_(sourceDoc_, ingTimelineStart_, ingTimelineEnd_,
                                 ingStageW_, ingStageH_, ingStackSize_, ingLeafCount_, *compileScratch_);
         activeTemplateArena_ = nullptr;
         CtrlReg::set_active_override(prevCtrl);
@@ -15129,9 +14809,8 @@ void main() {
         {
             case INGEST_EXPANDING:
             {
-                const JsonReader json(sourceJsonPtr_, sourceJsonLen_);
                 bool done = false;
-                if (!stepExpandSceneGroups_(json, ingStageW_, ingStageH_, itemBudget,
+                if (!stepExpandSceneGroups_(sourceDoc_, ingStageW_, ingStageH_, itemBudget,
                                             ingStackSize_, ingLeafCount_, *compileScratch_, done))
                 {
                     ingestResult_.status = PROJECT_COMPILE_SCENE_CAPACITY_EXCEEDED;
@@ -15143,7 +14822,7 @@ void main() {
                 if (done)
                 {
                     ingestResult_.sceneLeafCount = ingLeafCount_;
-                    ingestResult_.duration = computeExpandedSceneDuration(json);
+                    ingestResult_.duration = computeExpandedSceneDuration(sourceDoc_);
                     if (ingestResult_.duration.durationMs < 0.0)
                     {
                         ingestResult_.status = PROJECT_COMPILE_INVALID_TIMELINE;
@@ -15164,8 +14843,7 @@ void main() {
             }
             case INGEST_EMITTING:
             {
-                const JsonReader json(sourceJsonPtr_, sourceJsonLen_);
-                if (!stepEmitItems_(json, ingestResult_.duration.durationMs, itemBudget,
+                if (!stepEmitItems_(sourceDoc_, ingestResult_.duration.durationMs, itemBudget,
                                     ingEmitIdx_, ingestResult_.status, *compileScratch_))
                 {
                     ingestProg_[0] = INGEST_ERROR;
@@ -15180,8 +14858,6 @@ void main() {
                         ingestProg_[0] = INGEST_ERROR;
                         return finishSlice(INGEST_ERROR);
                     }
-                    if (ensureOutputCapacity(outputLength + 1u))
-                        outputJson[outputLength] = '\0';
                     ingestResult_.status = PROJECT_COMPILE_OK;
                     // Build into isolated Staging Genesis World inside CompileScratch (live scene stays 100% intact & 60 FPS!)
                     auto& stPos = compileScratch_->stagingPos;
@@ -15317,17 +14993,21 @@ void main() {
         return *impl_;
     }
 
-    CompileResult ProjectCompiler::compile(const char* json, u32 length, const CompileOptions& options) {
-        return ensure_impl().compileProject(json, length, options);
+    CompileResult ProjectCompiler::compile(const char* source, u32 length, const CompileOptions& options) {
+        return ensure_impl().compileProject(source, length, options);
+    }
+    CompileResult ProjectCompiler::compile_ide_tabs(bool forceFull, const CompileOptions& options) {
+        return ensure_impl().compileIdeTabs(forceFull, options);
     }
     const CompNode* ProjectCompiler::scene_nodes() const noexcept {
         return impl_ ? impl_->compiledSceneNodes() : nullptr;
     }
-    const char* ProjectCompiler::items_json() const noexcept {
-        return impl_ ? impl_->compiledItemsJson() : "";
+    const lang::DocArena& ProjectCompiler::compiled_doc() const noexcept {
+        static const lang::DocArena kEmptyDoc{};
+        return impl_ ? impl_->compiledDoc() : kEmptyDoc;
     }
-    u32 ProjectCompiler::items_json_length() const noexcept {
-        return impl_ ? impl_->compiledItemsJsonLength() : 0u;
+    u32 ProjectCompiler::compiled_item_count() const noexcept {
+        return impl_ ? impl_->compiledItemCount() : 0u;
     }
     void ProjectCompiler::configure_audio_tracks(double projectDurationMs) const {
         if (impl_) impl_->configureCompiledAudioTracks(projectDurationMs);
@@ -15388,7 +15068,7 @@ void main() {
         return ensure_impl().ingestProgress().data();
     }
     const CompileResult& ProjectCompiler::last_compile_result() const noexcept {
-        static constexpr CompileResult kEmpty{{-1.0, 0, 0}, PROJECT_COMPILE_INVALID_JSON, 0, 0, 0};
+        static constexpr CompileResult kEmpty{{-1.0, 0, 0}, PROJECT_COMPILE_INVALID_SOURCE, 0, 0, 0};
         return impl_ ? impl_->lastCompileResult() : kEmpty;
     }
 
@@ -15403,11 +15083,11 @@ void main() {
     const CompNode* compiledSceneNodes() {
         return defaultCompiler().scene_nodes();
     }
-    const char* compiledItemsJson() {
-        return defaultCompiler().items_json();
+    const lang::DocArena& compiledDoc() {
+        return defaultCompiler().compiled_doc();
     }
-    u32 compiledItemsJsonLength() {
-        return defaultCompiler().items_json_length();
+    u32 compiledItemCount() {
+        return defaultCompiler().compiled_item_count();
     }
     void configureCompiledAudioTracks(double projectDurationMs) {
         defaultCompiler().configure_audio_tracks(projectDurationMs);

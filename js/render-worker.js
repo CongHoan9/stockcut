@@ -782,9 +782,9 @@ function finalizeWorkerProjectLoad(bytes, stageW, stageH, clearPendingImages, re
 function startWorkerProjectLoad(bytes, stageW, stageH, clearPendingImages, rebindSlotTextures, onDone) {
     cancelWorkerProjectLoad();
     if (!wasmModule || !bytes || bytes.length === 0) return false;
-    const getPtr = wasmModule._wasm_manager_get_project_json_ptr;
-    const getCap = wasmModule._wasm_manager_get_project_json_capacity;
-    const cap = getCap ? (getCap() >>> 0) : 1048576;
+    const getPtr = wasmModule._wasm_manager_get_project_source_ptr;
+    const getCap = wasmModule._wasm_manager_get_project_source_capacity;
+    const cap = getCap ? (getCap() >>> 0) : 16777216;
     const bufPtr = getPtr ? (getPtr() >>> 0) : 0;
     if (!bufPtr || bytes.length > cap) {
         postWorkerMessage('PROJECT_LOAD_ERROR', { status: 9, gen: workerLoadGen });
@@ -846,7 +846,7 @@ function startWorkerProjectLoad(bytes, stageW, stageH, clearPendingImages, rebin
         return true;
     }
 
-    const loadFn = wasmModule._wasm_manager_load_project_json;
+    const loadFn = wasmModule._wasm_manager_load_project;
     if (!loadFn) return false;
     loadFn(bytes.length >>> 0, stageW, stageH);
     const compileStatus = wasmModule._wasm_manager_get_project_compile_status
@@ -861,7 +861,7 @@ function startWorkerProjectLoad(bytes, stageW, stageH, clearPendingImages, rebin
 
 function reloadWorkerProjectAfterFxReg() {
     if (!wasmModule) return;
-    // Preserve in-flight SET_PROJECT_JSON payload & callbacks if a chunked load was interrupted by FX registration
+    // Preserve in-flight SET_PROJECT_SOURCE payload & callbacks if a chunked load was interrupted by FX registration
     const src = workerPendingLoad || (lastWorkerProject && lastWorkerProject.bytes
         ? {
             bytes: lastWorkerProject.bytes,
@@ -1594,100 +1594,92 @@ function rasterizeWorkerPathNative(it, slot) {
     return texId;
 }
 
+function absorbEmbeddedStkAssets() {
+    if (!wasmModule || !wasmModule._wasm_stk_asset_count) return;
+    const cnt = wasmModule._wasm_stk_asset_count() >>> 0;
+    if (cnt === 0) return;
+    const heap = wasmModule.HEAPU8;
+    for (let i = 0; i < cnt; ++i) {
+        const pPtr = wasmModule._wasm_stk_asset_path_ptr(i >>> 0) >>> 0;
+        const pLen = wasmModule._wasm_stk_asset_path_len(i >>> 0) >>> 0;
+        const bPtr = wasmModule._wasm_stk_asset_bytes_ptr(i >>> 0) >>> 0;
+        const bLen = wasmModule._wasm_stk_asset_bytes_len(i >>> 0) >>> 0;
+        if (!pPtr || !pLen || !bPtr || !bLen) continue;
+        const relPath = _workerUtf8Decoder.decode(heap.subarray(pPtr, pPtr + pLen)).replace(/\\/g, '/');
+        const clean = relPath.replace(/^\/+/, '').replace(/^\.\//, '');
+        const blob = new Blob([heap.slice(bPtr, bPtr + bLen)]);
+        workerAssetFileMap.set(relPath, blob);
+        if (clean) workerAssetFileMap.set(clean, blob);
+        const base = clean.split('/').pop();
+        if (base && !workerAssetFileMap.has(base)) workerAssetFileMap.set(base, blob);
+    }
+}
+
 function syncWorkerCompiledAssets() {
     if (!wasmModule || !gl) return;
-    const getOutPtr = wasmModule._wasm_manager_get_compiled_items_json_ptr;
-    const getOutLen = wasmModule._wasm_manager_get_compiled_items_json_length;
-    if (!getOutPtr || !getOutLen) return;
-    const outPtr = getOutPtr();
-    const outLen = getOutLen();
-    if (!outPtr || outLen === 0) return;
+    absorbEmbeddedStkAssets();
+    const k = getWorkerKernel();
+    const items = (k && k.project && typeof k.project.readCompiledItems === 'function')
+        ? k.project.readCompiledItems()
+        : [];
+    workerCompiledItems = items;
+    workerCompiledItemsDirty = false;
 
-    try {
-        const jsonStr = _workerUtf8Decoder.decode(wasmModule.HEAPU8.subarray(outPtr, outPtr + outLen));
-        const items = JSON.parse(jsonStr);
-        if (!Array.isArray(items)) return;
-        workerCompiledItems = items;
-        workerCompiledItemsDirty = false;
-
-        const nearItems = [];
-        const laterItems = [];
-        const focusMs = lastRenderedNowMs || 0;
-        for (let i = 0; i < items.length; ++i) {
-            const it = items[i];
-            if (!it) continue;
-            const slot = it._nativeSlot !== undefined ? it._nativeSlot : i;
-            const st = (typeof it.start === 'number') ? it.start : 0;
-            const en = (typeof it.end === 'number') ? it.end : st;
-            const isNear = (st <= focusMs + 5000 && (en === 0 || en >= focusMs));
-            (isNear ? nearItems : laterItems).push({ it, slot });
+    const nearItems = [];
+    const laterItems = [];
+    const focusMs = lastRenderedNowMs || 0;
+    for (let i = 0; i < items.length; ++i) {
+        const it = items[i];
+        if (!it) continue;
+        const slot = it._nativeSlot !== undefined ? it._nativeSlot : i;
+        const st = (typeof it.start === 'number') ? it.start : 0;
+        const en = (typeof it.end === 'number') ? it.end : st;
+        const isNear = (st <= focusMs + 5000 && (en === 0 || en >= focusMs));
+        (isNear ? nearItems : laterItems).push({ it, slot });
+    }
+    const ordered = nearItems.concat(laterItems);
+    const cppOwnsResDemands = Boolean(wasmModule._wasm_res_demand_count && wasmModule._wasm_res_demand_ptr);
+    for (let kIdx = 0; kIdx < ordered.length; ++kIdx) {
+        const { it, slot } = ordered[kIdx];
+        if (it.type === 'path') {
+            rasterizeWorkerPathNative(it, slot);
+        } else if (!cppOwnsResDemands) {
+            if (it.type === 'text') {
+                ensureWorkerFontForItem(it);
+            } else if (it.type === 'image') {
+                ensureWorkerImageForItem(it, slot);
+            }
         }
-        const ordered = nearItems.concat(laterItems);
-        const cppOwnsResDemands = Boolean(wasmModule._wasm_res_demand_count && wasmModule._wasm_res_demand_ptr);
-        for (let k = 0; k < ordered.length; ++k) {
-            const { it, slot } = ordered[k];
-            if (it.type === 'path') {
-                rasterizeWorkerPathNative(it, slot);
-            } else if (!cppOwnsResDemands) {
-                if (it.type === 'text') {
-                    ensureWorkerFontForItem(it);
-                    if (Array.isArray(it.spans)) {
-                        for (let r = 0; r < it.spans.length; ++r) {
-                            if (it.spans[r] && (it.spans[r].fontFamily || it.spans[r]['font-family'])) {
-                                ensureWorkerFontForItem(it.spans[r]);
-                            }
-                        }
-                    }
-                } else if (it.type === 'image') {
-                    ensureWorkerImageForItem(it, slot);
+    }
+    if (cppOwnsResDemands) {
+        drainCppResourceDemands();
+    } else if (wasmModule._wasm_pos_get_mask_url_count &&
+               wasmModule._wasm_pos_get_mask_url_res_id &&
+               wasmModule._wasm_pos_get_mask_url_ptr) {
+        const maskUrlCount = wasmModule._wasm_pos_get_mask_url_count() >>> 0;
+        if (maskUrlCount > 0) {
+            const heap = wasmModule.HEAPU8;
+            for (let mi = 0; mi < maskUrlCount; ++mi) {
+                const ptr = wasmModule._wasm_pos_get_mask_url_ptr(mi >>> 0) >>> 0;
+                const resId = wasmModule._wasm_pos_get_mask_url_res_id(mi >>> 0) >>> 0;
+                if (!ptr || !resId) continue;
+                let end = ptr;
+                while (end < heap.length && heap[end] !== 0) ++end;
+                if (end > ptr) {
+                    const maskSrc = _workerUtf8Decoder.decode(heap.subarray(ptr, end));
+                    ensureWorkerImageForItem({ src: maskSrc, _resId: resId }, -1);
                 }
             }
         }
-        if (cppOwnsResDemands) {
-            // Drain any font/image/mask demands queued internally by C++ during ingest/shaping
-            drainCppResourceDemands();
-        } else if (wasmModule._wasm_pos_get_mask_url_count &&
-                   wasmModule._wasm_pos_get_mask_url_res_id &&
-                   wasmModule._wasm_pos_get_mask_url_ptr) {
-            const maskUrlCount = wasmModule._wasm_pos_get_mask_url_count() >>> 0;
-            if (maskUrlCount > 0) {
-                const heap = wasmModule.HEAPU8;
-                const decoder = new TextDecoder();
-                for (let mi = 0; mi < maskUrlCount; ++mi) {
-                    const ptr = wasmModule._wasm_pos_get_mask_url_ptr(mi >>> 0) >>> 0;
-                    const resId = wasmModule._wasm_pos_get_mask_url_res_id(mi >>> 0) >>> 0;
-                    if (!ptr || !resId) continue;
-                    let end = ptr;
-                    while (end < heap.length && heap[end] !== 0) ++end;
-                    if (end > ptr) {
-                        const maskSrc = decoder.decode(heap.subarray(ptr, end));
-                        ensureWorkerImageForItem({ src: maskSrc, _resId: resId }, -1);
-                    }
-                }
-            }
-        }
-    } catch (e) {
-        console.warn('[RenderWorker] syncWorkerCompiledAssets error:', e);
     }
 }
 
 function ensureWorkerCompiledItemsParsed() {
     if (!workerCompiledItemsDirty || !wasmModule) return;
-    const getOutPtr = wasmModule._wasm_manager_get_compiled_items_json_ptr;
-    const getOutLen = wasmModule._wasm_manager_get_compiled_items_json_length;
-    if (!getOutPtr || !getOutLen) return;
-    const outPtr = getOutPtr() >>> 0;
-    const outLen = getOutLen() >>> 0;
-    if (!outPtr || outLen === 0) return;
-    try {
-        const jsonStr = _workerUtf8Decoder.decode(wasmModule.HEAPU8.subarray(outPtr, outPtr + outLen));
-        const items = JSON.parse(jsonStr);
-        if (Array.isArray(items)) {
-            workerCompiledItems = items;
-            workerCompiledItemsDirty = false;
-        }
-    } catch (e) {
-        console.warn('[RenderWorker] Lazy compiled items decode warning:', e);
+    const k = getWorkerKernel();
+    if (k && k.project && typeof k.project.readCompiledItems === 'function') {
+        workerCompiledItems = k.project.readCompiledItems();
+        workerCompiledItemsDirty = false;
     }
 }
 
@@ -1950,12 +1942,12 @@ self.onmessage = async function (e) {
             }
             break;
         }
-        case 'SET_PROJECT_JSON': {
+        case 'SET_PROJECT_SOURCE': {
             absorbWorkerAssetContext(data.baseUrl, data.rootPath, data.assetMap, data.assetFiles, data.workspaceRoot);
-            if (wasmModule && (data.jsonBytes || data.jsonString)) {
-                const bytes = (data.jsonBytes instanceof Uint8Array)
-                    ? data.jsonBytes
-                    : _workerUtf8Encoder.encode(data.jsonString);
+            if (wasmModule && (data.sourceBytes || data.sourceText)) {
+                const bytes = (data.sourceBytes instanceof Uint8Array)
+                    ? data.sourceBytes
+                    : _workerUtf8Encoder.encode(data.sourceText);
                 startWorkerProjectLoad(
                     bytes,
                     data.stageW || 1920,

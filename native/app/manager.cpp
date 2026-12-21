@@ -14,7 +14,7 @@
 #include "text/fmap.h"
 #include "text/preset.h"
 #include "timeline/project/compiler.h"
-#include "timeline/project/json.h"
+#include "lang/doc.h"
 #include "timeline/runtime/runtime.h"
 #include <cmath>
 #include <cstdio>
@@ -248,7 +248,7 @@ void EngineManager::resetPostLoadCaches() noexcept {
     ++projectGeneration_;
 }
 
-u32 EngineManager::beginLoadProjectJson(
+u32 EngineManager::beginLoadProject(
     u32 length,
     double stageW,
     double stageH
@@ -257,7 +257,7 @@ u32 EngineManager::beginLoadProjectJson(
     const double normalizedStageW = normalizeStageDimension(stageW, DEFAULT_STAGE_WIDTH);
     const double normalizedStageH = normalizeStageDimension(stageH, DEFAULT_STAGE_HEIGHT);
     auto& comp = timeline::project::defaultCompiler();
-    if (length > timeline::project::projectJsonCapacity()) {
+    if (length > lang::projectSourceCapacity()) {
         projectCompileStatus_ = timeline::project::PROJECT_COMPILE_INPUT_CAPACITY_EXCEEDED;
         pendingDurationResult_ = {-1.0, 0, 0};
         comp.abort_ingest(projectCompileStatus_);
@@ -265,7 +265,7 @@ u32 EngineManager::beginLoadProjectJson(
     }
     ensureFontManifestLoaded();
     const u32 gen = comp.begin_ingest(
-        timeline::project::projectJsonBuffer(), length,
+        lang::projectSourceBuffer(), length,
         timeline_position(), projectRuntime(), *this, default_render(),
         {{normalizedStageW, normalizedStageH}}, &projectRuntimeStatusRef());
     if (comp.ingest_progress()[0] == timeline::project::INGEST_ERROR) {
@@ -275,7 +275,7 @@ u32 EngineManager::beginLoadProjectJson(
     return gen;
 }
 
-u32 EngineManager::stepLoadProjectJson(u32 itemBudget) {
+u32 EngineManager::stepLoadProject(u32 itemBudget) {
     auto& comp = timeline::project::defaultCompiler();
     const timeline::project::IngestState st = comp.step_ingest(itemBudget);
     if (st == timeline::project::INGEST_DONE) {
@@ -291,7 +291,7 @@ u32 EngineManager::stepLoadProjectJson(u32 itemBudget) {
     return static_cast<u32>(st);
 }
 
-void EngineManager::abortLoadProjectJson() noexcept {
+void EngineManager::abortLoadProject() noexcept {
     auto& comp = timeline::project::defaultCompiler();
     const u32 curSt = comp.ingest_progress()[0];
     if (curSt >= timeline::project::INGEST_EXPANDING &&
@@ -304,16 +304,16 @@ const u32* EngineManager::loadProgressPtr() noexcept {
     return timeline::project::defaultCompiler().ingest_progress_ptr();
 }
 
-DurationResult EngineManager::loadProjectJson(
+DurationResult EngineManager::loadProject(
     u32 length,
     double stageW,
     double stageH
 ) {
-    (void)beginLoadProjectJson(length, stageW, stageH);
-    u32 st = stepLoadProjectJson(0xFFFFFFFFu);
+    (void)beginLoadProject(length, stageW, stageH);
+    u32 st = stepLoadProject(0xFFFFFFFFu);
     while (st >= timeline::project::INGEST_EXPANDING &&
            st <= timeline::project::INGEST_FINALIZING) {
-        st = stepLoadProjectJson(0xFFFFFFFFu);
+        st = stepLoadProject(0xFFFFFFFFu);
     }
     return pendingDurationResult_;
 }
@@ -338,7 +338,7 @@ bool EngineManager::beginTimeline(float stageW, float stageH) {
     return true;
 }
 
-DurationResult EngineManager::doProjectJsonMove(
+DurationResult EngineManager::doProjectMove(
     u32 length,
     double stageW,
     double stageH
@@ -346,7 +346,7 @@ DurationResult EngineManager::doProjectJsonMove(
     JsonColorDiag::instance().clear();
     const double normalizedStageW = normalizeStageDimension(stageW, DEFAULT_STAGE_WIDTH);
     const double normalizedStageH = normalizeStageDimension(stageH, DEFAULT_STAGE_HEIGHT);
-    if (length > timeline::project::projectJsonCapacity()) {
+    if (length > lang::projectSourceCapacity()) {
         projectCompileStatus_ = timeline::project::PROJECT_COMPILE_INPUT_CAPACITY_EXCEEDED;
         pendingDurationResult_ = {-1.0, 0, 0};
         return pendingDurationResult_;
@@ -364,7 +364,7 @@ DurationResult EngineManager::doProjectJsonMove(
     const TimePoint savedTimeMs = position.time();
     timeline::project::CompileResult compiled =
         timeline::project::compileProject(
-            timeline::project::projectJsonBuffer(), length,
+            lang::projectSourceBuffer(), length,
             {{normalizedStageW, normalizedStageH}});
     projectCompileStatus_ = compiled.status;
     if (compiled.status != timeline::project::PROJECT_COMPILE_OK) {
@@ -377,13 +377,49 @@ DurationResult EngineManager::doProjectJsonMove(
     position.set_stage_dimensions(
         static_cast<float>(normalizedStageW),
         static_cast<float>(normalizedStageH));
-    // PHA 2: INCREMENTAL MERKLE-AST COLD/WARM PATCH (ZERO NUCLEAR RESET!)
-    // - No timeline_position_reset()
-    // - No Render::invalidate_all_text_caches() -> only invalidate exact textShapeDirtyBB!
-    // - No nuclear tt_clear() -> bump generation so untouched frames remain 100% TT hits!
     effect_registry::EffectRegistry::instance().clear_missing();
     const auto patch = timeline::project::patchTimeline(
         normalizedStageW, normalizedStageH);
+    NnueBrain::instance().on_delta_move(position);
+    (patch.textShapeDirtyBB | patch.removedSlotsBB).for_each_active([](u32 s) {
+        default_render().invalidate_slot_text_cache(s);
+    });
+    gpuQuadStream_.reset();
+    activeDurationResult_ = pendingDurationResult_;
+    ++projectGeneration_;
+    if (savedTimeMs > 0) {
+        timeline_position_advance(savedTimeMs);
+    }
+    return pendingDurationResult_;
+}
+
+DurationResult EngineManager::commitIdeTabs(
+    double stageW,
+    double stageH,
+    bool forceFull
+) {
+    JsonColorDiag::instance().clear();
+    const double normalizedStageW = normalizeStageDimension(stageW, DEFAULT_STAGE_WIDTH);
+    const double normalizedStageH = normalizeStageDimension(stageH, DEFAULT_STAGE_HEIGHT);
+    ensureFontManifestLoaded();
+    Position<>& position = timeline_position();
+    const TimePoint savedTimeMs = position.time();
+    auto& comp = timeline::project::defaultCompiler();
+    const timeline::project::CompileResult compiled =
+        comp.compile_ide_tabs(forceFull, {{normalizedStageW, normalizedStageH}});
+    projectCompileStatus_ = compiled.status;
+    if (compiled.status != timeline::project::PROJECT_COMPILE_OK) {
+        pendingDurationResult_ = {-1.0, 0, 0};
+        return pendingDurationResult_;
+    }
+    timeline::project::configureCompiledAudioTracks(compiled.duration.durationMs);
+    pendingDurationResult_ = compiled.duration;
+    position.set_duration(static_cast<TimePoint>(pendingDurationResult_.durationMs));
+    position.set_stage_dimensions(
+        static_cast<float>(normalizedStageW),
+        static_cast<float>(normalizedStageH));
+    effect_registry::EffectRegistry::instance().clear_missing();
+    const auto patch = timeline::project::patchTimeline(normalizedStageW, normalizedStageH);
     NnueBrain::instance().on_delta_move(position);
     (patch.textShapeDirtyBB | patch.removedSlotsBB).for_each_active([](u32 s) {
         default_render().invalidate_slot_text_cache(s);
@@ -796,14 +832,14 @@ timeline::runtime::Frame<>& runtime_frame() {
 }
 } // namespace stockcut stockcut
 
-WASM_EXPORT(wasm_manager_load_project_json) void
-wasm_manager_load_project_json(
+WASM_EXPORT(wasm_manager_load_project) void
+wasm_manager_load_project(
     stockcut::u32 length,
     double stageW,
     double stageH
 ) {
     const stockcut::DurationResult loaded =
-        manager().loadProjectJson(length, stageW, stageH);
+        manager().loadProject(length, stageW, stageH);
     if (loaded.durationMs < 0.0) {
         projectRuntimeStatusRef() =
             stockcut::timeline::runtime::RUNTIME_LOAD_COMPILE_FAILED;
@@ -816,17 +852,17 @@ wasm_manager_begin_load_project(
     double stageW,
     double stageH
 ) {
-    return manager().beginLoadProjectJson(length, stageW, stageH);
+    return manager().beginLoadProject(length, stageW, stageH);
 }
 
 WASM_EXPORT(wasm_manager_step_load_project) stockcut::u32
 wasm_manager_step_load_project(stockcut::u32 itemBudget) {
-    return manager().stepLoadProjectJson(itemBudget);
+    return manager().stepLoadProject(itemBudget);
 }
 
 WASM_EXPORT(wasm_manager_abort_load_project) void
 wasm_manager_abort_load_project() {
-    manager().abortLoadProjectJson();
+    manager().abortLoadProject();
 }
 
 WASM_EXPORT(wasm_manager_get_load_progress_ptr) const stockcut::u32*
@@ -1112,24 +1148,99 @@ wasm_manager_get_project_duration_result_ptr() {
     return &manager().projectDurationResult();
 }
 
-WASM_EXPORT(wasm_manager_get_compiled_items_json_ptr) const char*
-wasm_manager_get_compiled_items_json_ptr() {
-    return stockcut::timeline::project::compiledItemsJson();
+WASM_EXPORT(wasm_manager_get_compiled_item_count) stockcut::u32
+wasm_manager_get_compiled_item_count() {
+    return stockcut::timeline::project::compiledItemCount();
 }
 
-WASM_EXPORT(wasm_manager_get_compiled_items_json_length) stockcut::u32
-wasm_manager_get_compiled_items_json_length() {
-    return stockcut::timeline::project::compiledItemsJsonLength();
+namespace {
+[[nodiscard]] stockcut::u32 compiled_slot_node(const stockcut::lang::DocArena& doc, stockcut::u32 slot) noexcept {
+    const stockcut::u32 root = doc.root();
+    if (root == stockcut::INVALID_U32 || !doc.isArray(root)) return stockcut::INVALID_U32;
+    stockcut::u32 cur = doc.first_elem(root);
+    stockcut::u32 valId = stockcut::INVALID_U32;
+    stockcut::u32 idx = 0u;
+    while (doc.nextArrayValue(cur, valId)) {
+        if (idx == slot) return valId;
+        ++idx;
+    }
+    return stockcut::INVALID_U32;
+}
+[[nodiscard]] stockcut::StringSpan compiled_slot_field_span(stockcut::u32 slot, stockcut::u32 fieldKind) noexcept {
+    const stockcut::lang::DocArena& doc = stockcut::timeline::project::compiledDoc();
+    const stockcut::u32 node = compiled_slot_node(doc, slot);
+    if (node == stockcut::INVALID_U32 || !doc.isObject(node)) return {};
+    static constexpr const char* kKeys[12] = {
+        "type", "id", "src", "effect", "font-family", "d",
+        "fill", "stroke", "stroke-width", "viewBox", "fill-rule", "stroke-linecap"
+    };
+    if (fieldKind >= 12u) return {};
+    stockcut::u32 vId = stockcut::INVALID_U32;
+    if (!doc.field_cstr(node, kKeys[fieldKind], vId)) {
+        if (fieldKind == 5u) (void)doc.field_cstr(node, "path", vId);
+        else if (fieldKind == 6u) (void)doc.field_cstr(node, "color", vId);
+        if (vId == stockcut::INVALID_U32) return {};
+    }
+    return doc.valueSpan(vId);
+}
+} // namespace
+
+WASM_EXPORT(wasm_manager_get_slot_type) stockcut::u32
+wasm_manager_get_slot_type(stockcut::u32 slot) {
+    const stockcut::StringSpan s = compiled_slot_field_span(slot, 0u);
+    if (s.empty()) return 0u;
+    const stockcut::u32 h = stockcut::effect_catalog::fnv1a_canon_n(s.data, s.length);
+    if (h == stockcut::effect_catalog::fnv1a_canon_n("audio", 5u)) return 1u;
+    if (h == stockcut::effect_catalog::fnv1a_canon_n("background", 10u)) return 2u;
+    if (h == stockcut::effect_catalog::fnv1a_canon_n("text", 4u)) return 3u;
+    if (h == stockcut::effect_catalog::fnv1a_canon_n("image", 5u)) return 4u;
+    if (h == stockcut::effect_catalog::fnv1a_canon_n("video", 5u)) return 5u;
+    if (h == stockcut::effect_catalog::fnv1a_canon_n("effect", 6u)) return 8u;
+    if (h == stockcut::effect_catalog::fnv1a_canon_n("div", 3u)) return 9u;
+    if (h == stockcut::effect_catalog::fnv1a_canon_n("path", 4u)) return 10u;
+    return 0u;
 }
 
-WASM_EXPORT(wasm_manager_get_project_json_ptr) char*
-wasm_manager_get_project_json_ptr() {
-    return stockcut::timeline::project::projectJsonBuffer();
+WASM_EXPORT(wasm_manager_get_slot_flags) stockcut::u32
+wasm_manager_get_slot_flags(stockcut::u32 slot) {
+    const stockcut::lang::DocArena& doc = stockcut::timeline::project::compiledDoc();
+    const stockcut::u32 node = compiled_slot_node(doc, slot);
+    if (node == stockcut::INVALID_U32 || !doc.isObject(node)) return 0u;
+    stockcut::u32 flags = 0u;
+    stockcut::u32 v = stockcut::INVALID_U32;
+    bool b = false;
+    if (doc.field(node, "muted", v) && doc.valueBool(v, b) && b) flags |= 1u;
+    if ((doc.field(node, "source", v) && doc.stringValueEquals(v, "bass")) ||
+        (doc.field(node, "params", v) && doc.isObject(v) && doc.stringFieldEquals(v, "source", "bass"))) flags |= 2u;
+    if (doc.field(node, "tracks", v) && doc.isObject(v)) {
+        flags |= 16u;
+        stockcut::u32 tv = stockcut::INVALID_U32;
+        if (doc.field(v, "volume", tv)) flags |= 4u;
+    }
+    if (doc.field(node, "spans", v) && doc.isArray(v)) flags |= 32u;
+    double vol = 1.0;
+    if (doc.field(node, "volume", v) && doc.valueNumber(v, vol) && vol <= 0.0) flags |= 64u;
+    return flags;
 }
 
-WASM_EXPORT(wasm_manager_get_project_json_capacity) stockcut::u32
-wasm_manager_get_project_json_capacity() {
-    return stockcut::timeline::project::projectJsonCapacity();
+WASM_EXPORT(wasm_manager_get_slot_field_ptr) const char*
+wasm_manager_get_slot_field_ptr(stockcut::u32 slot, stockcut::u32 fieldKind) {
+    return compiled_slot_field_span(slot, fieldKind).data;
+}
+
+WASM_EXPORT(wasm_manager_get_slot_field_len) stockcut::u32
+wasm_manager_get_slot_field_len(stockcut::u32 slot, stockcut::u32 fieldKind) {
+    return compiled_slot_field_span(slot, fieldKind).length;
+}
+
+WASM_EXPORT(wasm_manager_get_project_source_ptr) char*
+wasm_manager_get_project_source_ptr() {
+    return stockcut::lang::projectSourceBuffer();
+}
+
+WASM_EXPORT(wasm_manager_get_project_source_capacity) stockcut::u32
+wasm_manager_get_project_source_capacity() {
+    return stockcut::lang::projectSourceCapacity();
 }
 
 WASM_EXPORT(wasm_manager_get_project_generation) stockcut::u32
@@ -1193,16 +1304,109 @@ wasm_text_visual_preview_tape_ptr(stockcut::u32 visualIdx) {
     return stockcut::txt::visual_preview_tape(visualIdx);
 }
 
-WASM_EXPORT(wasm_manager_do_json_move) double
-wasm_manager_do_json_move(stockcut::u32 length, double stageW, double stageH) {
+WASM_EXPORT(wasm_manager_do_project_move) double
+wasm_manager_do_project_move(stockcut::u32 length, double stageW, double stageH) {
     const stockcut::DurationResult loaded =
-        manager().doProjectJsonMove(length, stageW, stageH);
+        manager().doProjectMove(length, stageW, stageH);
     if (loaded.durationMs < 0.0) {
         projectRuntimeStatusRef() =
             stockcut::timeline::runtime::RUNTIME_LOAD_COMPILE_FAILED;
         return -1.0;
     }
     return loaded.durationMs;
+}
+
+// ============================================================================
+// O(DELTA) IDE INCREMENTAL EDITOR, SYNTAX VALIDATOR & .STK ASSET EXPORTS
+// ============================================================================
+WASM_EXPORT(wasm_edit_get_input_ptr) char* wasm_edit_get_input_ptr() {
+    return stockcut::lang::ideDeltaInputBuffer();
+}
+WASM_EXPORT(wasm_edit_get_input_cap) stockcut::u32 wasm_edit_get_input_cap() {
+    return stockcut::lang::ideDeltaInputCapacity();
+}
+WASM_EXPORT(wasm_edit_set_tab) void wasm_edit_set_tab(stockcut::u32 tabId, stockcut::u32 length) {
+    const char* src = (length <= stockcut::lang::ideDeltaInputCapacity())
+        ? stockcut::lang::ideDeltaInputBuffer()
+        : stockcut::lang::projectSourceBuffer();
+    stockcut::lang::ide_tab_set_full(tabId, src, length);
+}
+WASM_EXPORT(wasm_edit_set_tab_from_source) void wasm_edit_set_tab_from_source(stockcut::u32 tabId, stockcut::u32 length) {
+    stockcut::lang::ide_tab_set_full(tabId, stockcut::lang::projectSourceBuffer(), length);
+}
+WASM_EXPORT(wasm_edit_apply_delta) stockcut::u32 wasm_edit_apply_delta(
+    stockcut::u32 tabId, stockcut::u32 byteStart, stockcut::u32 delLen, stockcut::u32 insLen
+) {
+    const auto& st = stockcut::lang::ide_tab_apply_delta(
+        tabId, byteStart, delLen, stockcut::lang::ideDeltaInputBuffer(), insLen);
+    return st[0];
+}
+WASM_EXPORT(wasm_edit_get_stats_ptr) const stockcut::u32* wasm_edit_get_stats_ptr(stockcut::u32 tabId) {
+    return stockcut::lang::ide_tab_stats(tabId).data();
+}
+WASM_EXPORT(wasm_edit_get_err_msg_ptr) const char* wasm_edit_get_err_msg_ptr(stockcut::u32 tabId) {
+    return stockcut::lang::ide_tab_err_msg(tabId);
+}
+WASM_EXPORT(wasm_edit_get_line_tokens_ptr) const stockcut::u32* wasm_edit_get_line_tokens_ptr(
+    stockcut::u32 tabId, stockcut::u32 lineIdx0
+) {
+    const stockcut::lang::IdeToken* ptr = nullptr;
+    (void)stockcut::lang::ide_tab_line_tokens(tabId, lineIdx0, ptr);
+    return ptr;
+}
+WASM_EXPORT(wasm_edit_get_line_tokens_count) stockcut::u32 wasm_edit_get_line_tokens_count(
+    stockcut::u32 tabId, stockcut::u32 lineIdx0
+) {
+    const stockcut::lang::IdeToken* ptr = nullptr;
+    return stockcut::lang::ide_tab_line_tokens(tabId, lineIdx0, ptr);
+}
+WASM_EXPORT(wasm_edit_commit_tabs) double wasm_edit_commit_tabs(
+    double stageW, double stageH, stockcut::u32 forceFull
+) {
+    const stockcut::DurationResult loaded =
+        manager().commitIdeTabs(stageW, stageH, forceFull != 0u);
+    if (loaded.durationMs < 0.0) {
+        projectRuntimeStatusRef() =
+            stockcut::timeline::runtime::RUNTIME_LOAD_COMPILE_FAILED;
+        return -1.0;
+    }
+    return loaded.durationMs;
+}
+WASM_EXPORT(wasm_lang_validate_syntax) stockcut::u32 wasm_lang_validate_syntax(
+    stockcut::u32 syntaxKind, stockcut::u32 length
+) {
+    stockcut::lang::LangDiag diag{};
+    stockcut::MultiArray<char, 256> msg{};
+    const bool ok = stockcut::lang::validate_language_syntax(
+        syntaxKind, stockcut::lang::projectSourceBuffer(), length, diag, msg.data(), 256u);
+    stockcut::u32 ml = 0u;
+    while (ml < 255u && msg[ml]) ++ml;
+    stockcut::lang::set_last_project_diag(diag, stockcut::StringSpan{msg.data(), ml});
+    return ok ? 1u : 0u;
+}
+WASM_EXPORT(wasm_lang_get_diag_ptr) const stockcut::u32* wasm_lang_get_diag_ptr() {
+    return stockcut::lang::last_project_diag().data();
+}
+WASM_EXPORT(wasm_lang_get_diag_msg_ptr) const char* wasm_lang_get_diag_msg_ptr() {
+    return stockcut::lang::last_project_diag_msg();
+}
+WASM_EXPORT(wasm_stk_asset_count) stockcut::u32 wasm_stk_asset_count() {
+    return stockcut::lang::stk_asset_count();
+}
+WASM_EXPORT(wasm_stk_asset_path_ptr) const char* wasm_stk_asset_path_ptr(stockcut::u32 idx) {
+    return stockcut::lang::stk_asset_path(idx).data;
+}
+WASM_EXPORT(wasm_stk_asset_path_len) stockcut::u32 wasm_stk_asset_path_len(stockcut::u32 idx) {
+    return stockcut::lang::stk_asset_path(idx).length;
+}
+WASM_EXPORT(wasm_stk_asset_bytes_ptr) const stockcut::u8* wasm_stk_asset_bytes_ptr(stockcut::u32 idx) {
+    stockcut::u32 len = 0u;
+    return stockcut::lang::stk_asset_bytes_at(idx, len);
+}
+WASM_EXPORT(wasm_stk_asset_bytes_len) stockcut::u32 wasm_stk_asset_bytes_len(stockcut::u32 idx) {
+    stockcut::u32 len = 0u;
+    (void)stockcut::lang::stk_asset_bytes_at(idx, len);
+    return len;
 }
 
 // ============================================================================
@@ -1222,10 +1426,4 @@ WASM_EXPORT(wasm_buf_time) double* wasm_buf_time() {
 }
 WASM_EXPORT(wasm_plan_valid) stockcut::u32 wasm_plan_valid() {
     return wasm_timeline_runtime_is_supported_render_plan();
-}
-WASM_EXPORT(wasm_compiled_json_ptr) const char* wasm_compiled_json_ptr() {
-    return wasm_manager_get_compiled_items_json_ptr();
-}
-WASM_EXPORT(wasm_compiled_json_len) stockcut::u32 wasm_compiled_json_len() {
-    return wasm_manager_get_compiled_items_json_length();
 }

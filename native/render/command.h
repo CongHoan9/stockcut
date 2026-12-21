@@ -917,7 +917,8 @@ private:
             }
             patchTopoChanged = true;
             const bool preVis = isVis &
-                                (fb.template get_value<float, fb_reg::OPACITY>() > OPACITY_EPSILON) &
+                                ((fb.template get_value<float, fb_reg::OPACITY>() > OPACITY_EPSILON) |
+                                 fb.template get_value<bool, fb_bit::FLOW_TEXT, 1>()) &
                                 ((kDrawableOpMask & (1u << opCode)) != 0u);
             if (!preVis) {
                 commit_quad_sink(cmdIdx, slot);
@@ -982,7 +983,8 @@ private:
                 }
                 const u32 slot = slots[i];
                 const FrameBlock& fb = frameBlocks[slot];
-                if (!fb.template get_value<bool, fb_bit::VISIBLE, 1>() | (fb.template get_value<float, fb_reg::OPACITY>() <= OPACITY_EPSILON)) continue;
+                if (!fb.template get_value<bool, fb_bit::VISIBLE, 1>() |
+                    (!fb.template get_value<bool, fb_bit::FLOW_TEXT, 1>() & (fb.template get_value<float, fb_reg::OPACITY>() <= OPACITY_EPSILON))) continue;
                 float qX = 0.0f, qY = 0.0f, qW = 0.0f, qH = 0.0f, pX = 0.0f, pY = 0.0f, rot = 0.0f;
                 u16 gSlot = 0u;
                 u32 aTex = 0u;
@@ -1219,7 +1221,9 @@ private:
 
         const auto emitVisibleSlot = [&](u32 slot) noexcept {
             const FrameBlock& fb = frameBlocks[slot];
-            assert((fb.template get_value<bool, fb_bit::VISIBLE, 1>() && (fb.template get_value<float, fb_reg::OPACITY>() > OPACITY_EPSILON)));
+            assert((fb.template get_value<bool, fb_bit::VISIBLE, 1>() &&
+                    ((fb.template get_value<float, fb_reg::OPACITY>() > OPACITY_EPSILON) ||
+                     fb.template get_value<bool, fb_bit::FLOW_TEXT, 1>())));
             assert(((kDrawableOpMask & (1u << (fb.template get_value<u8, fb_bit::OPCODE_LO, 8>()))) != 0u));
 
             float quadX = 0.0f, quadY = 0.0f, quadW = 0.0f, quadH = 0.0f;

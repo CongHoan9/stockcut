@@ -1344,6 +1344,7 @@ body.viewport-is-panning * {
 
 /* Exact Colors & Type Badges */
 .hl-color { color: var(--json-token-color); }
+.hl-comment { color: #6b7280; font-style: italic; }
 .hl-type-badge { font-weight: inherit; }
 
 /* Hide scrollbar on JSON editor (Right edge of website) */
@@ -3043,15 +3044,17 @@ input.drawer-inline-input::placeholder,
 
 #virtual-player .virtual-play-btn,
 #virtual-player .virtual-play-btn:disabled {
-    width: 30px !important;
+    min-width: 52px !important;
     height: 30px !important;
-    padding: 0 !important;
+    padding: 0 8px !important;
     border: 1px solid var(--border-default, #2d2d38) !important;
     border-radius: var(--radius-sm, 4px) !important;
     background: var(--bg-surface-elevated, #1f1f26) !important;
     box-shadow: none !important;
     color: var(--text-primary, #f2f2f8) !important;
-    font-size: 13px !important;
+    font-size: 11px !important;
+    font-weight: 600 !important;
+    letter-spacing: 0.06em !important;
     cursor: pointer !important;
     font-family: var(--font-heading) !important;
     position: relative !important;
@@ -3075,14 +3078,14 @@ input.drawer-inline-input::placeholder,
     background: var(--bg-surface-active, #2f2f3d) !important;
 }
 
-/* Biểu tượng do CSS vẽ: JS chỉ bật/tắt .is-playing */
+/* Pure typography play/pause label (GEMINI.md Rule 1: Strict No-Icons Policy) */
 .virtual-play-btn::before {
-    content: "▶";
+    content: "PLAY";
     line-height: 1;
 }
 
 .virtual-play-btn.is-playing::before {
-    content: "⏸";
+    content: "PAUSE";
     line-height: 1;
 }
 

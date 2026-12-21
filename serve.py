@@ -5,7 +5,7 @@ Architecture:
    - Anchors persistent metadata at `C:/Users/<User>/.stockcut/` (and `C:/.stockcut/anchor.json` pointer):
      * `anchor.json`      : Root anchor paths and environment metadata
      * `workspace.json`   : Active project path, playhead position, aspect ratio
-     * `projects.json`    : Absolute paths to all projects (`config.json`, `controls.json`, `timeline.json`, `style.json`, `lyrics.txt`)
+     * `projects.json`    : Absolute paths to all projects (`config.html`, `timeline.html`, `style.css`, `main.js`, `shader.glsl`, `lyrics.txt`)
      * `media_links.json` : Absolute paths to all user-added video & image files
      * `audio_links.json` : Absolute paths to all user-added music & audio files
      * `text_links.json`  : Absolute paths to all user text & lyrics files (`lyrics.txt`, `.lrc`, `.srt`)
@@ -599,9 +599,9 @@ class StockCutDiskRegistry:
             for child in sorted(src_dir.iterdir()):
                 if not child.is_dir():
                     continue
-                cfg_p = child / "config.json"
-                tl_p = child / "timeline.json"
-                if cfg_p.exists() and tl_p.exists():
+                cfg_p = child / "config.html"
+                tl_p = child / "timeline.html"
+                if cfg_p.exists() or tl_p.exists():
                     abs_root = norm_abs(child)
                     proj_entry = self._build_project_entry(child)
                     self._write_project_folder_manifest(child, proj_entry)
@@ -722,10 +722,11 @@ class StockCutDiskRegistry:
             "name": folder.name,
             "rootPath": norm_abs(folder),
             "manifestPath": norm_abs(manifest_path),
-            "configPath": norm_abs(folder / "config.json"),
-            "controlsPath": norm_abs(folder / "controls.json"),
-            "timelinePath": norm_abs(folder / "timeline.json"),
-            "stylePath": norm_abs(folder / "style.json"),
+            "configPath": norm_abs(folder / "config.html"),
+            "timelinePath": norm_abs(folder / "timeline.html"),
+            "stylePath": norm_abs(folder / "style.css"),
+            "jsPath": norm_abs(folder / "main.js"),
+            "shaderPath": norm_abs(folder / "shader.glsl"),
             "lyricsPath": norm_abs(folder / "lyrics.txt"),
             "scope": "local",
             "updatedAt": int(time.time() * 1000),
@@ -734,46 +735,39 @@ class StockCutDiskRegistry:
     def _write_project_folder_manifest(self, folder: Path, entry: dict):
         proj_box_dir = self.projects_dir / folder.name
         proj_box_dir.mkdir(parents=True, exist_ok=True)
-        tl = read_json_safe(folder / "timeline.json", [])
-        cfg = read_json_safe(folder / "config.json", {})
+        cfg_txt = (folder / "config.html").read_text(encoding='utf-8') if (folder / "config.html").exists() else ""
+        tl_txt = (folder / "timeline.html").read_text(encoding='utf-8') if (folder / "timeline.html").exists() else ""
+        css_txt = (folder / "style.css").read_text(encoding='utf-8') if (folder / "style.css").exists() else ""
         local_links = []
         cloud_links = []
         fonts_used = set()
 
-        def walk_items(items):
-            if not isinstance(items, list):
-                return
-            for it in items:
-                if not isinstance(it, dict):
-                    continue
-                src = it.get("src") or ""
-                if isinstance(src, str) and src:
-                    clean_s = src.replace("\\", "/").lstrip("./")
-                    if clean_s.startswith("/Asset/") or clean_s.startswith("Asset/"):
-                        cloud_url = "/" + clean_s.lstrip("/")
-                        if cloud_url not in cloud_links:
-                            cloud_links.append(cloud_url)
-                    else:
-                        cand = folder / clean_s
-                        abs_s = norm_abs(cand) if cand.exists() else clean_s
-                        if abs_s not in local_links:
-                            local_links.append(abs_s)
-                for sub_key in ("fontFamily", "font"):
-                    if isinstance(it.get(sub_key), str) and it.get(sub_key):
-                        fonts_used.add(it[sub_key])
-                for style_obj in (it.get("css"), it.get("style"), it.get("params")):
-                    if isinstance(style_obj, dict):
-                        ff = style_obj.get("fontFamily") or style_obj.get("font-family")
-                        if isinstance(ff, str) and ff:
-                            fonts_used.add(ff)
-                walk_items(it.get("spans"))
-                walk_items(it.get("inlines"))
+        for m in re.finditer(r'src\s*=\s*["\']([^"\']+)["\']', tl_txt, re.I):
+            src = m.group(1).strip()
+            if not src:
+                continue
+            clean_s = src.replace("\\", "/").lstrip("./")
+            if clean_s.startswith("/Asset/") or clean_s.startswith("Asset/"):
+                cloud_url = "/" + clean_s.lstrip("/")
+                if cloud_url not in cloud_links:
+                    cloud_links.append(cloud_url)
+            else:
+                cand = folder / clean_s
+                abs_s = norm_abs(cand) if cand.exists() else clean_s
+                if abs_s not in local_links:
+                    local_links.append(abs_s)
 
-        walk_items(tl)
+        for m in re.finditer(r'font-family\s*:\s*["\']?([^;"\'\n}]+)', css_txt + "\n" + tl_txt, re.I):
+            ff = m.group(1).strip().strip('"\'')
+            if ff:
+                fonts_used.add(ff)
+
+        ar_m = re.search(r'aspect-ratio\s*=\s*["\']([^"\']+)["\']', cfg_txt, re.I)
+        aspect_ratio = ar_m.group(1).strip() if ar_m else "original"
         manifest_payload = {
             **entry,
-            "aspectRatio": cfg.get("aspectRatio", "original") if isinstance(cfg, dict) else "original",
-            "timelineItemCount": len(tl) if isinstance(tl, list) else 0,
+            "aspectRatio": aspect_ratio,
+            "format": "html-css-js-glsl",
             "dependencies": {
                 "localDiskLinks": local_links,
                 "cloudAssetLinks": cloud_links,
@@ -786,7 +780,7 @@ class StockCutDiskRegistry:
         if not project_path_or_name:
             return None
         folder = Path(project_path_or_name)
-        if not folder.is_Absolute() if hasattr(folder, 'is_Absolute') else not folder.is_absolute():
+        if not folder.is_absolute():
             candidate = self.root_dir / "src" / project_path_or_name
             if candidate.is_dir():
                 folder = candidate
@@ -796,7 +790,6 @@ class StockCutDiskRegistry:
                     folder = candidate2
 
         if not folder.is_dir():
-            # Search in projects.json by name
             projects = read_json_safe(self.projects_file, {"items": []})
             for item in projects.get("items", []):
                 if item.get("name") == project_path_or_name or item.get("rootPath") == project_path_or_name:
@@ -808,39 +801,33 @@ class StockCutDiskRegistry:
         if not folder.is_dir():
             return None
 
-        cfg = read_json_safe(folder / "config.json", {"aspectRatio": "original"})
-        if isinstance(cfg, dict) and "lyricSize" in cfg:
-            del cfg["lyricSize"]
-        ctrls = read_json_safe(folder / "controls.json", [])
-        tl = read_json_safe(folder / "timeline.json", [])
-        st = read_json_safe(folder / "style.json", [])
-        lyrics_txt = ""
-        lyrics_file = folder / "lyrics.txt"
-        if lyrics_file.exists():
+        def read_text_safe(p: Path, default: str = "") -> str:
+            if not p.exists():
+                return default
             try:
-                lyrics_txt = lyrics_file.read_text(encoding='utf-8')
+                return p.read_text(encoding='utf-8')
             except Exception:
-                lyrics_txt = ""
+                return default
+
+        tabs = {
+            "config": read_text_safe(folder / "config.html", '<config aspect-ratio="original"></config>\n'),
+            "timeline": read_text_safe(folder / "timeline.html", '<timeline>\n</timeline>\n'),
+            "style": read_text_safe(folder / "style.css", ''),
+            "js": read_text_safe(folder / "main.js", ''),
+            "shader": read_text_safe(folder / "shader.glsl", ''),
+        }
+        lyrics_txt = read_text_safe(folder / "lyrics.txt", "")
 
         entry = self._build_project_entry(folder)
         if register:
             self.register_project(entry)
-        proj_data = {
-            "config": cfg if isinstance(cfg, dict) else {"aspectRatio": "original"},
-            "controls": ctrls if isinstance(ctrls, list) else [],
-            "timeline": tl if isinstance(tl, list) else [],
-            "style": st if isinstance(st, list) else [],
-        }
         return {
             "name": folder.name,
             "rootPath": norm_abs(folder),
             "baseUrl": f"/@fs/{norm_abs(folder)}",
             "files": entry,
-            "config": proj_data["config"],
-            "controls": proj_data["controls"],
-            "timeline": proj_data["timeline"],
-            "style": proj_data["style"],
-            "projectData": proj_data,
+            "format": "html-css-js-glsl",
+            "tabs": tabs,
             "lyricsText": lyrics_txt,
             "lyricsTxt": lyrics_txt,
         }
@@ -859,27 +846,21 @@ class StockCutDiskRegistry:
             folder = (self.root_dir / root_path).resolve()
         folder.mkdir(parents=True, exist_ok=True)
 
-        proj_data = payload.get("projectData")
-        if not proj_data and isinstance(payload.get("projectJson"), str):
-            try:
-                proj_data = json.loads(payload["projectJson"])
-            except Exception:
-                proj_data = None
-
+        tabs = payload.get("tabs")
         saved_files = []
-        if isinstance(proj_data, dict):
-            if "config" in proj_data:
-                write_json_atomic(folder / "config.json", proj_data["config"])
-                saved_files.append(norm_abs(folder / "config.json"))
-            if "controls" in proj_data:
-                write_json_atomic(folder / "controls.json", proj_data["controls"])
-                saved_files.append(norm_abs(folder / "controls.json"))
-            if "timeline" in proj_data:
-                write_json_atomic(folder / "timeline.json", proj_data["timeline"])
-                saved_files.append(norm_abs(folder / "timeline.json"))
-            if "style" in proj_data:
-                write_json_atomic(folder / "style.json", proj_data["style"])
-                saved_files.append(norm_abs(folder / "style.json"))
+        tab_file_map = (
+            ("config", "config.html"),
+            ("timeline", "timeline.html"),
+            ("style", "style.css"),
+            ("js", "main.js"),
+            ("shader", "shader.glsl"),
+        )
+        if isinstance(tabs, dict):
+            for key, fname in tab_file_map:
+                if isinstance(tabs.get(key), str):
+                    target = folder / fname
+                    target.write_text(tabs[key], encoding='utf-8')
+                    saved_files.append(norm_abs(target))
 
         if isinstance(payload.get("lyricsTxt"), str):
             lyrics_file = folder / "lyrics.txt"

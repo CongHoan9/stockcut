@@ -7,14 +7,15 @@
 // [OPT-2/3/4] Pre-calculate RenderConfig & Function Pointers
 // Gọi MỘT LẦN duy nhất khi config thay đổi, KHÔNG gọi mỗi frame
 // ============================================================
-async function buildRenderConfig(projectData = null) {
-    const data = projectData || (state.ram && state.ram.projectJson ? (() => { try { return JSON.parse(state.ram.projectJson); } catch(_) { return null; } })() : null);
-    const cfg = (data && data.config) || state.config || {};
+async function buildRenderConfig(configOverride = null) {
+    const cfg = (configOverride && typeof configOverride === 'object')
+        ? (configOverride.config || configOverride)
+        : (state.config || {});
     const ratioStr = cfg.aspectRatio || "original";
     let ratioW = 16, ratioH = 9;
     if (ratioStr === "original") {
         let foundMedia = false;
-        const items = (data && data.timeline) || (window.state && window.state.timeline) || [];
+        const items = (window.state && Array.isArray(window.state.timeline)) ? window.state.timeline : [];
         for (const it of items) {
             const w = it.videoWidth || it.naturalWidth || it.w || it.width || it.baseW;
             const h = it.videoHeight || it.naturalHeight || it.h || it.height || it.baseH;

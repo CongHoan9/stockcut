@@ -639,17 +639,17 @@ WASM_EXPORT(wasm_config_init) void wasm_config_init() {
     engineManager().config_options().init_defaults();
 }
 
-WASM_EXPORT(wasm_config_get_json) u32 wasm_config_get_json(char* outBuf, u32 maxLen) {
+WASM_EXPORT(wasm_config_get_html) u32 wasm_config_get_html(char* outBuf, u32 maxLen) {
     if (!outBuf || maxLen == 0) {
         outBuf = pos_bridge().configScratch.data();
         maxLen = static_cast<u32>(CONFIG_SCRATCH_CAP);
     }
-    return engineManager().config_options().to_json(outBuf, maxLen);
+    return engineManager().config_options().to_config_html(outBuf, maxLen);
 }
 
-WASM_EXPORT(wasm_config_set_json) u32 wasm_config_set_json(const char* jsonStr, u32 len) {
-    if (!jsonStr || len == 0) return 0;
-    const bool ok = cutProject().do_edit<CONFIG>(jsonStr, len);
+WASM_EXPORT(wasm_config_set_html) u32 wasm_config_set_html(const char* htmlStr, u32 len) {
+    if (!htmlStr || len == 0) return 0;
+    const bool ok = cutProject().do_edit<CONFIG>(htmlStr, len);
     return ok ? 1U : 0U;
 }
 

@@ -8,7 +8,7 @@
 #include "../core/zip.h"
 #include "../core/vm.h"
 #include "../property/color.h"
-#include "../timeline/project/json.h"
+#include "../core/manifest_json.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -2173,7 +2173,7 @@ inline bool parse_hex_color(StringSpan s, float out[4], bool toLinear) noexcept 
     return true;
 }
 
-inline bool read_json_bool(const timeline::project::JsonReader& jr, u32 objStart, const char* key, bool defVal) noexcept {
+inline bool read_json_bool(const manifest::ManifestJson& jr, u32 objStart, const char* key, bool defVal) noexcept {
     u32 vs = 0u, ve = 0u;
     if (!jr.field(objStart, key, vs, ve)) return defVal;
     MultiArray<char, 16> buf{};
@@ -2303,7 +2303,7 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
     if (!zv.extract(manEntry, reinterpret_cast<u8*>(manBuf.get()), manEntry.uncompSize, manLen)) return 0u;
     manBuf[manLen] = '\0';
 
-    timeline::project::JsonReader jr(manBuf.get(), static_cast<u32>(manLen));
+    manifest::ManifestJson jr(manBuf.get(), static_cast<u32>(manLen));
     if (!jr.isObjectDocument()) return 0u;
     u32 rootPos = 0u;
     while (rootPos < manLen && is_space(manBuf[rootPos])) ++rootPos;
@@ -3924,6 +3924,46 @@ u16 EffectRegistry::ensure_builtin(u32 canonHash) noexcept {
         return sid;
     }
     return 0u;
+}
+
+void EffectRegistry::clear_project_hooks() noexcept {
+    if (shaderHookCount_ > 0u) ++generation_;
+    shaderHookCount_ = 0u;
+    hookPoolUsed_ = 0u;
+    shaderHookHash_ = 0ULL;
+}
+
+bool EffectRegistry::register_project_hook(StringSpan effectName, u32 stage, StringSpan glslBody) noexcept {
+    if (stage >= 4u || glslBody.empty() || shaderHookCount_ >= 64u) return false;
+    u32 targetHash = 0u;
+    if (!(effectName.empty() || (effectName.length == 1u && effectName.data[0] == '*'))) {
+        targetHash = fnv1a_canon_span(effectName);
+    }
+    if (shaderHookCount_ >= shaderHooks_.capacity()) shaderHooks_.ensure_zeroed(shaderHookCount_ + 16u);
+    if (hookPoolUsed_ + glslBody.length + 1u > hookPool_.capacity()) {
+        hookPool_.ensure_capacity(hookPoolUsed_ + glslBody.length + 1024u);
+    }
+    const u32 off = hookPoolUsed_;
+    std::memcpy(hookPool_.data() + off, glslBody.data, glslBody.length);
+    hookPool_[off + glslBody.length] = '\0';
+    hookPoolUsed_ += glslBody.length + 1u;
+    shaderHooks_[shaderHookCount_++] = ShaderHookRec{{targetHash, stage, off, glslBody.length}};
+    const u64 mix = (static_cast<u64>(targetHash) << 32u) ^
+                    (static_cast<u64>(stage) << 24u) ^
+                    static_cast<u64>(fnv1a_lower_n(glslBody.data, glslBody.length));
+    shaderHookHash_ = (shaderHookHash_ * 0x100000001B3ULL) ^ mix ^ 0x9E3779B97F4A7C15ULL;
+    ++generation_;
+    return true;
+}
+
+StringSpan EffectRegistry::project_hook_at(u32 idx, u32& outTargetHash, u32& outStage) const noexcept {
+    outTargetHash = 0u;
+    outStage = 0u;
+    if (idx >= shaderHookCount_ || !shaderHooks_.data() || !hookPool_.data()) return StringSpan{};
+    const ShaderHookRec& h = shaderHooks_[idx];
+    outTargetHash = h[0];
+    outStage = h[1];
+    return StringSpan{hookPool_.data() + h[2], h[3]};
 }
 
 } // namespace effect_registry

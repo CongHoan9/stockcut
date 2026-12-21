@@ -4,7 +4,7 @@
 #include "fmap.h"
 #include "core/hash.h"
 #include "core/parse.h"
-#include "timeline/project/json.h"
+#include "core/manifest_json.h"
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
@@ -251,7 +251,7 @@ void FontMap::linkVariantsToFiles() noexcept {
 
 namespace {
 bool readStringField(
-    const timeline::project::JsonReader& json,
+    const manifest::ManifestJson& json,
     u32 objectStart,
     const char* fieldName,
     char* output,
@@ -262,7 +262,7 @@ bool readStringField(
 }
 
 bool readBoolField(
-    const timeline::project::JsonReader& json,
+    const manifest::ManifestJson& json,
     u32 objectStart,
     const char* fieldName,
     bool& result) noexcept {
@@ -290,7 +290,7 @@ void FontMap::parseManifestVariantsArray(
     u32 varsEnd,
     FontFamily& fam
 ) noexcept {
-    const auto& reader = *static_cast<const timeline::project::JsonReader*>(readerPtr);
+    const auto& reader = *static_cast<const manifest::ManifestJson*>(readerPtr);
     if (!reader.isArray(varsStart, varsEnd)) return;
     u32 vpos = varsStart + 1;
     u32 varItemStart = 0, varItemEnd = 0;
@@ -345,7 +345,7 @@ void FontMap::parseManifestVariantsArray(
 bool FontMap::loadManifestJson(const char* json, u32 length) noexcept {
     if (!json || length == 0) return false;
     ensureBuffers();
-    timeline::project::JsonReader reader(json, length);
+    manifest::ManifestJson reader(json, length);
     familyCount_ = 0;
 
     if (reader.isArray(0, length)) {

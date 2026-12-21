@@ -829,17 +829,21 @@
         };
 
         // --------------------------------------------------------------------
-        // 7. PROJECT LOAD / CHUNKED PROGRESSIVE INGESTION / RESET (100% Unified)
+        // 7. PROJECT LOAD / CHUNKED PROGRESSIVE INGESTION / BINARY SLOT READER
         // --------------------------------------------------------------------
+        const SLOT_TYPE_NAMES = Object.freeze({
+            1: 'audio', 2: 'background', 3: 'text', 4: 'image',
+            5: 'video', 8: 'effect', 9: 'div', 10: 'path'
+        });
         const _loadProgress = { state: 0, processed: 0, total: 0, gen: 0 };
         const project = {
-            loadJsonBytes(bytes, stageW = 1920, stageH = 1080) {
+            loadSourceBytes(bytes, stageW = 1920, stageH = 1080) {
                 const u8 = (bytes instanceof Uint8Array) ? bytes : encodeUtf8(String(bytes || ''));
-                const getPtr = getFn('wasm_manager_get_project_json_ptr');
-                const loadFn = getFn('wasm_manager_load_project_json');
-                const getCap = getFn('wasm_manager_get_project_json_capacity');
+                const getPtr = getFn('wasm_manager_get_project_source_ptr');
+                const loadFn = getFn('wasm_manager_load_project');
+                const getCap = getFn('wasm_manager_get_project_source_capacity');
                 if (!getPtr || !loadFn) return false;
-                const cap = getCap ? (getCap() >>> 0) : 1048576;
+                const cap = getCap ? (getCap() >>> 0) : 16777216;
                 const bufPtr = getPtr() >>> 0;
                 const v = getViews();
                 if (!bufPtr || !v || u8.length === 0 || u8.length > cap) return false;
@@ -847,13 +851,13 @@
                 loadFn(u8.length >>> 0, Number(stageW) || 1920, Number(stageH) || 1080);
                 return true;
             },
-            beginLoadJsonBytes(bytes, stageW = 1920, stageH = 1080) {
+            beginLoadSourceBytes(bytes, stageW = 1920, stageH = 1080) {
                 const u8 = (bytes instanceof Uint8Array) ? bytes : encodeUtf8(String(bytes || ''));
-                const getPtr = getFn('wasm_manager_get_project_json_ptr');
+                const getPtr = getFn('wasm_manager_get_project_source_ptr');
                 const beginFn = getFn('wasm_manager_begin_load_project');
-                const getCap = getFn('wasm_manager_get_project_json_capacity');
+                const getCap = getFn('wasm_manager_get_project_source_capacity');
                 if (!getPtr || !beginFn) return 0;
-                const cap = getCap ? (getCap() >>> 0) : 1048576;
+                const cap = getCap ? (getCap() >>> 0) : 16777216;
                 const bufPtr = getPtr() >>> 0;
                 const v = getViews();
                 if (!bufPtr || !v || u8.length === 0 || u8.length > cap) return 0;
@@ -884,17 +888,60 @@
                 out.gen = v.u32[idx + 3] >>> 0;
                 return out;
             },
+            // Pure binary WASM slot summary reader (ZERO JSON.parse, ZERO compiled_items_json!)
             readCompiledItems() {
-                const getOutPtr = getFn('wasm_manager_get_compiled_items_json_ptr');
-                const getOutLen = getFn('wasm_manager_get_compiled_items_json_length');
-                if (!getOutPtr || !getOutLen) return [];
-                const outPtr = getOutPtr() >>> 0;
-                const outLen = getOutLen() >>> 0;
+                const cntFn = getFn('wasm_manager_get_compiled_item_count');
+                const typeFn = getFn('wasm_manager_get_slot_type');
+                const flagsFn = getFn('wasm_manager_get_slot_flags');
+                const fPtrFn = getFn('wasm_manager_get_slot_field_ptr');
+                const fLenFn = getFn('wasm_manager_get_slot_field_len');
+                const stFn = getFn('wasm_pos_get_item_start_ms');
+                const enFn = getFn('wasm_pos_get_item_end_ms');
                 const v = getViews();
-                if (!outPtr || !outLen || !v || outPtr + outLen > v.u8.length) return [];
-                const jsonStr = decodeUtf8(v.u8.subarray(outPtr, outPtr + outLen));
-                const parsed = JSON.parse(jsonStr);
-                return Array.isArray(parsed) ? parsed : [];
+                if (!cntFn || !typeFn || !fPtrFn || !fLenFn || !v) return [];
+                const count = cntFn() >>> 0;
+                if (count === 0) return [];
+                const readField = (slot, kind) => {
+                    const ptr = fPtrFn(slot >>> 0, kind >>> 0) >>> 0;
+                    const len = fLenFn(slot >>> 0, kind >>> 0) >>> 0;
+                    if (!ptr || !len || ptr + len > v.u8.length) return '';
+                    return decodeUtf8(v.u8.subarray(ptr, ptr + len));
+                };
+                const out = new Array(count);
+                for (let s = 0; s < count; s++) {
+                    const tCode = typeFn(s >>> 0) >>> 0;
+                    const typeStr = SLOT_TYPE_NAMES[tCode] || readField(s, 0) || 'div';
+                    const fl = flagsFn ? (flagsFn(s >>> 0) >>> 0) : 0;
+                    const item = {
+                        _nativeSlot: s,
+                        type: typeStr,
+                        id: readField(s, 1) || `${typeStr}_${s}`,
+                        start: stFn ? Number(stFn(s >>> 0)) : 0,
+                        end: enFn ? Number(enFn(s >>> 0)) : 0
+                    };
+                    const src = readField(s, 2);
+                    if (src) item.src = src;
+                    const eff = readField(s, 3);
+                    if (eff) item.effect = eff;
+                    const ff = readField(s, 4);
+                    if (ff) item['font-family'] = ff;
+                    if (typeStr === 'path') {
+                        const d = readField(s, 5); if (d) item.d = d;
+                        const fill = readField(s, 6); if (fill) item.fill = fill;
+                        const stroke = readField(s, 7); if (stroke) item.stroke = stroke;
+                        const sw = readField(s, 8); if (sw) item['stroke-width'] = sw;
+                        const vb = readField(s, 9); if (vb) item.viewBox = vb;
+                        const fr = readField(s, 10); if (fr) item['fill-rule'] = fr;
+                        const lc = readField(s, 11); if (lc) item['stroke-linecap'] = lc;
+                    }
+                    if (fl & 1) item.muted = true;
+                    if (fl & 2) item.source = 'bass';
+                    if (fl & 4) item.hasVolumeTrack = true;
+                    if (fl & 32) item.hasSpans = true;
+                    if (fl & 64) item.volume = 0;
+                    out[s] = item;
+                }
+                return out;
             },
             reset() {
                 selection.clear();

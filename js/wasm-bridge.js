@@ -16,7 +16,7 @@
     }
     // JS tier (0 neutral,1 static,2 finite,3 continuous) -> C++ MediaTier (0 Static,1 Finite,2 Continuous)
     const NATIVE_TIER = Uint8Array.of(0, 0, 1, 2);
-    const ABI_BUILD_VERSION = (global.__STOCKCUT_BOOT__ && global.__STOCKCUT_BOOT__.version) || '20261216_v1';
+    const ABI_BUILD_VERSION = (global.__STOCKCUT_BOOT__ && global.__STOCKCUT_BOOT__.version) || '20261221_v1';
     let telemetryLayout, sharedLayout, audioEnvelopeLayout, audioPointLayout, audioSyncLayout;
     const effectZoomResult = new Float32Array(3);
     const effectShakeResult = new Float32Array(4);
@@ -40,9 +40,11 @@
         sampleBufPtr: 0,
         itemKeysBufPtr: 0,
         itemKeysCapacity: 0,
-        projectJsonPtr: 0,
-        projectJsonCapacity: 0,
-        projectJsonView: null,
+        projectSourcePtr: 0,
+        projectSourceCapacity: 0,
+        projectSourceView: null,
+        editInputPtr: 0,
+        editInputCapacity: 0,
         projectDurationResultPtr: 0,
         compositeEffectOrderInputPtr: 0,
         compositeEffectOrderOutputPtr: 0,
@@ -237,8 +239,10 @@
                 STATE.audioSyncResultPtr = callGetter('wasm_audio_get_sync_result_ptr');
                 STATE.audioVolumeEnvelopesPtr = callGetter('wasm_audio_get_volume_envelopes_ptr');
                 STATE.sharedStatePtr = callGetter('wasm_get_shared_state_ptr');
-                STATE.projectJsonPtr = callGetter('wasm_manager_get_project_json_ptr');
-                STATE.projectJsonCapacity = callGetter('wasm_manager_get_project_json_capacity');
+                STATE.projectSourcePtr = callGetter('wasm_manager_get_project_source_ptr');
+                STATE.projectSourceCapacity = callGetter('wasm_manager_get_project_source_capacity');
+                STATE.editInputPtr = getOptionalExport('wasm_edit_get_input_ptr') ? getOptionalExport('wasm_edit_get_input_ptr')() : 0;
+                STATE.editInputCapacity = getOptionalExport('wasm_edit_get_input_cap') ? getOptionalExport('wasm_edit_get_input_cap')() : 0;
                 STATE.projectDurationResultPtr = callGetter('wasm_manager_get_project_duration_result_ptr');
                 STATE.compositeEffectOrderInputPtr =
                     callGetter('wasm_manager_get_composite_effect_order_input_buffer');
@@ -400,11 +404,11 @@
         STATE.views.f32 = new Float32Array(buf);
         STATE.views.u32 = new Uint32Array(buf);
         STATE.views.u8 = new Uint8Array(buf);
-        if (STATE.projectJsonPtr && STATE.projectJsonCapacity) {
-            STATE.projectJsonView = new Uint8Array(
+        if (STATE.projectSourcePtr && STATE.projectSourceCapacity) {
+            STATE.projectSourceView = new Uint8Array(
                 buf,
-                STATE.projectJsonPtr,
-                STATE.projectJsonCapacity
+                STATE.projectSourcePtr,
+                STATE.projectSourceCapacity
             );
         }
         if (STATE.compositeEffectOrderInputPtr && STATE.compositeEffectOrderOutputPtr) {
@@ -560,7 +564,7 @@
         runtimeStatus: 0,
         hasNativeRenderRuntime: false
     };
-    const projectJsonEncoder = new TextEncoder();
+    const utf8Encoder = new TextEncoder();
     const projectItemsDecoder = new TextDecoder();
     const nativeFontEncoder = new TextEncoder();
     const mainKernel = (global.EngineKernel && typeof global.EngineKernel.create === 'function')
@@ -606,7 +610,7 @@
                 if (!fn) return false;
                 const bufPtr = this._getScratch();
                 if (!bufPtr) return false;
-                const encoded = projectJsonEncoder.encodeInto(jsonStr, new Uint8Array(STATE.memory.buffer, bufPtr, 4096));
+                const encoded = utf8Encoder.encodeInto(jsonStr, new Uint8Array(STATE.memory.buffer, bufPtr, 4096));
                 new Uint8Array(STATE.memory.buffer)[bufPtr + encoded.written] = 0;
                 return fn(bufPtr, encoded.written) !== 0;
             },
@@ -618,7 +622,7 @@
                 const scratchPtr = this._getScratch();
                 if (!scratchPtr) return '';
                 const keyPtr = scratchPtr;
-                const keyEncoded = projectJsonEncoder.encodeInto(key, new Uint8Array(STATE.memory.buffer, keyPtr, 256));
+                const keyEncoded = utf8Encoder.encodeInto(key, new Uint8Array(STATE.memory.buffer, keyPtr, 256));
                 new Uint8Array(STATE.memory.buffer)[keyPtr + keyEncoded.written] = 0;
                 const outPtr = scratchPtr + 256;
                 const written = fn(keyPtr, outPtr, 512);
@@ -633,10 +637,10 @@
                 const scratchPtr = this._getScratch();
                 if (!scratchPtr) return false;
                 const keyPtr = scratchPtr;
-                const keyEncoded = projectJsonEncoder.encodeInto(key, new Uint8Array(STATE.memory.buffer, keyPtr, 256));
+                const keyEncoded = utf8Encoder.encodeInto(key, new Uint8Array(STATE.memory.buffer, keyPtr, 256));
                 new Uint8Array(STATE.memory.buffer)[keyPtr + keyEncoded.written] = 0;
                 const valPtr = scratchPtr + 256;
-                const valEncoded = projectJsonEncoder.encodeInto(String(val), new Uint8Array(STATE.memory.buffer, valPtr, 512));
+                const valEncoded = utf8Encoder.encodeInto(String(val), new Uint8Array(STATE.memory.buffer, valPtr, 512));
                 new Uint8Array(STATE.memory.buffer)[valPtr + valEncoded.written] = 0;
                 return fn(keyPtr, valPtr) !== 0;
             },
@@ -648,7 +652,7 @@
                 const scratchPtr = this._getScratch();
                 if (!scratchPtr) return defaultVal;
                 const keyPtr = scratchPtr;
-                const keyEncoded = projectJsonEncoder.encodeInto(key, new Uint8Array(STATE.memory.buffer, keyPtr, 256));
+                const keyEncoded = utf8Encoder.encodeInto(key, new Uint8Array(STATE.memory.buffer, keyPtr, 256));
                 new Uint8Array(STATE.memory.buffer)[keyPtr + keyEncoded.written] = 0;
                 return fn(keyPtr, defaultVal);
             },
@@ -660,19 +664,19 @@
                 const scratchPtr = this._getScratch();
                 if (!scratchPtr) return;
                 const keyPtr = scratchPtr;
-                const keyEncoded = projectJsonEncoder.encodeInto(key, new Uint8Array(STATE.memory.buffer, keyPtr, 256));
+                const keyEncoded = utf8Encoder.encodeInto(key, new Uint8Array(STATE.memory.buffer, keyPtr, 256));
                 new Uint8Array(STATE.memory.buffer)[keyPtr + keyEncoded.written] = 0;
                 fn(keyPtr, Number(val));
             }
         },
-        doEdit(actionType, jsonText) {
-            if (typeof jsonText !== 'string' || !jsonText.length) {
+        doEdit(actionType, sourceText) {
+            if (typeof sourceText !== 'string' || !sourceText.length) {
                 throw new TypeError('[WasmBridge] Edit payload text is required.');
             }
             ensureValidMemory();
-            const bufPtr = STATE.projectJsonPtr;
-            const maxLen = STATE.projectJsonCapacity;
-            const encoded = projectJsonEncoder.encodeInto(jsonText, new Uint8Array(STATE.memory.buffer, bufPtr, maxLen));
+            const bufPtr = STATE.projectSourcePtr;
+            const maxLen = STATE.projectSourceCapacity;
+            const encoded = utf8Encoder.encodeInto(sourceText, new Uint8Array(STATE.memory.buffer, bufPtr, maxLen));
             new Uint8Array(STATE.memory.buffer)[bufPtr + encoded.written] = 0;
             const fn = getOptionalExport('wasm_project_do_edit');
             if (!fn) return false;
@@ -885,11 +889,11 @@
                 ensureValidMemory();
                 const utf8Ptr = utf8Fn();
                 const utf8Cap = utf8CapFn();
-                const textBytes = projectJsonEncoder.encode(String(text || ''));
+                const textBytes = utf8Encoder.encode(String(text || ''));
                 const n = Math.min(textBytes.length, utf8Cap);
                 STATE.views.u8.set(textBytes.subarray(0, n), utf8Ptr);
                 const famPtr = scratchFn();
-                const famBytes = projectJsonEncoder.encode(String(familyName || ''));
+                const famBytes = utf8Encoder.encode(String(familyName || ''));
                 const fnLen = Math.min(famBytes.length, 250);
                 STATE.views.u8.set(famBytes.subarray(0, fnLen), famPtr);
                 STATE.views.u8[famPtr + fnLen] = 0;
@@ -928,7 +932,7 @@
                     requestedStageH > 0 && requestedStageH <= maxStageDimension
                     ? requestedStageH
                     : 1080;
-                getExport('wasm_manager_load_project_json')(
+                getExport('wasm_manager_load_project')(
                     written,
                     normalizedStageW,
                     normalizedStageH
@@ -937,35 +941,29 @@
                 const compileStatus =
                     getExport('wasm_manager_get_project_compile_status')();
                 if (compileStatus !== 0) {
+                    const langDiagMsg = this.getCompileError();
                     const compileStatusNames = {
-                        1: 'invalid JSON',
-                        2: 'missing timeline array',
+                        1: 'invalid project source',
+                        2: 'missing <timeline>',
                         3: 'invalid timeline',
                         4: 'scene capacity exceeded',
                         5: 'compiled output capacity exceeded',
-                        6: 'template capacity exceeded',
+                        6: 'control capacity exceeded',
                         7: 'field capacity exceeded',
                         8: 'invalid timeline time',
-                        9: 'project JSON input capacity exceeded',
+                        9: 'project source capacity exceeded',
                         10: 'invalid curve or track syntax'
                     };
-                    const reason = compileStatusNames[compileStatus] ||
+                    const reason = langDiagMsg || compileStatusNames[compileStatus] ||
                         `unknown native status ${compileStatus}`;
                     throw new Error(
-                        `[WasmBridge] Native project compiler rejected project JSON: ${reason}.`
+                        `[WasmBridge] Native project compiler rejected source: ${reason}.`
                     );
                 }
                 _projectDurationResult.runtimeStatus =
                     getExport('wasm_timeline_runtime_get_load_status')();
                 _projectDurationResult.hasNativeRenderRuntime =
                     _projectDurationResult.runtimeStatus === 0;
-                if (_projectDurationResult.runtimeStatus !== 0 &&
-                    typeof console !== 'undefined' && console.warn) {
-                    console.warn(
-                        '[WasmBridge] Native timeline render runtime rejected this project; unsupported timeline effects have no JavaScript fallback.',
-                        _projectDurationResult.runtimeStatus
-                    );
-                }
                 const resultPtr = STATE.projectDurationResultPtr;
                 const resultF64Index = resultPtr >> 3;
                 const resultU32Index = resultPtr >> 2;
@@ -978,25 +976,35 @@
                 _projectDurationResult.durationMs = durationMs;
                 _projectDurationResult.hasPercentTimes =
                     (STATE.views.u32[resultU32Index + 2] & 1) !== 0;
-                const compiledPtr =
-                    getExport('wasm_manager_get_compiled_items_json_ptr')() >>> 0;
-                const compiledLength =
-                    getExport('wasm_manager_get_compiled_items_json_length')() >>> 0;
-                if (!compiledPtr || !compiledLength || compiledPtr + compiledLength >
-                    STATE.views.u8.length) {
-                    throw new Error('[WasmBridge] Native project compiler returned an invalid item buffer.');
-                }
-                _projectDurationResult.items = JSON.parse(
-                    projectItemsDecoder.decode(STATE.views.u8.subarray(
-                        compiledPtr,
-                        compiledPtr + compiledLength
-                    ))
-                );
+                _projectDurationResult.items = mainKernel
+                    ? mainKernel.project.readCompiledItems()
+                    : [];
                 _projectDurationResult.compileError = this.getCompileError();
                 return _projectDurationResult;
             },
             getCompileError() {
                 ensureValidMemory();
+                const dPtrFn = getOptionalExport('wasm_lang_get_diag_ptr');
+                const dMsgFn = getOptionalExport('wasm_lang_get_diag_msg_ptr');
+                if (dPtrFn && dMsgFn) {
+                    const dp = dPtrFn() >>> 0;
+                    if (dp && dp + 16 <= STATE.views.u8.length) {
+                        const code = STATE.views.u32[dp >>> 2] >>> 0;
+                        if (code !== 0) {
+                            const tabId = STATE.views.u32[(dp >>> 2) + 1] >>> 0;
+                            const ln = STATE.views.u32[(dp >>> 2) + 2] >>> 0;
+                            const cl = STATE.views.u32[(dp >>> 2) + 3] >>> 0;
+                            const mp = dMsgFn() >>> 0;
+                            let end = mp;
+                            while (mp && end < STATE.views.u8.length && STATE.views.u8[end] !== 0) ++end;
+                            const msg = (mp && end > mp)
+                                ? projectItemsDecoder.decode(STATE.views.u8.subarray(mp, end))
+                                : `Error #${code}`;
+                            const tabNames = ['config.html', 'timeline.html', 'style.css', 'main.js', 'shader.glsl', '.stk'];
+                            return `[${tabNames[tabId] || 'project'}:${ln}:${cl}] ${msg}`;
+                        }
+                    }
+                }
                 const cntFn = getOptionalExport('wasm_manager_get_compile_error_count');
                 const ptrFn = getOptionalExport('wasm_manager_get_compile_error_ptr');
                 const lenFn = getOptionalExport('wasm_manager_get_compile_error_len');
@@ -1008,36 +1016,39 @@
                 if (!ptr || !len || ptr + len > STATE.views.u8.length) return '';
                 return projectItemsDecoder.decode(STATE.views.u8.subarray(ptr, ptr + len));
             },
-            // [BYPASS 1]: Zero-Copy direct buffer mapping from FileSystem into Wasm memory
+            // Zero-Copy direct buffer mapping (.stk ZIP or HTML/CSS/JS/GLSL) into Wasm memory
             loadProjectBuffer(buffer, stageW = 1920, stageH = 1080) {
                 ensureValidMemory();
-                if (!STATE.ready || !STATE.projectJsonView) {
+                if (!STATE.ready || !STATE.projectSourceView) {
                     throw new Error('[WasmBridge] Native project manager is not ready.');
                 }
                 const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
                 if (bytes.byteLength === 0) {
                     throw new Error('[WasmBridge] Project buffer is empty.');
                 }
-                if (bytes.byteLength > STATE.projectJsonCapacity) {
+                if (bytes.byteLength > STATE.projectSourceCapacity) {
                     throw new RangeError(
-                        `[WasmBridge] Project JSON exceeds native shared-buffer capacity (${STATE.projectJsonCapacity} bytes).`
+                        `[WasmBridge] Project source exceeds native shared-buffer capacity (${STATE.projectSourceCapacity} bytes).`
                     );
                 }
-                STATE.projectJsonView.set(bytes);
+                STATE.projectSourceView.set(bytes);
                 return this._executeNativeLoad(bytes.byteLength, stageW, stageH);
             },
-            loadProjectJson(jsonText, stageW = 1920, stageH = 1080) {
-                if (typeof jsonText !== 'string') {
-                    throw new TypeError('[WasmBridge] Project manager input must be JSON text.');
+            loadProjectSource(sourceTextOrBytes, stageW = 1920, stageH = 1080) {
+                if (sourceTextOrBytes instanceof Uint8Array || sourceTextOrBytes instanceof ArrayBuffer) {
+                    return this.loadProjectBuffer(sourceTextOrBytes, stageW, stageH);
+                }
+                if (typeof sourceTextOrBytes !== 'string') {
+                    throw new TypeError('[WasmBridge] Project source must be string or Uint8Array.');
                 }
                 ensureValidMemory();
-                if (!STATE.ready || !STATE.projectJsonView) {
+                if (!STATE.ready || !STATE.projectSourceView) {
                     throw new Error('[WasmBridge] Native project manager is not ready.');
                 }
-                const encoded = projectJsonEncoder.encodeInto(jsonText, STATE.projectJsonView);
-                if (encoded.read !== jsonText.length || encoded.written === 0) {
+                const encoded = utf8Encoder.encodeInto(sourceTextOrBytes, STATE.projectSourceView);
+                if (encoded.read !== sourceTextOrBytes.length || encoded.written === 0) {
                     throw new RangeError(
-                        `[WasmBridge] Project JSON exceeds native shared-buffer capacity (${STATE.projectJsonCapacity} bytes).`
+                        `[WasmBridge] Project source exceeds native shared-buffer capacity (${STATE.projectSourceCapacity} bytes).`
                     );
                 }
                 return this._executeNativeLoad(encoded.written, stageW, stageH);
@@ -1066,23 +1077,33 @@
                     report
                 };
             },
-            doJsonMove(jsonText, stageW = 1920, stageH = 1080) {
-                if (typeof jsonText !== 'string' || !jsonText.length) {
-                    throw new TypeError('[WasmBridge] Project JSON text is required.');
-                }
+            doProjectMove(sourceTextOrBytes, stageW = 1920, stageH = 1080) {
                 ensureValidMemory();
-                const encoded = projectJsonEncoder.encodeInto(jsonText, STATE.projectJsonView);
-                if (encoded.read !== jsonText.length || encoded.written === 0) {
-                    throw new RangeError(`[WasmBridge] Project JSON exceeds native capacity (${STATE.projectJsonCapacity} bytes).`);
+                let written = 0;
+                if (sourceTextOrBytes instanceof Uint8Array || sourceTextOrBytes instanceof ArrayBuffer) {
+                    const bytes = sourceTextOrBytes instanceof Uint8Array ? sourceTextOrBytes : new Uint8Array(sourceTextOrBytes);
+                    if (bytes.byteLength === 0 || bytes.byteLength > STATE.projectSourceCapacity) {
+                        throw new RangeError(`[WasmBridge] Project source exceeds native capacity (${STATE.projectSourceCapacity} bytes).`);
+                    }
+                    STATE.projectSourceView.set(bytes);
+                    written = bytes.byteLength;
+                } else {
+                    const src = String(sourceTextOrBytes || '');
+                    const encoded = utf8Encoder.encodeInto(src, STATE.projectSourceView);
+                    if (encoded.read !== src.length || encoded.written === 0) {
+                        throw new RangeError(`[WasmBridge] Project source exceeds native capacity (${STATE.projectSourceCapacity} bytes).`);
+                    }
+                    written = encoded.written;
                 }
                 const normalizedStageW = (Number.isFinite(Number(stageW)) && Number(stageW) > 0) ? Number(stageW) : 1920;
                 const normalizedStageH = (Number.isFinite(Number(stageH)) && Number(stageH) > 0) ? Number(stageH) : 1080;
-                const moveFn = getOptionalExport('wasm_manager_do_json_move') || getExport('wasm_manager_load_project_json');
-                moveFn(encoded.written, normalizedStageW, normalizedStageH);
+                const moveFn = getOptionalExport('wasm_manager_do_project_move') || getExport('wasm_manager_load_project');
+                moveFn(written, normalizedStageW, normalizedStageH);
                 ensureValidMemory();
                 const compileStatus = getExport('wasm_manager_get_project_compile_status')();
                 if (compileStatus !== 0) {
-                    throw new Error(`[WasmBridge] Native project compiler rejected JSON move (status ${compileStatus}).`);
+                    const reason = this.getCompileError() || `status ${compileStatus}`;
+                    throw new Error(`[WasmBridge] Native project compiler rejected move: ${reason}`);
                 }
                 const resultPtr = STATE.projectDurationResultPtr;
                 const resultF64Index = resultPtr >> 3;
@@ -1090,16 +1111,9 @@
                 const durationMs = STATE.views.f64[resultF64Index];
                 _projectDurationResult.durationMs = durationMs;
                 _projectDurationResult.hasPercentTimes = (STATE.views.u32[resultU32Index + 2] & 1) !== 0;
-                const compiledPtr = getExport('wasm_manager_get_compiled_items_json_ptr')() >>> 0;
-                const compiledLength = getExport('wasm_manager_get_compiled_items_json_length')() >>> 0;
-                if (compiledPtr && compiledLength && compiledPtr + compiledLength <= STATE.views.u8.length) {
-                    _projectDurationResult.items = JSON.parse(
-                        projectItemsDecoder.decode(STATE.views.u8.subarray(
-                            compiledPtr,
-                            compiledPtr + compiledLength
-                        ))
-                    );
-                }
+                _projectDurationResult.items = mainKernel
+                    ? mainKernel.project.readCompiledItems()
+                    : [];
                 _projectDurationResult.nnueCut = this.readNnueCutTelemetry();
                 _projectDurationResult.compileError = this.getCompileError();
                 return _projectDurationResult;
@@ -2730,7 +2744,7 @@
             },
             computeResourceId(str) {
                 if (typeof str !== 'string' || !str.length) return 0;
-                const bytes = projectJsonEncoder.encode(str);
+                const bytes = utf8Encoder.encode(str);
                 let hash = 0;
                 for (let i = 0; i < bytes.length; i++) {
                     hash = (((hash << 5) - hash) + bytes[i]) >>> 0;
@@ -2776,7 +2790,7 @@
             const _inFlight = new Set();
             function _calcResId(str) {
                 if (typeof str !== 'string' || !str.length) return 0;
-                const bytes = projectJsonEncoder.encode(str);
+                const bytes = utf8Encoder.encode(str);
                 let hash = 0;
                 for (let i = 0; i < bytes.length; i++) {
                     hash = (((hash << 5) - hash) + bytes[i]) >>> 0;
@@ -3440,7 +3454,7 @@
                     const lenFn = getExport('wasm_jit_get_binary_len');
                     const scratchFn = getExport('wasm_fx_get_shader_scratch_ptr');
                     ensureValidMemory();
-                    const bytes = projectJsonEncoder.encode(String(exprSource || ''));
+                    const bytes = utf8Encoder.encode(String(exprSource || ''));
                     const srcPtr = scratchFn();
                     STATE.views.u8.set(bytes, srcPtr);
                     STATE.views.u8[srcPtr + bytes.length] = 0;
@@ -3465,6 +3479,233 @@
                 },
                 getCacheSize() { return _compiledCache.size; }
             };
+        })(),
+        // O(Delta) Incremental C++ IDE Editor + Syntax Validator
+        edit: (() => {
+            const TAB_IDS = Object.freeze({ config: 0, timeline: 1, style: 2, js: 3, shader: 4 });
+            function readErrMsg(tabId) {
+                const fn = getOptionalExport('wasm_edit_get_err_msg_ptr');
+                if (!fn) return '';
+                const mp = fn(tabId >>> 0) >>> 0;
+                if (!mp || mp >= STATE.views.u8.length) return '';
+                let end = mp;
+                while (end < STATE.views.u8.length && STATE.views.u8[end] !== 0) ++end;
+                return end > mp ? projectItemsDecoder.decode(STATE.views.u8.subarray(mp, end)) : '';
+            }
+            function readStats(tabId) {
+                const fn = getOptionalExport('wasm_edit_get_stats_ptr');
+                if (!fn) return { errCount: 0, errLine: 0, errCol: 0, errCode: 0, linesRelexed: 0, totalLines: 0, dirtyTabMask: 0, tabRevision: 0, errMsg: '' };
+                const ptr = fn(tabId >>> 0) >>> 0;
+                if (!ptr || ptr + 32 > STATE.views.u8.length) {
+                    return { errCount: 0, errLine: 0, errCol: 0, errCode: 0, linesRelexed: 0, totalLines: 0, dirtyTabMask: 0, tabRevision: 0, errMsg: '' };
+                }
+                const w = ptr >>> 2;
+                const u = STATE.views.u32;
+                return {
+                    errCount: u[w] >>> 0,
+                    errLine: u[w + 1] >>> 0,
+                    errCol: u[w + 2] >>> 0,
+                    errCode: u[w + 3] >>> 0,
+                    linesRelexed: u[w + 4] >>> 0,
+                    totalLines: u[w + 5] >>> 0,
+                    dirtyTabMask: u[w + 6] >>> 0,
+                    tabRevision: u[w + 7] >>> 0,
+                    errMsg: (u[w] >>> 0) > 0 ? readErrMsg(tabId) : ''
+                };
+            }
+            return {
+                TAB_IDS,
+                setTab(tabId, text) {
+                    if (!STATE.ready) return null;
+                    ensureValidMemory();
+                    const bytes = utf8Encoder.encode(String(text || ''));
+                    if (bytes.length <= STATE.editInputCapacity && STATE.editInputPtr) {
+                        const fn = getOptionalExport('wasm_edit_set_tab');
+                        if (!fn) return null;
+                        if (bytes.length > 0) STATE.views.u8.set(bytes, STATE.editInputPtr);
+                        fn(tabId >>> 0, bytes.length >>> 0);
+                    } else if (STATE.projectSourceView && bytes.length <= STATE.projectSourceCapacity) {
+                        const fn = getOptionalExport('wasm_edit_set_tab_from_source');
+                        if (!fn) return null;
+                        if (bytes.length > 0) STATE.projectSourceView.set(bytes);
+                        fn(tabId >>> 0, bytes.length >>> 0);
+                    }
+                    ensureValidMemory();
+                    return readStats(tabId);
+                },
+                applyDelta(tabId, byteStart, delLen, insText) {
+                    if (!STATE.ready) return null;
+                    ensureValidMemory();
+                    const fn = getOptionalExport('wasm_edit_apply_delta');
+                    if (!fn || !STATE.editInputPtr) return null;
+                    const bytes = insText ? utf8Encoder.encode(insText) : null;
+                    const insLen = bytes ? bytes.length : 0;
+                    if (insLen > STATE.editInputCapacity) {
+                        return null;
+                    }
+                    if (insLen > 0) STATE.views.u8.set(bytes, STATE.editInputPtr);
+                    fn(tabId >>> 0, byteStart >>> 0, delLen >>> 0, insLen >>> 0);
+                    ensureValidMemory();
+                    return readStats(tabId);
+                },
+                getStats(tabId) {
+                    if (!STATE.ready) return null;
+                    ensureValidMemory();
+                    return readStats(tabId);
+                },
+                getLineTokens(tabId, lineIdx0) {
+                    if (!STATE.ready) return null;
+                    ensureValidMemory();
+                    const cntFn = getOptionalExport('wasm_edit_get_line_tokens_count');
+                    const ptrFn = getOptionalExport('wasm_edit_get_line_tokens_ptr');
+                    if (!cntFn || !ptrFn) return null;
+                    const cnt = cntFn(tabId >>> 0, lineIdx0 >>> 0) >>> 0;
+                    if (cnt === 0) return null;
+                    const ptr = ptrFn(tabId >>> 0, lineIdx0 >>> 0) >>> 0;
+                    if (!ptr || ptr + cnt * 4 > STATE.views.u8.length) return null;
+                    return new Uint32Array(STATE.memory.buffer, ptr, cnt);
+                },
+                commitTabs(stageW = 1920, stageH = 1080, forceFull = false) {
+                    ensureValidMemory();
+                    const fn = getExport('wasm_edit_commit_tabs');
+                    const sw = (Number.isFinite(Number(stageW)) && Number(stageW) > 0) ? Number(stageW) : 1920;
+                    const sh = (Number.isFinite(Number(stageH)) && Number(stageH) > 0) ? Number(stageH) : 1080;
+                    const dur = fn(sw, sh, forceFull ? 1 : 0);
+                    ensureValidMemory();
+                    const compileStatus = getExport('wasm_manager_get_project_compile_status')();
+                    const compileError = WasmBridge.manager.getCompileError();
+                    if (compileStatus !== 0 || dur < 0) {
+                        return { ok: false, durationMs: 0, items: [], compileError: compileError || `compile status ${compileStatus}` };
+                    }
+                    const items = mainKernel ? mainKernel.project.readCompiledItems() : [];
+                    return { ok: true, durationMs: dur, items, compileError };
+                },
+                validateSyntax(syntaxKind, text) {
+                    ensureValidMemory();
+                    const fn = getExport('wasm_lang_validate_syntax');
+                    const bytes = utf8Encoder.encode(String(text || ''));
+                    if (bytes.length > STATE.projectSourceCapacity) {
+                        return { ok: false, code: 9, line: 1, col: 1, msg: 'Input exceeds buffer capacity' };
+                    }
+                    if (bytes.length > 0) STATE.projectSourceView.set(bytes);
+                    const ok = fn(syntaxKind >>> 0, bytes.length >>> 0) !== 0;
+                    ensureValidMemory();
+                    const dp = getExport('wasm_lang_get_diag_ptr')() >>> 0;
+                    const u = STATE.views.u32;
+                    return {
+                        ok,
+                        code: u[dp >>> 2] >>> 0,
+                        tab: u[(dp >>> 2) + 1] >>> 0,
+                        line: u[(dp >>> 2) + 2] >>> 0,
+                        col: u[(dp >>> 2) + 3] >>> 0,
+                        msg: ok ? '' : WasmBridge.manager.getCompileError()
+                    };
+                }
+            };
+        })(),
+        // Single-File .stk STORE-Only ZIP Archive Packer & Asset Reader
+        stk: (() => {
+            const crcTable = new Uint32Array(256);
+            for (let n = 0; n < 256; n++) {
+                let c = n;
+                for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+                crcTable[n] = c >>> 0;
+            }
+            function crc32(bytes) {
+                let c = 0xFFFFFFFF;
+                for (let i = 0; i < bytes.length; i++) c = crcTable[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8);
+                return (c ^ 0xFFFFFFFF) >>> 0;
+            }
+            function packTabs(tabs, extraFiles = []) {
+                const entries = [];
+                const tabMap = [
+                    ['config.html', tabs && tabs.config],
+                    ['timeline.html', tabs && tabs.timeline],
+                    ['style.css', tabs && tabs.style],
+                    ['main.js', tabs && tabs.js],
+                    ['shader.glsl', tabs && tabs.shader],
+                    ['lyrics.txt', tabs && tabs.lyrics]
+                ];
+                for (let i = 0; i < tabMap.length; i++) {
+                    const [name, content] = tabMap[i];
+                    if (content !== undefined && content !== null && (i < 5 || String(content).length > 0)) {
+                        const data = utf8Encoder.encode(String(content));
+                        entries.push({ nameBytes: utf8Encoder.encode(name), data, crc: crc32(data) });
+                    }
+                }
+                for (let i = 0; i < extraFiles.length; i++) {
+                    const ef = extraFiles[i];
+                    if (!ef || !ef.path || !ef.bytes) continue;
+                    const data = (ef.bytes instanceof Uint8Array) ? ef.bytes : new Uint8Array(ef.bytes);
+                    entries.push({ nameBytes: utf8Encoder.encode(ef.path), data, crc: crc32(data) });
+                }
+                let localSize = 0, cdSize = 0;
+                for (const e of entries) {
+                    localSize += 30 + e.nameBytes.length + e.data.length;
+                    cdSize += 46 + e.nameBytes.length;
+                }
+                const out = new Uint8Array(localSize + cdSize + 22);
+                const dv = new DataView(out.buffer);
+                let off = 0;
+                const offsets = [];
+                for (const e of entries) {
+                    offsets.push(off);
+                    dv.setUint32(off, 0x04034B50, true);
+                    dv.setUint16(off + 4, 20, true);
+                    dv.setUint16(off + 6, 0x0800, true); // UTF-8
+                    dv.setUint16(off + 8, 0, true);      // STORE
+                    dv.setUint32(off + 14, e.crc, true);
+                    dv.setUint32(off + 18, e.data.length, true);
+                    dv.setUint32(off + 22, e.data.length, true);
+                    dv.setUint16(off + 26, e.nameBytes.length, true);
+                    out.set(e.nameBytes, off + 30);
+                    out.set(e.data, off + 30 + e.nameBytes.length);
+                    off += 30 + e.nameBytes.length + e.data.length;
+                }
+                const cdStart = off;
+                for (let i = 0; i < entries.length; i++) {
+                    const e = entries[i];
+                    dv.setUint32(off, 0x02014B50, true);
+                    dv.setUint16(off + 4, 20, true);
+                    dv.setUint16(off + 6, 20, true);
+                    dv.setUint16(off + 8, 0x0800, true);
+                    dv.setUint16(off + 10, 0, true);
+                    dv.setUint32(off + 16, e.crc, true);
+                    dv.setUint32(off + 20, e.data.length, true);
+                    dv.setUint32(off + 24, e.data.length, true);
+                    dv.setUint16(off + 28, e.nameBytes.length, true);
+                    dv.setUint32(off + 42, offsets[i], true);
+                    out.set(e.nameBytes, off + 46);
+                    off += 46 + e.nameBytes.length;
+                }
+                dv.setUint32(off, 0x06054B50, true);
+                dv.setUint16(off + 8, entries.length, true);
+                dv.setUint16(off + 10, entries.length, true);
+                dv.setUint32(off + 12, cdSize, true);
+                dv.setUint32(off + 16, cdStart, true);
+                return out;
+            }
+            function getEmbeddedAssets() {
+                if (!STATE.ready) return [];
+                ensureValidMemory();
+                const cntFn = getOptionalExport('wasm_stk_asset_count');
+                if (!cntFn) return [];
+                const cnt = cntFn() >>> 0;
+                const out = [];
+                for (let i = 0; i < cnt; i++) {
+                    const pPtr = getExport('wasm_stk_asset_path_ptr')(i) >>> 0;
+                    const pLen = getExport('wasm_stk_asset_path_len')(i) >>> 0;
+                    const bPtr = getExport('wasm_stk_asset_bytes_ptr')(i) >>> 0;
+                    const bLen = getExport('wasm_stk_asset_bytes_len')(i) >>> 0;
+                    if (!pPtr || !pLen || !bPtr || !bLen) continue;
+                    out.push({
+                        path: projectItemsDecoder.decode(STATE.views.u8.subarray(pPtr, pPtr + pLen)),
+                        bytes: STATE.views.u8.slice(bPtr, bPtr + bLen)
+                    });
+                }
+                return out;
+            }
+            return { packTabs, getEmbeddedAssets };
         })(),
         getPathParams(slot) {
             return this.position ? this.position.getPathParams(slot) : null;

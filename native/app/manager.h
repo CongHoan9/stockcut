@@ -62,24 +62,29 @@ void parseTransformAnchors(StringSpan transform, double& anchorX, double& anchor
 
 class EngineManager {
 public:
-    DurationResult loadProjectJson(
+    DurationResult loadProject(
         u32 length,
         double stageW = DEFAULT_STAGE_WIDTH,
         double stageH = DEFAULT_STAGE_HEIGHT
     );
-    u32 beginLoadProjectJson(
+    u32 beginLoadProject(
         u32 length,
         double stageW = DEFAULT_STAGE_WIDTH,
         double stageH = DEFAULT_STAGE_HEIGHT
     );
-    u32 stepLoadProjectJson(u32 itemBudget);
-    void abortLoadProjectJson() noexcept;
+    u32 stepLoadProject(u32 itemBudget);
+    void abortLoadProject() noexcept;
     const u32* loadProgressPtr() noexcept;
     bool beginTimeline(float stageW, float stageH);
-    DurationResult doProjectJsonMove(
+    DurationResult doProjectMove(
         u32 length,
         double stageW = DEFAULT_STAGE_WIDTH,
         double stageH = DEFAULT_STAGE_HEIGHT
+    );
+    DurationResult commitIdeTabs(
+        double stageW = DEFAULT_STAGE_WIDTH,
+        double stageH = DEFAULT_STAGE_HEIGHT,
+        bool forceFull = false
     );
     u64 advanceTimeline(i64 nowMs);
 

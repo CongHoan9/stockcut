@@ -646,6 +646,14 @@ public:
         return (idx < missingCount_ && missing_.data()) ? &missing_[idx] : nullptr;
     }
 
+    // Project shader hooks (@hook <effect_id>:<stage> injected into Fuse::synth_glsl 1-pass!)
+    // Stage ordinals: 0=uv_warp, 1=pre_sample, 2=post_color, 3=mask_alpha
+    void clear_project_hooks() noexcept;
+    bool register_project_hook(StringSpan effectName, u32 stage, StringSpan glslBody) noexcept;
+    [[nodiscard]] u32 project_hook_count() const noexcept { return shaderHookCount_; }
+    [[nodiscard]] u64 project_hook_hash() const noexcept { return shaderHookHash_; }
+    [[nodiscard]] StringSpan project_hook_at(u32 idx, u32& outTargetHash, u32& outStage) const noexcept;
+
     // Upload scratch buffers (lazy: 0B until used; ZIP buffer resizes dynamically!)
     char*            shader_upload_scratch() noexcept;
     DefaultOverride* defaults_upload_scratch() noexcept;
@@ -751,6 +759,13 @@ private:
     u32 assetUsed_        = 0u;
     u32 generation_       = 0u;
     u32 missingCount_     = 0u;
+    // Anonymous 16B project shader hook record: [0]=targetEffectHash(0=wildcard), [1]=stage(0..3), [2]=codeOff, [3]=codeLen
+    using ShaderHookRec = MultiArray<u32, 4>;
+    MultiArray<ShaderHookRec[], 16>      shaderHooks_;
+    MultiArray<char[], 2048>             hookPool_;
+    u32 shaderHookCount_  = 0u;
+    u32 hookPoolUsed_     = 0u;
+    u64 shaderHookHash_   = 0ULL;
 };
 
 using EffectCenter = EffectRegistry;

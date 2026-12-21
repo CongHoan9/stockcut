@@ -5,6 +5,10 @@
 /CANH_GIOI_*.md
 /KIEN_TRUC_*.md
 /LO_TRINH_*.md
+/DOT_PHA_*.md
+/NGHIEN_CUU_*.md
+/NHIEM_VU_*.md
+/P2_ZERO_BLIT_SPEC.md
 /GEMINI.md
 /BIT_AND_REGISTER_DICTIONARY.txt
 /nhat_ky_toc_do_bench.txt
@@ -110,10 +114,14 @@ Thumbs.db
 /Concat-main/
 
 # =============================================================================
-# 6. Personal Local Video Projects (Keep only lightweight Hotel Room demo JSON)
+# 6. Personal Local Video Projects (Keep only lightweight Hotel Room Web-Native demo)
 # =============================================================================
 /src/*
 !/src/Hotel Room/
 /src/Hotel Room/*
-!/src/Hotel Room/*.json
+!/src/Hotel Room/*.stk
+!/src/Hotel Room/*.html
+!/src/Hotel Room/*.css
+!/src/Hotel Room/*.js
+!/src/Hotel Room/*.glsl
 !/src/Hotel Room/lyrics.txt

@@ -14,10 +14,10 @@
 // Bottleneck: JSON fields are found by rescanning each object; nested objects are
 // recursively validated. Optimization path: tokenize once into spans and dispatch
 // type-specific field decoding through compile-time readers after schema stabilizes.
-#include "json.h"
+#include "manifest_json.h"
 #include "ds.h"
 #include "parse.h"
-namespace stockcut::timeline::project
+namespace stockcut::manifest
 {
     namespace
     {
@@ -117,9 +117,9 @@ namespace stockcut::timeline::project
     } // namespace
 
     // Creates a non-owning reader over one caller-owned JSON byte span.
-    JsonReader::JsonReader(const char *data, u32 size) : data_(data), size_(size) {}
+    ManifestJson::ManifestJson(const char *data, u32 size) : data_(data), size_(size) {}
     // Finds an object member while validating the syntax of each preceding value.
-    bool JsonReader::field(u32 objectStart, const char *name, u32 &valueStart,
+    bool ManifestJson::field(u32 objectStart, const char *name, u32 &valueStart,
                            u32 &valueEnd) const
     {
         u32 pos = objectStart;
@@ -163,7 +163,7 @@ namespace stockcut::timeline::project
         return pos < size_ && data_[pos] == '}' && found;
     }
     // Advances an array cursor to the next validated value span without copying it.
-    bool JsonReader::nextArrayValue(u32 &pos, u32 arrayEnd, u32 &valueStart,
+    bool ManifestJson::nextArrayValue(u32 &pos, u32 arrayEnd, u32 &valueStart,
                                     u32 &valueEnd) const
     {
         whitespace(pos);
@@ -179,7 +179,7 @@ namespace stockcut::timeline::project
         return true;
     }
     // Advances an object cursor and returns one key/value span without copying either.
-    bool JsonReader::nextObjectField(
+    bool ManifestJson::nextObjectField(
         u32 &pos, u32 objectEnd,
         u32 &keyStart, u32 &keyEnd,
         u32 &valueStart, u32 &valueEnd) const
@@ -206,19 +206,19 @@ namespace stockcut::timeline::project
         return true;
     }
     // Tests whether a bounded JSON value span begins with an array token.
-    bool JsonReader::isArray(u32 start, u32 end) const
+    bool ManifestJson::isArray(u32 start, u32 end) const
     {
         whitespace(start);
         return start < end && data_[start] == '[';
     }
     // Tests whether a bounded JSON value span begins with an object token.
-    bool JsonReader::isObject(u32 start, u32 end) const
+    bool ManifestJson::isObject(u32 start, u32 end) const
     {
         whitespace(start);
         return start < end && data_[start] == '{';
     }
     // Validates that the entire input span contains exactly one JSON object.
-    bool JsonReader::isObjectDocument() const
+    bool ManifestJson::isObjectDocument() const
     {
         u32 start = 0, end = 0;
         whitespace(start);
@@ -228,7 +228,7 @@ namespace stockcut::timeline::project
         return end == size_;
     }
     // Compares a JSON string span after decoding its escapes.
-    bool JsonReader::stringValueEquals(u32 start, u32 end, const char *expected) const
+    bool ManifestJson::stringValueEquals(u32 start, u32 end, const char *expected) const
     {
         u32 contentStart = 0;
         u32 stringEnd = 0;
@@ -236,18 +236,18 @@ namespace stockcut::timeline::project
                stringEnd == end && stringEquals(contentStart, stringEnd, expected);
     }
     // Decodes a JSON string span into caller-provided storage.
-    bool JsonReader::readStringValue(
+    bool ManifestJson::readStringValue(
         u32 start, u32 end, char *output, u32 capacity) const
     {
         return readString(start, end, output, capacity, nullptr);
     }
-    bool JsonReader::readStringValue(
+    bool ManifestJson::readStringValue(
         u32 start, u32 end, char *output, u32 capacity, u32 &outLen) const
     {
         return readString(start, end, output, capacity, &outLen);
     }
     // Single-pass zero-copy canonical FNV-1a 32-bit hash over a JSON string span (trimmed, lowercase, '-'/' '->'_').
-    u32 JsonReader::hash_canon_value(u32 start, u32 end) const noexcept
+    u32 ManifestJson::hash_canon_value(u32 start, u32 end) const noexcept
     {
         if (start >= end || end > size_ || data_[start] != '"')
             return 0u;
@@ -275,7 +275,7 @@ namespace stockcut::timeline::project
         return h;
     }
     // Copies a source slice without interpreting it.
-    bool JsonReader::copySpan(
+    bool ManifestJson::copySpan(
         u32 start, u32 end, char *output, u32 capacity, u32 &used) const
     {
         if (start > end || end > size_ || used > capacity ||
@@ -286,7 +286,7 @@ namespace stockcut::timeline::project
         return true;
     }
     // Reads and compares a string-valued member without heap allocation.
-    bool JsonReader::stringFieldEquals(u32 objectStart, const char *fieldName,
+    bool ManifestJson::stringFieldEquals(u32 objectStart, const char *fieldName,
                                        const char *expected) const
     {
         u32 start = 0, end = 0;
@@ -296,18 +296,18 @@ namespace stockcut::timeline::project
                cstr_equal(value.data(), expected);
     }
     // Parses a numeric-coercible member using the project's Number-compatible rules.
-    bool JsonReader::numberField(u32 objectStart, const char *fieldName, double &result) const
+    bool ManifestJson::numberField(u32 objectStart, const char *fieldName, double &result) const
     {
         u32 start = 0, end = 0;
         return field(objectStart, fieldName, start, end) && number(start, end, result);
     }
     // Parses a numeric-coercible value directly from its original JSON span.
-    bool JsonReader::valueNumber(u32 start, u32 end, double &result) const
+    bool ManifestJson::valueNumber(u32 start, u32 end, double &result) const
     {
         return number(start, end, result);
     }
     // Detects a percent-suffixed string time while respecting surrounding whitespace.
-    bool JsonReader::valueIsPercent(u32 start, u32 end) const
+    bool ManifestJson::valueIsPercent(u32 start, u32 end) const
     {
         MultiArray<char, JSON_SCALAR_STR_CAP> value;
         u32 rawLen = 0u, first = 0u, percentEnd = 0u;
@@ -331,7 +331,7 @@ namespace stockcut::timeline::project
                value[pos - 1] >= '0' && value[pos - 1] <= '9';
     }
     // Single-pass converter for numeric, "ms"-suffixed, "s"-suffixed, or percentage strings to milliseconds.
-    bool JsonReader::timeValue(u32 start, u32 end, double &result) const
+    bool ManifestJson::timeValue(u32 start, u32 end, double &result) const
     {
         if (number(start, end, result))
             return true;
@@ -401,18 +401,18 @@ namespace stockcut::timeline::project
         return result == result;
     }
     // Classifies separators that may legally terminate a JSON scalar.
-    bool JsonReader::isValueDelimiter(char ch)
+    bool ManifestJson::isValueDelimiter(char ch)
     {
         return is_ascii_space(ch) || ch == ',' || ch == ']' || ch == '}';
     }
     // Moves a source cursor past JSON whitespace without changing the input buffer.
-    void JsonReader::whitespace(u32 &pos) const
+    void ManifestJson::whitespace(u32 &pos) const
     {
         while (pos < size_ && is_ascii_space(data_[pos]))
             ++pos;
     }
     // Locates a quoted string's content/end and rejects invalid escapes or raw controls.
-    bool JsonReader::stringBounds(u32 start, u32 &contentStart, u32 &end) const
+    bool ManifestJson::stringBounds(u32 start, u32 &contentStart, u32 &end) const
     {
         if (start >= size_ || data_[start] != '"')
             return false;
@@ -460,7 +460,7 @@ namespace stockcut::timeline::project
         return false;
     }
     // Compares a quoted object key to an ASCII field name without materializing a string.
-    bool JsonReader::stringEquals(u32 contentStart, u32 end, const char *expected) const
+    bool ManifestJson::stringEquals(u32 contentStart, u32 end, const char *expected) const
     {
         u32 pos = contentStart;
         u32 out = 0;
@@ -476,7 +476,7 @@ namespace stockcut::timeline::project
         return expected[out] == '\0';
     }
     // Decodes one bounded JSON string into a caller-provided fixed-capacity scratch buffer.
-    bool JsonReader::readString(u32 start, u32 end, char *out, u32 capacity, u32 *outLen) const
+    bool ManifestJson::readString(u32 start, u32 end, char *out, u32 capacity, u32 *outLen) const
     {
         if (start >= end || data_[start] != '"' || capacity == 0)
             return false;
@@ -567,7 +567,7 @@ namespace stockcut::timeline::project
         return true;
     }
     // Validates and skips one JSON value iteratively (ZERO recursion, UNLIMITED nesting depth via Stack<u8>!).
-    bool JsonReader::skipValue(u32 start, u32 &end, u32 /*depth*/) const
+    bool ManifestJson::skipValue(u32 start, u32 &end, u32 /*depth*/) const
     {
         if (start >= size_)
             return false;
@@ -733,7 +733,7 @@ namespace stockcut::timeline::project
         }
     }
     // Checks an exact JSON literal token and returns its end offset.
-    bool JsonReader::literal(u32 start, const char *expected, u32 &end) const
+    bool ManifestJson::literal(u32 start, const char *expected, u32 &end) const
     {
         u32 pos = start;
         for (u32 i = 0; expected[i]; ++i)
@@ -747,7 +747,7 @@ namespace stockcut::timeline::project
         return true;
     }
     // Validates JSON number grammar, including fraction and exponent forms.
-    bool JsonReader::jsonNumber(u32 start, u32 &end) const
+    bool ManifestJson::jsonNumber(u32 start, u32 &end) const
     {
         u32 pos = start;
         if (data_[pos] == '-')
@@ -799,7 +799,7 @@ namespace stockcut::timeline::project
         return true;
     }
     // Applies JavaScript-like Number coercion to a JSON scalar span using fixed local storage.
-    bool JsonReader::number(u32 start, u32 end, double &result) const
+    bool ManifestJson::number(u32 start, u32 end, double &result) const
     {
         MultiArray<char, JSON_SCALAR_STR_CAP> text;
         u32 textLength = 0u;
@@ -921,7 +921,7 @@ namespace stockcut::timeline::project
         return result == result && result <= DBL_MAX_VAL && result >= -DBL_MAX_VAL;
     }
     // Parses the numeric portion of a percentage time without allocating or copying.
-    bool JsonReader::decimalPercent(const char *text, double &result)
+    bool ManifestJson::decimalPercent(const char *text, double &result)
     {
         u32 pos = 0;
         bool negative = false;
@@ -951,10 +951,4 @@ namespace stockcut::timeline::project
         return true;
     }
 
-    char* projectJsonBuffer() {
-        static AlignedPtr<char[]> buf{};
-        if (!buf) [[unlikely]] buf = make_unique_aligned_uninit<char[]>(PROJECT_JSON_CAPACITY);
-        return buf.get();
-    }
-    u32   projectJsonCapacity() { return PROJECT_JSON_CAPACITY; }
-} // namespace stockcut::timeline::project
+    } // namespace stockcut::manifest

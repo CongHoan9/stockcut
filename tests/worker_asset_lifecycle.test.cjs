@@ -45,9 +45,9 @@ function harness() {
             _wasm_render_prepare_upload: () => {},
             _wasm_render_set_slot_texture: (slot, tex) => __calls.slots.push([slot, tex]),
             _wasm_render_set_resource_texture: (resource, tex) => __calls.resources.push([resource, tex]),
-            _wasm_manager_get_project_json_ptr: () => 16,
-            _wasm_manager_get_project_json_capacity: () => 1024,
-            _wasm_manager_load_project_json: () => {},
+            _wasm_manager_get_project_source_ptr: () => 16,
+            _wasm_manager_get_project_source_capacity: () => 1024,
+            _wasm_manager_load_project: () => {},
             _wasm_render_reset_project_state: () => {},
             _wasm_clock_pause: () => {}
         };
@@ -97,7 +97,7 @@ async function main() {
     }
     for (const replacement of [
         { type: 'RESET_PROJECT' },
-        { type: 'SET_PROJECT_JSON', jsonString: '{"timeline":[]}' },
+        { type: 'SET_PROJECT_SOURCE', sourceText: '<timeline></timeline>' },
     ]) {
         const h = harness();
         h.api.image('/same.png', 1);

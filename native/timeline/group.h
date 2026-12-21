@@ -505,19 +505,22 @@ struct ScopeArena {
             if (anyShaderChild) gd.isoFlags |= GRP_ISO_HAS_SHADER_CHILD;
 
             const u32 f = gd.isoFlags;
-            const bool needsOpacityIso = ((f & GRP_ISO_OPACITY_LT_1) != 0u) && ((f & GRP_ISO_OVERLAP_CHILD) != 0u);
+            // Atomic Div Post-Bake Law: any <div> with static/animated opacity < 1, filter, clip, blend, or transform
+            // MUST bake its children into one unified entity (PullFused or IsolatedRt) and apply style strictly post-bake!
+            const bool needsOpacityIso = ((f & GRP_ISO_OPACITY_LT_1) != 0u);
+            const bool hasXform = ((f & GRP_ISO_DYNAMIC_XFORM) != 0u) ||
+                                  ((gd.extraFlags & GRP_EX_HAS_STATIC_XFORM) != 0u);
             const bool needsIso =
                 ((f & (GRP_ISO_HAS_FX | GRP_ISO_HAS_INNER_FX | GRP_ISO_HAS_CLIP |
                        GRP_ISO_NON_NORMAL_BLD | GRP_ISO_HAS_COMPOSITE)) != 0u) ||
-                needsOpacityIso;
+                needsOpacityIso ||
+                hasXform;
 
             if (!needsIso) {
                 gd.tier = GroupExecTier::PassThrough;
             } else {
                 const bool hasOwnFx = (f & GRP_ISO_HAS_FX) != 0u;
                 const bool ownFxPullOk = !hasOwnFx || ((f & GRP_ISO_CAN_PULL_FUSE) != 0u);
-                const bool hasXform = ((f & GRP_ISO_DYNAMIC_XFORM) != 0u) ||
-                                      ((gd.extraFlags & GRP_EX_HAS_STATIC_XFORM) != 0u);
                 const bool hasLumaMatte = (gd.extraFlags & (GRP_EX_LUMA_MATTE | GRP_EX_INV_LUMA_MATTE)) != 0u;
                 const bool annihilatesOut = blend_annihilates_outside(gd.blendMode);
                 const bool canPull =

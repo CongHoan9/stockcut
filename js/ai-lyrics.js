@@ -217,50 +217,46 @@
                 throw new Error('AI không nhận diện được lời trong đoạn âm thanh này.');
             }
             // ================================================================
-            // CHỈ THÊM LYRIC VÀO JSON CÓ SẴN (GIỮ NGUYÊN TOÀN BỘ CẤU TRÚC GỐC)
+            // EMIT STRICT CANONICAL HTML <text class="lyric"> WITH EXPLICIT `end` ON EVERY <span>
             // ================================================================
-            let currentData = {};
-            try {
-                currentData = JSON.parse(state.ram.projectJson || UI.jsonEditor.value);
-            } catch (e) {
-                // Fallback nếu JSON trên editor đang trống hoặc chưa parse được
-                currentData = {
-                    config: state.config || { aspectRatio: "9:16" },
-                    timeline: Array.isArray(state.timeline) ? state.timeline : []
-                };
-            }
-            if (!Array.isArray(currentData.timeline)) {
-                currentData.timeline = [];
-            }
-            // Chuyển đổi output của AI Lyrics sang chuẩn Autonomous Text-Span (spans: [Span] + onAdd)
-            // start của mỗi span tính theo mốc cha từ 0; hiệu ứng fade-in dùng tracks.opacity thuần túy
-            const newLyricItems = (data.timeline_items || []).map(it => {
+            const escHtml = (s) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+            const escAttr = (s) => escHtml(s).replace(/"/g, '&quot;');
+            const lyricBlocks = (data.timeline_items || []).map((it, idx) => {
                 const spans = Array.isArray(it.spans) ? it.spans : [];
-                return {
-                    type: 'text',
-                    class: 'lyric',
-                    start: it.start,
-                    end: it.end,
-                    left: it.left || '50cqw',
-                    top: it.top || '50cqh',
-                    textAlign: it.textAlign || 'center',
-                    onAdd: it.onAdd || { flowBefore: 0 },
-                    transform: it.transform || 'translate(-50%, -50%)',
-                    spans
-                };
+                const spanHtml = spans.map((sp) => {
+                    const st = sp.start !== undefined ? sp.start : 0;
+                    const en = sp.end !== undefined ? sp.end : '100%';
+                    const body = escHtml(sp.content !== undefined ? sp.content : (sp.text || '')).replace(/\n/g, '<br/>');
+                    return `<span start="${escAttr(st)}" end="${escAttr(en)}">${body}</span>`;
+                }).join('');
+                const left = it.left || '50cqw';
+                const top = it.top || '50cqh';
+                const align = it.textAlign || it['text-align'] || 'center';
+                const xform = it.transform || 'translate(-50%, -50%)';
+                const flowBefore = (it.onAdd && typeof it.onAdd.flowBefore === 'number') ? it.onAdd.flowBefore : 0;
+                const flowScript = flowBefore === 0 ? '<script>this.onAdd({ flowBefore: 0 });</script>' : '';
+                return `  <text id="lyric-${idx + 1}" class="lyric" start="${it.start}" end="${it.end}" style="left:${escAttr(left)}; top:${escAttr(top)}; text-align:${escAttr(align)}; transform:${escAttr(xform)}">${flowScript}${spanHtml}</text>`;
             });
-            // XÓA CÁC TEXT SPAN LYRIC CŨ KHI SINH MỚI, GIỮ NGUYÊN TEXT TĨNH (watermark, tiêu đề...)
-            currentData.timeline = currentData.timeline.filter(it => !(it.type === 'text' && Array.isArray(it.spans)));
-            currentData.timeline.push(...newLyricItems);
-            // Đồng bộ lại vào RAM và editor với dữ liệu gốc đã được chèn thêm lyric
-            const updatedJsonStr = JSON.stringify(currentData, null, " ");
-            state.ram.projectJson = updatedJsonStr;
-            state.ram.isJsonDirty = true;
-            UI.jsonEditor.value = updatedJsonStr;
-            UI.jsonEditor.dispatchEvent(new Event('input'));
-            // Không tự động ghi đè file đĩa: dữ liệu được lưu tạm trong RAM,
-            // chỉ khi người dùng ấn Save (Ctrl+S) mới ghi ra file thật trên đĩa
-            UI.statusText.innerText = `Đã sinh ${data.total_items} câu lyric AI vào RAM! (Nhấn Ctrl+S để lưu ra file)`;
+            // Strip previous generated <text class="lyric"> blocks containing <span>, preserving all static texts & layers
+            const curTimelineHtml = (typeof window.getProjectTabText === 'function')
+                ? window.getProjectTabText('timeline')
+                : '<timeline>\n</timeline>\n';
+            const cleaned = curTimelineHtml.replace(/[ \t]*<text\b[^>]*class="[^"]*\blyric\b[^"]*"[^>]*>[\s\S]*?<span\b[\s\S]*?<\/text>\s*/gi, '');
+            const closeIdx = cleaned.search(/<\/timeline\s*>/i);
+            let updatedTimelineHtml;
+            if (closeIdx !== -1) {
+                updatedTimelineHtml = `${cleaned.slice(0, closeIdx).replace(/\s*$/, '')}\n${lyricBlocks.join('\n')}\n${cleaned.slice(closeIdx)}`;
+            } else {
+                updatedTimelineHtml = `<timeline>\n${cleaned.trim()}\n${lyricBlocks.join('\n')}\n</timeline>\n`;
+            }
+            if (typeof window.setProjectTabText === 'function') {
+                window.setProjectTabText('timeline', updatedTimelineHtml, {
+                    highlightSnippet: 'id="lyric-1"',
+                    focusEditor: false,
+                    debounceMs: 0
+                });
+            }
+            UI.statusText.innerText = `Đã sinh ${data.total_items} câu lyric AI vào timeline.html! (Nhấn Ctrl+S để lưu)`;
             UI.statusText.classList.add('is-success');
             setTimeout(() => {
                 closeDrawer();

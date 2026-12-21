@@ -1312,33 +1312,20 @@
         const curMs = Math.max(0, Math.round(typeof getAccurateTimeMs === 'function' ? getAccurateTimeMs() : (state.currentTimeMs || 0)));
         const start = curMs;
         let end;
-        let newItem;
+        const escAttr = (v) => String(v || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;');
         const durMs = (typeof mediaItem.duration === 'number' && mediaItem.duration > 0) ? Math.round(mediaItem.duration * 1000) : 0;
         const absSrc = mediaItem.path;
+        let snippet = '';
         if (mediaItem.type === 'video') {
             end = start + (durMs > 0 ? durMs : 5000);
-            newItem = { type: 'video', src: absSrc, start, end, width: '100%', height: '100%', objectFit: 'cover', volume: 1 };
+            snippet = `<video src="${escAttr(absSrc)}" start="${start}" end="${end}" volume="1" style="width:100%; height:100%; object-fit:cover"></video>`;
         } else if (mediaItem.type === 'image') {
             end = start + 5000;
-            newItem = { type: 'image', src: absSrc, start, end, width: '100%', height: '100%', objectFit: 'cover' };
+            snippet = `<img src="${escAttr(absSrc)}" start="${start}" end="${end}" style="width:100%; height:100%; object-fit:cover" />`;
         } else if (mediaItem.type === 'audio') {
             end = start + (durMs > 0 ? durMs : 30000);
-            newItem = { type: 'audio', src: absSrc, start, end, volume: 1 };
+            snippet = `<audio src="${escAttr(absSrc)}" start="${start}" end="${end}" volume="1"></audio>`;
         }
-        const rawTimeline = (typeof window.getProjectTabData === 'function')
-            ? window.getProjectTabData('timeline')
-            : (state && Array.isArray(state.timeline) ? state.timeline : []);
-        const timelineList = Array.isArray(rawTimeline) ? [...rawTimeline] : [];
-        let insertIdx = timelineList.length;
-        for (let i = 0; i < timelineList.length; i++) {
-            const it = timelineList[i];
-            const s = (it && typeof it.start === 'number') ? it.start : 0;
-            if (s > start) {
-                insertIdx = i;
-                break;
-            }
-        }
-        timelineList.splice(insertIdx, 0, newItem);
         if (mediaItem.blobUrl || mediaItem.path) {
             registerAssetWithEngine(mediaItem.path, mediaItem.name, mediaItem.blobUrl || mediaItem.path, {
                 url: mediaItem.blobUrl || mediaItem.path,
@@ -1347,11 +1334,10 @@
                 isProjectFile: false
             }, true);
         }
-        const targetSnippet = `"src": "${mediaItem.path}"`;
-        if (typeof window.updateProjectTabData === 'function') {
-            window.updateProjectTabData('timeline', timelineList, {
+        const targetSnippet = `src="${escAttr(absSrc)}"`;
+        if (snippet && typeof window.appendToTimelineHtml === 'function') {
+            window.appendToTimelineHtml(snippet, {
                 highlightSnippet: targetSnippet,
-                startMs: start,
                 focusEditor: false
             });
         }

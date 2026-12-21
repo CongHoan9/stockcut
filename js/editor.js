@@ -1,244 +1,417 @@
 // ============================================================================
-// JSON EDITOR — live preview, phím Tab, Ctrl+S lưu trực tiếp, tìm kiếm từ khóa
-//   Phụ thuộc : ui.js, state.js, timeline-new.js, render-config.js, viewport.js, preview.js, waveform.js
-//   Cung cấp  : saveJsonDirectly, jumpToJsonMatch, searchKeyword
+// WEB-NATIVE CODE IDE EDITOR (O(Delta) Incremental C++ Lexer + 5 Independent Tabs)
+//   Tabs     : config.html | timeline.html | style.css | main.js | shader.glsl
+//   Single-Source Engine: native/lang/edit.cpp via WasmBridge.edit (ZERO JSON!)
+//   On every 1-line edit: computes minimal O(Delta) byte splice -> C++ re-lexes
+//   ONLY affected lines until lexer state converges -> highlights ONLY dirty lines.
 // ============================================================================
-// ============================================================================
-// CHUYÊN BIỆT HÓA 4 TAB ĐỘC LẬP TUYỆT ĐỐI: CONFIG | CONTROLS | TIMELINE | STYLE
-//   - Sự kiện chuyển tab (switchJsonTab) CHỈ đổi buffer văn bản hiển thị trên UI,
-//     TUYỆT ĐỐI KHÔNG gọi WasmBridge.doEdit, KHÔNG reset hay can thiệp luồng Render.
-//   - Mọi thao tác thêm Media/Audio/Effect luôn ghi đích danh vào tab 'timeline'.
-//   - Mọi thao tác chọn Font Family luôn ghi đích danh vào tab 'controls'.
-//   - Mọi thao tác kịch bản giao diện/rule luôn ghi đích danh vào tab 'style'.
-// ============================================================================
-let currentJsonTab = 'timeline'; // Mặc định hiển thị timeline theo luồng dựng video
-let fullProjectData = {
-    config: { aspectRatio: "original" },
-    controls: [],
-    timeline: [],
-    style: []
+const WEB_TAB_LIST = ['config', 'timeline', 'style', 'js', 'shader'];
+const WEB_TAB_FILES = {
+    config: 'config.html',
+    timeline: 'timeline.html',
+    style: 'style.css',
+    js: 'main.js',
+    shader: 'shader.glsl'
 };
-let tabTextBuffers = {
-    config: '',
-    controls: '',
-    timeline: '',
-    style: ''
-};
-let tabHasError = {
-    config: false,
-    controls: false,
-    timeline: false,
-    style: false
-};
+const WEB_TAB_IDS = { config: 0, timeline: 1, style: 2, js: 3, shader: 4 };
+const IDE_TOK_CLASSES = [
+    '',                           // 0 PLAIN
+    'hl-comment',                 // 1 COMMENT
+    'hl-string',                  // 2 STRING
+    'hl-number',                  // 3 NUMBER
+    'hl-bool',                    // 4 KEYWORD
+    'hl-root-timeline',           // 5 TAG
+    'hl-key',                     // 6 ATTR
+    'hl-key',                     // 7 PROP
+    'hl-bracket hl-bracket-0',    // 8 PUNCT
+    'hl-root-config'              // 9 DIRECT
+];
+const _ideUtf8Encoder = new TextEncoder();
+
+let currentCodeTab = 'timeline';
+let tabTextBuffers = { config: '', timeline: '', style: '', js: '', shader: '' };
+let prevCxxTabText = { config: '', timeline: '', style: '', js: '', shader: '' };
+let cxxTabHydrated = { config: false, timeline: false, style: false, js: false, shader: false };
+let tabHasError = { config: false, timeline: false, style: false, js: false, shader: false };
+let tabDiagMsg = { config: '', timeline: '', style: '', js: '', shader: '' };
 let tabFoldedStarts = {
     config: new Set(),
-    controls: new Set(),
     timeline: new Set(),
-    style: new Set()
+    style: new Set(),
+    js: new Set(),
+    shader: new Set()
 };
-let isTabsInitializedFromRam = false;
+let tabLineHtmlCache = { config: [], timeline: [], style: [], js: [], shader: [] };
+let lastDeltaStats = { errCount: 0, errLine: 0, errCol: 0, errCode: 0, errMsg: '', linesRelexed: 0, totalLines: 1, dirtyTabMask: 0, tabRevision: 0 };
 
-function syncFullProjectFromRam(rawJsonOverride = null, preParsedObj = null) {
-    try {
-        let parsed = (preParsedObj && typeof preParsedObj === 'object') ? preParsedObj : null;
-        if (!parsed) {
-            const rawSource = rawJsonOverride !== null ? rawJsonOverride : (state.ram && state.ram.projectJson);
-            if (rawSource) parsed = JSON.parse(rawSource);
-        }
-        if (parsed && typeof parsed === 'object') {
-            fullProjectData.config = parsed.config || state.config || { aspectRatio: "original" };
-            fullProjectData.controls = Array.isArray(parsed.controls)
-                ? parsed.controls
-                : (state.templates || []);
-            fullProjectData.timeline = Array.isArray(parsed.timeline) ? parsed.timeline : (state.timeline || []);
-            fullProjectData.style = Array.isArray(parsed.style) ? parsed.style : [];
-        } else {
-            fullProjectData.config = state.config || { aspectRatio: "original" };
-            fullProjectData.controls = Array.isArray(state.templates) ? state.templates : [];
-            fullProjectData.timeline = Array.isArray(state.timeline) ? state.timeline : [];
-            fullProjectData.style = [];
-        }
-    } catch (parseErr) {
-        console.warn('[Editor] syncFullProjectFromRam fallback:', parseErr);
-        fullProjectData.config = state.config || {};
-        fullProjectData.controls = Array.isArray(state.templates) ? state.templates : [];
-        fullProjectData.timeline = Array.isArray(state.timeline) ? state.timeline : [];
-        fullProjectData.style = [];
+// Lightweight attribute reader for `<config ...>` (ZERO JSON!)
+function parseConfigAttrsFromHtml(configHtml) {
+    const out = { aspectRatio: 'original' };
+    const src = String(configHtml || '');
+    const mTag = src.match(/<config\b([^>]*)>/i);
+    if (!mTag) return out;
+    const attrStr = mTag[1] || '';
+    const rx = /([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g;
+    let vp = null;
+    let m;
+    while ((m = rx.exec(attrStr)) !== null) {
+        const k = m[1].toLowerCase();
+        const v = (m[2] !== undefined ? m[2] : (m[3] !== undefined ? m[3] : m[4])) || '';
+        if (k === 'aspect-ratio') out.aspectRatio = v || 'original';
+        else if (k === 'preview-resolution') out.previewResolution = v;
+        else if (k === 'width') { const n = parseInt(v, 10); if (n > 0) out.width = n; }
+        else if (k === 'height') { const n = parseInt(v, 10); if (n > 0) out.height = n; }
+        else if (k === 'duration' || k === 'duration-ms') {
+            const n = parseFloat(v);
+            if (Number.isFinite(n) && n > 0) out.durationMs = /s$/i.test(v) && !/ms$/i.test(v) ? n * 1000 : n;
+        } else if (k === 'viewport-x') { vp = vp || {}; vp.x = parseFloat(v) || 0; }
+        else if (k === 'viewport-y') { vp = vp || {}; vp.y = parseFloat(v) || 0; }
+        else if (k === 'viewport-zoom') { vp = vp || {}; vp.zoom = (v === 'fit') ? 'fit' : (parseFloat(v) || 100); }
+        else if (k === 'font-family') out['font-family'] = v;
+        else if (k === 'fps') { const n = parseFloat(v); if (n > 0) out.fps = n; }
     }
-    if (fullProjectData.config && fullProjectData.config.lyricSize !== undefined) {
-        delete fullProjectData.config.lyricSize;
+    if (vp) out.viewport = vp;
+    return out;
+}
+window.parseConfigAttrsFromHtml = parseConfigAttrsFromHtml;
+
+function getProjectSourceBytes(tabsOverride = null) {
+    const t = tabsOverride || (state.ram && state.ram.tabs) || tabTextBuffers;
+    const lyricsTxt = (state.ram && typeof state.ram.lyricsTxt === 'string') ? state.ram.lyricsTxt : '';
+    if (window.WasmBridge && window.WasmBridge.stk && typeof window.WasmBridge.stk.packTabs === 'function') {
+        return window.WasmBridge.stk.packTabs({
+            config: t.config || '',
+            timeline: t.timeline || '',
+            style: t.style || '',
+            js: t.js || '',
+            shader: t.shader || '',
+            lyrics: lyricsTxt
+        });
     }
-    if (state.config && state.config.lyricSize !== undefined) {
-        delete state.config.lyricSize;
-    }
-    // Lazy tab serialization: mark initialized BEFORE formatTabSlice() to prevent getTabSlice() re-entrancy!
-    isTabsInitializedFromRam = true;
-    tabTextBuffers.config = '';
-    tabTextBuffers.controls = '';
-    tabTextBuffers.timeline = '';
-    tabTextBuffers.style = '';
-    tabHasError.config = false;
-    tabHasError.controls = false;
-    tabHasError.timeline = false;
-    tabHasError.style = false;
-    tabFoldedStarts.config.clear();
-    tabFoldedStarts.controls.clear();
-    tabFoldedStarts.timeline.clear();
-    tabFoldedStarts.style.clear();
-    tabTextBuffers[currentJsonTab] = formatTabSlice(currentJsonTab);
+    // Single combined HTML fallback only before WasmBridge.stk initializes
+    const parts = [];
+    if (t.config) parts.push(t.config);
+    if (t.style) parts.push(`<style>\n${t.style}\n</style>`);
+    if (t.shader) parts.push(`<shader>\n${t.shader}\n</shader>`);
+    if (t.timeline) parts.push(t.timeline);
+    if (t.js) parts.push(`<script>\n${t.js}\n</script>`);
+    return _ideUtf8Encoder.encode(parts.join('\n'));
+}
+window.getProjectSourceBytes = getProjectSourceBytes;
+
+function escapeCodeHtml(text) {
+    return String(text || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
 }
 
-function syncProjectTabsFromRam(rawJsonOverride = null, preParsedObj = null) {
-    syncFullProjectFromRam(rawJsonOverride, preParsedObj);
+// Compute minimal UTF-8 byte splice `(byteStart, delByteLen, insText, firstDirtyLine)` in O(Delta)
+function computeMinimalSplice(prevStr, nextStr) {
+    const prevLen = prevStr.length;
+    const nextLen = nextStr.length;
+    const minLen = prevLen < nextLen ? prevLen : nextLen;
+    let pref = 0;
+    while (pref < minLen && prevStr.charCodeAt(pref) === nextStr.charCodeAt(pref)) pref++;
+    let suff = 0;
+    const maxSuff = minLen - pref;
+    while (suff < maxSuff && prevStr.charCodeAt(prevLen - 1 - suff) === nextStr.charCodeAt(nextLen - 1 - suff)) suff++;
+    const delText = prevStr.slice(pref, prevLen - suff);
+    const insText = nextStr.slice(pref, nextLen - suff);
+    const prefixStr = prevStr.slice(0, pref);
+    const byteStart = _ideUtf8Encoder.encode(prefixStr).length;
+    const delByteLen = delText.length ? _ideUtf8Encoder.encode(delText).length : 0;
+    let firstDirtyLine = 0;
+    for (let i = 0; i < pref; i++) {
+        if (prevStr.charCodeAt(i) === 10) firstDirtyLine++;
+    }
+    return { byteStart, delByteLen, insText, firstDirtyLine, delNewlines: (delText.match(/\n/g) || []).length, insNewlines: (insText.match(/\n/g) || []).length };
+}
+
+// Render ONE line's HTML using C++ incremental lexer tokens (O(line_length), ZERO full-file regex!)
+function highlightSingleLineFromCxx(tabName, lineIdx0, lineText) {
+    if (!lineText) return '';
+    const bridge = window.WasmBridge;
+    if (!bridge || !bridge.isReady() || !bridge.edit || !cxxTabHydrated[tabName]) {
+        return escapeCodeHtml(lineText);
+    }
+    const toks = bridge.edit.getLineTokens(WEB_TAB_IDS[tabName], lineIdx0);
+    if (!toks || toks.length === 0) {
+        return escapeCodeHtml(lineText);
+    }
+    // Map UTF-8 byte offsets from C++ IdeToken -> UTF-16 code units cleanly for ASCII & multi-byte UTF-8
+    const lineBytes = _ideUtf8Encoder.encode(lineText);
+    const asciiFast = (lineBytes.length === lineText.length);
+    let byteToChar = null;
+    if (!asciiFast) {
+        byteToChar = new Int32Array(lineBytes.length + 1);
+        let b = 0;
+        for (let ci = 0; ci < lineText.length; ci++) {
+            const cp = lineText.codePointAt(ci);
+            const utf8Len = cp < 0x80 ? 1 : (cp < 0x800 ? 2 : (cp < 0x10000 ? 3 : 4));
+            for (let k = 0; k < utf8Len && b <= lineBytes.length; k++) byteToChar[b++] = ci;
+            if (cp >= 0x10000) ci++;
+        }
+        while (b <= lineBytes.length) byteToChar[b++] = lineText.length;
+    }
+    let out = '';
+    let curChar = 0;
+    for (let i = 0; i < toks.length; i++) {
+        const w = toks[i] >>> 0;
+        const kind = w & 0xF;
+        const bStart = (w >>> 4) & 0x3FFF;
+        const bEnd = bStart + ((w >>> 18) & 0x3FFF);
+        const cStart = asciiFast ? Math.min(bStart, lineText.length) : byteToChar[Math.min(bStart, lineBytes.length)];
+        const cEnd = asciiFast ? Math.min(bEnd, lineText.length) : byteToChar[Math.min(bEnd, lineBytes.length)];
+        if (cStart > curChar) {
+            out += escapeCodeHtml(lineText.slice(curChar, cStart));
+        }
+        const slice = lineText.slice(cStart, cEnd);
+        const cls = IDE_TOK_CLASSES[kind] || '';
+        if (cls) out += `<span class="${cls}">${escapeCodeHtml(slice)}</span>`;
+        else out += escapeCodeHtml(slice);
+        curChar = Math.max(curChar, cEnd);
+    }
+    if (curChar < lineText.length) {
+        out += escapeCodeHtml(lineText.slice(curChar));
+    }
+    return out;
+}
+
+function hydrateAllTabsIntoCxx() {
+    const bridge = window.WasmBridge;
+    if (!bridge || !bridge.isReady() || !bridge.edit) return false;
+    for (const tab of WEB_TAB_LIST) {
+        const text = tabTextBuffers[tab] || '';
+        bridge.edit.setTab(WEB_TAB_IDS[tab], text);
+        prevCxxTabText[tab] = text;
+        cxxTabHydrated[tab] = true;
+        const stats = bridge.edit.getStats(WEB_TAB_IDS[tab]);
+        updateTabDiagFromStats(tab, stats);
+        const lines = text.split('\n');
+        const cache = new Array(lines.length);
+        for (let i = 0; i < lines.length; i++) {
+            cache[i] = highlightSingleLineFromCxx(tab, i, lines[i]);
+        }
+        tabLineHtmlCache[tab] = cache;
+    }
+    return true;
+}
+
+function updateTabDiagFromStats(tabName, stats) {
+    if (!stats) return;
+    lastDeltaStats = stats;
+    const hasErr = (stats.errCount > 0);
+    tabHasError[tabName] = hasErr;
+    if (hasErr) {
+        const detail = stats.errMsg ? ` ${stats.errMsg}` : ` Syntax error (code ${stats.errCode})`;
+        tabDiagMsg[tabName] = `[${WEB_TAB_FILES[tabName]}:${stats.errLine}:${stats.errCol}]${detail}`;
+    } else {
+        tabDiagMsg[tabName] = '';
+    }
+}
+
+// Push ONLY O(Delta) splice into C++ native/lang/edit.cpp & update ONLY dirty cached lines!
+function syncTabDeltaToCxx(tabName, nextText) {
+    const bridge = window.WasmBridge;
+    const lines = nextText.split('\n');
+    if (!bridge || !bridge.isReady() || !bridge.edit) {
+        tabLineHtmlCache[tabName] = lines.map(escapeCodeHtml);
+        return { stats: null, dirtyStart: 0, dirtyCount: lines.length };
+    }
+    if (!cxxTabHydrated[tabName]) {
+        bridge.edit.setTab(WEB_TAB_IDS[tabName], nextText);
+        prevCxxTabText[tabName] = nextText;
+        cxxTabHydrated[tabName] = true;
+        const stats = bridge.edit.getStats(WEB_TAB_IDS[tabName]);
+        updateTabDiagFromStats(tabName, stats);
+        const cache = new Array(lines.length);
+        for (let i = 0; i < lines.length; i++) {
+            cache[i] = highlightSingleLineFromCxx(tabName, i, lines[i]);
+        }
+        tabLineHtmlCache[tabName] = cache;
+        return { stats, dirtyStart: 0, dirtyCount: lines.length };
+    }
+    const prevText = prevCxxTabText[tabName] || '';
+    if (prevText === nextText) {
+        return { stats: bridge.edit.getStats(WEB_TAB_IDS[tabName]), dirtyStart: 0, dirtyCount: 0 };
+    }
+    const sp = computeMinimalSplice(prevText, nextText);
+    const stats = bridge.edit.applyDelta(WEB_TAB_IDS[tabName], sp.byteStart, sp.delByteLen, sp.insText);
+    if (!stats) {
+        // Large paste (> IDE delta staging capacity): resync full tab cleanly so C++ and JS stay 1:1.
+        const fullStats = bridge.edit.setTab(WEB_TAB_IDS[tabName], nextText);
+        prevCxxTabText[tabName] = nextText;
+        updateTabDiagFromStats(tabName, fullStats);
+        const fullCache = new Array(lines.length);
+        for (let i = 0; i < lines.length; i++) {
+            fullCache[i] = highlightSingleLineFromCxx(tabName, i, lines[i]);
+        }
+        tabLineHtmlCache[tabName] = fullCache;
+        return { stats: fullStats, dirtyStart: 0, dirtyCount: lines.length };
+    }
+    prevCxxTabText[tabName] = nextText;
+    updateTabDiagFromStats(tabName, stats);
+
+    // Splice per-line HTML cache in O(Delta) so untouched lines are NEVER re-tokenized!
+    const cache = tabLineHtmlCache[tabName] || [];
+    const oldLineCount = cache.length;
+    const lineDelta = lines.length - oldLineCount;
+    if (lineDelta > 0) {
+        const inserted = new Array(lineDelta).fill('');
+        cache.splice(sp.firstDirtyLine, 0, ...inserted);
+    } else if (lineDelta < 0) {
+        cache.splice(sp.firstDirtyLine, -lineDelta);
+    }
+    const dirtySpan = Math.max(1, (stats ? stats.linesRelexed : 1), sp.insNewlines + 1);
+    const dirtyEnd = Math.min(lines.length, sp.firstDirtyLine + dirtySpan);
+    for (let li = sp.firstDirtyLine; li < dirtyEnd; li++) {
+        cache[li] = highlightSingleLineFromCxx(tabName, li, lines[li]);
+    }
+    tabLineHtmlCache[tabName] = cache;
+    return { stats, dirtyStart: sp.firstDirtyLine, dirtyCount: dirtyEnd - sp.firstDirtyLine };
+}
+
+function syncProjectTabsFromRam(tabsOverride = null) {
+    const src = (tabsOverride && typeof tabsOverride === 'object')
+        ? tabsOverride
+        : ((state.ram && state.ram.tabs) || {});
+    if (!state.ram) state.ram = { tabs: {}, lyricsTxt: '', isDirty: false, isLyricsDirty: false };
+    if (!state.ram.tabs) state.ram.tabs = { config: '', timeline: '', style: '', js: '', shader: '' };
+    for (const tab of WEB_TAB_LIST) {
+        const text = typeof src[tab] === 'string' ? src[tab] : (state.ram.tabs[tab] || '');
+        tabTextBuffers[tab] = text;
+        state.ram.tabs[tab] = text;
+        tabHasError[tab] = false;
+        tabDiagMsg[tab] = '';
+        tabFoldedStarts[tab].clear();
+        cxxTabHydrated[tab] = false;
+    }
+    state.config = parseConfigAttrsFromHtml(tabTextBuffers.config);
+    hydrateAllTabsIntoCxx();
     if (UI.jsonEditor) {
-        UI.jsonEditor.value = tabTextBuffers[currentJsonTab] || formatTabSlice(currentJsonTab);
-        UI.jsonEditor.classList.remove('error');
+        UI.jsonEditor.value = tabTextBuffers[currentCodeTab] || '';
+        UI.jsonEditor.classList.toggle('error', Boolean(tabHasError[currentCodeTab]));
     }
 }
 window.syncProjectTabsFromRam = syncProjectTabsFromRam;
 
-function getTabSlice(tab) {
-    if (!isTabsInitializedFromRam) {
-        syncFullProjectFromRam();
-    }
-    if (tab === 'config') {
-        return fullProjectData.config || {};
-    } else if (tab === 'controls') {
-        return Array.isArray(fullProjectData.controls) ? fullProjectData.controls : [];
-    } else if (tab === 'style') {
-        return Array.isArray(fullProjectData.style) ? fullProjectData.style : [];
-    } else {
-        return Array.isArray(fullProjectData.timeline) ? fullProjectData.timeline : [];
-    }
-}
-
-function formatTabSlice(tab) {
-    return JSON.stringify(getTabSlice(tab), null, " ");
-}
-
-function getProjectTabData(tab) {
-    const slice = getTabSlice(tab);
-    try {
-        return JSON.parse(JSON.stringify(slice));
-    } catch (_) {
-        return slice;
-    }
-}
-window.getProjectTabData = getProjectTabData;
-
-function recordTabHistoryStep(tab, sliceData) {
-    if (!window.WasmBridge || !window.WasmBridge.isReady() || !window.WasmBridge.doEdit) return;
-    if (tab === 'config') {
-        window.WasmBridge.doEdit(2, JSON.stringify(sliceData));
-    } else if (tab === 'controls') {
-        window.WasmBridge.doEdit(1, JSON.stringify(sliceData));
-    } else if (tab === 'style') {
-        window.WasmBridge.doEdit(0, JSON.stringify(fullProjectData));
-    } else if (tab === 'timeline') {
-        window.WasmBridge.doEdit(0, JSON.stringify(fullProjectData));
-    }
-}
-
-function tryFlushCurrentEditorToRam() {
-    if (!UI.jsonEditor) return;
-    const text = UI.jsonEditor.value;
-    tabTextBuffers[currentJsonTab] = text;
-    if (!text || !text.trim()) return;
-    try {
-        const parsed = JSON.parse(text);
-        tabHasError[currentJsonTab] = false;
-        if (currentJsonTab === 'config' && parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            fullProjectData.config = parsed;
-            state.config = parsed;
-        } else if (currentJsonTab === 'controls' && Array.isArray(parsed)) {
-            fullProjectData.controls = parsed;
-            state.templates = parsed;
-        } else if (currentJsonTab === 'style' && Array.isArray(parsed)) {
-            fullProjectData.style = parsed;
-        } else if (currentJsonTab === 'timeline' && Array.isArray(parsed)) {
-            fullProjectData.timeline = parsed;
+if (window.WasmBridge && typeof window.WasmBridge.whenReady === 'function') {
+    window.WasmBridge.whenReady().then(() => {
+        if (hydrateAllTabsIntoCxx() && typeof window.renderHighlightedJson === 'function') {
+            window.renderHighlightedJson();
         }
-        state.ram.projectJson = JSON.stringify(fullProjectData, null, " ");
-    } catch (_) {
-        tabHasError[currentJsonTab] = true;
-    }
+    }).catch((err) => {
+        console.warn('[Editor] WasmBridge IDE hydration warning:', err);
+    });
 }
 
-function switchJsonTab(tabName) {
-    if (!tabName) return;
-    if (!isTabsInitializedFromRam) {
-        syncFullProjectFromRam();
+function getProjectTabText(tab) {
+    const key = WEB_TAB_LIST.includes(tab) ? tab : 'timeline';
+    return tabTextBuffers[key] || '';
+}
+window.getProjectTabText = getProjectTabText;
+
+function switchCodeTab(tabName) {
+    if (!WEB_TAB_LIST.includes(tabName)) return;
+    if (UI.jsonEditor && currentCodeTab) {
+        tabTextBuffers[currentCodeTab] = UI.jsonEditor.value;
     }
-    // Chỉ lưu lại nội dung chữ đang gõ ở tab cũ vào bộ đệm của riêng tab đó,
-    // TUYỆT ĐỐI KHÔNG gọi WasmBridge.doEdit hay can thiệp vào Engine/Render!
-    if (UI.jsonEditor && currentJsonTab) {
-        tabTextBuffers[currentJsonTab] = UI.jsonEditor.value;
-    }
-    currentJsonTab = tabName;
+    currentCodeTab = tabName;
+    if (state) state.activeEditorTab = tabName;
     document.querySelectorAll('.editor-tab-btn').forEach(btn => {
-        const t = btn.getAttribute('data-json-tab');
-        const isActive = t === currentJsonTab;
+        const t = btn.getAttribute('data-code-tab');
+        const isActive = t === currentCodeTab;
         btn.classList.toggle('active', isActive);
         btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
     });
     if (UI.jsonEditor) {
-        if (!tabTextBuffers[currentJsonTab]) {
-            tabTextBuffers[currentJsonTab] = formatTabSlice(currentJsonTab);
-        }
-        UI.jsonEditor.value = tabTextBuffers[currentJsonTab];
-        UI.jsonEditor.classList.toggle('error', Boolean(tabHasError[currentJsonTab]));
-    }
-    const scopeEl = UI.jsonSearchScope || document.getElementById('json-search-scope');
-    if (tabName !== 'timeline' && scopeEl && scopeEl.value !== 'all') {
-        scopeEl.value = 'all';
-        if (typeof updatePlaceholder === 'function') updatePlaceholder();
+        UI.jsonEditor.value = tabTextBuffers[currentCodeTab] || '';
+        UI.jsonEditor.classList.toggle('error', Boolean(tabHasError[currentCodeTab]));
     }
     const searchInput = UI.jsonSearchInput || document.getElementById('json-search-input');
     if (searchInput && searchInput.value) {
         searchKeyword(searchInput.value, 0, false);
     }
 }
-window.setJsonEditorTab = switchJsonTab;
-function initJsonTabs() {
-    const tabBtns = document.querySelectorAll('.editor-tab-btn');
-    tabBtns.forEach(btn => {
+window.setCodeEditorTab = switchCodeTab;
+
+function initCodeTabs() {
+    document.querySelectorAll('.editor-tab-btn').forEach(btn => {
         btn.addEventListener('click', (e) => {
             e.preventDefault();
-            const tabName = btn.getAttribute('data-json-tab');
-            switchJsonTab(tabName);
+            const tabName = btn.getAttribute('data-code-tab');
+            switchCodeTab(tabName);
         });
     });
+    // Wire EXPORT .STK & OPEN .STK buttons
+    const exportStkBtn = document.getElementById('export-stk-btn');
+    if (exportStkBtn && !exportStkBtn._wired) {
+        exportStkBtn._wired = true;
+        exportStkBtn.addEventListener('click', () => {
+            if (UI.jsonEditor && currentCodeTab) {
+                tabTextBuffers[currentCodeTab] = UI.jsonEditor.value;
+                state.ram.tabs[currentCodeTab] = tabTextBuffers[currentCodeTab];
+            }
+            const stkBytes = getProjectSourceBytes(tabTextBuffers);
+            const blob = new Blob([stkBytes], { type: 'application/octet-stream' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `${(state.sessionProjectName || 'project').replace(/[\\/:*?"<>|]+/g, '_')}.stk`;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+        });
+    }
+    const openStkBtn = document.getElementById('open-stk-btn');
+    const openStkInput = document.getElementById('open-stk-input');
+    if (openStkBtn && openStkInput && !openStkBtn._wired) {
+        openStkBtn._wired = true;
+        openStkBtn.addEventListener('click', () => {
+            openStkInput.value = '';
+            openStkInput.click();
+        });
+        openStkInput.addEventListener('change', (e) => {
+            const f = e.target.files && e.target.files[0];
+            if (f && typeof window.loadProjectFromStkFile === 'function') {
+                window.loadProjectFromStkFile(f);
+            }
+        });
+    }
 }
 if (document.readyState === 'loading') {
-    window.addEventListener('DOMContentLoaded', initJsonTabs);
+    window.addEventListener('DOMContentLoaded', initCodeTabs);
 } else {
-    initJsonTabs();
+    initCodeTabs();
 }
-// 6. Cập nhật JSON Editor (Live Preview) với Debounce chống giật lag
-let jsonParseTimeout = null;
+
+let engineCommitTimeout = null;
 let sessionSnapshotTimeout = null;
+
 function queueSessionSnapshotSave() {
     clearTimeout(sessionSnapshotTimeout);
     sessionSnapshotTimeout = setTimeout(() => {
-        try {
-            const parsed = JSON.parse(state.ram.projectJson);
-            if (!Array.isArray(parsed.timeline)) return;
-        } catch (_) {
-            return;
-        }
         if (typeof persistSessionProject === 'function') {
-            persistSessionProject(state.sessionProjectName, state.ram.projectJson, state.ram.lyricsTxt);
+            persistSessionProject(state.sessionProjectName, state.ram.tabs, state.ram.lyricsTxt);
         }
     }, 400);
 }
 
-function scheduleEngineSync(delayMs = 50) {
-    clearTimeout(jsonParseTimeout);
-    jsonParseTimeout = setTimeout(async () => {
+function scheduleEngineSync(delayMs = 45) {
+    clearTimeout(engineCommitTimeout);
+    engineCommitTimeout = setTimeout(async () => {
         try {
-            state.config = fullProjectData.config || {};
-            state.templates = Array.isArray(fullProjectData.controls) ? fullProjectData.controls : [];
-
+            // Do not commit while active tab has a live C++ syntax error
+            const anyErrTab = WEB_TAB_LIST.find(t => tabHasError[t]);
+            if (anyErrTab) {
+                if (UI.statusText && tabDiagMsg[anyErrTab]) {
+                    UI.statusText.textContent = tabDiagMsg[anyErrTab];
+                }
+                return;
+            }
+            state.config = parseConfigAttrsFromHtml(tabTextBuffers.config);
             const curRatio = state.config.aspectRatio || 'original';
             if (typeof window.updateAspectRatioBtn === 'function') {
                 window.updateAspectRatioBtn(curRatio);
@@ -249,22 +422,20 @@ function scheduleEngineSync(delayMs = 50) {
                     o.classList.toggle('active', o.dataset.ratio === curRatio);
                 });
             }
-
             if (typeof buildRenderConfig === 'function') {
-                await buildRenderConfig();
+                await buildRenderConfig(state.config);
             }
-
             if (typeof window.restoreViewportFromConfig === 'function') {
                 window.restoreViewportFromConfig();
             } else if (typeof initViewportSize === 'function') {
                 initViewportSize();
             }
-
-            const fullJsonStr = JSON.stringify(fullProjectData, null, " ");
-            state.ram.projectJson = fullJsonStr;
-            const moveResult = (TimelineEngine.applyJsonMove
-                ? TimelineEngine.applyJsonMove(fullProjectData, fullJsonStr)
-                : TimelineEngine.parseProject(fullProjectData, fullJsonStr));
+            const stkBytes = getProjectSourceBytes(tabTextBuffers);
+            state.ram.stkBytes = stkBytes;
+            const moveResult = TimelineEngine.applyProjectMove(stkBytes, {
+                fromIdeTabs: Boolean(window.WasmBridge && window.WasmBridge.isReady() && cxxTabHydrated[currentCodeTab]),
+                timelineHtml: tabTextBuffers.timeline
+            });
             state.timeline = moveResult.timeline;
             const compileErr = (moveResult && moveResult.compileError)
                 || (window.WasmBridge && window.WasmBridge.manager && window.WasmBridge.manager.getCompileError
@@ -274,11 +445,7 @@ function scheduleEngineSync(delayMs = 50) {
                 UI.jsonEditor.classList.toggle('error', Boolean(compileErr));
             }
             if (UI.statusText) {
-                if (compileErr) {
-                    UI.statusText.textContent = compileErr;
-                } else if (state.sessionProjectName) {
-                    UI.statusText.textContent = state.sessionProjectName;
-                }
+                UI.statusText.textContent = compileErr || state.sessionProjectName || '';
             }
             updateFrame(getAccurateTimeMs());
             if (typeof initVirtualPlayerUI === 'function') initVirtualPlayerUI();
@@ -288,81 +455,127 @@ function scheduleEngineSync(delayMs = 50) {
             TimelineEngine.preloadAssets(state.dirHandle || null).then(() => {
                 refreshTimelineWaveform();
                 if (!state.isPlaying) updateFrame(getAccurateTimeMs());
-            }).catch(() => {});
+            }).catch((err) => {
+                console.warn('[Editor] Asset preload warning:', err);
+            });
         } catch (e) {
-            console.error('[JSON Editor Parse / Sync Error]', e);
+            console.error('[Editor Commit / Sync Error]', e);
+            if (UI.statusText) UI.statusText.textContent = e && e.message ? e.message : String(e);
         }
     }, delayMs);
 }
 
-function updateProjectTabData(tabName, newSliceData, options = {}) {
-    if (!isTabsInitializedFromRam) {
-        syncFullProjectFromRam();
-    }
+// Programmatic tab setter (used by all UI drawers: media, effects, fonts, viewport, AI lyrics, wiki)
+function setProjectTabText(tabName, nextText, options = {}) {
+    if (!WEB_TAB_LIST.includes(tabName)) return;
+    const str = String(nextText || '');
+    tabTextBuffers[tabName] = str;
+    if (!state.ram.tabs) state.ram.tabs = { config: '', timeline: '', style: '', js: '', shader: '' };
+    state.ram.tabs[tabName] = str;
+    state.ram.isDirty = true;
+    syncTabDeltaToCxx(tabName, str);
     if (tabName === 'config') {
-        fullProjectData.config = (newSliceData && typeof newSliceData === 'object' && !Array.isArray(newSliceData)) ? newSliceData : {};
-        if (fullProjectData.config.lyricSize !== undefined) delete fullProjectData.config.lyricSize;
-        if (state.config && state.config.lyricSize !== undefined) delete state.config.lyricSize;
-        state.config = fullProjectData.config;
-    } else if (tabName === 'controls') {
-        fullProjectData.controls = Array.isArray(newSliceData) ? newSliceData : [];
-        state.templates = fullProjectData.controls;
-    } else if (tabName === 'style') {
-        fullProjectData.style = Array.isArray(newSliceData) ? newSliceData : [];
-    } else if (tabName === 'timeline') {
-        fullProjectData.timeline = Array.isArray(newSliceData) ? newSliceData : [];
-    } else {
-        return;
+        state.config = parseConfigAttrsFromHtml(str);
     }
-
-    const formattedSlice = JSON.stringify(fullProjectData[tabName], null, " ");
-    tabTextBuffers[tabName] = formattedSlice;
-    tabHasError[tabName] = false;
-
-    recordTabHistoryStep(tabName, fullProjectData[tabName]);
-    state.ram.projectJson = JSON.stringify(fullProjectData, null, " ");
-    state.ram.isJsonDirty = true;
     queueSessionSnapshotSave();
-
-    // Chỉ cập nhật nội dung khung soạn thảo nếu người dùng ĐANG mở đúng tab đó;
-    // Nếu đang mở tab khác thì giữ nguyên tab đang mở, hoàn toàn độc lập!
-    if (currentJsonTab === tabName && UI.jsonEditor) {
-        UI.jsonEditor.value = formattedSlice;
-        UI.jsonEditor.classList.remove('error');
+    if (currentCodeTab === tabName && UI.jsonEditor) {
+        UI.jsonEditor.value = str;
+        UI.jsonEditor.classList.toggle('error', Boolean(tabHasError[tabName]));
         UI.jsonEditor.classList.add('flash-ok');
-        setTimeout(() => UI.jsonEditor.classList.remove('flash-ok'), 500);
-
+        setTimeout(() => UI.jsonEditor.classList.remove('flash-ok'), 450);
         if (options.highlightSnippet) {
             setTimeout(() => {
-                const snippet = options.highlightSnippet;
-                let matchPos = -1;
-                if (typeof options.startMs === 'number') {
-                    let pos = 0;
-                    while ((pos = formattedSlice.indexOf(snippet, pos)) !== -1) {
-                        const chunk = formattedSlice.substring(Math.max(0, pos - 150), Math.min(formattedSlice.length, pos + 250));
-                        if (chunk.includes(`"start": ${options.startMs}`)) {
-                            matchPos = pos;
-                            break;
-                        }
-                        pos += snippet.length;
-                    }
+                const idx = str.lastIndexOf(options.highlightSnippet);
+                if (idx !== -1 && typeof window.jumpToJsonMatch === 'function') {
+                    window.jumpToJsonMatch(idx, idx + options.highlightSnippet.length, Boolean(options.focusEditor));
                 }
-                if (matchPos === -1) {
-                    matchPos = formattedSlice.indexOf(snippet);
-                }
-                if (matchPos !== -1 && typeof window.jumpToJsonMatch === 'function') {
-                    window.jumpToJsonMatch(matchPos, matchPos + snippet.length, Boolean(options.focusEditor));
-                }
-            }, 60);
+            }, 50);
         }
     }
-
     if (options.syncEngine !== false) {
         scheduleEngineSync(options.debounceMs !== undefined ? options.debounceMs : 20);
     }
 }
-window.updateProjectTabData = updateProjectTabData;
+window.setProjectTabText = setProjectTabText;
 
+// Insert a canonical HTML element snippet before `</timeline>` inside `timeline.html`
+function appendToTimelineHtml(snippetHtml, options = {}) {
+    const cur = getProjectTabText('timeline');
+    const cleanSnippet = String(snippetHtml || '').trim();
+    if (!cleanSnippet) return;
+    let next;
+    const closeIdx = cur.search(/<\/timeline\s*>/i);
+    if (closeIdx !== -1) {
+        const before = cur.slice(0, closeIdx).replace(/\s*$/, '');
+        const after = cur.slice(closeIdx);
+        next = `${before}\n  ${cleanSnippet}\n${after}`;
+    } else if (cur.trim()) {
+        next = `<timeline>\n${cur.trim()}\n  ${cleanSnippet}\n</timeline>\n`;
+    } else {
+        next = `<timeline>\n  ${cleanSnippet}\n</timeline>\n`;
+    }
+    setProjectTabText('timeline', next, options);
+}
+window.appendToTimelineHtml = appendToTimelineHtml;
+
+// Update/add/remove an attribute on `<config ...>` inside `config.html`
+function upsertConfigAttr(attrName, value, options = {}) {
+    const k = String(attrName || '').trim();
+    if (!k) return;
+    let cur = getProjectTabText('config').trim();
+    if (!/<config\b/i.test(cur)) {
+        cur = '<config aspect-ratio="original"></config>\n';
+    }
+    const attrRx = new RegExp(`\\s+${k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*=\\s*(?:"[^"]*"|'[^']*'|[^\\s"'>]+)`, 'i');
+    const escVal = (value === null || value === undefined) ? '' : String(value).replace(/"/g, '&quot;');
+    const next = cur.replace(/<config\b([^>]*)>/i, (full, inner) => {
+        let attrs = (inner || '').replace(attrRx, '');
+        const selfClosing = /\/\s*$/.test(attrs);
+        if (selfClosing) attrs = attrs.replace(/\/\s*$/, '').trimEnd();
+        if (value !== null && value !== undefined && value !== '') {
+            attrs = `${attrs.trimEnd()} ${k}="${escVal}"`;
+        }
+        return selfClosing ? `<config${attrs} />` : `<config${attrs}>`;
+    });
+    setProjectTabText('config', next.endsWith('\n') ? next : `${next}\n`, options);
+}
+window.upsertConfigAttr = upsertConfigAttr;
+
+// Upsert CSS declarations inside a rule selector in `style.css`
+function upsertCssRule(selector, declsObj, options = {}) {
+    const sel = String(selector || '').trim();
+    if (!sel || !declsObj || typeof declsObj !== 'object') return;
+    let cur = getProjectTabText('style');
+    const escSel = sel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const blockRx = new RegExp(`(^|\\n)(\\s*${escSel}\\s*\\{)([^}]*)(\\})`, 'm');
+    const applyDecls = (bodyStr) => {
+        const lines = bodyStr.split(';').map(s => s.trim()).filter(Boolean);
+        const map = new Map();
+        for (const l of lines) {
+            const ci = l.indexOf(':');
+            if (ci > 0) map.set(l.slice(0, ci).trim().toLowerCase(), l.slice(ci + 1).trim());
+        }
+        for (const [pk, pv] of Object.entries(declsObj)) {
+            const normK = pk.trim().toLowerCase();
+            if (pv === null || pv === undefined || pv === '') map.delete(normK);
+            else map.set(normK, String(pv));
+        }
+        const rendered = [];
+        for (const [pk, pv] of map.entries()) rendered.push(`  ${pk}: ${pv};`);
+        return `\n${rendered.join('\n')}\n`;
+    };
+    let next;
+    if (blockRx.test(cur)) {
+        next = cur.replace(blockRx, (_, lead, open, body, close) => `${lead}${open}${applyDecls(body)}${close}`);
+    } else {
+        const pad = cur.trim() ? `${cur.trimEnd()}\n\n` : '';
+        next = `${pad}${sel} {${applyDecls('')}}\n`;
+    }
+    setProjectTabText('style', next, options);
+}
+window.upsertCssRule = upsertCssRule;
+
+// Live O(Delta) input handler: pushes ONLY byte delta to C++ native/lang/edit.cpp!
 UI.jsonEditor.addEventListener('input', () => {
     const searchInput = UI.jsonSearchInput || document.getElementById('json-search-input');
     const kw = searchInput ? searchInput.value.trim() : '';
@@ -370,9 +583,7 @@ UI.jsonEditor.addEventListener('input', () => {
         currentMatches = computeSearchMatches(kw);
         const curCursor = UI.jsonEditor.selectionStart || 0;
         let idx = currentMatches.findIndex(m => curCursor >= m.start && curCursor <= m.end);
-        if (idx === -1) {
-            idx = currentMatches.findIndex(m => m.start >= curCursor);
-        }
+        if (idx === -1) idx = currentMatches.findIndex(m => m.start >= curCursor);
         if (idx === -1 && currentMatches.length > 0) idx = 0;
         currentMatchIndex = idx;
         updateSearchCountUI(kw);
@@ -382,116 +593,51 @@ UI.jsonEditor.addEventListener('input', () => {
         updateSearchCountUI('');
     }
     const currentText = UI.jsonEditor.value;
-    tabTextBuffers[currentJsonTab] = currentText;
-    let isValidJson = false;
-    let parsed = null;
-    try {
-        parsed = JSON.parse(currentText);
-        isValidJson = true;
-        tabHasError[currentJsonTab] = false;
-        UI.jsonEditor.classList.remove('error');
-    } catch (e) {
-        isValidJson = false;
-        tabHasError[currentJsonTab] = true;
-        UI.jsonEditor.classList.add('error');
-    }
-    if (isValidJson) {
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && (parsed.timeline !== undefined || parsed.config !== undefined || parsed.style !== undefined || parsed.controls !== undefined)) {
-            fullProjectData.config = parsed.config || {};
-            fullProjectData.controls = Array.isArray(parsed.controls) ? parsed.controls : [];
-            fullProjectData.timeline = Array.isArray(parsed.timeline) ? parsed.timeline : [];
-            fullProjectData.style = Array.isArray(parsed.style) ? parsed.style : [];
-            tabTextBuffers.config = JSON.stringify(fullProjectData.config, null, " ");
-            tabTextBuffers.controls = JSON.stringify(fullProjectData.controls, null, " ");
-            tabTextBuffers.timeline = JSON.stringify(fullProjectData.timeline, null, " ");
-            tabTextBuffers.style = JSON.stringify(fullProjectData.style, null, " ");
-        } else {
-            if (currentJsonTab === 'config') {
-                fullProjectData.config = parsed;
-                state.config = parsed;
-                recordTabHistoryStep('config', parsed);
-            } else if (currentJsonTab === 'controls') {
-                fullProjectData.controls = Array.isArray(parsed) ? parsed : [];
-                state.templates = fullProjectData.controls;
-                recordTabHistoryStep('controls', fullProjectData.controls);
-            } else if (currentJsonTab === 'style') {
-                fullProjectData.style = Array.isArray(parsed) ? parsed : [];
-                recordTabHistoryStep('style', fullProjectData.style);
-            } else if (currentJsonTab === 'timeline') {
-                fullProjectData.timeline = Array.isArray(parsed) ? parsed : [];
-                recordTabHistoryStep('timeline', fullProjectData.timeline);
-            }
+    tabTextBuffers[currentCodeTab] = currentText;
+    if (!state.ram.tabs) state.ram.tabs = { config: '', timeline: '', style: '', js: '', shader: '' };
+    state.ram.tabs[currentCodeTab] = currentText;
+    state.ram.isDirty = true;
+
+    const deltaInfo = syncTabDeltaToCxx(currentCodeTab, currentText);
+    const hasErr = Boolean(tabHasError[currentCodeTab]);
+    UI.jsonEditor.classList.toggle('error', hasErr);
+    if (UI.statusText) {
+        if (hasErr) {
+            UI.statusText.textContent = tabDiagMsg[currentCodeTab];
+        } else if (deltaInfo && deltaInfo.stats) {
+            UI.statusText.textContent = `${state.sessionProjectName || WEB_TAB_FILES[currentCodeTab]} (O(Delta): ${deltaInfo.stats.linesRelexed}/${deltaInfo.stats.totalLines}L)`;
         }
-        state.ram.projectJson = JSON.stringify(fullProjectData, null, " ");
-        state.ram.isJsonDirty = true;
-        queueSessionSnapshotSave();
-        scheduleEngineSync(50);
+    }
+    if (currentCodeTab === 'config') {
+        state.config = parseConfigAttrsFromHtml(currentText);
+    }
+    queueSessionSnapshotSave();
+    if (!hasErr) {
+        scheduleEngineSync(45);
     }
 });
-window.performProjectUndo = function() {
-    if (!window.WasmBridge || !window.WasmBridge.isReady() || !window.WasmBridge.canUndo()) return false;
-    const ok = window.WasmBridge.undo();
-    if (ok) {
-        if (UI.jsonEditor) {
-            UI.jsonEditor.value = formatTabSlice(currentJsonTab);
-            UI.jsonEditor.dispatchEvent(new Event('input'));
-        }
-        return true;
-    }
-    return false;
-};
 
-window.performProjectRedo = function() {
-    if (!window.WasmBridge || !window.WasmBridge.isReady() || !window.WasmBridge.canRedo()) return false;
-    const ok = window.WasmBridge.redo();
-    if (ok) {
-        if (UI.jsonEditor) {
-            UI.jsonEditor.value = formatTabSlice(currentJsonTab);
-            UI.jsonEditor.dispatchEvent(new Event('input'));
-        }
-        return true;
-    }
-    return false;
-};
-
-// Ngăn hành vi mặc định của Tab và chèn 1 khoảng trắng (1 space) thay vì 4 space
 UI.jsonEditor.addEventListener('keydown', (e) => {
-    if (e.ctrlKey && (e.key === 'z' || e.key === 'Z')) {
-        if (!e.shiftKey) {
-            if (window.performProjectUndo()) {
-                e.preventDefault();
-                return;
-            }
-        } else {
-            if (window.performProjectRedo()) {
-                e.preventDefault();
-                return;
-            }
-        }
-    } else if (e.ctrlKey && (e.key === 'y' || e.key === 'Y')) {
-        if (window.performProjectRedo()) {
-            e.preventDefault();
-            return;
-        }
-    }
     if (e.key === 'Tab') {
         e.preventDefault();
         const start = UI.jsonEditor.selectionStart;
         const end = UI.jsonEditor.selectionEnd;
-        // Chèn 1 khoảng trắng (space) trực tiếp vào DOM view buffer (an toàn khi đang thu gọn code)
         if (typeof UI.jsonEditor.setRangeText === 'function') {
-            UI.jsonEditor.setRangeText(" ", start, end, 'end');
+            UI.jsonEditor.setRangeText('  ', start, end, 'end');
         } else {
-            UI.jsonEditor.value = UI.jsonEditor.value.substring(0, start) + " " + UI.jsonEditor.value.substring(end);
-            UI.jsonEditor.selectionStart = UI.jsonEditor.selectionEnd = start + 1;
+            UI.jsonEditor.value = UI.jsonEditor.value.substring(0, start) + '  ' + UI.jsonEditor.value.substring(end);
+            UI.jsonEditor.selectionStart = UI.jsonEditor.selectionEnd = start + 2;
         }
-        // Kích hoạt sự kiện input để đồng bộ Model & render lại Live Preview
         UI.jsonEditor.dispatchEvent(new Event('input'));
     }
 });
-// 6. Lưu file trực tiếp bằng File System Access API (Chỉ khi ấn Save mới ghi vô RAM chuẩn và file thật)
+
+// Direct File System Access API Save for all 5 Web-Native files
 async function ensureWritableProjectHandles() {
-    if (state.configFileHandle && state.controlsFileHandle && state.timelineFileHandle && state.styleFileHandle && state.lyricsFileHandle) return true;
+    if (state.configFileHandle && state.timelineFileHandle && state.styleFileHandle &&
+        state.jsFileHandle && state.shaderFileHandle && state.lyricsFileHandle) {
+        return true;
+    }
     if (!state.dirHandle) return false;
     try {
         if (typeof state.dirHandle.queryPermission === 'function') {
@@ -501,67 +647,48 @@ async function ensureWritableProjectHandles() {
             }
             if (perm !== 'granted') return false;
         }
-        if (!state.configFileHandle) {
-            state.configFileHandle = await state.dirHandle.getFileHandle('config.json', { create: true });
-        }
-        if (!state.controlsFileHandle) {
-            state.controlsFileHandle = await state.dirHandle.getFileHandle('controls.json', { create: true });
-        }
-        if (!state.timelineFileHandle) {
-            state.timelineFileHandle = await state.dirHandle.getFileHandle('timeline.json', { create: true });
-        }
-        if (!state.styleFileHandle) {
-            state.styleFileHandle = await state.dirHandle.getFileHandle('style.json', { create: true });
-        }
-        if (!state.lyricsFileHandle) {
-            state.lyricsFileHandle = await state.dirHandle.getFileHandle('lyrics.txt', { create: true });
-        }
+        if (!state.configFileHandle)   state.configFileHandle   = await state.dirHandle.getFileHandle('config.html',   { create: true });
+        if (!state.timelineFileHandle) state.timelineFileHandle = await state.dirHandle.getFileHandle('timeline.html', { create: true });
+        if (!state.styleFileHandle)    state.styleFileHandle    = await state.dirHandle.getFileHandle('style.css',     { create: true });
+        if (!state.jsFileHandle)       state.jsFileHandle       = await state.dirHandle.getFileHandle('main.js',       { create: true });
+        if (!state.shaderFileHandle)   state.shaderFileHandle   = await state.dirHandle.getFileHandle('shader.glsl',   { create: true });
+        if (!state.lyricsFileHandle)   state.lyricsFileHandle   = await state.dirHandle.getFileHandle('lyrics.txt',    { create: true });
         return true;
     } catch (e) {
         console.warn('[Editor] Không thể cấp quyền ghi thư mục:', e);
         return false;
     }
 }
-const saveJsonDirectly = async (showNotification = true) => {
+
+const saveProjectDirectly = async (showNotification = true) => {
     if (window.ReloadShield) window.ReloadShield.lockSave(8000);
     try {
-        tryFlushCurrentEditorToRam();
-        const cleanJsonStr = JSON.stringify(fullProjectData, null, " ");
-        if (UI.jsonEditor) {
-            UI.jsonEditor.value = formatTabSlice(currentJsonTab);
-            UI.jsonEditor.classList.remove('error');
+        if (UI.jsonEditor && currentCodeTab) {
+            tabTextBuffers[currentCodeTab] = UI.jsonEditor.value;
+            state.ram.tabs[currentCodeTab] = tabTextBuffers[currentCodeTab];
         }
-        state.ram.projectJson = cleanJsonStr;
-        state.ram.isJsonDirty = false;
+        state.ram.isDirty = false;
         await ensureWritableProjectHandles();
-        let savedTargetName = state.sessionProjectName || 'phiên làm việc';
-        if (state.configFileHandle) {
-            const wConfig = await state.configFileHandle.createWritable();
-            await wConfig.write(JSON.stringify(fullProjectData.config || {}, null, " "));
-            await wConfig.close();
+        const writes = [
+            [state.configFileHandle,   tabTextBuffers.config],
+            [state.timelineFileHandle, tabTextBuffers.timeline],
+            [state.styleFileHandle,    tabTextBuffers.style],
+            [state.jsFileHandle,       tabTextBuffers.js],
+            [state.shaderFileHandle,   tabTextBuffers.shader]
+        ];
+        for (const [handle, content] of writes) {
+            if (!handle) continue;
+            const w = await handle.createWritable();
+            await w.write(content || '');
+            await w.close();
         }
-        if (state.controlsFileHandle) {
-            const wControls = await state.controlsFileHandle.createWritable();
-            await wControls.write(JSON.stringify(fullProjectData.controls || [], null, " "));
-            await wControls.close();
-        }
-        if (state.timelineFileHandle) {
-            const wTimeline = await state.timelineFileHandle.createWritable();
-            await wTimeline.write(JSON.stringify(fullProjectData.timeline || [], null, " "));
-            await wTimeline.close();
-        }
-        if (state.styleFileHandle) {
-            const wStyle = await state.styleFileHandle.createWritable();
-            await wStyle.write(JSON.stringify(fullProjectData.style || [], null, " "));
-            await wStyle.close();
-            if (window.ReloadShield) window.ReloadShield.lockSave(8000);
-        }
+        if (window.ReloadShield) window.ReloadShield.lockSave(8000);
         if (window.StockCutDiskBridge && typeof window.StockCutDiskBridge.saveProject === 'function') {
             const ctx = state.projectContext || {};
             const diskSaved = await window.StockCutDiskBridge.saveProject({
                 name: state.sessionProjectName || ctx.name || 'Project',
                 rootPath: ctx.rootPath || '',
-                projectData: fullProjectData,
+                tabs: { ...tabTextBuffers },
                 lyricsTxt: state.ram ? state.ram.lyricsTxt : undefined,
                 playheadMs: typeof getAccurateTimeMs === 'function' ? getAccurateTimeMs() : 0
             });
@@ -570,13 +697,11 @@ const saveJsonDirectly = async (showNotification = true) => {
             }
         }
         if (typeof persistSessionProject === 'function') {
-            await persistSessionProject(state.sessionProjectName, state.ram.projectJson, state.ram.lyricsTxt, {
-                isJsonDirty: false
-            });
+            await persistSessionProject(state.sessionProjectName, state.ram.tabs, state.ram.lyricsTxt, { isDirty: false });
         }
         if (showNotification && UI.statusText) {
             const originalText = UI.statusText.innerText;
-            UI.statusText.innerText = `Đã lưu!`;
+            UI.statusText.innerText = 'Đã lưu!';
             UI.statusText.classList.add('is-success');
             setTimeout(() => {
                 UI.statusText.innerText = originalText;
@@ -584,11 +709,12 @@ const saveJsonDirectly = async (showNotification = true) => {
             }, 2000);
         }
     } catch (err) {
-        console.error(err);
-        alert("Lỗi: " + err.message);
+        console.error('[Editor] saveProjectDirectly error:', err);
+        alert('Lỗi: ' + err.message);
     }
 };
-window.saveJsonDirectly = saveJsonDirectly;
+window.saveProjectDirectly = saveProjectDirectly;
+
 const saveLyricsDirectly = async (showNotification = true) => {
     if (window.ReloadShield) window.ReloadShield.lockSave(8000);
     try {
@@ -613,13 +739,11 @@ const saveLyricsDirectly = async (showNotification = true) => {
             });
         }
         if (typeof persistSessionProject === 'function') {
-            await persistSessionProject(state.sessionProjectName, state.ram.projectJson, state.ram.lyricsTxt, {
-                isLyricsDirty: false
-            });
+            await persistSessionProject(state.sessionProjectName, state.ram.tabs, state.ram.lyricsTxt, { isLyricsDirty: false });
         }
         if (showNotification && UI.statusText) {
             const originalText = UI.statusText.innerText;
-            UI.statusText.innerText = `Đã lưu thay đổi vào lyrics.txt`;
+            UI.statusText.innerText = 'Đã lưu thay đổi vào lyrics.txt';
             UI.statusText.classList.add('is-success');
             setTimeout(() => {
                 UI.statusText.innerText = originalText;
@@ -627,10 +751,11 @@ const saveLyricsDirectly = async (showNotification = true) => {
             }, 2000);
         }
     } catch (err) {
-        console.error("Không thể lưu lyrics.txt:", err);
+        console.error('Không thể lưu lyrics.txt:', err);
     }
 };
 window.saveLyricsDirectly = saveLyricsDirectly;
+
 const setupLyricsEditorEvents = () => {
     const lyricsEl = document.getElementById('ai-lyrics-text');
     if (!lyricsEl || lyricsEl._hasRamListener) return;
@@ -640,16 +765,13 @@ const setupLyricsEditorEvents = () => {
         state.ram.isLyricsDirty = true;
         queueSessionSnapshotSave();
     });
-    // Giảm độ nhạy cuộn chuột (Mouse wheel dampening) cho vùng edit lyric.txt
     lyricsEl.addEventListener('wheel', (e) => {
         if (!e.deltaY) return;
         e.preventDefault();
-        // Hệ số giảm độ nhạy: 0.35 giúp cuộn chậm rãi, kiểm soát từng dòng lyric chính xác
-        const factor = 0.35;
         let delta = e.deltaY;
-        if (e.deltaMode === 1) delta *= 20; // DOM_DELTA_LINE
-        else if (e.deltaMode === 2) delta *= 200; // DOM_DELTA_PAGE
-        lyricsEl.scrollTop += delta * factor;
+        if (e.deltaMode === 1) delta *= 20;
+        else if (e.deltaMode === 2) delta *= 200;
+        lyricsEl.scrollTop += delta * 0.35;
     }, { passive: false });
 };
 if (document.readyState === 'loading') {
@@ -657,7 +779,7 @@ if (document.readyState === 'loading') {
 } else {
     setupLyricsEditorEvents();
 }
-// Bắt sự kiện Ctrl + S: Lưu thông minh theo ngữ cảnh (Lyrics hoặc JSON hoặc cả hai)
+
 window.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && (e.key === 's' || e.key === 'S')) {
         e.preventDefault();
@@ -666,16 +788,16 @@ window.addEventListener('keydown', (e) => {
         if (active && active === lyricsEl) {
             saveLyricsDirectly(true);
         } else if (active && active === UI.jsonEditor) {
-            saveJsonDirectly(true);
+            saveProjectDirectly(true);
         } else {
-            // Khi không focus cụ thể: lưu cả 2 nếu có file handle
-            saveJsonDirectly(true);
+            saveProjectDirectly(true);
             if (state.lyricsFileHandle || (state.ram && state.ram.isLyricsDirty)) saveLyricsDirectly(false);
         }
     }
 });
+
 // ============================================================================
-// TÌM KIẾM TỪ KHÓA TRONG JSON VÀ BÔI XANH TRỰC TIẾP (ZERO FOCUS STEAL)
+// SEARCH & JUMP (ZERO FOCUS STEAL)
 // ============================================================================
 let currentMatches = [];
 let currentMatchIndex = -1;
@@ -714,14 +836,13 @@ function jumpToMatch(startIdx, endIdx, shouldFocus = false) {
     }
     if (shouldFocus) editor.focus();
     editor.setSelectionRange(startIdx, endIdx);
-    const textBefore = editor.value.substring(0, startIdx);
-    const lineCount = textBefore.split('\n').length;
+    const lineCount = editor.value.substring(0, startIdx).split('\n').length;
     const computedLineHeight = parseFloat(window.getComputedStyle(editor).lineHeight) || 20;
     const visibleLines = Math.floor(editor.clientHeight / computedLineHeight) || 15;
-    const targetLine = Math.max(0, lineCount - Math.floor(visibleLines / 2));
-    editor.scrollTop = targetLine * computedLineHeight;
+    editor.scrollTop = Math.max(0, lineCount - Math.floor(visibleLines / 2)) * computedLineHeight;
 }
 window.jumpToJsonMatch = jumpToMatch;
+
 function searchKeyword(keyword, direction = 0, shouldFocus = false) {
     const editor = UI.jsonEditor;
     if (!editor) return;
@@ -730,13 +851,10 @@ function searchKeyword(keyword, direction = 0, shouldFocus = false) {
     if (currentMatches.length === 0) {
         currentMatchIndex = -1;
         updateSearchCountUI(lowerKeyword);
-        if (typeof window.renderHighlightedJson === 'function') {
-            window.renderHighlightedJson();
-        }
+        if (typeof window.renderHighlightedJson === 'function') window.renderHighlightedJson();
         return;
     }
     if (direction === 0) {
-        // Tìm mới: ưu tiên match sau con trỏ hiện tại hoặc match đầu tiên
         let curCursor = editor.selectionStart || 0;
         if (window.__jsonIdeController && typeof window.__jsonIdeController.viewOffsetToLogicalOffset === 'function') {
             curCursor = window.__jsonIdeController.viewOffsetToLogicalOffset(curCursor);
@@ -750,25 +868,17 @@ function searchKeyword(keyword, direction = 0, shouldFocus = false) {
         currentMatchIndex = (currentMatchIndex - 1 + currentMatches.length) % currentMatches.length;
     }
     updateSearchCountUI(lowerKeyword);
-    // Bôi xanh tất cả ký tự trùng và đánh dấu active
-    if (typeof window.renderHighlightedJson === 'function') {
-        window.renderHighlightedJson();
-    }
-    // Cuộn tới vị trí match hiện tại (tự động mở khối đang thu gọn nếu cần)
+    if (typeof window.renderHighlightedJson === 'function') window.renderHighlightedJson();
     const m = currentMatches[currentMatchIndex];
-    if (m) {
-        jumpToMatch(m.start, m.end, shouldFocus);
-    }
+    if (m) jumpToMatch(m.start, m.end, shouldFocus);
 }
 window.searchKeyword = searchKeyword;
-// Gắn sự kiện ô tìm kiếm
+
 const searchInput = UI.jsonSearchInput || document.getElementById('json-search-input');
 const prevBtn = UI.jsonSearchPrevBtn || document.getElementById('json-search-prev-btn');
 const nextBtn = UI.jsonSearchNextBtn || document.getElementById('json-search-next-btn');
 if (searchInput) {
-    searchInput.addEventListener('input', () => {
-        searchKeyword(searchInput.value, 0, false);
-    });
+    searchInput.addEventListener('input', () => searchKeyword(searchInput.value, 0, false));
     searchInput.addEventListener('keydown', (e) => {
         if (e.key === 'Enter') {
             e.preventDefault();
@@ -780,32 +890,17 @@ if (searchInput) {
         }
     });
 }
-if (prevBtn) {
-    prevBtn.addEventListener('click', () => {
-        searchKeyword(searchInput ? searchInput.value : '', -1, false);
-    });
-}
-if (nextBtn) {
-    nextBtn.addEventListener('click', () => {
-        searchKeyword(searchInput ? searchInput.value : '', 1, false);
-    });
-}
-// Phím tắt Ctrl + F / Cmd + F để focus nhanh vào ô tìm kiếm
+if (prevBtn) prevBtn.addEventListener('click', () => searchKeyword(searchInput ? searchInput.value : '', -1, false));
+if (nextBtn) nextBtn.addEventListener('click', () => searchKeyword(searchInput ? searchInput.value : '', 1, false));
 window.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && (e.key === 'f' || e.key === 'F')) {
         e.preventDefault();
-        if (searchInput) {
-            searchInput.focus();
-            searchInput.select();
-        }
+        if (searchInput) { searchInput.focus(); searchInput.select(); }
     }
 });
+
 // ============================================================================
-// IDE 3-COLUMN CODE EDITOR ENGINE
-//   Col 1: Line Numbers Gutter (44px fixed)
-//   Col 2: Code Folding Gutter (20px fixed)
-//   Col 3: Syntax Highlighted Backdrop + Interactive Textarea (1fr)
-//   Model-View projection preserves 100% full logical JSON even while folded.
+// IDE 3-COLUMN CODE VIEWPORT (Line Numbers + Code Folding + C++ O(Delta) Backdrop + Minimap)
 // ============================================================================
 (() => {
     const editor = (window.UI && UI.jsonEditor) || document.getElementById('json-editor');
@@ -890,59 +985,63 @@ window.addEventListener('keydown', (e) => {
 
     const valueDescriptor = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
     const getRawDomValue = () => (valueDescriptor && valueDescriptor.get ? valueDescriptor.get.call(editor) : '');
-    const setRawDomValue = (v) => {
-        if (valueDescriptor && valueDescriptor.set) valueDescriptor.set.call(editor, v);
-    };
+    const setRawDomValue = (v) => { if (valueDescriptor && valueDescriptor.set) valueDescriptor.set.call(editor, v); };
 
-    // Model-View State
     let logicalText = getRawDomValue() || '';
     let logicalLines = logicalText.split('\n');
-    let foldMap = new Map();       // startLine (0-based) -> endLine (0-based)
-    let visibleRows = [];          // [{ logicalLine, text, isFoldable, isCollapsed, hiddenLines, foldEnd, logicalCharStart, viewCharStart }]
+    let foldMap = new Map();
+    let visibleRows = [];
     let lastProjectedViewText = logicalText;
     let activeVisibleLine = -1;
 
     function getActiveFoldedSet() {
-        if (!tabFoldedStarts[currentJsonTab]) {
-            tabFoldedStarts[currentJsonTab] = new Set();
-        }
-        return tabFoldedStarts[currentJsonTab];
+        if (!tabFoldedStarts[currentCodeTab]) tabFoldedStarts[currentCodeTab] = new Set();
+        return tabFoldedStarts[currentCodeTab];
     }
 
-    // Fast O(N) JSON-aware bracket matcher to discover foldable multiline blocks
+    // Multi-language fold range discovery ({...} for CSS/JS/GLSL + <tag>...</tag> for HTML)
     function computeFoldRanges(lines) {
         const map = new Map();
+        const isHtmlTab = (currentCodeTab === 'config' || currentCodeTab === 'timeline');
         const stack = [];
         for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
             const line = lines[lineIdx];
-            let inStr = false;
-            let escaped = false;
+            if (isHtmlTab) {
+                const openM = line.match(/<([a-zA-Z][\w-]*)(?:\s[^>]*)?>\s*$/);
+                const closeM = line.match(/^\s*<\/([a-zA-Z][\w-]*)\s*>/);
+                if (openM && !line.includes('/>') && !new RegExp(`</${openM[1]}\\s*>`, 'i').test(line)) {
+                    stack.push({ line: lineIdx, key: openM[1].toLowerCase() });
+                } else if (closeM) {
+                    const ck = closeM[1].toLowerCase();
+                    for (let s = stack.length - 1; s >= 0; s--) {
+                        if (stack[s].key === ck) {
+                            if (lineIdx - stack[s].line >= 2) map.set(stack[s].line, lineIdx);
+                            stack.length = s;
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+            let inStr = '';
+            let esc = false;
             for (let c = 0; c < line.length; c++) {
                 const ch = line[c];
                 if (inStr) {
-                    if (escaped) {
-                        escaped = false;
-                    } else if (ch === '\\') {
-                        escaped = true;
-                    } else if (ch === '"') {
-                        inStr = false;
-                    }
+                    if (esc) esc = false;
+                    else if (ch === '\\') esc = true;
+                    else if (ch === inStr) inStr = '';
                     continue;
                 }
-                if (ch === '"') {
-                    inStr = true;
-                } else if (ch === '{' || ch === '[') {
-                    stack.push({ line: lineIdx, ch });
-                } else if (ch === '}' || ch === ']') {
+                if (ch === '"' || ch === "'" || ch === '`') inStr = ch;
+                else if (ch === '/' && line[c + 1] === '/') break;
+                else if (ch === '{' || ch === '[') stack.push({ line: lineIdx, key: ch });
+                else if (ch === '}' || ch === ']') {
                     const expected = ch === '}' ? '{' : '[';
                     for (let s = stack.length - 1; s >= 0; s--) {
-                        if (stack[s].ch === expected) {
-                            const opened = stack[s];
+                        if (stack[s].key === expected) {
+                            if (lineIdx - stack[s].line >= 2) map.set(stack[s].line, lineIdx);
                             stack.length = s;
-                            // Chỉ tạo nút thu gọn cho khối có ít nhất 1 dòng nội dung ở giữa (giống VS Code)
-                            if (lineIdx - opened.line >= 2) {
-                                map.set(opened.line, lineIdx);
-                            }
                             break;
                         }
                     }
@@ -956,20 +1055,15 @@ window.addEventListener('keydown', (e) => {
         logicalLines = logicalText.split('\n');
         foldMap = computeFoldRanges(logicalLines);
         const foldedSet = getActiveFoldedSet();
-        // Loại bỏ các chỉ mục fold không còn hợp lệ sau khi chỉnh sửa
         for (const startLine of Array.from(foldedSet)) {
-            if (!foldMap.has(startLine)) {
-                foldedSet.delete(startLine);
-            }
+            if (!foldMap.has(startLine)) foldedSet.delete(startLine);
         }
-        // Tính trước vị trí ký tự bắt đầu của từng dòng trong logicalText
         const logicalStarts = new Array(logicalLines.length);
         let charAcc = 0;
         for (let i = 0; i < logicalLines.length; i++) {
             logicalStarts[i] = charAcc;
             charAcc += logicalLines[i].length + 1;
         }
-
         const rows = [];
         let viewCharAcc = 0;
         for (let i = 0; i < logicalLines.length; i++) {
@@ -979,28 +1073,17 @@ window.addEventListener('keydown', (e) => {
             const text = logicalLines[i];
             if (isCollapsed && foldEnd > i + 1) {
                 rows.push({
-                    logicalLine: i,
-                    text,
-                    isFoldable: true,
-                    isCollapsed: true,
-                    hiddenLines: logicalLines.slice(i + 1, foldEnd),
-                    foldEnd,
-                    logicalCharStart: logicalStarts[i],
-                    viewCharStart: viewCharAcc
+                    logicalLine: i, text, isFoldable: true, isCollapsed: true,
+                    hiddenLines: logicalLines.slice(i + 1, foldEnd), foldEnd,
+                    logicalCharStart: logicalStarts[i], viewCharStart: viewCharAcc
                 });
                 viewCharAcc += text.length + 1;
-                // Ẩn các dòng nằm giữa (i+1 .. foldEnd-1), giữ nguyên dòng đóng ngoặc foldEnd giống VS Code
                 i = foldEnd - 1;
             } else {
                 rows.push({
-                    logicalLine: i,
-                    text,
-                    isFoldable,
-                    isCollapsed: false,
-                    hiddenLines: null,
-                    foldEnd,
-                    logicalCharStart: logicalStarts[i],
-                    viewCharStart: viewCharAcc
+                    logicalLine: i, text, isFoldable, isCollapsed: false,
+                    hiddenLines: null, foldEnd,
+                    logicalCharStart: logicalStarts[i], viewCharStart: viewCharAcc
                 });
                 viewCharAcc += text.length + 1;
             }
@@ -1009,119 +1092,64 @@ window.addEventListener('keydown', (e) => {
         return rows.map(r => r.text).join('\n');
     }
 
-    // Hợp nhất chỉnh sửa trên DOM textarea (view) ngược về logicalText (model) mà không làm mất khối đang thu gọn
     function reconcileViewEditToModel() {
         const raw = getRawDomValue();
         if (raw === lastProjectedViewText) return false;
         const foldedSet = getActiveFoldedSet();
         if (foldedSet.size === 0 || visibleRows.length === 0) {
             logicalText = raw;
-            const projected = buildProjection();
-            lastProjectedViewText = projected;
+            lastProjectedViewText = buildProjection();
             return true;
         }
-
         const oldVLines = visibleRows.map(r => r.text);
         const newVLines = raw.split('\n');
-        const oldLen = oldVLines.length;
-        const newLen = newVLines.length;
-
         let prefix = 0;
-        const minLen = Math.min(oldLen, newLen);
-        while (prefix < minLen && oldVLines[prefix] === newVLines[prefix]) {
-            prefix++;
-        }
+        const minLen = Math.min(oldVLines.length, newVLines.length);
+        while (prefix < minLen && oldVLines[prefix] === newVLines[prefix]) prefix++;
         let suffix = 0;
-        while (
-            suffix < (minLen - prefix) &&
-            oldVLines[oldLen - 1 - suffix] === newVLines[newLen - 1 - suffix]
-        ) {
-            suffix++;
-        }
-
+        while (suffix < (minLen - prefix) && oldVLines[oldVLines.length - 1 - suffix] === newVLines[newVLines.length - 1 - suffix]) suffix++;
         const newLogicalLines = [];
         const nextFoldedSet = new Set();
         let needsDomReproject = false;
-
-        // 1. Giữ nguyên phần prefix cùng các khối đang thu gọn
         for (let v = 0; v < prefix; v++) {
             const row = visibleRows[v];
             newLogicalLines.push(row.text);
             if (row.hiddenLines) {
                 nextFoldedSet.add(newLogicalLines.length - 1);
-                for (let k = 0; k < row.hiddenLines.length; k++) {
-                    newLogicalLines.push(row.hiddenLines[k]);
-                }
+                for (let k = 0; k < row.hiddenLines.length; k++) newLogicalLines.push(row.hiddenLines[k]);
             }
         }
-
-        // 2. Vùng thay đổi ở giữa
-        const oldMidStart = prefix;
-        const oldMidEnd = oldLen - suffix;
-        const newMidStart = prefix;
-        const newMidEnd = newLen - suffix;
-
-        if (
-            oldMidEnd - oldMidStart === 1 &&
-            newMidEnd - newMidStart === 1 &&
-            visibleRows[oldMidStart] &&
-            visibleRows[oldMidStart].hiddenLines
-        ) {
-            const editedHeader = newVLines[newMidStart];
-            const hidden = visibleRows[oldMidStart].hiddenLines;
-            newLogicalLines.push(editedHeader);
-            if (/[{\[]/.test(editedHeader)) {
-                nextFoldedSet.add(newLogicalLines.length - 1);
-            } else {
+        const oldMidEnd = oldVLines.length - suffix;
+        const newMidEnd = newVLines.length - suffix;
+        const preservedHidden = [];
+        for (let v = prefix; v < oldMidEnd; v++) {
+            if (visibleRows[v] && visibleRows[v].hiddenLines) {
+                preservedHidden.push(...visibleRows[v].hiddenLines);
                 needsDomReproject = true;
             }
-            for (let k = 0; k < hidden.length; k++) {
-                newLogicalLines.push(hidden[k]);
-            }
-        } else {
-            const preservedHidden = [];
-            for (let v = oldMidStart; v < oldMidEnd; v++) {
-                if (visibleRows[v] && visibleRows[v].hiddenLines) {
-                    preservedHidden.push(...visibleRows[v].hiddenLines);
-                    needsDomReproject = true;
-                }
-            }
-            for (let v = newMidStart; v < newMidEnd; v++) {
-                newLogicalLines.push(newVLines[v]);
-            }
-            for (let k = 0; k < preservedHidden.length; k++) {
-                newLogicalLines.push(preservedHidden[k]);
-            }
         }
-
-        // 3. Giữ nguyên phần suffix cùng các khối đang thu gọn (tự dịch chuyển chỉ số dòng)
-        for (let v = oldLen - suffix; v < oldLen; v++) {
+        for (let v = prefix; v < newMidEnd; v++) newLogicalLines.push(newVLines[v]);
+        for (let k = 0; k < preservedHidden.length; k++) newLogicalLines.push(preservedHidden[k]);
+        for (let v = oldVLines.length - suffix; v < oldVLines.length; v++) {
             const row = visibleRows[v];
             newLogicalLines.push(row.text);
             if (row.hiddenLines) {
                 nextFoldedSet.add(newLogicalLines.length - 1);
-                for (let k = 0; k < row.hiddenLines.length; k++) {
-                    newLogicalLines.push(row.hiddenLines[k]);
-                }
+                for (let k = 0; k < row.hiddenLines.length; k++) newLogicalLines.push(row.hiddenLines[k]);
             }
         }
-
         logicalText = newLogicalLines.join('\n');
         foldedSet.clear();
         for (const s of nextFoldedSet) foldedSet.add(s);
-
         const prevCaretStart = editor.selectionStart;
         const prevCaretEnd = editor.selectionEnd;
         const prevScrollTop = editor.scrollTop;
         const prevScrollLeft = editor.scrollLeft;
-
         const projected = buildProjection();
         if (needsDomReproject || projected !== raw) {
             setRawDomValue(projected);
             lastProjectedViewText = projected;
-            const clampStart = Math.min(prevCaretStart, projected.length);
-            const clampEnd = Math.min(prevCaretEnd, projected.length);
-            editor.setSelectionRange(clampStart, clampEnd);
+            editor.setSelectionRange(Math.min(prevCaretStart, projected.length), Math.min(prevCaretEnd, projected.length));
             editor.scrollTop = prevScrollTop;
             editor.scrollLeft = prevScrollLeft;
         } else {
@@ -1130,57 +1158,18 @@ window.addEventListener('keydown', (e) => {
         return true;
     }
 
-    const escapeHtml = (text) => text
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;');
-    const tokenPattern = /"(?:\\.|[^"\\])*"(?=\s*:)?|\b(?:true|false|null)\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|[{}\[\]]/g;
-    const colorPattern = /^(?:#[0-9a-f]{3,8}|0x[0-9a-f]{6,8}|rgba?\([^)]*\)|hsla?\([^)]*\))$/i;
-
-    function tokenClass(token, isKey, before) {
-        if (isKey) {
-            if (token === '"config"') return 'hl-root-config';
-            if (token === '"controls"') return 'hl-root-controls';
-            if (token === '"timeline"') return 'hl-root-timeline';
-            return 'hl-key';
-        }
-
-        // Booleans & Null
-        if (token === 'true') return 'hl-bool hl-bool-true';
-        if (token === 'false') return 'hl-bool hl-bool-false';
-        if (token === 'null') return 'hl-null';
-
-        // Numbers (numeric tokens without quotes: 0, 1, 700, -50, 12.5)
-        if (!token.startsWith('"')) {
-            return 'hl-number';
-        }
-
-        // Color values
-        try {
-            const parsed = JSON.parse(token);
-            if (colorPattern.test(parsed)) return 'hl-color';
-        } catch (_) {}
-
-        return 'hl-string';
-    }
-
-    // O(log n): tìm kiếm nhị phân trên mảng visibleRows (viewCharStart tăng dần),
-    // thay vì duyệt từng ký tự từ đầu file để đếm '\n' (O(n), chậm dần theo độ dài file).
     function computeActiveVisibleLine() {
         const pos = editor.selectionStart || 0;
-        const rows = visibleRows;
-        const n = rows.length;
+        const n = visibleRows.length;
         if (n === 0) return 0;
-        let lo = 0;
-        let hi = n - 1;
+        let lo = 0, hi = n - 1;
         while (lo < hi) {
             const mid = (lo + hi + 1) >> 1;
-            if (rows[mid].viewCharStart <= pos) lo = mid;
+            if (visibleRows[mid].viewCharStart <= pos) lo = mid;
             else hi = mid - 1;
         }
         return lo;
     }
-
     function updateActiveLineHighlight() {
         const nextActive = computeActiveVisibleLine();
         if (nextActive === activeVisibleLine) return;
@@ -1190,8 +1179,6 @@ window.addEventListener('keydown', (e) => {
         if (nextEl) nextEl.classList.add('is-active');
         activeVisibleLine = nextActive;
     }
-
-    // Gộp mọi tín hiệu đổi caret vào đúng 1 lần cập nhật / frame (không chạy dồn nhiều lần)
     let activeLineRafId = 0;
     function scheduleActiveLineHighlight() {
         if (activeLineRafId) return;
@@ -1200,7 +1187,6 @@ window.addEventListener('keydown', (e) => {
             updateActiveLineHighlight();
         });
     }
-
     function syncScrollAll() {
         const st = editor.scrollTop;
         const sl = editor.scrollLeft;
@@ -1210,138 +1196,57 @@ window.addEventListener('keydown', (e) => {
         requestMinimapRender();
     }
 
-    function renderHighlightedJson() {
+    function applySearchMarkToLine(lineText, logicalLineStart, kw) {
+        const sliceEnd = logicalLineStart + lineText.length;
+        let out = '';
+        let pos = logicalLineStart;
+        for (let i = 0; i < currentMatches.length; i++) {
+            const m = currentMatches[i];
+            if (m.end <= logicalLineStart) continue;
+            if (m.start >= sliceEnd) break;
+            const mStart = Math.max(pos, m.start);
+            const mEnd = Math.min(sliceEnd, m.end);
+            if (mStart > pos) out += escapeCodeHtml(logicalText.slice(pos, mStart));
+            const isActive = (i === currentMatchIndex);
+            out += `<mark class="json-match-hl${isActive ? ' active' : ''}">${escapeCodeHtml(logicalText.slice(mStart, mEnd))}</mark>`;
+            pos = mEnd;
+        }
+        if (pos < sliceEnd) out += escapeCodeHtml(logicalText.slice(pos, sliceEnd));
+        return out;
+    }
+
+    function renderHighlightedCode() {
         reconcileViewEditToModel();
         if (visibleRows.length === 0) {
             const projected = buildProjection();
-            if (getRawDomValue() !== projected) {
-                setRawDomValue(projected);
-            }
+            if (getRawDomValue() !== projected) setRawDomValue(projected);
             lastProjectedViewText = projected;
         }
-
-        const text = logicalText;
         const sInput = UI.jsonSearchInput || document.getElementById('json-search-input');
         const kw = (sInput && sInput.value) ? sInput.value.toLowerCase().trim() : '';
-
         if (kw) {
-            currentMatches = [];
-            let p = 0;
-            const lower = text.toLowerCase();
-            while ((p = lower.indexOf(kw, p)) !== -1) {
-                currentMatches.push({ start: p, end: p + kw.length });
-                p += kw.length;
-            }
+            currentMatches = computeSearchMatches(kw);
         } else {
             currentMatches = [];
         }
-
-        function renderTextWithMatches(rawSlice, logicalSliceStart, tokenCls, tokenColor) {
-            if (!kw || currentMatches.length === 0) {
-                const escaped = escapeHtml(rawSlice);
-                if (tokenColor) return `<span class="${tokenCls}" style="--json-token-color:${tokenColor}">${escaped}</span>`;
-                if (tokenCls) return `<span class="${tokenCls}">${escaped}</span>`;
-                return escaped;
+        // Ensure per-line cache matches current logical line count (O(1) when synced via applyDelta!)
+        let cache = tabLineHtmlCache[currentCodeTab];
+        if (!cache || cache.length !== logicalLines.length) {
+            cache = new Array(logicalLines.length);
+            for (let i = 0; i < logicalLines.length; i++) {
+                cache[i] = highlightSingleLineFromCxx(currentCodeTab, i, logicalLines[i]);
             }
-            const sliceEnd = logicalSliceStart + rawSlice.length;
-            let out = '';
-            let pos = logicalSliceStart;
-            for (let i = 0; i < currentMatches.length; i++) {
-                const m = currentMatches[i];
-                if (m.end <= logicalSliceStart) continue;
-                if (m.start >= sliceEnd) break;
-                const mStart = Math.max(pos, m.start);
-                const mEnd = Math.min(sliceEnd, m.end);
-                if (mStart > pos) {
-                    const before = escapeHtml(text.slice(pos, mStart));
-                    out += tokenColor
-                        ? `<span class="${tokenCls}" style="--json-token-color:${tokenColor}">${before}</span>`
-                        : (tokenCls ? `<span class="${tokenCls}">${before}</span>` : before);
-                }
-                const matchText = escapeHtml(text.slice(mStart, mEnd));
-                const isActive = (i === currentMatchIndex);
-                const markHtml = `<mark class="json-match-hl${isActive ? ' active' : ''}">${matchText}</mark>`;
-                out += tokenColor
-                    ? `<span class="${tokenCls}" style="--json-token-color:${tokenColor}">${markHtml}</span>`
-                    : (tokenCls ? `<span class="${tokenCls}">${markHtml}</span>` : markHtml);
-                pos = mEnd;
-            }
-            if (pos < sliceEnd) {
-                const remaining = escapeHtml(text.slice(pos, sliceEnd));
-                out += tokenColor
-                    ? `<span class="${tokenCls}" style="--json-token-color:${tokenColor}">${remaining}</span>`
-                    : (tokenCls ? `<span class="${tokenCls}">${remaining}</span>` : remaining);
-            }
-            return out;
+            tabLineHtmlCache[currentCodeTab] = cache;
         }
-
-        function highlightLine(lineText, logicalLineStart) {
-            let cursor = 0;
-            let out = '';
-            tokenPattern.lastIndex = 0;
-            let match;
-            while ((match = tokenPattern.exec(lineText)) !== null) {
-                if (match.index > cursor) {
-                    out += renderTextWithMatches(
-                        lineText.slice(cursor, match.index),
-                        logicalLineStart + cursor,
-                        '',
-                        null
-                    );
-                }
-                const token = match[0];
-                let cls = '';
-                if (token === '{' || token === '[') {
-                    const d = bracketDepth++;
-                    cls = `hl-bracket hl-bracket-${d % 3}`;
-                } else if (token === '}' || token === ']') {
-                    bracketDepth = Math.max(0, bracketDepth - 1);
-                    cls = `hl-bracket hl-bracket-${bracketDepth % 3}`;
-                } else {
-                    const isKey = /^\s*:/.test(lineText.slice(match.index + token.length));
-                    cls = tokenClass(token, isKey, lineText.slice(0, match.index));
-                }
-
-                let color = null;
-                if (cls === 'hl-color') {
-                    try {
-                        const parsedVal = JSON.parse(token);
-                        if (colorPattern.test(parsedVal)) {
-                            color = parsedVal;
-                            if (/^0x/i.test(color)) {
-                                const hex = color.slice(2);
-                                color = `#${hex.length === 8 ? hex.slice(2) : hex}`;
-                            }
-                        }
-                    } catch (e) {}
-                }
-                out += renderTextWithMatches(token, logicalLineStart + match.index, cls, color);
-                cursor = match.index + token.length;
-            }
-            if (cursor < lineText.length) {
-                out += renderTextWithMatches(
-                    lineText.slice(cursor),
-                    logicalLineStart + cursor,
-                    '',
-                    null
-                );
-            }
-            return out;
-        }
-
         const curActive = computeActiveVisibleLine();
         activeVisibleLine = curActive;
-
-        let codeHtmlParts = new Array(visibleRows.length);
-        let linesHtmlParts = new Array(visibleRows.length);
-        let foldsHtmlParts = new Array(visibleRows.length);
-
-        let bracketDepth = 0;
+        const codeHtmlParts = new Array(visibleRows.length);
+        const linesHtmlParts = new Array(visibleRows.length);
+        const foldsHtmlParts = new Array(visibleRows.length);
         for (let vIdx = 0; vIdx < visibleRows.length; vIdx++) {
             const row = visibleRows[vIdx];
             const activeCls = vIdx === curActive ? ' is-active' : '';
             linesHtmlParts[vIdx] = `<div class="json-ln-row${activeCls}" data-vline="${vIdx}">${row.logicalLine + 1}</div>`;
-
             if (row.isFoldable) {
                 const collapsedCls = row.isCollapsed ? ' is-collapsed' : '';
                 const label = row.isCollapsed ? 'Expand' : 'Collapse';
@@ -1349,21 +1254,19 @@ window.addEventListener('keydown', (e) => {
             } else {
                 foldsHtmlParts[vIdx] = `<div class="json-fold-row"></div>`;
             }
-
-            let lineHtml = highlightLine(row.text, row.logicalCharStart);
-            if (row.isCollapsed) {
-                lineHtml += `<span class="json-fold-ellipsis"> ...</span>`;
-            }
+            let lineHtml = (kw && currentMatches.length > 0 && row.text.toLowerCase().includes(kw))
+                ? applySearchMarkToLine(row.text, row.logicalCharStart, kw)
+                : (cache[row.logicalLine] !== undefined ? cache[row.logicalLine] : escapeCodeHtml(row.text));
+            if (row.isCollapsed) lineHtml += `<span class="json-fold-ellipsis"> ...</span>`;
             codeHtmlParts[vIdx] = lineHtml;
         }
-
         linesTrack.innerHTML = linesHtmlParts.join('');
         foldsTrack.innerHTML = foldsHtmlParts.join('');
         backdrop.innerHTML = `${codeHtmlParts.join('\n')}\n`;
         syncScrollAll();
         requestMinimapRender();
     }
-    window.renderHighlightedJson = renderHighlightedJson;
+    window.renderHighlightedJson = renderHighlightedCode;
 
     function applyProjectionAndRender(preserveScroll = true) {
         const prevScrollTop = editor.scrollTop;
@@ -1371,7 +1274,7 @@ window.addEventListener('keydown', (e) => {
         const projected = buildProjection();
         setRawDomValue(projected);
         lastProjectedViewText = projected;
-        renderHighlightedJson();
+        renderHighlightedCode();
         if (preserveScroll) {
             editor.scrollTop = prevScrollTop;
             editor.scrollLeft = prevScrollLeft;
@@ -1379,14 +1282,10 @@ window.addEventListener('keydown', (e) => {
         syncScrollAll();
     }
 
-    // --- VS Code Style Interactive Minimap (Scrolling & True Viewport Sync) ---
+    // Minimap
     const MINIMAP_LINE_H = 2.0;
-    const MINIMAP_CHAR_W = 1.0;
-    const EDITOR_LINE_H = 20;      // khớp line-height: 20px của .json-hl-textarea
-    const EDITOR_PAD_TOP = 15;     // khớp padding-top: 15px
-
-    // Ánh xạ tuyến tính: 1px editor = k px minimap. Slider luôn = viewport * k,
-    // và khi editor cuộn tới đáy (ratio = 1) thì slider chạm đúng đáy nội dung minimap.
+    const EDITOR_LINE_H = 20;
+    const EDITOR_PAD_TOP = 15;
     function getMinimapGeometry(h) {
         const k = MINIMAP_LINE_H / EDITOR_LINE_H;
         const scrollH = Math.max(1, editor.scrollHeight);
@@ -1398,58 +1297,36 @@ window.addEventListener('keydown', (e) => {
         const sliderH = Math.min(visibleH, Math.max(8, clientH * k));
         const sliderTravel = Math.max(0, visibleH - sliderH);
         const minimapScrollY = contentH > h ? ratio * (contentH - h) : 0;
-        return {
-            k,
-            topPad: EDITOR_PAD_TOP * k,
-            maxScroll,
-            sliderH,
-            sliderTravel,
-            sliderVisualTop: ratio * sliderTravel,
-            minimapScrollY
-        };
+        return { k, topPad: EDITOR_PAD_TOP * k, maxScroll, sliderH, sliderTravel, sliderVisualTop: ratio * sliderTravel, minimapScrollY };
     }
-
     let minimapRafId = null;
     function requestMinimapRender() {
         if (minimapRafId) cancelAnimationFrame(minimapRafId);
         minimapRafId = requestAnimationFrame(renderMinimap);
     }
-
     function renderMinimap() {
         minimapRafId = null;
         if (!minimapCanvas || !minimapCol || !minimapCtx) return;
         const rect = minimapCol.getBoundingClientRect();
-        const w = rect.width;
-        const h = rect.height;
+        const w = rect.width, h = rect.height;
         if (w <= 0 || h <= 0) return;
-
         const dpr = window.devicePixelRatio || 1;
-        const targetW = Math.round(w * dpr);
-        const targetH = Math.round(h * dpr);
+        const targetW = Math.round(w * dpr), targetH = Math.round(h * dpr);
         if (minimapCanvas.width !== targetW || minimapCanvas.height !== targetH) {
             minimapCanvas.width = targetW;
             minimapCanvas.height = targetH;
         }
-
         minimapCtx.save();
         minimapCtx.scale(dpr, dpr);
-
-        // Nền minimap đồng bộ đúng màu nền editor (đọc từ wrapper thay vì hard-code)
         minimapCtx.fillStyle = getComputedStyle(wrapper).backgroundColor || '#141418';
         minimapCtx.fillRect(0, 0, w, h);
-
-        const rows = visibleRows;
-        const numRows = rows.length;
+        const numRows = visibleRows.length;
         if (numRows === 0) {
             minimapCtx.restore();
             if (minimapSlider) minimapSlider.style.display = 'none';
             return;
         }
-
-        // Hình học minimap: ánh xạ TUYẾN TÍNH toàn bộ không gian cuộn của editor sang minimap
         const geo = getMinimapGeometry(h);
-        const { k, topPad, minimapScrollY } = geo;
-
         if (editor.scrollHeight <= editor.clientHeight) {
             minimapSlider.style.display = 'none';
         } else {
@@ -1457,127 +1334,62 @@ window.addEventListener('keydown', (e) => {
             minimapSlider.style.height = `${geo.sliderH}px`;
             minimapSlider.style.top = `${geo.sliderVisualTop}px`;
         }
-
-        const lineStep = MINIMAP_LINE_H;
-
-        // Find visible line slice for minimap
-        const startLineIdx = Math.max(0, Math.floor((minimapScrollY - topPad) / lineStep));
-        const endLineIdx = Math.min(numRows, Math.ceil((minimapScrollY + h) / lineStep) + 1);
-
-        // Pre-scan bracket depth up to startLineIdx for 100% accurate rainbow coloring
-        let depth = 0;
-        for (let i = 0; i < startLineIdx; i++) {
-            const t = rows[i].text;
-            for (let j = 0; j < t.length; j++) {
-                const code = t.charCodeAt(j);
-                if (code === 123 || code === 91) depth++;
-                else if (code === 125 || code === 93) depth = Math.max(0, depth - 1);
-            }
-        }
-
-        // Draw visible lines with accurate code reflection
+        const startLineIdx = Math.max(0, Math.floor((geo.minimapScrollY - geo.topPad) / MINIMAP_LINE_H));
+        const endLineIdx = Math.min(numRows, Math.ceil((geo.minimapScrollY + h) / MINIMAP_LINE_H) + 1);
         for (let i = startLineIdx; i < endLineIdx; i++) {
-            const text = rows[i].text;
-            const y = (topPad + i * lineStep) - minimapScrollY;
+            const text = visibleRows[i].text;
+            const y = (geo.topPad + i * MINIMAP_LINE_H) - geo.minimapScrollY;
             if (y + MINIMAP_LINE_H < 0 || y > h) continue;
-
             let indent = 0;
             while (indent < text.length && (text.charCodeAt(indent) === 32 || text.charCodeAt(indent) === 9)) {
                 indent += (text.charCodeAt(indent) === 9 ? 4 : 1);
             }
-
-            let x = 4 + indent * MINIMAP_CHAR_W;
-            tokenPattern.lastIndex = 0;
-            let m;
-            while ((m = tokenPattern.exec(text)) !== null) {
-                const tok = m[0];
-                if (tok === '{' || tok === '[' || tok === '}' || tok === ']') {
-                    const bracketColor = (depth % 3 === 0) ? '#ffd700' : (depth % 3 === 1 ? '#ff79c6' : '#79c0ff');
-                    if (tok === '{' || tok === '[') depth++;
-                    else depth = Math.max(0, depth - 1);
-                    minimapCtx.fillStyle = bracketColor;
-                    minimapCtx.fillRect(x, y, 2.0, 1.4);
-                    x += 3.0;
-                } else {
-                    const isKey = /^\s*:/.test(text.slice(m.index + tok.length));
-                    let color = '#7ee787';
-                    if (!isKey) {
-                        if (tok.startsWith('"')) color = '#a5d6ff';
-                        else if (tok === 'true' || tok === 'false' || tok === 'null') color = '#569cd6';
-                        else color = '#79c0ff';
-                    }
-                    minimapCtx.fillStyle = color;
-                    const tokW = Math.max(2, Math.min(w - x - 4, tok.length * MINIMAP_CHAR_W));
-                    if (tokW > 0) {
-                        minimapCtx.fillRect(x, y, tokW, 1.4);
-                        x += tokW + 1.5;
-                    }
-                }
-                if (x >= w - 4) break;
-            }
+            const trimmed = text.trim();
+            if (!trimmed) continue;
+            const x = 4 + Math.min(indent, 24);
+            const barW = Math.max(2, Math.min(w - x - 4, trimmed.length));
+            minimapCtx.fillStyle = trimmed.startsWith('<!--') || trimmed.startsWith('//') || trimmed.startsWith('/*')
+                ? '#545464'
+                : (trimmed.startsWith('<') ? '#7ee787' : '#9ca3af');
+            minimapCtx.fillRect(x, y, barW, 1.4);
         }
-
-        // Draw search highlights on minimap right edge (like VS Code)
         if (currentMatches && currentMatches.length > 0) {
             minimapCtx.fillStyle = '#f2cc60';
             for (let m = 0; m < currentMatches.length; m++) {
                 const mPos = currentMatches[m].start;
                 let rIdx = 0;
                 for (let r = 0; r < numRows; r++) {
-                    if (rows[r].logicalCharStart <= mPos) rIdx = r;
+                    if (visibleRows[r].logicalCharStart <= mPos) rIdx = r;
                     else break;
                 }
-                const my = (topPad + rIdx * lineStep) - minimapScrollY;
-                if (my >= 0 && my <= h) {
-                    minimapCtx.fillRect(w - 5, my, 4, Math.max(2, MINIMAP_LINE_H));
-                }
+                const my = (geo.topPad + rIdx * MINIMAP_LINE_H) - geo.minimapScrollY;
+                if (my >= 0 && my <= h) minimapCtx.fillRect(w - 5, my, 4, Math.max(2, MINIMAP_LINE_H));
             }
         }
-
         minimapCtx.restore();
     }
 
-    let isDraggingMinimap = false;
-    let dragStartY = 0;
-    let dragStartScrollTop = 0;
-
+    let isDraggingMinimap = false, dragStartY = 0, dragStartScrollTop = 0;
     minimapCol.addEventListener('mousedown', (e) => {
         const rect = minimapCol.getBoundingClientRect();
-        const clickY = e.clientY - rect.top;
-
-        if (e.target === minimapSlider) {
-            isDraggingMinimap = true;
-            dragStartY = e.clientY;
-            dragStartScrollTop = editor.scrollTop;
-            minimapCol.classList.add('is-dragging');
-            minimapSlider.classList.add('is-dragging');
-            e.preventDefault();
-            return;
+        if (e.target !== minimapSlider) {
+            const geo = getMinimapGeometry(rect.height);
+            const editorY = (e.clientY - rect.top + geo.minimapScrollY) / geo.k;
+            editor.scrollTop = Math.max(0, Math.min(geo.maxScroll, editorY - editor.clientHeight / 2));
         }
-
-        // Clicking on canvas jumps to position, centering the clicked point in the viewport
-        const geo = getMinimapGeometry(rect.height);
-        const editorY = (clickY + geo.minimapScrollY) / geo.k;
-        editor.scrollTop = Math.max(0, Math.min(geo.maxScroll, editorY - editor.clientHeight / 2));
-
-        // Start drag immediately from clicked position
         isDraggingMinimap = true;
         dragStartY = e.clientY;
         dragStartScrollTop = editor.scrollTop;
         minimapCol.classList.add('is-dragging');
-        minimapSlider.classList.add('is-dragging');
+        if (minimapSlider) minimapSlider.classList.add('is-dragging');
         e.preventDefault();
     });
-
     window.addEventListener('mousemove', (e) => {
         if (!isDraggingMinimap || !minimapCol) return;
         const geo = getMinimapGeometry(minimapCol.getBoundingClientRect().height);
         if (geo.sliderTravel <= 0) return;
-        const deltaY = e.clientY - dragStartY;
-        const scrollDelta = (deltaY / geo.sliderTravel) * geo.maxScroll;
-        editor.scrollTop = Math.max(0, Math.min(geo.maxScroll, dragStartScrollTop + scrollDelta));
+        editor.scrollTop = Math.max(0, Math.min(geo.maxScroll, dragStartScrollTop + ((e.clientY - dragStartY) / geo.sliderTravel) * geo.maxScroll));
     });
-
     window.addEventListener('mouseup', () => {
         if (isDraggingMinimap) {
             isDraggingMinimap = false;
@@ -1585,91 +1397,54 @@ window.addEventListener('keydown', (e) => {
             if (minimapSlider) minimapSlider.classList.remove('is-dragging');
         }
     });
-
-    minimapCol.addEventListener('wheel', (e) => {
-        editor.scrollTop += e.deltaY;
-        e.preventDefault();
-    }, { passive: false });
-
-    window.addEventListener('resize', () => {
-        requestMinimapRender();
-    });
+    minimapCol.addEventListener('wheel', (e) => { editor.scrollTop += e.deltaY; e.preventDefault(); }, { passive: false });
+    window.addEventListener('resize', requestMinimapRender);
 
     function toggleFold(logicalLine) {
         reconcileViewEditToModel();
         const foldedSet = getActiveFoldedSet();
         if (!foldMap.has(logicalLine)) return;
-        if (foldedSet.has(logicalLine)) {
-            foldedSet.delete(logicalLine);
-        } else {
-            foldedSet.add(logicalLine);
-        }
+        if (foldedSet.has(logicalLine)) foldedSet.delete(logicalLine);
+        else foldedSet.add(logicalLine);
         applyProjectionAndRender(true);
     }
-
     function viewOffsetToLogicalOffset(viewOffset) {
-        if (!visibleRows.length) return viewOffset;
         for (let i = 0; i < visibleRows.length; i++) {
             const row = visibleRows[i];
-            const rowEnd = row.viewCharStart + row.text.length;
-            if (viewOffset <= rowEnd || i === visibleRows.length - 1) {
+            if (viewOffset <= row.viewCharStart + row.text.length || i === visibleRows.length - 1) {
                 return row.logicalCharStart + Math.max(0, Math.min(row.text.length, viewOffset - row.viewCharStart));
             }
         }
         return viewOffset;
     }
-
     function revealAndSelectLogicalRange(startIdx, endIdx, shouldFocus = false) {
         reconcileViewEditToModel();
-        // Tìm dòng logic chứa startIdx
-        let targetLogicalLine = 0;
-        let acc = 0;
+        let targetLogicalLine = 0, acc = 0;
         for (let i = 0; i < logicalLines.length; i++) {
             const nextAcc = acc + logicalLines[i].length + 1;
-            if (startIdx < nextAcc || i === logicalLines.length - 1) {
-                targetLogicalLine = i;
-                break;
-            }
+            if (startIdx < nextAcc || i === logicalLines.length - 1) { targetLogicalLine = i; break; }
             acc = nextAcc;
         }
-        // Tự động mở các khối đang thu gọn bao quanh targetLogicalLine
         const foldedSet = getActiveFoldedSet();
         let didUnfold = false;
         for (const s of Array.from(foldedSet)) {
             const e = foldMap.get(s);
-            if (e !== undefined && s < targetLogicalLine && targetLogicalLine < e) {
-                foldedSet.delete(s);
-                didUnfold = true;
-            }
+            if (e !== undefined && s < targetLogicalLine && targetLogicalLine < e) { foldedSet.delete(s); didUnfold = true; }
         }
-        if (didUnfold) {
-            applyProjectionAndRender(false);
-        }
-
-        // Chuyển đổi offset logic -> offset view trên DOM textarea
-        let vStart = 0;
-        let vEnd = 0;
-        let targetVLine = 0;
+        if (didUnfold) applyProjectionAndRender(false);
+        let vStart = 0, vEnd = 0, targetVLine = 0;
         for (let i = 0; i < visibleRows.length; i++) {
             const row = visibleRows[i];
             const logEnd = row.logicalCharStart + row.text.length;
-            if (startIdx >= row.logicalCharStart && startIdx <= logEnd) {
-                vStart = row.viewCharStart + (startIdx - row.logicalCharStart);
-                targetVLine = i;
-            }
-            if (endIdx >= row.logicalCharStart && endIdx <= logEnd) {
-                vEnd = row.viewCharStart + (endIdx - row.logicalCharStart);
-                break;
-            }
+            if (startIdx >= row.logicalCharStart && startIdx <= logEnd) { vStart = row.viewCharStart + (startIdx - row.logicalCharStart); targetVLine = i; }
+            if (endIdx >= row.logicalCharStart && endIdx <= logEnd) { vEnd = row.viewCharStart + (endIdx - row.logicalCharStart); break; }
         }
         if (vEnd < vStart) vEnd = vStart + Math.max(0, endIdx - startIdx);
-
         if (shouldFocus) editor.focus();
         editor.setSelectionRange(vStart, vEnd);
-        const computedLineHeight = parseFloat(window.getComputedStyle(editor).lineHeight) || 20;
-        const visibleLinesCount = Math.floor(editor.clientHeight / computedLineHeight) || 15;
-        const targetTopLine = Math.max(0, targetVLine - Math.floor(visibleLinesCount / 2));
-        editor.scrollTop = targetTopLine * computedLineHeight;
+        const lh = parseFloat(window.getComputedStyle(editor).lineHeight) || 20;
+        const visCount = Math.floor(editor.clientHeight / lh) || 15;
+        editor.scrollTop = Math.max(0, targetVLine - Math.floor(visCount / 2)) * lh;
         syncScrollAll();
         updateActiveLineHighlight();
     }
@@ -1680,25 +1455,17 @@ window.addEventListener('keydown', (e) => {
         viewOffsetToLogicalOffset,
         getVisibleRowCount: () => visibleRows.length,
         getFoldMapSize: () => foldMap.size,
-        getFoldedCount: () => getActiveFoldedSet().size
+        getFoldedCount: () => getActiveFoldedSet().size,
+        getLastDeltaStats: () => lastDeltaStats
     };
 
-    // Click nút thu gọn / mở rộng ở Cột 2
-    foldsCol.addEventListener('mousedown', (e) => {
-        if (e.target.closest('.json-fold-btn')) {
-            e.preventDefault(); // Không làm giật focus hoặc cuộn ngoài ý muốn
-        }
-    });
+    foldsCol.addEventListener('mousedown', (e) => { if (e.target.closest('.json-fold-btn')) e.preventDefault(); });
     foldsCol.addEventListener('click', (e) => {
         const btn = e.target.closest('.json-fold-btn');
         if (!btn) return;
         const lineNum = parseInt(btn.getAttribute('data-line'), 10);
-        if (!Number.isNaN(lineNum)) {
-            toggleFold(lineNum);
-        }
+        if (!Number.isNaN(lineNum)) toggleFold(lineNum);
     });
-
-    // Click vào chỉ số dòng ở Cột 1 -> chọn trọn dòng đó (giống IDE)
     linesCol.addEventListener('click', (e) => {
         const rowEl = e.target.closest('.json-ln-row');
         if (!rowEl) return;
@@ -1709,8 +1476,6 @@ window.addEventListener('keydown', (e) => {
         editor.setSelectionRange(row.viewCharStart, row.viewCharStart + row.text.length);
         updateActiveLineHighlight();
     });
-
-    // Cho phép lăn chuột cuộn dọc ngay cả khi trỏ chuột đang đặt trên Cột 1 hoặc Cột 2
     const forwardGutterWheel = (e) => {
         if (!e.deltaY) return;
         e.preventDefault();
@@ -1723,14 +1488,9 @@ window.addEventListener('keydown', (e) => {
     linesCol.addEventListener('wheel', forwardGutterWheel, { passive: false });
     foldsCol.addEventListener('wheel', forwardGutterWheel, { passive: false });
 
-    // Đồng bộ model ngay ở capture phase trước khi các listener input khác đọc UI.jsonEditor.value
-    editor.addEventListener('input', () => {
-        reconcileViewEditToModel();
-    }, true);
-    editor.addEventListener('input', renderHighlightedJson);
+    editor.addEventListener('input', () => { reconcileViewEditToModel(); }, true);
+    editor.addEventListener('input', renderHighlightedCode);
     editor.addEventListener('scroll', syncScrollAll, { passive: true });
-    // Sáng số dòng TỨC THỜI: cập nhật ngay khi nhấn chuột (không đợi nhả), khi kéo chọn,
-    // khi giữ phím mũi tên (keydown lặp) và mọi thay đổi caret qua 'selectionchange'.
     editor.addEventListener('mousedown', scheduleActiveLineHighlight);
     editor.addEventListener('keydown', scheduleActiveLineHighlight);
     editor.addEventListener('keyup', scheduleActiveLineHighlight);
@@ -1749,30 +1509,13 @@ window.addEventListener('keydown', (e) => {
                 return logicalText;
             },
             set(value) {
-                let isFullProject = false;
-                const strVal = (value === null || value === undefined) ? '' : String(value);
-                if (strVal) {
-                    try {
-                        const parsed = JSON.parse(strVal);
-                        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && (parsed.timeline !== undefined || parsed.config !== undefined)) {
-                            isFullProject = true;
-                            state.ram.projectJson = strVal;
-                            syncFullProjectFromRam(strVal);
-                        }
-                    } catch (_) {}
-                }
-                if (isFullProject) {
-                    logicalText = tabTextBuffers[currentJsonTab] || formatTabSlice(currentJsonTab);
-                } else {
-                    logicalText = strVal;
-                }
+                logicalText = (value === null || value === undefined) ? '' : String(value);
                 const projected = buildProjection();
                 setRawDomValue(projected);
                 lastProjectedViewText = projected;
-                renderHighlightedJson();
+                renderHighlightedCode();
             }
         });
     }
-
     applyProjectionAndRender(false);
 })();

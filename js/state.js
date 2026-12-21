@@ -15,21 +15,25 @@ let state = {
     sessionProjectName: '',
     projectContext: { name: '', sourceType: 'demo', baseUrl: '' },
     configFileHandle: null,
-    controlsFileHandle: null,
     timelineFileHandle: null,
     styleFileHandle: null,
+    jsFileHandle: null,
+    shaderFileHandle: null,
     lyricsFileHandle: null,
     renderConfig: null,
     currentScale: 1,
-    // Bộ đệm lưu trữ trong RAM (In-Memory Buffer) cho các file đang edit
+    // In-memory Web-Native project tab buffers (config.html, timeline.html, style.css, main.js, shader.glsl)
     ram: {
-        configJson: "",
-        controlsJson: "",
-        timelineJson: "",
-        styleJson: "",
-        projectJson: "",
+        tabs: {
+            config: "",
+            timeline: "",
+            style: "",
+            js: "",
+            shader: ""
+        },
+        stkBytes: null,
         lyricsTxt: "",
-        isJsonDirty: false,
+        isDirty: false,
         isLyricsDirty: false
     }
 };

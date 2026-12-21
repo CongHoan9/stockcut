@@ -808,6 +808,10 @@ uniform highp sampler2DArray u_texArr2;
 uniform highp sampler2DArray u_texArr3;
 uniform sampler2D u_dynTex0;
 uniform sampler2D u_maskDynTex;
+uniform int u_mix;
+uniform highp ivec4 u_mixOff; // (vx0, targetH - vy1, bx0, targetH - 1 - by0)
+uniform mediump sampler2D u_mixF;
+uniform mediump sampler2D u_mixB;
 out mediump vec4 outColor;
 
 vec2 getSurfaceTexDims(int tier, bool isMask) {
@@ -1139,6 +1143,29 @@ void main() {
     }
     if (u_maskCount > 0) {
         total *= evalCssMask();
+    }
+    if (u_mix != 0) {
+        float m = total.a;
+        if (m <= 0.0) {
+            if (u_mix == 3) {
+                outColor = vec4(0.0);
+                return;
+            }
+            discard;
+        }
+        highp ivec2 frag = ivec2(gl_FragCoord.xy);
+        highp ivec2 fSz = textureSize(u_mixF, 0);
+        highp ivec2 fCoord = clamp(frag - u_mixOff.xy, ivec2(0), fSz - ivec2(1));
+        vec4 F = texelFetch(u_mixF, fCoord, 0);
+        if (u_mix == 1) {
+            highp ivec2 bSz = textureSize(u_mixB, 0);
+            highp ivec2 bCoord = clamp(ivec2(frag.x - u_mixOff.z, u_mixOff.w - frag.y), ivec2(0), bSz - ivec2(1));
+            vec4 B = texelFetch(u_mixB, bCoord, 0);
+            outColor = mix(B, F, m);
+        } else {
+            outColor = F * m;
+        }
+        return;
     }
     outColor = total;
 }
@@ -2240,6 +2267,8 @@ void main() {
         GLint  locCssMaskGeom_ = -1;
         GLint  locCssMaskStops_ = -1;
         GLint  locCssMaskTexMeta_ = -1;
+        GLint  locCssMix_ = -1;
+        GLint  locCssMixOff_ = -1;
 
         AlignedPtr<u8[]> pathRgba_{};
         usize pathCap_ = 0u;
@@ -3650,22 +3679,26 @@ void main() {
                     whiteTex);
             }
 
-            const float parentA = c4.w;
-            if (parentA <= OPACITY_EPSILON)
-                return;
-            const float invParentA = 1.0f / parentA;
-            const float parentR = c4.x * invParentA;
-            const float parentG = c4.y * invParentA;
-            const float parentB = c4.z * invParentA;
+            // Multi-span <text> opacity law: parent <text> opacity affects only its own background (bgCol above),
+            // NOT child <span>s — each <span> renders with its own independent opacity (`ev[1].y`).
+            // (Wrap <text> in a <div> when atomic post-bake fading of the entire entity is desired!)
+            (void)c4;
+            const ColorRGBA baseCol = rgba::from_packed(fbs[m.slot].get_value<u32, fb_reg::COLOR_RGBA>());
+            const float parentR = baseCol.x;
+            const float parentG = baseCol.y;
+            const float parentB = baseCol.z;
+            const float parentColorA = baseCol.w;
 
-            const u64 paintActiveBB = fa.compute_paint_mask(m.slot, currentFrameNowMs_) & fs->lastActiveBB;
+            const Mask<u64[4]> paintActiveMask = fa.compute_paint_mask_256(m.slot, currentFrameNowMs_) & fs->lastActiveMask;
             const txt::FlowGlyph *const glyphs = fa.glyphs_data();
             constexpr float invAtlas = 1.0f / static_cast<float>(NATIVE_GLYPH_ATLAS_SIZE);
 
-            u64 rem = paintActiveBB;
+            for (u32 wIdx = 0u; wIdx < 4u; ++wIdx)
+            {
+            u64 rem = paintActiveMask.words[wIdx];
             while (rem)
             {
-                const u32 c = static_cast<u32>(__builtin_ctzll(rem));
+                const u32 c = (wIdx << 6u) + static_cast<u32>(__builtin_ctzll(rem));
                 rem &= rem - 1ULL;
                 const u32 globalSpanIdx = fs->spanBegin + c;
                 const txt::SpanMeta *sp = fa.get_span(globalSpanIdx);
@@ -3694,12 +3727,12 @@ void main() {
                 }
 
                 float cr = parentR, cg = parentG, cb = parentB;
-                float ca = parentA * ev[1].y;
+                float ca = parentColorA * ev[1].y;
                 if (txt::se_has_color(ev) != 0u)
                 {
                     const ColorRGBA cc = rgba::from_packed(txt::se_color(ev));
                     cr = cc.x; cg = cc.y; cb = cc.z;
-                    ca = cc.w * parentA * ev[1].y;
+                    ca = cc.w * ev[1].y;
                 }
                 if (ca <= OPACITY_EPSILON) continue;
 
@@ -3751,7 +3784,7 @@ void main() {
                             cMinX - pad, cMinY - pad,
                             (cMaxX - cMinX) + pad * 2.0f, (cMaxY - cMinY) + pad * 2.0f,
                             usePivotX, usePivotY, spanRot,
-                            cBg.x, cBg.y, cBg.z, cBg.w * parentA * ev[1].y,
+                            cBg.x, cBg.y, cBg.z, cBg.w * ev[1].y,
                             0, static_cast<float>(QUAD_MODE_COLOR), 0u,
                             0.0f, 0.0f, 1.0f, 1.0f,
                             whiteTex);
@@ -3785,7 +3818,7 @@ void main() {
                             txt::GlyphDyn gd = (dynBase && localIdx < fs->dynCap) ? dynBase[localIdx] : txt::GlyphDyn::identity();
                             if (hasGlyphHook)
                             {
-                                pos.fire_hook(m.slot, HK_GLYPH, currentFrameNowMs_, &gd, g.charIdx);
+                                pos.fire_hook(m.slot, HK_GLYPH, currentFrameNowMs_, &gd, g.char_index());
                             }
                             if (gd.alpha <= OPACITY_EPSILON) continue;
                             ga *= gd.alpha;
@@ -3955,8 +3988,9 @@ void main() {
 #endif
                 emit_span_primitives(spanBlend, false);
             }
+            }
 
-            if (fs->hasEllipsis && paintActiveBB != 0ULL && fs->dotW > 0u && fs->dotH > 0u)
+            if (fs->hasEllipsis && paintActiveMask.any() && fs->dotW > 0u && fs->dotH > 0u)
             {
                 const float du0 = static_cast<float>(fs->dotAtlasX) * invAtlas;
                 const float dv0 = static_cast<float>(fs->dotAtlasY) * invAtlas;
@@ -3971,7 +4005,7 @@ void main() {
                     push_batch_quad(
                         dx, dy, dgw, dgh,
                         effPivotX, effPivotY, rotRad,
-                        parentR, parentG, parentB, parentA,
+                        parentR, parentG, parentB, parentColorA,
                         glyphAtlasTex, static_cast<float>(QUAD_MODE_TEXT), 0u,
                         du0, dv0, du1, dv1,
                         whiteTex);
@@ -4078,8 +4112,18 @@ void main() {
             if (lDyn >= 0) glUniform1i(lDyn, 4);
             const GLint lMaskDyn = glGetUniformLocation(cssSurfaceProgram_, "u_maskDynTex");
             if (lMaskDyn >= 0) glUniform1i(lMaskDyn, 5);
+            locCssMix_    = glGetUniformLocation(cssSurfaceProgram_, "u_mix");
+            locCssMixOff_ = glGetUniformLocation(cssSurfaceProgram_, "u_mixOff");
+            const GLint lMixF = glGetUniformLocation(cssSurfaceProgram_, "u_mixF");
+            if (lMixF >= 0) glUniform1i(lMixF, 6);
+            const GLint lMixB = glGetUniformLocation(cssSurfaceProgram_, "u_mixB");
+            if (lMixB >= 0) glUniform1i(lMixB, 7);
             return true;
         }
+        // Anonymous 28B backdrop SDF composite payload (0 new structs, Law Q8):
+        // [0]=mode (1=mix(B,F,m), 2=hw_blend, 3=hw_blend annihilating), [1]=vx0, [2]=targetH-vy1,
+        // [3]=bx0, [4]=targetH-1-by0, [5]=fTex, [6]=bTex
+        using CssMix = MultiArray<i32, 7>;
         inline void draw_css_surface_quad(
             const Surface& sf,
             float bx, float by, float bw, float bh,
@@ -4090,10 +4134,13 @@ void main() {
             u32 texId, u32 renderMode, u32 zRank, float invMaxZ,
             GLuint whiteTex,
             const surf::Slab* maskSlab = nullptr,
-            bool yDownFbo = false) noexcept
+            bool yDownFbo = false,
+            const CssMix* mix = nullptr) noexcept
         {
 #if defined(STOCKCUT_HAS_GLES3)
             if (!ensure_css_surface_program() || bw <= 0.0f || bh <= 0.0f) return;
+            const i32 mixMode = (mix != nullptr) ? (*mix)[0] : 0;
+            assert(mixMode == 0 || !yDownFbo);
             const u32 vpW = gpuState_.currentViewportW > 0u ? gpuState_.currentViewportW : 1920u;
             const u32 vpH = gpuState_.currentViewportH > 0u ? gpuState_.currentViewportH : 1080u;
 
@@ -4114,6 +4161,13 @@ void main() {
             compute_surface_shadow_pad(sf, padL, padT, padR, padB);
             padL = max(padL, 1.5f); padT = max(padT, 1.5f);
             padR = max(padR, 1.5f); padB = max(padB, 1.5f);
+            if (mixMode == 3) {
+                // Guarantee 100% AABB coverage at any rotation for annihilating Porter-Duff blends (clipped by scissor).
+                const float aabbPadX = 0.5f * bh + 2.0f;
+                const float aabbPadY = 0.5f * bw + 2.0f;
+                padL = max(padL, aabbPadX); padR = max(padR, aabbPadX);
+                padT = max(padT, aabbPadY); padB = max(padB, aabbPadY);
+            }
 
             const bool hasTex = (renderMode == QUAD_MODE_TEXTURE) && (texId != 0u);
             Vec4f fitBox{0.0f, 0.0f, 1.0f, 1.0f};
@@ -4234,14 +4288,33 @@ void main() {
                     glUniform4i(locCssMaskTexMeta_, mTexId != 0u ? 1 : 0, static_cast<GLint>(mTexTier),
                                 static_cast<GLint>(mTexSlice), mTexLayerIdx);
             } else if (locCssMaskCount_ >= 0) {
+                gpuState_.bind_texture_dynamic(5u, whiteTex);
                 glUniform1i(locCssMaskCount_, 0);
             }
+            const GLuint histTex = historyTex_[historyReadIdx_];
+            const bool hasHist7  = (histTex != 0u) && (gpuState_.currentTex[7] == histTex);
+            gpuState_.bind_texture_dynamic(6u, (mixMode != 0) ? static_cast<GLuint>((*mix)[5]) : whiteTex);
+            if (mixMode == 1) {
+                gpuState_.bind_texture_dynamic(7u, static_cast<GLuint>((*mix)[6]));
+            } else if (!hasHist7) {
+                gpuState_.bind_texture_dynamic(7u, whiteTex);
+            }
+            if (locCssMix_ >= 0) glUniform1i(locCssMix_, mixMode);
+            if (mixMode != 0 && locCssMixOff_ >= 0) {
+                glUniform4i(locCssMixOff_, (*mix)[1], (*mix)[2], (*mix)[3], (*mix)[4]);
+            }
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            if (mixMode != 0) {
+                gpuState_.bind_texture_dynamic(6u, whiteTex);
+                if (mixMode == 1) {
+                    gpuState_.bind_texture_dynamic(7u, hasHist7 ? histTex : whiteTex);
+                }
+            }
 #else
             (void)sf; (void)bx; (void)by; (void)bw; (void)bh; (void)pivotX; (void)pivotY; (void)rotRad;
             (void)originX; (void)originY; (void)fillR; (void)fillG; (void)fillB; (void)fillA;
             (void)itemOpacity; (void)texId; (void)renderMode; (void)zRank; (void)invMaxZ; (void)whiteTex;
-            (void)maskSlab;
+            (void)maskSlab; (void)yDownFbo; (void)mix;
 #endif
         }
 
@@ -4650,13 +4723,15 @@ void main() {
                                     const i32 glCy1 = static_cast<i32>(targetH) - cy0;
 
                                     const u32 bgRtIdx = acquire_group_rt(static_cast<u32>(fullW), static_cast<u32>(fullH));
-                                    const PassRenderTarget &bgRt = groupRtPool_[bgRtIdx];
+                                    // Copy GL handles by value so subsequent acquire_group_rt() pool growth cannot dangle references.
+                                    const GLuint bgFbo = groupRtPool_[bgRtIdx].fbo;
+                                    const GLuint bgTex = groupRtPool_[bgRtIdx].tex;
                                     const bool prevSc = gpuState_.scissorEnabled;
                                     GLint prevScBox[4] = { 0, 0, static_cast<GLint>(targetW), static_cast<GLint>(targetH) };
                                     if (prevSc) glGetIntegerv(GL_SCISSOR_BOX, prevScBox);
                                     gpuState_.set_scissor<false>();
                                     glBindFramebuffer(GL_READ_FRAMEBUFFER, targetFbo);
-                                    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, bgRt.fbo);
+                                    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, bgFbo);
                                     // Interior Y-flip blit (screen-oriented targetFbo -> self-dual Y-down bgRt)
                                     glBlitFramebuffer(cx0, glCy1, cx1, glCy0, dx0, dy0, dx1, dy1, GL_COLOR_BUFFER_BIT, GL_NEAREST);
                                     // WebGL2-safe edge-clamp extension (READ=targetFbo != DRAW=bgRt) so blur/halo never bleeds dark borders!
@@ -4669,143 +4744,133 @@ void main() {
                                     if (dx0 > 0     && dy1 < fullH) glBlitFramebuffer(cx0,     glCy0,     cx0 + 1, glCy0 + 1, 0,   dy1, dx0,   fullH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
                                     if (dx1 < fullW && dy1 < fullH) glBlitFramebuffer(cx1 - 1, glCy0,     cx1,     glCy0 + 1, dx1, dy1, fullW, fullH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
                                     gpuState_.invalidate_fbo();
-                                    gpuState_.bind_framebuffer(targetFbo, targetW, targetH);
 
                                     const Vec4f capRect{ static_cast<float>(bx0) + ox,
                                                          static_cast<float>(by0) + oy,
                                                          static_cast<float>(fullW),
                                                          static_cast<float>(fullH) };
+                                    i32 scX0 = vx0;
+                                    i32 scY0 = static_cast<i32>(targetH) - vy1;
+                                    i32 scX1 = vx1;
+                                    i32 scY1 = static_cast<i32>(targetH) - vy0;
+                                    if (prevSc)
+                                    {
+                                        scX0 = max<i32>(scX0, static_cast<i32>(prevScBox[0]));
+                                        scY0 = max<i32>(scY0, static_cast<i32>(prevScBox[1]));
+                                        scX1 = min<i32>(scX1, static_cast<i32>(prevScBox[0] + prevScBox[2]));
+                                        scY1 = min<i32>(scY1, static_cast<i32>(prevScBox[1] + prevScBox[3]));
+                                    }
                                     const bool needMaskComposite = (rotRad != 0.0f) || (hasSdfEdge && surfPtr != nullptr);
                                     if (needMaskComposite)
                                     {
-                                        const u32 fRtIdx = acquire_group_rt(static_cast<u32>(outW), static_cast<u32>(outH));
-                                        const u32 mRtIdx = acquire_group_rt(static_cast<u32>(outW), static_cast<u32>(outH));
-                                        const PassRenderTarget &fRt = groupRtPool_[fRtIdx];
-                                        const PassRenderTarget &mRt = groupRtPool_[mRtIdx];
-                                        const bool prevDt = gpuState_.depthTestEnabled;
-                                        const bool prevDw = gpuState_.depthWriteEnabled;
-                                        const bool prevOpaque = item_fx_batcher().opaquePass;
-                                        const float prevInvMaxZ = currentInvMaxZ_;
-                                        const u32 prevZRank = currentQuadZRank_;
-                                        const float vOx = static_cast<float>(vx0) + ox;
-                                        const float vOy = static_cast<float>(vy0) + oy;
-
-                                        // 1) Render filtered backdrop F(B) into exact screen-aligned fRt [vx0..vx1, vy0..vy1]
-                                        const RenderSurfaceFrame fFrame = make_surface_frame(
-                                            fRt.fbo, 0u, fRt.tex, 0u, fRtIdx, INVALID_U32,
-                                            static_cast<u32>(outW), static_cast<u32>(outH), vOx, vOy);
-                                        targetStack_.push(fFrame);
-                                        gpuState_.bind_framebuffer(fRt.fbo, static_cast<u32>(outW), static_cast<u32>(outH));
-                                        gpuState_.set_depth_test<false>();
-                                        gpuState_.set_blend<false>();
-                                        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-                                        glClear(GL_COLOR_BUFFER_BIT);
-                                        Spec filtNormalSpec = *slotSpec;
-                                        filtNormalSpec.blendVal = static_cast<u8>(Blend::Normal);
-                                        (void)execute_item_gpu_spec(qp, idx, filtNormalSpec, whiteTex, bgRt.tex, &capRect, true, 1.0f, false);
-                                        (void)targetStack_.pop();
-
-                                        // 2) Rasterize exact coverage mask alpha_M into screen-aligned mRt [vx0..vx1, vy0..vy1]
-                                        gpuState_.bind_framebuffer(mRt.fbo, static_cast<u32>(outW), static_cast<u32>(outH));
-                                        gpuState_.set_blend<false>();
-                                        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-                                        glClear(GL_COLOR_BUFFER_BIT);
-                                        gpuState_.set_blend<true>();
-                                        gpuState_.set_blend_func_separate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-                                        if (hasSdfEdge && surfPtr)
+                                        if (scX1 > scX0 && scY1 > scY0)
                                         {
-                                            Surface maskOnly = *surfPtr;
-                                            maskOnly.set_value<surf::bit::HAS_BORDER, 1>(false);
-                                            maskOnly.set_value<surf::bit::HAS_SHADOW, 1>(false);
-                                            maskOnly.set_value<surf::reg::SHADOW_COLOR>(0u);
-                                            draw_css_surface_quad(maskOnly, boundsX, boundsY, boundsW, boundsH, pivotX, pivotY, rotRad,
-                                                                  vOx, vOy, 1.0f, 1.0f, 1.0f, itemOp, itemOp,
-                                                                  0u, QUAD_MODE_COLOR, 0u, 0.0f, whiteTex, maskSlab);
-                                        }
-                                        else
-                                        {
-                                            const RenderSurfaceFrame mFrame = make_surface_frame(
-                                                mRt.fbo, 0u, mRt.tex, 0u, mRtIdx, INVALID_U32,
+                                            // P2 Plan C: Single-pass analytic SDF backdrop composite (0 mRt, 0 multiply-mask, 0 Pass A/B).
+                                            const u32 fRtIdx = acquire_group_rt(static_cast<u32>(outW), static_cast<u32>(outH));
+                                            const GLuint fFbo = groupRtPool_[fRtIdx].fbo;
+                                            const GLuint fTex = groupRtPool_[fRtIdx].tex;
+                                            const bool prevDt = gpuState_.depthTestEnabled;
+                                            const bool prevDw = gpuState_.depthWriteEnabled;
+                                            const bool prevBlendEn = gpuState_.blendEnabled;
+                                            const bool prevOpaque = item_fx_batcher().opaquePass;
+                                            const float prevInvMaxZ = currentInvMaxZ_;
+                                            const u32 prevZRank = currentQuadZRank_;
+                                            const float vOx = static_cast<float>(vx0) + ox;
+                                            const float vOy = static_cast<float>(vy0) + oy;
+
+                                            // 1) Render filtered backdrop F(B) into exact screen-aligned fRt [vx0..vx1, vy0..vy1]
+                                            const RenderSurfaceFrame fFrame = make_surface_frame(
+                                                fFbo, 0u, fTex, 0u, fRtIdx, INVALID_U32,
                                                 static_cast<u32>(outW), static_cast<u32>(outH), vOx, vOy);
-                                            targetStack_.push(mFrame);
-                                            begin_batch_pass<false>(static_cast<u32>(outW), static_cast<u32>(outH), 0.0f);
-                                            push_batch_quad(boundsX, boundsY, boundsW, boundsH, pivotX, pivotY, rotRad,
-                                                            1.0f, 1.0f, 1.0f, itemOp,
-                                                            0u, static_cast<float>(QUAD_MODE_COLOR), 0u,
-                                                            0.0f, 0.0f, 1.0f, 1.0f, whiteTex);
-                                            flush_batch_pass(whiteTex);
+                                            targetStack_.push(fFrame);
+                                            gpuState_.bind_framebuffer(fFbo, static_cast<u32>(outW), static_cast<u32>(outH));
+                                            gpuState_.set_depth_test<false>();
+                                            gpuState_.set_blend<false>();
+                                            glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+                                            glClear(GL_COLOR_BUFFER_BIT);
+                                            Spec filtNormalSpec = *slotSpec;
+                                            filtNormalSpec.blendVal = static_cast<u8>(Blend::Normal);
+                                            const bool fDrew = execute_item_gpu_spec(qp, idx, filtNormalSpec, whiteTex, bgTex, &capRect, true, 1.0f, false);
                                             (void)targetStack_.pop();
-                                        }
 
-                                        // 3) Modulate fRt *= mRt.a -> fRt holds exact alpha_M * F(B) (0 new shaders!)
-                                        gpuState_.bind_framebuffer(fRt.fbo, static_cast<u32>(outW), static_cast<u32>(outH));
-                                        gpuState_.set_blend<true>();
-                                        gpuState_.set_blend_func_separate(GL_ZERO, GL_SRC_ALPHA, GL_ZERO, GL_SRC_ALPHA);
-                                        gpuState_.use_program(copyProgram_);
-                                        gpuState_.bind_texture<0>(mRt.tex);
-                                        gpuState_.bind_vao(get_quad_vao());
-                                        glDrawArrays(GL_TRIANGLES, 0, 3);
-
-                                        // 4) Exact Axiom G4 composite onto targetFbo: (1 - alpha_M) * B + alpha_M * F(B)
-                                        gpuState_.bind_framebuffer(targetFbo, targetW, targetH);
-                                        glViewport(vx0, static_cast<GLint>(targetH) - vy1, static_cast<GLsizei>(outW), static_cast<GLsizei>(outH));
-                                        gpuState_.currentViewportW = 0u;
-                                        gpuState_.currentViewportH = 0u;
-                                        if (prevSc) {
-                                            glScissor(prevScBox[0], prevScBox[1], prevScBox[2], prevScBox[3]);
-                                            gpuState_.set_scissor<true>();
-                                        }
-                                        gpuState_.set_blend<true>();
-                                        if (!slotSpec->hw_blend())
-                                        {
-                                            // Pass A: B *= (1 - alpha_M)
-                                            gpuState_.set_blend_func_separate(GL_ZERO, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE_MINUS_SRC_ALPHA);
-                                            gpuState_.bind_texture<0>(mRt.tex);
-                                            glDrawArrays(GL_TRIANGLES, 0, 3);
-                                            // Pass B: dst += alpha_M * F(B)
-                                            gpuState_.set_blend_func_separate(GL_ONE, GL_ONE, GL_ONE, GL_ONE);
-                                            gpuState_.bind_texture<0>(fRt.tex);
-                                            glDrawArrays(GL_TRIANGLES, 0, 3);
+                                            // 2) Single analytic SDF draw directly onto targetFbo (mix(B,F,m) or hw_blend F*m)
+                                            gpuState_.bind_framebuffer(targetFbo, targetW, targetH);
+                                            if (fDrew)
+                                            {
+                                                gpuState_.set_scissor<true>();
+                                                glScissor(scX0, scY0, scX1 - scX0, scY1 - scY0);
+                                                Surface maskOnly = (hasSdfEdge && surfPtr) ? *surfPtr : surf::make_default();
+                                                maskOnly.set_value<surf::bit::HAS_BORDER, 1>(false);
+                                                maskOnly.set_value<surf::bit::HAS_SHADOW, 1>(false);
+                                                maskOnly.set_value<surf::reg::SHADOW_COLOR>(0u);
+                                                i32 mixMode = 1;
+                                                if (!slotSpec->hw_blend())
+                                                {
+                                                    gpuState_.set_blend<false>();
+                                                }
+                                                else
+                                                {
+                                                    mixMode = blend_annihilates_outside(hwBlend) ? 3 : 2;
+                                                    gpuState_.set_blend<true>();
+                                                    const BlendFactors &bf = kBlendFactors[static_cast<usize>(hwBlend)];
+                                                    gpuState_.set_blend_func_separate(bf.srcRGB, bf.dstRGB, bf.srcA, bf.dstA);
+                                                }
+                                                const CssMix mix{{
+                                                    mixMode,
+                                                    vx0,
+                                                    static_cast<i32>(targetH) - vy1,
+                                                    bx0,
+                                                    static_cast<i32>(targetH) - 1 - by0,
+                                                    static_cast<i32>(fTex),
+                                                    static_cast<i32>(bgTex)
+                                                }};
+                                                draw_css_surface_quad(maskOnly, boundsX, boundsY, boundsW, boundsH, pivotX, pivotY, rotRad,
+                                                                      ox, oy, 1.0f, 1.0f, 1.0f, itemOp, itemOp,
+                                                                      0u, QUAD_MODE_COLOR, 0u, 0.0f, whiteTex, maskSlab, false, &mix);
+                                            }
+                                            gpuState_.set_blend_func_separate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+                                            activeBlend_ = Blend::Normal;
+                                            if (prevBlendEn) gpuState_.set_blend<true>(); else gpuState_.set_blend<false>();
+                                            if (prevSc)
+                                            {
+                                                glScissor(prevScBox[0], prevScBox[1], prevScBox[2], prevScBox[3]);
+                                                gpuState_.set_scissor<true>();
+                                            }
+                                            else
+                                            {
+                                                gpuState_.set_scissor<false>();
+                                            }
+                                            if (prevDt) gpuState_.set_depth_test<true>();
+                                            if (prevDw) gpuState_.set_depth_write<true>(); else gpuState_.set_depth_write<false>();
+                                            if (prevOpaque) begin_batch_pass<true>(targetW, targetH, prevInvMaxZ);
+                                            else            begin_batch_pass<false>(targetW, targetH, prevInvMaxZ);
+                                            currentQuadZRank_ = prevZRank;
+                                            release_group_rt(fRtIdx);
                                         }
                                         else
                                         {
-                                            const BlendFactors &bf = kBlendFactors[static_cast<usize>(hwBlend)];
-                                            gpuState_.set_blend_func_separate(bf.srcRGB, bf.dstRGB, bf.srcA, bf.dstA);
-                                            gpuState_.bind_texture<0>(fRt.tex);
-                                            glDrawArrays(GL_TRIANGLES, 0, 3);
+                                            gpuState_.bind_framebuffer(targetFbo, targetW, targetH);
+                                            if (prevSc)
+                                            {
+                                                glScissor(prevScBox[0], prevScBox[1], prevScBox[2], prevScBox[3]);
+                                                gpuState_.set_scissor<true>();
+                                            }
+                                            else
+                                            {
+                                                gpuState_.set_scissor<false>();
+                                            }
                                         }
-                                        gpuState_.bind_texture<0>(0);
-                                        gpuState_.set_blend_func_separate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-                                        activeBlend_ = Blend::Normal;
-                                        gpuState_.bind_framebuffer(targetFbo, targetW, targetH);
-                                        if (prevDt) gpuState_.set_depth_test<true>();
-                                        if (prevDw) gpuState_.set_depth_write<true>(); else gpuState_.set_depth_write<false>();
-                                        if (prevOpaque) begin_batch_pass<true>(targetW, targetH, prevInvMaxZ);
-                                        else            begin_batch_pass<false>(targetW, targetH, prevInvMaxZ);
-                                        currentQuadZRank_ = prevZRank;
-                                        release_group_rt(mRtIdx);
-                                        release_group_rt(fRtIdx);
                                     }
                                     else
                                     {
                                         // Axis-aligned unmasked fast path: clip halo to exact [vx0..vx1, vy0..vy1] via hardware scissor
                                         // and blend exact mix(B, F(B), itemOp) via GL_CONSTANT_ALPHA!
-                                        i32 scX0 = vx0;
-                                        i32 scY0 = static_cast<i32>(targetH) - vy1;
-                                        i32 scX1 = vx1;
-                                        i32 scY1 = static_cast<i32>(targetH) - vy0;
-                                        if (prevSc)
-                                        {
-                                            scX0 = max<i32>(scX0, static_cast<i32>(prevScBox[0]));
-                                            scY0 = max<i32>(scY0, static_cast<i32>(prevScBox[1]));
-                                            scX1 = min<i32>(scX1, static_cast<i32>(prevScBox[0] + prevScBox[2]));
-                                            scY1 = min<i32>(scY1, static_cast<i32>(prevScBox[1] + prevScBox[3]));
-                                        }
+                                        gpuState_.bind_framebuffer(targetFbo, targetW, targetH);
                                         if (scX1 > scX0 && scY1 > scY0)
                                         {
                                             gpuState_.set_scissor<true>();
                                             glScissor(scX0, scY0, scX1 - scX0, scY1 - scY0);
-                                            (void)execute_item_gpu_spec(qp, idx, *slotSpec, whiteTex, bgRt.tex, &capRect,
+                                            (void)execute_item_gpu_spec(qp, idx, *slotSpec, whiteTex, bgTex, &capRect,
                                                                         true, itemOp, !slotSpec->hw_blend());
                                         }
                                         if (prevSc)

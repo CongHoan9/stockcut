@@ -16,16 +16,12 @@
 // Optimization path: cache tokens/spans once, then specialize common value readers.
 // Runtime branches remain for JSON syntax and malformed-input validation.
 #include "types.h"
-namespace stockcut::timeline::project {
-struct JsonSpan {
-    u32 start = 0;
-    u32 end = 0;
-    bool found = false;
-};
-class JsonReader {
+namespace stockcut::manifest {
+using ManifestSpan = MultiArray<u32, 3>;
+class ManifestJson {
 public:
     // Creates a non-owning reader over one caller-owned JSON byte span.
-    JsonReader(const char* data, u32 size);
+    ManifestJson(const char* data, u32 size);
     [[nodiscard]] inline const char* data() const noexcept { return data_; }
     [[nodiscard]] inline u32 size() const noexcept { return size_; }
     // Finds a named member and returns its original source span.
@@ -88,8 +84,4 @@ private:
     static bool decimalPercent(const char* text, double& result);
 };
 
-// Shared fixed-capacity project JSON input buffer (host zero-copy write target, lazy heap-allocated)
-constexpr u32 PROJECT_JSON_CAPACITY = 4u * 1024u * 1024u;
-char* projectJsonBuffer();
-u32 projectJsonCapacity();
-} // namespace stockcut::timeline::project
+} // namespace stockcut::manifest

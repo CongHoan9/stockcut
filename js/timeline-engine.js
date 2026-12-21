@@ -722,15 +722,15 @@
         if (rawData && Array.isArray(rawData.timeline)) return rawData.timeline;
         return null;
     }
-    function timelineHasBassSource(tl, rawData) {
+    function timelineHasBassSource(tl, rawSource) {
         const checkArr = (arr) => Array.isArray(arr) && arr.some(it =>
             it && (it.source === 'bass' || it.sourse === 'bass' || (it.params && (it.params.source === 'bass' || it.params.sourse === 'bass')))
         );
         if (checkArr(tl)) return true;
-        if (typeof rawData === 'string') {
-            return /"(?:source|sourse)"\s*:\s*"bass"/i.test(rawData);
+        if (typeof rawSource === 'string') {
+            return /(?:source|sourse)\s*=\s*["']?bass\b/i.test(rawSource);
         }
-        return checkArr(extractRawTimelineList(rawData));
+        return checkArr(extractRawTimelineList(rawSource));
     }
     function readBassDspConfig(tl, rawData) {
         let cutoff = 150, sensitivity = 1.0, threshold = 0.2, release = 180;
@@ -1027,8 +1027,14 @@
             }
         }
     }
-    // [BYPASS 1]: Direct Wasm buffer ingestion without JSON.parse intermediary
-    function loadTimelineProjectBuffer(buffer, stageW, stageH, opts = null) {
+    // [WEB-NATIVE SINGLE PIPELINE]: Direct Wasm binary/text ingestion (.stk ZIP or HTML/CSS/JS/GLSL — ZERO JSON!)
+    function normalizeSourceBytes(source) {
+        if (source instanceof Uint8Array) return source;
+        if (source instanceof ArrayBuffer) return new Uint8Array(source);
+        if (ArrayBuffer.isView(source)) return new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
+        return new TextEncoder().encode(String(source || ''));
+    }
+    function loadTimelineProjectBuffer(source, stageW, stageH, opts = null) {
         const rc = state.renderConfig || {};
         const sW = ((Number(stageW || rc.baseW) || (15 << 7)) + 1) & ~1;
         const sH = ((Number(stageH || rc.baseH) || (135 << 3)) + 1) & ~1;
@@ -1049,18 +1055,16 @@
         if (!skipWorkerPost && global.CanvasCompositor && global.CanvasCompositor.resetProject) {
             global.CanvasCompositor.resetProject();
         }
-        const compiled = bridge.manager.loadProjectBuffer(buffer, sW, sH);
+        const rawBytes = normalizeSourceBytes(source);
+        const compiled = bridge.manager.loadProjectBuffer(rawBytes, sW, sH);
         if (!compiled || !Array.isArray(compiled.items)) {
             throw new Error('[Timeline Fatal] Native project compiler failed.');
         }
         state.durationMs = compiled.durationMs;
         bindCompiledTimeline(compiled.items);
-        const decodedJsonText = (opts && typeof opts.rawJsonText === 'string' && opts.rawJsonText.length > 0)
-            ? opts.rawJsonText
-            : new TextDecoder().decode(buffer);
-        if (!skipWorkerPost && global.CanvasCompositor && global.CanvasCompositor.setProjectJson) {
+        if (!skipWorkerPost && global.CanvasCompositor && global.CanvasCompositor.setProjectSource) {
             const pctx = state.projectContext || {};
-            global.CanvasCompositor.setProjectJson(decodedJsonText, sW, sH, {
+            global.CanvasCompositor.setProjectSource(rawBytes, sW, sH, {
                 baseUrl: pctx.baseUrl || '',
                 rootPath: pctx.rootPath || '',
                 assetMap: getAssetUrlMap(),
@@ -1068,32 +1072,26 @@
             });
         }
         if (bridge.fxRegistry && bridge.fxRegistry.getMissingCount() > 0) {
-            const capturedJson = decodedJsonText;
+            const capturedBytes = rawBytes.slice();
             const fxEpoch = window.ResourceSystem ? window.ResourceSystem.currentProjectEpoch() : 0;
             bridge.fxRegistry.ensureMissingEffectsLoaded(() => {
                 if (fxEpoch && window.ResourceSystem && window.ResourceSystem.currentProjectEpoch() !== fxEpoch) return;
-                if (capturedJson) {
-                    applyJsonMove(JSON.parse(capturedJson), capturedJson, { skipWorkerProjectPost: true });
-                }
+                applyProjectMove(capturedBytes, { skipWorkerProjectPost: true });
                 if (typeof global.updateFrame === 'function') {
                     const tMs = (typeof global.getAccurateTimeMs === 'function') ? global.getAccurateTimeMs() : (state.currentTimeMs || 0);
                     global.updateFrame(tMs);
                 }
             });
         }
-        if (!state.templates && state.ram && state.ram.projectJson) {
-            const p = JSON.parse(state.ram.projectJson);
-            state.templates = Array.isArray(p.controls) ? p.controls : [];
-        }
         for (const rec of mediaPool.values()) {
             if (rec && rec.el) {
-                try { rec.el.pause(); } catch (e) { }
+                rec.el.pause();
             }
         }
         mediaPool.clear();
         syncNativeBassHits(state.timeline);
         if (!workerOwnsRenderAssets) {
-            preloadProjectFonts(state.timeline, state.templates || []);
+            preloadProjectFonts(state.timeline, []);
         }
         for (const k in dirtyStats) dirtyStats[k] = 0;
         if (global.EngineClient && global.EngineClient.telemetry) global.EngineClient.telemetry.reset();
@@ -1101,7 +1099,10 @@
         if (global.DebugInspector && global.DebugInspector.reset) {
             global.DebugInspector.reset();
         }
-        if (timelineHasBassSource(state.timeline, decodedJsonText)) {
+        const bassProbeText = (opts && typeof opts.timelineHtml === 'string')
+            ? opts.timelineHtml
+            : ((state.ram && state.ram.tabs && state.ram.tabs.timeline) || '');
+        if (timelineHasBassSource(state.timeline, bassProbeText)) {
             prepareBass();
         }
         if (bridge.manager.readNnueCutTelemetry) {
@@ -1119,114 +1120,26 @@
             compileError
         };
     }
-    function parseTimelineProject(data, sourceJson) {
-        const config = data.config || {};
-        state.config = config;
-        state.templates = Array.isArray(data.controls) ? data.controls : (state.templates || []);
+    function applyProjectMove(sourceOrBytes, opts = null) {
         const rc = state.renderConfig || {};
         const stageW = ((Number(rc.baseW) || (15 << 7)) + 1) & ~1;
         const stageH = ((Number(rc.baseH) || (135 << 3)) + 1) & ~1;
-        state.bassEnvelope = null;
-        _lastBassKey = '';
-        _bassPrepGen++;
         const bridge = window.WasmBridge;
         if (!bridge || !bridge.isReady() || !bridge.manager) {
             throw new Error('[Timeline Fatal] Native EngineManager is not ready.');
         }
-        if (global.CanvasCompositor && global.CanvasCompositor.resetProject) {
-            global.CanvasCompositor.resetProject();
-        }
-        const json = (data && typeof data === 'object') ? JSON.stringify(data) : (typeof sourceJson === 'string' ? sourceJson : JSON.stringify(data));
-        const compiled = bridge.manager.loadProjectJson(json, stageW, stageH);
+        const useIdeCommit = Boolean(opts && opts.fromIdeTabs && bridge.edit && typeof bridge.edit.commitTabs === 'function');
+        const rawBytes = sourceOrBytes ? normalizeSourceBytes(sourceOrBytes) : null;
+        const compiled = useIdeCommit
+            ? bridge.edit.commitTabs(stageW, stageH, Boolean(opts && opts.forceFull))
+            : bridge.manager.doProjectMove(rawBytes, stageW, stageH);
         if (!compiled || !Array.isArray(compiled.items)) {
-            throw new Error('[Timeline Fatal] Native project compiler failed.');
-        }
-        if (global.CanvasCompositor && global.CanvasCompositor.setProjectJson) {
-            const pctx = state.projectContext || {};
-            global.CanvasCompositor.setProjectJson(json, stageW, stageH, {
-                baseUrl: pctx.baseUrl || '',
-                rootPath: pctx.rootPath || '',
-                assetMap: getAssetUrlMap(),
-                assetFiles: getAssetFileMap()
-            });
-        }
-        if (bridge.fxRegistry && bridge.fxRegistry.getMissingCount() > 0) {
-            const capturedData = data;
-            const capturedJson = json;
-            const fxEpoch = window.ResourceSystem ? window.ResourceSystem.currentProjectEpoch() : 0;
-            bridge.fxRegistry.ensureMissingEffectsLoaded(() => {
-                if (fxEpoch && window.ResourceSystem && window.ResourceSystem.currentProjectEpoch() !== fxEpoch) return;
-                applyJsonMove(capturedData, capturedJson, { skipWorkerProjectPost: true });
-                if (typeof global.updateFrame === 'function') {
-                    const tMs = (typeof global.getAccurateTimeMs === 'function') ? global.getAccurateTimeMs() : (state.currentTimeMs || 0);
-                    global.updateFrame(tMs);
-                }
-            });
-        }
-        state.durationMs = compiled.durationMs;
-        bindCompiledTimeline(compiled.items);
-        state.timelineMeta = {
-            stylesheet: config.stylesheet || '',
-            stage: data.stage || config.stage || {},
-            animations: data.animations || config.animations || {}
-        };
-        // Reset and clear mediaPool on new project load
-        for (const rec of mediaPool.values()) {
-            if (rec && rec.el) {
-                try { rec.el.pause(); } catch (e) { }
-            }
-        }
-        mediaPool.clear();
-        syncNativeBassHits(state.timeline);
-        if (!(global.CanvasCompositor && global.CanvasCompositor.WorkerPresenter && global.CanvasCompositor.WorkerPresenter.enabled)) {
-            preloadProjectFonts(state.timeline, state.templates || []);
-        }
-        for (const k in dirtyStats) dirtyStats[k] = 0;
-        if (global.EngineClient && global.EngineClient.telemetry) global.EngineClient.telemetry.reset();
-        else if (bridge.resetTelemetry) bridge.resetTelemetry();
-        if (global.DebugInspector && global.DebugInspector.reset) {
-            global.DebugInspector.reset();
-        }
-        if (timelineHasBassSource(state.timeline, data)) {
-            prepareBass(data);
-        }
-        if (bridge.manager.readNnueCutTelemetry) {
-            window.dispatchEvent(new CustomEvent('nnue-cut-move', { detail: bridge.manager.readNnueCutTelemetry() }));
-        }
-        const compileError = compiled.compileError || '';
-        if (compileError) console.error(compileError);
-        window.dispatchEvent(new CustomEvent('project-compile-error', { detail: { message: compileError } }));
-        window.dispatchEvent(new CustomEvent('project-loaded'));
-        return {
-            config,
-            controls: Array.isArray(data.controls) ? data.controls : [],
-            timeline: state.timeline,
-            style: Array.isArray(data.style) ? data.style : [],
-            meta: state.timelineMeta,
-            compileError
-        };
-    }
-    function applyJsonMove(data, sourceJson, opts = null) {
-        const config = data.config || {};
-        state.config = config;
-        const rc = state.renderConfig || {};
-        const stageW = ((Number(rc.baseW) || (15 << 7)) + 1) & ~1;
-        const stageH = ((Number(rc.baseH) || (135 << 3)) + 1) & ~1;
-        const bridge = window.WasmBridge;
-        if (!bridge || !bridge.isReady() || !bridge.manager) {
-            return parseTimelineProject(data, sourceJson);
-        }
-        const json = (data && typeof data === 'object') ? JSON.stringify(data) : (typeof sourceJson === 'string' ? sourceJson : JSON.stringify(data));
-        const compiled = (typeof bridge.manager.doJsonMove === 'function')
-            ? bridge.manager.doJsonMove(json, stageW, stageH)
-            : bridge.manager.loadProjectJson(json, stageW, stageH);
-        if (!compiled || !Array.isArray(compiled.items)) {
-            throw new Error('[Timeline Fatal] Native project do_edit_move failed.');
+            throw new Error('[Timeline Fatal] Native project do_project_move failed.');
         }
         const skipWorkerPost = Boolean(opts && opts.skipWorkerProjectPost);
-        if (!skipWorkerPost && global.CanvasCompositor && global.CanvasCompositor.setProjectJson) {
+        if (!skipWorkerPost && rawBytes && global.CanvasCompositor && global.CanvasCompositor.setProjectSource) {
             const pctx = state.projectContext || {};
-            global.CanvasCompositor.setProjectJson(json, stageW, stageH, {
+            global.CanvasCompositor.setProjectSource(rawBytes, stageW, stageH, {
                 baseUrl: pctx.baseUrl || '',
                 rootPath: pctx.rootPath || '',
                 assetMap: getAssetUrlMap(),
@@ -1234,12 +1147,11 @@
             });
         }
         if (bridge.fxRegistry && bridge.fxRegistry.getMissingCount() > 0) {
-            const capturedData = data;
-            const capturedJson = json;
+            const capturedBytes = rawBytes ? rawBytes.slice() : null;
             const fxEpoch = window.ResourceSystem ? window.ResourceSystem.currentProjectEpoch() : 0;
             bridge.fxRegistry.ensureMissingEffectsLoaded(() => {
                 if (fxEpoch && window.ResourceSystem && window.ResourceSystem.currentProjectEpoch() !== fxEpoch) return;
-                applyJsonMove(capturedData, capturedJson, { skipWorkerProjectPost: true });
+                applyProjectMove(capturedBytes, { skipWorkerProjectPost: true, fromIdeTabs: useIdeCommit, forceFull: true });
                 if (typeof global.updateFrame === 'function') {
                     const tMs = (typeof global.getAccurateTimeMs === 'function') ? global.getAccurateTimeMs() : (state.currentTimeMs || 0);
                     global.updateFrame(tMs);
@@ -1248,23 +1160,21 @@
         }
         state.durationMs = compiled.durationMs;
         bindCompiledTimeline(compiled.items);
-        state.timelineMeta = {
-            stylesheet: config.stylesheet || '',
-            stage: data.stage || config.stage || {},
-            animations: data.animations || config.animations || {}
-        };
         syncNativeBassHits(state.timeline);
-        if (timelineHasBassSource(state.timeline, data)) {
-            const wantKey = computeBassConfigKey(state.timeline, data);
+        const bassProbeText = (opts && typeof opts.timelineHtml === 'string')
+            ? opts.timelineHtml
+            : ((state.ram && state.ram.tabs && state.ram.tabs.timeline) || '');
+        if (timelineHasBassSource(state.timeline, bassProbeText)) {
+            const wantKey = computeBassConfigKey(state.timeline, null);
             if (!state.bassEnvelope || !state.bassEnvelope.sampleCount || _lastBassKey !== wantKey) {
-                prepareBass(data);
+                prepareBass();
             }
         }
         if (!(global.CanvasCompositor && global.CanvasCompositor.WorkerPresenter && global.CanvasCompositor.WorkerPresenter.enabled)) {
-            preloadProjectFonts(state.timeline, state.templates || []);
+            preloadProjectFonts(state.timeline, []);
         }
         if (global.CanvasCompositor && global.CanvasCompositor.invalidateScene) {
-            global.CanvasCompositor.invalidateScene('DO_JSON_MOVE');
+            global.CanvasCompositor.invalidateScene('DO_PROJECT_MOVE');
         }
         if (compiled.nnueCut) {
             window.dispatchEvent(new CustomEvent('nnue-cut-move', { detail: compiled.nnueCut }));
@@ -1273,11 +1183,8 @@
         if (compileError) console.error(compileError);
         window.dispatchEvent(new CustomEvent('project-compile-error', { detail: { message: compileError } }));
         return {
-            config,
-            controls: Array.isArray(data.controls) ? data.controls : [],
             timeline: state.timeline,
-            style: Array.isArray(data.style) ? data.style : [],
-            meta: state.timelineMeta,
+            durationMs: state.durationMs,
             nnueCut: compiled.nnueCut || null,
             compileError
         };
@@ -1451,14 +1358,14 @@
         },
         resetRenderStats,
         loadProjectBuffer: loadTimelineProjectBuffer,
-        parseProject: parseTimelineProject,
+        loadProjectSource: loadTimelineProjectBuffer,
         resetStageCache: () => {},
         renderFrame: renderTimelineFrame,
         drawFrame: drawTimelineFrame,
         drawFrameAsync: drawTimelineFrameAsync,
         drawTextFrame: drawTimelineFrame,
         disposeExport: () => {},
-        applyJsonMove,
+        applyProjectMove,
         mutateSlotReg,
         mutateSlotBit,
         mutateFxParam,
@@ -1496,8 +1403,7 @@
         syncMedia,
         unlockAudio,
         preloadProjectFonts,
-        loadProject: parseTimelineProject,
-        parseProject: parseTimelineProject,
+        loadProject: loadTimelineProjectBuffer,
         getPlaybackMediaTimeMs,
         applyVolumeEnvelope,
         mediaPool,
@@ -1505,7 +1411,6 @@
         refreshFx: () => {}
     };
     global.renderTimelineFrame = renderTimelineFrame;
-    global.parseTimelineProject = parseTimelineProject;
     global.TimelineEngine = TimelineEngine;
     if (typeof module !== 'undefined' && module.exports) {
         module.exports = TimelineEngine;

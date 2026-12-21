@@ -234,62 +234,60 @@ async function main() {
     // 5. LIVE COMPILER -> UNIFIED CSS LAW ENGINE (calc/clamp/var/logical/grading/skew)
     // ========================================================================
     {
-        const project = {
-            config: { aspectRatio: '16:9', previewResolution: '1080' },
-            controls: [],
-            style: [],
-            timeline: [
-                {
-                    type: 'background',
-                    start: 0,
-                    end: 4000,
-                    left: '50%',
-                    top: '50%',
-                    '--pad': '24px',
-                    '--w': '400px',
-                    'inline-size': 'calc(var(--w) + 100px)',
-                    'block-size': 'clamp(120px, 20vh, 300px)',
-                    'min-inline-size': 'min(50vw, 600px)',
-                    'padding-inline': 'calc(var(--pad) * 2) 10px',
-                    'margin-block': '1.5rem 12pt',
-                    'border-start-start-radius': '32px',
-                    'border-top-width': '6px',
-                    'outline-offset': '8px',
-                    'background-color': 'var(--missing, #112233)',
-                    brightness: '1.25',
-                    contrast: '110%',
-                    saturate: '1.4',
-                    grayscale: '25%',
-                    sepia: '0.15',
-                    invert: '0.1',
-                    'hue-rotate': '90deg',
-                    transform: 'skew(15deg, -5deg)'
-                },
-                {
-                    type: 'text',
-                    content: 'LAW ENGINE',
-                    start: 0,
-                    end: 4000,
-                    left: '50%',
-                    top: '50%',
-                    '--accent': '#43ad6a',
-                    color: 'var(--accent)',
-                    'font-size': 'clamp(32px, 5vw, 120px)',
-                    'word-spacing': '8px',
-                    'text-indent': '20px',
-                    '-webkit-text-stroke': '3px #111111',
-                    'text-shadow': '2px 4px 8px rgba(0, 0, 0, 0.8)'
-                }
-            ]
+        const loadWebNative = (htmlSource) => {
+            const bytes = enc.encode(htmlSource);
+            const projPtr = mod._wasm_manager_get_project_source_ptr() >>> 0;
+            const projCap = mod._wasm_manager_get_project_source_capacity() >>> 0;
+            assert.ok(projPtr > 0 && bytes.length + 1 <= projCap, `Project source buffer (${projCap}B) must fit test project (${bytes.length}B)`);
+            mod.HEAPU8.set(bytes, projPtr);
+            mod.HEAPU8[projPtr + bytes.length] = 0;
+            mod._wasm_manager_load_project(bytes.length, 1920.0, 1080.0);
+            return bytes;
         };
-        const jsonBytes = enc.encode(JSON.stringify(project));
-        const projPtr = mod._wasm_manager_get_project_json_ptr() >>> 0;
-        const projCap = mod._wasm_manager_get_project_json_capacity() >>> 0;
-        assert.ok(projPtr > 0 && jsonBytes.length + 1 <= projCap, 'Project JSON buffer must fit test project');
-        mod.HEAPU8.set(jsonBytes, projPtr);
-        mod.HEAPU8[projPtr + jsonBytes.length] = 0;
 
-        mod._wasm_manager_load_project_json(jsonBytes.length, 1920.0, 1080.0);
+        const projectHtml = `
+<config aspect-ratio="16:9" preview-resolution="1080" width="1920" height="1080" duration="4000"></config>
+<style>
+  #bg0 {
+    left: 50%;
+    top: 50%;
+    --pad: 24px;
+    --w: 400px;
+    inline-size: calc(var(--w) + 100px);
+    block-size: clamp(120px, 20vh, 300px);
+    min-inline-size: min(50vw, 600px);
+    padding-inline: calc(var(--pad) * 2) 10px;
+    margin-block: 1.5rem 12pt;
+    border-start-start-radius: 32px;
+    border-top-width: 6px;
+    outline-offset: 8px;
+    background-color: var(--missing, #112233);
+    brightness: 1.25;
+    contrast: 110%;
+    saturate: 1.4;
+    grayscale: 25%;
+    sepia: 0.15;
+    invert: 0.1;
+    hue-rotate: 90deg;
+    transform: skew(15deg, -5deg);
+  }
+  #txt1 {
+    left: 50%;
+    top: 50%;
+    --accent: #43ad6a;
+    color: var(--accent);
+    font-size: clamp(32px, 5vw, 120px);
+    word-spacing: 8px;
+    text-indent: 20px;
+    -webkit-text-stroke: 3px #111111;
+    text-shadow: 2px 4px 8px rgba(0, 0, 0, 0.8);
+  }
+</style>
+<timeline>
+  <background id="bg0" start="0" end="4000"></background>
+  <text id="txt1" start="0" end="4000">LAW ENGINE</text>
+</timeline>`;
+        loadWebNative(projectHtml);
         const compStatus = mod._wasm_manager_get_project_compile_status() >>> 0;
         assert.equal(compStatus, 0, `Project compile must succeed cleanly (status=${compStatus})`);
 
@@ -344,28 +342,16 @@ async function main() {
         console.log('  [CSS LAW PASS] 188-Prop Unified Law: calc/clamp/min + 22 units + --var/var() + Logical + Grading + Skew + TextShadow');
 
         // 5A.2 Axiom A5 live WASM check: unclamped inline-size calc(var(--w)+100px)==500 + div child right:"23%"
-        const a5Proj = {
-            config: { width: 1920, height: 1080, durationMs: 2000 },
-            timeline: [
-                {
-                    type: 'image', src: 'u.png', start: 0, end: 2000,
-                    '--w': '400px', 'inline-size': 'calc(var(--w) + 100px)', 'block-size': '200px',
-                    'min-inline-size': '300px'
-                },
-                {
-                    type: 'div', start: 0, end: '100%', width: '700px', height: '700px',
-                    left: '70%', top: '50%', 'z-index': 1,
-                    inlines: [
-                        { type: 'text', content: '@hoan.naoh', right: '23%', top: '2%', 'font-size': 50 },
-                        { type: 'image', src: 'rb.png', right: '10%', bottom: '10%', 'inline-size': '140px', 'block-size': '70px' }
-                    ]
-                }
-            ]
-        };
-        const a5Bytes = enc.encode(JSON.stringify(a5Proj));
-        mod.HEAPU8.set(a5Bytes, projPtr);
-        mod.HEAPU8[projPtr + a5Bytes.length] = 0;
-        mod._wasm_manager_load_project_json(a5Bytes.length, 1920.0, 1080.0);
+        const a5Html = `
+<config width="1920" height="1080" duration="2000"></config>
+<timeline>
+  <img src="u.png" start="0" end="2000" style="--w:400px; inline-size:calc(var(--w) + 100px); block-size:200px; min-inline-size:300px" />
+  <div start="0" end="100%" style="width:700px; height:700px; left:70%; top:50%; z-index:1">
+    <text style="right:23%; top:2%; font-size:50px">@hoan.naoh</text>
+    <img src="rb.png" style="right:10%; bottom:10%; inline-size:140px; block-size:70px" />
+  </div>
+</timeline>`;
+        loadWebNative(a5Html);
         assert.equal(mod._wasm_manager_get_project_compile_status() >>> 0, 0, 'Axiom A5 project compile ok');
         const rUnclamped = readPlane(12, 0);
         const rRightTxt  = readPlane(12, 1);
@@ -382,80 +368,31 @@ async function main() {
     //     grid-template-areas, grid-column-start/end, flex-flow, display:contents
     // ========================================================================
     {
-        const cells64 = [];
-        for (let i = 0; i < 64; ++i) {
-            cells64.push({ type: 'div', start: 0, end: 2000, backgroundColor: '#223344' });
-        }
-        const spatialProj = {
-            config: { aspectRatio: '16:9', previewResolution: '1080' },
-            controls: [],
-            style: [],
-            timeline: [
-                // Grid 1: 8x8 chessboard `repeat(8, minmax(0, 1fr))` on 800x640 box -> each cell exact 100x80
-                {
-                    type: 'div',
-                    start: 0,
-                    end: 2000,
-                    position: 'absolute',
-                    left: '0px',
-                    top: '0px',
-                    width: '800px',
-                    height: '640px',
-                    display: 'grid',
-                    'grid-template-columns': '[b0] repeat(8, minmax(0, 1fr)) [b1]',
-                    'grid-template-rows': 'repeat(8, minmax(0, 1fr))',
-                    inlines: [
-                        // Test `display: contents` flattening first 4 cells seamlessly!
-                        { type: 'div', display: 'contents', inlines: cells64.slice(0, 4) },
-                        ...cells64.slice(4)
-                    ]
-                },
-                // Grid 2: W3C §11.7.1 `minmax(300px, 1fr) 1fr 1fr` inside 500px -> 300px + 100px + 100px (0 overflow!)
-                // + Named areas & longhand grid-column-start / grid-column-end
-                {
-                    type: 'div',
-                    start: 0,
-                    end: 2000,
-                    position: 'absolute',
-                    left: '900px',
-                    top: '0px',
-                    width: '500px',
-                    height: '200px',
-                    display: 'grid',
-                    'grid-template-columns': 'minmax(300px, 1fr) 1fr 1fr',
-                    'grid-template-rows': '100px 100px',
-                    'grid-template-areas': '"hdr hdr side" "main main side"',
-                    inlines: [
-                        { type: 'div', start: 0, end: 2000, 'grid-area': 'hdr', backgroundColor: '#ff0000' },
-                        { type: 'div', start: 0, end: 2000, 'grid-area': 'side', backgroundColor: '#00ff00' },
-                        { type: 'div', start: 0, end: 2000, 'grid-row-start': '2', 'grid-column-start': '1', 'grid-column-end': 'span 2', backgroundColor: '#0000ff' }
-                    ]
-                },
-                // Flex 3: `flex-flow: column wrap` + `safe center`
-                {
-                    type: 'div',
-                    start: 0,
-                    end: 2000,
-                    position: 'absolute',
-                    left: '900px',
-                    top: '300px',
-                    width: '400px',
-                    height: '200px',
-                    display: 'flex',
-                    'flex-flow': 'column wrap',
-                    'justify-content': 'safe center',
-                    inlines: [
-                        { type: 'div', start: 0, end: 2000, width: '120px', height: '120px', backgroundColor: '#aaaaaa' },
-                        { type: 'div', start: 0, end: 2000, width: '120px', height: '120px', backgroundColor: '#bbbbbb' }
-                    ]
-                }
-            ]
-        };
-        const spBytes = enc.encode(JSON.stringify(spatialProj));
-        const projPtr = mod._wasm_manager_get_project_json_ptr() >>> 0;
+        const cellTag = '<div start="0" end="2000" style="background-color:#223344"></div>';
+        const cells4  = cellTag.repeat(4);
+        const cells60 = cellTag.repeat(60);
+        const spatialHtml = `
+<config aspect-ratio="16:9" preview-resolution="1080" width="1920" height="1080" duration="2000"></config>
+<timeline>
+  <div start="0" end="2000" style="position:absolute; left:0px; top:0px; width:800px; height:640px; display:grid; grid-template-columns:[b0] repeat(8, minmax(0, 1fr)) [b1]; grid-template-rows:repeat(8, minmax(0, 1fr))">
+    <div style="display:contents">${cells4}</div>
+    ${cells60}
+  </div>
+  <div start="0" end="2000" style="position:absolute; left:900px; top:0px; width:500px; height:200px; display:grid; grid-template-columns:minmax(300px, 1fr) 1fr 1fr; grid-template-rows:100px 100px; grid-template-areas:&quot;hdr hdr side&quot; &quot;main main side&quot;">
+    <div start="0" end="2000" style="grid-area:hdr; background-color:#ff0000"></div>
+    <div start="0" end="2000" style="grid-area:side; background-color:#00ff00"></div>
+    <div start="0" end="2000" style="grid-row-start:2; grid-column-start:1; grid-column-end:span 2; background-color:#0000ff"></div>
+  </div>
+  <div start="0" end="2000" style="position:absolute; left:900px; top:300px; width:400px; height:200px; display:flex; flex-flow:column wrap; justify-content:safe center">
+    <div start="0" end="2000" style="width:120px; height:120px; background-color:#aaaaaa"></div>
+    <div start="0" end="2000" style="width:120px; height:120px; background-color:#bbbbbb"></div>
+  </div>
+</timeline>`;
+        const spBytes = enc.encode(spatialHtml);
+        const projPtr = mod._wasm_manager_get_project_source_ptr() >>> 0;
         mod.HEAPU8.set(spBytes, projPtr);
         mod.HEAPU8[projPtr + spBytes.length] = 0;
-        mod._wasm_manager_load_project_json(spBytes.length, 1920.0, 1080.0);
+        mod._wasm_manager_load_project(spBytes.length, 1920.0, 1080.0);
         assert.equal(mod._wasm_manager_get_project_compile_status() >>> 0, 0, 'Spatial CSS project must compile cleanly');
 
         const readRect = (slot) => {
@@ -497,31 +434,20 @@ async function main() {
     }
 
     // ========================================================================
-    // 5C. DYNAMIC VIDEO PIPELINE CONTRACT (`type: "video"` + Dynamic 2D Texture
+    // 5C. DYNAMIC VIDEO PIPELINE CONTRACT (`<video>` + Dynamic 2D Texture
     //     Registration + Native Audio/Video Sync Track)
     // ========================================================================
     {
-        const videoProj = {
-            config: { aspectRatio: '16:9', previewResolution: '1080' },
-            controls: [],
-            style: [],
-            timeline: [
-                {
-                    type: 'video',
-                    src: '/Asset/video/video7.mp4',
-                    start: 0,
-                    end: 7000,
-                    width: '100%',
-                    objectFit: 'cover',
-                    volume: 0
-                }
-            ]
-        };
-        const vBytes = enc.encode(JSON.stringify(videoProj));
-        const projPtr = mod._wasm_manager_get_project_json_ptr() >>> 0;
+        const videoHtml = `
+<config aspect-ratio="16:9" preview-resolution="1080" width="1920" height="1080" duration="7000"></config>
+<timeline>
+  <video src="/Asset/video/video7.mp4" start="0" end="7000" volume="0" style="width:100%; object-fit:cover"></video>
+</timeline>`;
+        const vBytes = enc.encode(videoHtml);
+        const projPtr = mod._wasm_manager_get_project_source_ptr() >>> 0;
         mod.HEAPU8.set(vBytes, projPtr);
         mod.HEAPU8[projPtr + vBytes.length] = 0;
-        mod._wasm_manager_load_project_json(vBytes.length, 1920.0, 1080.0);
+        mod._wasm_manager_load_project(vBytes.length, 1920.0, 1080.0);
         assert.equal(mod._wasm_manager_get_project_compile_status() >>> 0, 0, 'Video project must compile cleanly');
 
         // Verify dynamic video texture registration (`isDynamic = 1`) succeeds without GL_TEXTURE_2D_ARRAY hijack
@@ -578,64 +504,31 @@ async function main() {
 
         // 6B. End-to-End 1,024 & 4,096 Real Objects: Compile + Z-Shadow + Sweep-Line Regimes + 120-Frame Playback + QuadStream
         const runScaleStress = (objCount) => {
-            const items = [];
-            // Add 1 full-span root background + (objCount - 1) staggered & z-ordered items with keyframes
-            items.push({
-                type: 'background',
-                start: 0,
-                end: 10000,
-                zIndex: 0,
-                color: '#101418'
-            });
+            const parts = [
+                '<config width="1920" height="1080" duration="10000"></config>',
+                '<style>@keyframes drift { 0% { translate-x: 0px; translate-y: 0px; opacity: 0.9; } 100% { translate-x: 120px; translate-y: 80px; opacity: 0.9; } }</style>',
+                '<timeline>',
+                '<background start="0" end="10000" style="z-index:0; background-color:#101418"></background>'
+            ];
             for (let i = 1; i < objCount; ++i) {
                 const start = (i % 32) * 100;
                 const end = start + 6000;
                 const col = `#${((i * 37) & 0xFF).toString(16).padStart(2, '0')}${((i * 73) & 0xFF).toString(16).padStart(2, '0')}88`;
-                const isMoving = (i % 16) === 0; // 1/16 objects animated with keyframes -> exercises PATCH_DIRECT + REGIME_PLAN
-                const item = {
-                    type: 'background',
-                    start,
-                    end,
-                    zIndex: (i % 64) + 1,
-                    left: `${(i * 19) % 1800}px`,
-                    top: `${(i * 13) % 980}px`,
-                    width: '64px',
-                    height: '64px',
-                    color: col
-                };
-                if (isMoving) {
-                    item.tracks = {
-                        left: [
-                            { at: '0ms', value: `${(i * 19) % 1800}px` },
-                            { at: '5000ms', value: `${((i * 19) + 120) % 1800}px` }
-                        ],
-                        top: [
-                            { at: '0ms', value: `${(i * 13) % 980}px` },
-                            { at: '5000ms', value: `${((i * 13) + 80) % 980}px` }
-                        ],
-                        opacity: [
-                            { at: '0ms', value: 0.9 },
-                            { at: '5000ms', value: 0.9 }
-                        ]
-                    };
-                }
-                items.push(item);
+                const animCss = ((i % 16) === 0) ? '; animation:drift 5000ms linear' : '';
+                parts.push(
+                    `<background start="${start}" end="${end}" style="z-index:${(i % 64) + 1}; left:${(i * 19) % 1800}px; top:${(i * 13) % 980}px; width:64px; height:64px; background-color:${col}${animCss}"></background>`
+                );
             }
-            const jsonText = JSON.stringify({
-                width: 1920,
-                height: 1080,
-                duration: 10000,
-                timeline: items
-            });
-            const bytes = enc.encode(jsonText);
-            const pPtr = mod._wasm_manager_get_project_json_ptr() >>> 0;
-            const pCap = mod._wasm_manager_get_project_json_capacity() >>> 0;
-            assert.ok(bytes.length + 1 <= pCap, `${objCount}-object JSON (${bytes.length}B) must fit capacity (${pCap}B)`);
+            parts.push('</timeline>');
+            const bytes = enc.encode(parts.join('\n'));
+            const pPtr = mod._wasm_manager_get_project_source_ptr() >>> 0;
+            const pCap = mod._wasm_manager_get_project_source_capacity() >>> 0;
+            assert.ok(bytes.length + 1 <= pCap, `${objCount}-object HTML (${bytes.length}B) must fit capacity (${pCap}B)`);
             mod.HEAPU8.set(bytes, pPtr);
             mod.HEAPU8[pPtr + bytes.length] = 0;
 
             const tComp0 = performance.now();
-            mod._wasm_manager_load_project_json(bytes.length, 1920.0, 1080.0);
+            mod._wasm_manager_load_project(bytes.length, 1920.0, 1080.0);
             const tComp1 = performance.now();
             const cStatus = mod._wasm_manager_get_project_compile_status() >>> 0;
             assert.equal(cStatus, 0, `${objCount}-object compile failed (status=${cStatus})`);
@@ -698,21 +591,21 @@ async function main() {
             const items = [];
             for (let i = 0; i < 1024; ++i) {
                 items.push(
-                    `{"type":"image","src":"c_${i & 15}.png","start":${(i * 7) % 4000},"end":${((i * 7) % 4000) + 2500},` +
-                    `"left":"${(i * 13) % 90}%","top":"${(i * 17) % 90}%","width":"96px","height":"64px","z-index":${i % 64}}`
+                    `<img src="c_${i & 15}.png" start="${(i * 7) % 4000}" end="${((i * 7) % 4000) + 2500}" ` +
+                    `style="left:${(i * 13) % 90}%; top:${(i * 17) % 90}%; width:96px; height:64px; z-index:${i % 64}" />`
                 );
             }
-            const bigJson = `{"config":{"durationMs":8000,"width":1920,"height":1080},"timeline":[${items.join(',')}]}`;
-            const bigBytes = enc.encode(bigJson);
-            assert.ok(bigBytes.length > 65536, `Test JSON must exceed 64KB chunk threshold (${bigBytes.length}B)`);
+            const bigHtml = `<config duration="8000" width="1920" height="1080"></config><timeline>${items.join('')}</timeline>`;
+            const bigBytes = enc.encode(bigHtml);
+            assert.ok(bigBytes.length > 65536, `Test HTML must exceed 64KB chunk threshold (${bigBytes.length}B)`);
 
-            const pPtr = mod._wasm_manager_get_project_json_ptr() >>> 0;
+            const pPtr = mod._wasm_manager_get_project_source_ptr() >>> 0;
             const progPtr = mod._wasm_manager_get_load_progress_ptr() >>> 0;
             assert.ok(progPtr > 0, 'wasm_manager_get_load_progress_ptr must return valid address');
 
             // 1. Sync reference load
             mod.HEAPU8.set(bigBytes, pPtr);
-            mod._wasm_manager_load_project_json(bigBytes.length, 1920.0, 1080.0);
+            mod._wasm_manager_load_project(bigBytes.length, 1920.0, 1080.0);
             assert.equal(mod._wasm_manager_get_project_compile_status() >>> 0, 0);
             const nSync = mod._wasm_render_batch_evaluate(0.0, 5000.0, 100.0, 30) >>> 0;
             const hPtr = mod._wasm_render_get_batch_buffer_ptr() >>> 0;
@@ -762,33 +655,23 @@ async function main() {
         // 9. RESOLUTION-INDEPENDENT SCALE ENGINE (VECTOR PATH TIER UPGRADE + O(1) PATH COUNT)
         // ====================================================================
         {
-            const starProj = JSON.stringify({
-                config: { durationMs: 2000, width: 1920, height: 1080 },
-                timeline: [
-                    {
-                        type: 'path',
-                        start: 0,
-                        end: 2000,
-                        left: '50%',
-                        top: '50%',
-                        width: '200px',
-                        height: '200px',
-                        viewBox: '0 0 100 100',
-                        fill: '#F7E091',
-                        d: 'M 50 0 L 61 35 L 98 35 L 68 57 L 79 91 L 50 70 L 21 91 L 32 57 L 2 35 L 39 35 Z',
-                        tracks: {
-                            scale: [
-                                { at: '0%', value: 1 },
-                                { at: '100%', value: 8 }
-                            ]
-                        }
-                    }
-                ]
-            });
-            const pPtr = mod._wasm_manager_get_project_json_ptr() >>> 0;
-            const starBytes = enc.encode(starProj);
+            const starHtml = `
+<config duration="2000" width="1920" height="1080"></config>
+<style>
+  @keyframes starZoom {
+    0% { scale: 1; }
+    100% { scale: 8; }
+  }
+</style>
+<timeline>
+  <path start="0" end="2000" viewBox="0 0 100 100"
+        d="M 50 0 L 61 35 L 98 35 L 68 57 L 79 91 L 50 70 L 21 91 L 32 57 L 2 35 L 39 35 Z"
+        style="left:50%; top:50%; width:200px; height:200px; fill:#F7E091; animation:starZoom 2000ms linear"></path>
+</timeline>`;
+            const pPtr = mod._wasm_manager_get_project_source_ptr() >>> 0;
+            const starBytes = enc.encode(starHtml);
             mod.HEAPU8.set(starBytes, pPtr);
-            mod._wasm_manager_load_project_json(starBytes.length, 1920.0, 1080.0);
+            mod._wasm_manager_load_project(starBytes.length, 1920.0, 1080.0);
             assert.equal(mod._wasm_manager_get_project_compile_status() >>> 0, 0);
             assert.equal(mod._wasm_pos_get_path_count() >>> 0, 1, 'Star path project must expose O(1) pathCount === 1');
 
@@ -825,12 +708,9 @@ async function main() {
             assert.equal(mod._wasm_render_ensure_path_resolution(pathSlot, 4000.0, 4000.0) >>> 0, 0);
 
             // Non-path project reload resets pathCount to 0 cleanly
-            const imgOnlyBytes = enc.encode(JSON.stringify({
-                config: { durationMs: 1000, width: 1920, height: 1080 },
-                timeline: [{ type: 'image', src: 'a.png', start: 0, end: 1000 }]
-            }));
+            const imgOnlyBytes = enc.encode('<config duration="1000" width="1920" height="1080"></config><timeline><img src="a.png" start="0" end="1000" /></timeline>');
             mod.HEAPU8.set(imgOnlyBytes, pPtr);
-            mod._wasm_manager_load_project_json(imgOnlyBytes.length, 1920.0, 1080.0);
+            mod._wasm_manager_load_project(imgOnlyBytes.length, 1920.0, 1080.0);
             assert.equal(mod._wasm_pos_get_path_count() >>> 0, 0, 'Non-path project must reset O(1) pathCount === 0');
 
             console.log('  [RESOLUTION-INDEPENDENT PATH SCALE PASS] 200px -> 512px -> 1024px -> 2048px (hysteresis + cap + O(1) pathCount verified)');

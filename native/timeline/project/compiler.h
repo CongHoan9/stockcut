@@ -1,18 +1,10 @@
 // ============================================================================
-// [ĐÁNH GIÁ ĐIỂM NGHẼN HỆ THỐNG]:
-// 1. Duyệt cây phân cấp đệ quy trong Hot Path 60 FPS:
-//    - Duyệt qua lại các node timeline làm phát sinh cache miss và chi phí con trỏ.
-// 2. Kế thừa template lặp lại ở mỗi khung hình:
-//    - Hỏi quan hệ cha-con liên tục làm giảm hiệu suất xử lý khung hình.
-//
-// [HƯỚNG KHẮC PHỤC TRIỆT ĐỂ — KHÔNG VÁ]:
-// 1. Kế thừa 1 lần duy nhất ở Cold Path & Bộ nhớ chia sẻ:
-//    - Con trỏ trực tiếp vào bộ nhớ phẳng của cha, đọc O(1) không duyệt cây.
-// 2. Bitboard Layer Masking & Ngăn xếp lịch sử StateInfo:
-//    - Lọc trạng thái layer bằng bitmask 64-bit và lưu vết vi sai kiểu Stockfish.
+// native/timeline/project/compiler.h
+// PURE BINARY DOCARENA -> POSITION/TIMELINE COMPILER (ZERO JSON!)
 // ============================================================================
 #pragma once
 #include "duration.h"
+#include "lang/doc.h"
 #include "core/memory.h"
 #include "core/concepts.h"
 
@@ -30,7 +22,7 @@ template <typename Mask> class Timeline;
 namespace stockcut::timeline::project {
 enum ProjectCompileStatus : u32 {
     PROJECT_COMPILE_OK = 0,
-    PROJECT_COMPILE_INVALID_JSON = 1,
+    PROJECT_COMPILE_INVALID_SOURCE = 1,
     PROJECT_COMPILE_MISSING_TIMELINE = 2,
     PROJECT_COMPILE_INVALID_TIMELINE = 3,
     PROJECT_COMPILE_SCENE_CAPACITY_EXCEEDED = 4,
@@ -54,7 +46,7 @@ struct CompileResult {
 // Anonymous 16B stage option pair: [0]=stageWidth, [1]=stageHeight
 using CompileOptions = MultiArray<double, 2>;
 // Anonymous 20B compiled scene leaf descriptor:
-// [0]=sourceStart | [1]=sourceEnd | [2]=topLevelIndex | [3]=sequence | [4]=depth
+// [0]=sourceNodeId | [1]=sourceNodeId | [2]=topLevelIndex | [3]=sequence | [4]=depth
 using CompNode = MultiArray<u32, 5>;
 static_assert(sizeof(CompileResult) == 32);
 static_assert(sizeof(CompileOptions) == 16);
@@ -83,7 +75,7 @@ using IngestProgress = MultiArray<u32, 4>;
 static_assert(sizeof(IngestProgress) == 16 && alignof(IngestProgress) == 4,
               "IngestProgress must be 16 bytes (u32[4]) for zero-copy WASM/JS view");
 
-// Self-contained per-video JSON -> Position/Timeline compiler (0 file-scope mutable globals).
+// Self-contained per-video HTML/CSS/JS/GLSL/.stk -> Binary DocArena -> Position/Timeline compiler
 class ProjectCompiler {
 public:
     ProjectCompiler() noexcept;
@@ -94,13 +86,17 @@ public:
     ProjectCompiler& operator=(const ProjectCompiler&) = delete;
 
     CompileResult compile(
-        const char* json,
+        const char* source,
         u32 length,
         const CompileOptions& options = {{DEFAULT_STAGE_WIDTH, DEFAULT_STAGE_HEIGHT}}
     );
+    CompileResult compile_ide_tabs(
+        bool forceFull = false,
+        const CompileOptions& options = {{DEFAULT_STAGE_WIDTH, DEFAULT_STAGE_HEIGHT}}
+    );
     const CompNode* scene_nodes() const noexcept;
-    const char* items_json() const noexcept;
-    u32 items_json_length() const noexcept;
+    const lang::DocArena& compiled_doc() const noexcept;
+    u32 compiled_item_count() const noexcept;
     void configure_audio_tracks(double projectDurationMs) const;
     void reset_merkle() noexcept;
     void apply(
@@ -125,7 +121,7 @@ public:
 
     // Single-codepath chunked progressive ingestion (sync load = step_ingest(0xFFFFFFFFu))
     u32 begin_ingest(
-        const char* json,
+        const char* source,
         u32 length,
         Position<DefaultSlotMask>& pos,
         runtime::Timeline<DefaultSlotMask>& rt,
@@ -150,13 +146,13 @@ ProjectCompiler& defaultCompiler() noexcept;
 
 // Single-project shell entry points delegating to defaultCompiler()
 CompileResult compileProject(
-    const char* json,
+    const char* source,
     u32 length,
     const CompileOptions& options = {{DEFAULT_STAGE_WIDTH, DEFAULT_STAGE_HEIGHT}}
 );
 const CompNode* compiledSceneNodes();
-const char* compiledItemsJson();
-u32 compiledItemsJsonLength();
+const lang::DocArena& compiledDoc();
+u32 compiledItemCount();
 void configureCompiledAudioTracks(double projectDurationMs);
 void resetMerkle() noexcept;
 void applyTimeline(double stageWidth, double stageHeight);

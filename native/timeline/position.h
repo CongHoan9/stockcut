@@ -315,8 +315,13 @@ public:
     // Style Override Environment
     // ------------------------------------------------------------------------
     inline void clear_style_segments() noexcept {
+        // Restore slots styled by any previously active segment before clearing scene styles.
+        if (cache_.style.activeSegmentIndex != INVALID_U32) {
+            apply_style_segment(INVALID_U32);
+        } else {
+            cache_.style.clear();
+        }
         scene_->clear_styles();
-        cache_.style.clear();
         regime_->dirty = true;
         invalidate_horizon();
         sceneEpoch_ = scene_->epoch;
@@ -500,7 +505,7 @@ public:
         if (cache_.surfaces.has(slIdx)) cache_.surfaces.ensure_slot(slIdx, s, 8u) = s;
         scene_->bump_slot(slIdx);
         if (regime_->slots[slIdx].staticKey != 0ULL) {
-            regime_->slots[slIdx].staticKey = compute_static_zobrist(*scene_, *regime_, cache_.blocks[slIdx], slIdx);
+            regime_->slots[slIdx].staticKey = compute_static_zobrist(*scene_, *regime_, slIdx);
             bake_slot_occlusion(*scene_, *regime_, slIdx);
         }
     }
@@ -715,7 +720,7 @@ public:
             sync_slot_resolved_style(slot);
             pose_.xform[slot].y = cache_.opacity[slot];
         }
-        regime_->slots[slot].staticKey = compute_static_zobrist(*scene_, *regime_, cache_.blocks[slot], slot);
+        regime_->slots[slot].staticKey = compute_static_zobrist(*scene_, *regime_, slot);
         bake_slot_occlusion(*scene_, *regime_, slot);
         mark_slot_dirty(slot, dirtyField);
     }
@@ -728,7 +733,7 @@ public:
             pose_.meta[slot].resourceId = val;
         }
         sync_slot_resolved_style(slot);
-        regime_->slots[slot].staticKey = compute_static_zobrist(*scene_, *regime_, cache_.blocks[slot], slot);
+        regime_->slots[slot].staticKey = compute_static_zobrist(*scene_, *regime_, slot);
         const u16 dirtyField = (regIdx == reg::COLOR || regIdx == reg::STROKE_COLOR) ? DirtyField::Resource : DirtyField::All;
         mark_slot_dirty(slot, dirtyField);
     }
@@ -742,7 +747,7 @@ public:
             else           scene_->items[slot].flags &= static_cast<u8>(~ITEM_FLAG_HIDDEN);
         }
         sync_slot_resolved_style(slot);
-        regime_->slots[slot].staticKey = compute_static_zobrist(*scene_, *regime_, cache_.blocks[slot], slot);
+        regime_->slots[slot].staticKey = compute_static_zobrist(*scene_, *regime_, slot);
         mark_slot_dirty(slot, DirtyField::All);
     }
 
@@ -1100,7 +1105,7 @@ public:
             if (postCol != pre.template get_value<u32, text_reg::COLOR>()) {
                 mt.resourceId = postCol;
             }
-            prow(PoseT::Visible).set_bit(s, xf.y > OPACITY_EPSILON);
+            prow(PoseT::Visible).set_bit(s, (xf.y > OPACITY_EPSILON) || scene_->flows.is_flow(s));
             mark_bake_dirty(s);
             mark_render_dirty(s);
         }
@@ -1703,7 +1708,7 @@ public:
             }
         });
 
-        regime_->slots[s].staticKey = compute_static_zobrist(*scene_, *regime_, cache_.blocks[s], s);
+        regime_->slots[s].staticKey = compute_static_zobrist(*scene_, *regime_, s);
         bake_slot_occlusion(*scene_, *regime_, s);
         mark_bake_dirty(s);
         mark_render_dirty(s);
@@ -2780,7 +2785,8 @@ private:
                                 &opScalar, isRamping), 1)) {
                         const float op = opScalar * cache_.style.opacityMul[typeIdx];
                         prow(PoseT::Ramp).set_bit(slot, isRamping);
-                        if (__builtin_expect(op <= OPACITY_EPSILON, 0)) {
+                        const bool flowKeep = (it.type == MediaType::Text) && scene_->flows.is_flow(slot);
+                        if (__builtin_expect((op <= OPACITY_EPSILON) && !flowKeep, 0)) {
                             pose_.xform[slot].y = 0.0f;
                             prow(PoseT::Visible).clear_bit(slot);
                             prow(PoseT::Init).clear_bit(slot);
@@ -2809,10 +2815,11 @@ private:
             prow(PoseT::Ramp).set_bit(slot, evaluated & isRamping);
 
             const bool cssVis = !ab.template get_value<bool, text_bit::CSS_HIDDEN, 1>();
+            const bool flowKeep = (it.type == MediaType::Text) && scene_->flows.is_flow(slot);
             const float op    = evaluated
                 ? (ab.template get_value<float, text_reg::OPACITY>() * cache_.style.opacityMul[typeIdx])
                 : cache_.opacity[slot];
-            if (__builtin_expect((!cssVis || op <= OPACITY_EPSILON) && !isHooked, 0)) {
+            if (__builtin_expect((!cssVis || (!flowKeep && op <= OPACITY_EPSILON)) && !isHooked, 0)) {
                 xf.y = cssVis ? 0.0f : op;
                 prow(PoseT::Visible).clear_bit(slot);
                 prow(PoseT::Init).clear_bit(slot);
@@ -2864,7 +2871,7 @@ private:
             prow(PoseT::Visible).set_bit(slot, vis);
             if (__builtin_expect(isHooked, 0)) {
                 eval_ctrl_hook(slot, nowMs);
-                vis = prow(PoseT::Visible).test_bit(slot) && (xf.y > OPACITY_EPSILON);
+                vis = prow(PoseT::Visible).test_bit(slot) && ((xf.y > OPACITY_EPSILON) || flowKeep);
                 prow(PoseT::Visible).set_bit(slot, vis);
             } else if (vis) {
                 prow(PoseT::Init).set_bit(slot);
@@ -2937,7 +2944,8 @@ private:
             }
         }
 
-        bool vis = staticCssVis && (xf.y > OPACITY_EPSILON);
+        const bool flowKeepStatic = (it.type == MediaType::Text) && scene_->flows.is_flow(slot);
+        bool vis = staticCssVis && ((xf.y > OPACITY_EPSILON) || flowKeepStatic);
         if constexpr (Mode != TrackMode::Static) {
             if (vis && (!alreadyInit || (dirtyPlanes & Plane::Style) != 0u)) {
                 eval_surface_at(slot, static_cast<i32>(nowMs - it.startMs), nowMs);
@@ -2946,7 +2954,7 @@ private:
         prow(PoseT::Visible).set_bit(slot, vis);
         if (__builtin_expect(isHooked, 0)) {
             eval_ctrl_hook(slot, nowMs);
-            vis = prow(PoseT::Visible).test_bit(slot) && (xf.y > OPACITY_EPSILON);
+            vis = prow(PoseT::Visible).test_bit(slot) && ((xf.y > OPACITY_EPSILON) || flowKeepStatic);
             prow(PoseT::Visible).set_bit(slot, vis);
         } else if (vis) {
             prow(PoseT::Init).set_bit(slot);

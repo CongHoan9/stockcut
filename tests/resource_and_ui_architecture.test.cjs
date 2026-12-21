@@ -290,7 +290,7 @@ async function testAsyncJsToCppPipeline() {
         location: { protocol: 'http:', hostname: '127.0.0.1', href: 'http://127.0.0.1:8080/' },
         document: { baseURI: 'http://127.0.0.1:8080/', querySelector: () => null },
         __STOCKCUT_BOOT__: {
-            version: '20261216_v1',
+            version: '20261221_v1',
             bootstrapPromise: Promise.resolve({
                 ok: true,
                 status: 200,
@@ -386,7 +386,7 @@ async function testAsyncJsToCppPipeline() {
             _wasm_manager_get_compiled_items_json_ptr: () => ${dummyCompiledJsonPtr},
             _wasm_manager_get_compiled_items_json_length: () => ${dummyCompiledJsonLen}
         };
-        finalizeWorkerProjectLoad(new Uint8Array([123, 125]), 1920, 1080, true, false, null);
+        finalizeWorkerProjectLoad(new TextEncoder().encode('<config></config><timeline></timeline>'), 1920, 1080, true, false, null);
     `, Object.assign(wSandbox, { heapU8, heapU32, pathPtrs, get demandCount() { return demandCount; }, set demandCount(v) { demandCount = v; } }));
 
     assert.strictEqual(jsonParseCalls, 0, `Worker must perform ZERO JSON.parse on project load when pathCount == 0 & Debug closed (got ${jsonParseCalls})`);
@@ -455,26 +455,50 @@ async function testNonBlockingListsAndEditorInit() {
         HTMLTextAreaElement: { prototype: {} },
         getComputedStyle: () => ({ getPropertyValue: () => '', fontSize: '13px', lineHeight: '20px', paddingTop: '0px', paddingLeft: '0px', fontFamily: 'monospace' }),
         UI: { jsonEditor: editorEl },
-        state: { config: {}, templates: [], timeline: [], ram: { projectJson: '' } },
+        state: { config: {}, ram: { tabs: { config: '', timeline: '', style: '', script: '', shader: '' } } },
         setTimeout, clearTimeout,
+        TextEncoder, TextDecoder, Uint8Array,
         Set, Map, Array, Object, JSON, Number, String, Boolean, RegExp, Math, Date, Promise
     };
     edSandbox.window = edSandbox;
     edSandbox.self = edSandbox;
     edSandbox.addEventListener = () => {};
-    loadScriptInSandbox('js/editor.js', edSandbox);
-    const sampleObj = {
-        config: { aspectRatio: '16:9' },
-        controls: [{ type: 'text', class: 'lyric' }],
-        timeline: [{ type: 'text', content: 'Hello', start: 0, end: 1000 }],
-        style: []
+    const edCtx = vm.createContext(edSandbox);
+    vm.runInContext(fs.readFileSync(path.join(ROOT, 'js/editor.js'), 'utf8'), edCtx, { filename: 'js/editor.js' });
+    const sampleTabs = {
+        config: '<config aspect-ratio="16:9"></config>',
+        timeline: '<timeline><text class="lyric" start="0" end="1000">Hello</text></timeline>',
+        style: '.lyric { font-size: 64px; }',
+        script: 'const x = 1;',
+        shader: '// @effect demo'
     };
-    const sampleJson = JSON.stringify(sampleObj);
-    edSandbox.state.ram.projectJson = sampleJson;
-    edSandbox.syncProjectTabsFromRam(sampleJson, sampleObj);
-    assert.ok(editorEl.value.includes('"Hello"'), 'Editor must populate active timeline tab immediately without stack overflow');
-    edSandbox.setJsonEditorTab('controls');
-    assert.ok(editorEl.value.includes('"lyric"'), 'Inactive tab must lazily format on tab switch');
+    // Mock WasmBridge.edit returning packed u32 IdeTokens + stats to verify live highlight unpacking & diagnostics
+    const packedJsLine = new Uint32Array([
+        (4) | (0 << 4) | (5 << 18),      // "const" -> KEYWORD (4), col=0, len=5
+        (3) | (10 << 4) | (1 << 18)      // "1"     -> NUMBER (3),  col=10, len=1
+    ]);
+    edSandbox.WasmBridge = {
+        isReady: () => true,
+        edit: {
+            setTab: () => ({ errCount: 0, errLine: 0, errCol: 0, errCode: 0, errMsg: '', linesRelexed: 1, totalLines: 1, dirtyTabMask: 0, tabRevision: 1 }),
+            applyDelta: () => ({ errCount: 1, errLine: 2, errCol: 7, errCode: 6, errMsg: 'Unclosed brace', linesRelexed: 1, totalLines: 2, dirtyTabMask: 8, tabRevision: 2 }),
+            getStats: () => ({ errCount: 0, errLine: 0, errCol: 0, errCode: 0, errMsg: '', linesRelexed: 1, totalLines: 1, dirtyTabMask: 0, tabRevision: 1 }),
+            getLineTokens: (tabId, lineIdx) => (tabId === 3 && lineIdx === 0) ? packedJsLine : null
+        }
+    };
+    edSandbox.syncProjectTabsFromRam(sampleTabs);
+    assert.ok(editorEl.value.includes('Hello'), 'Editor must populate active timeline tab immediately without stack overflow');
+    edSandbox.setCodeEditorTab('js');
+    edSandbox.hydrateAllTabsIntoCxx();
+    const hlLine = edSandbox.highlightSingleLineFromCxx('js', 0, 'const x = 1;');
+    assert.ok(hlLine.includes('<span class="hl-bool">const</span>') && hlLine.includes('<span class="hl-number">1</span>'),
+        `Packed Uint32Array IdeTokens must unpack into real highlight spans (got: ${hlLine})`);
+    edSandbox.updateTabDiagFromStats('js', { errCount: 1, errLine: 2, errCol: 7, errCode: 6, errMsg: 'Unclosed brace' });
+    const diagMsgJs = vm.runInContext('tabDiagMsg.js', edCtx);
+    assert.ok(diagMsgJs.includes('main.js:2:7') && diagMsgJs.includes('Unclosed brace') && !diagMsgJs.includes('undefined'),
+        `Diagnostics must use errLine/errCol/errMsg with zero undefined (got: ${diagMsgJs})`);
+    edSandbox.setCodeEditorTab('style');
+    assert.ok(editorEl.value.includes('.lyric'), 'Inactive Web-Native tab must switch cleanly without recursion');
 
     // 2. ResourceSystem.loadManifest must NEVER wait on slow IndexedDB Profile or User Vault
     const makeSubSandbox = (extra) => {
@@ -531,10 +555,13 @@ async function testNonBlockingListsAndEditorInit() {
     assert.strictEqual(rsSandbox.ResourceSystem.list('audio').length, 1);
 
     // 3. WasmBridge.fxRegistry.preloadEffectNames uses effects/index.json as SSOT (0 hardcoded lists, 0 HEAD 404 fallbacks!)
+    const bridgeSrc = fs.readFileSync(path.join(ROOT, 'js/wasm-bridge.js'), 'utf8');
+    const verMatch = bridgeSrc.match(/ABI_BUILD_VERSION\s*=\s*['"]([^'"]+)['"]/);
+    const bridgeVer = verMatch ? verMatch[1] : '20261221_v1';
     const fxFetches = [];
     const fxSandbox = makeSubSandbox({
         __STOCKCUT_BOOT__: {
-            wasmUrl: 'js/stockcut.wasm?v=20261216_v1',
+            wasmUrl: `js/stockcut.wasm?v=${bridgeVer}`,
             wasmModulePromise: new Promise(() => {}),
             effectIndexPromise: Promise.resolve({
                 ok: true,

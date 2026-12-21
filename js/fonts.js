@@ -479,53 +479,14 @@ async function applyFontToConfig(font, variantStyle = null) {
             }
         }).catch(() => {});
 
-        const rawTemplate = (typeof window.getProjectTabData === 'function')
-            ? window.getProjectTabData('controls')
-            : (window.state && Array.isArray(window.state.templates) ? window.state.templates : []);
-        const tmplList = Array.isArray(rawTemplate) ? [...rawTemplate] : [];
-
-        const updateItem = (item) => {
-            item['font-family'] = targetFamilyName;
-            delete item.fontFamily;
-            if (variantStyle && variantStyle.weight) {
-                item['font-weight'] = Number(variantStyle.weight) || variantStyle.weight;
-                delete item.fontWeight;
-            } else {
-                delete item['font-weight'];
-                delete item.fontWeight;
-            }
-            if (variantStyle && variantStyle.style) {
-                item['font-style'] = variantStyle.style;
-                delete item.fontStyle;
-            } else {
-                delete item['font-style'];
-                delete item.fontStyle;
-            }
-            for (const subKey of ['style', 'css', 'params']) {
-                if (item[subKey] && typeof item[subKey] === 'object') {
-                    delete item[subKey]['font-family'];
-                    delete item[subKey].fontFamily;
-                    delete item[subKey]['font-weight'];
-                    delete item[subKey].fontWeight;
-                    delete item[subKey]['font-style'];
-                    delete item[subKey].fontStyle;
-                }
-            }
+        const decls = {
+            'font-family': `'${targetFamilyName}'`,
+            'font-weight': (variantStyle && variantStyle.weight) ? String(Number(variantStyle.weight) || variantStyle.weight) : null,
+            'font-style': (variantStyle && variantStyle.style) ? String(variantStyle.style) : null
         };
-
-        let textStyle = tmplList.find(it => it && String(it.type).toLowerCase() === 'text' && String(it.class || '').split(/\s+/).includes('lyric'))
-            || tmplList.find(it => it && String(it.type).toLowerCase() === 'text' && !it.class && !it.name && !it.id);
-        if (textStyle) {
-            updateItem(textStyle);
-        } else {
-            const newText = { type: "text", class: "lyric" };
-            updateItem(newText);
-            tmplList.push(newText);
-        }
-
-        if (typeof window.updateProjectTabData === 'function') {
-            window.updateProjectTabData('controls', tmplList, {
-                highlightSnippet: `"font-family": "${targetFamilyName}"`,
+        if (typeof window.upsertCssRule === 'function') {
+            window.upsertCssRule('text.lyric', decls, {
+                highlightSnippet: targetFamilyName,
                 focusEditor: false,
                 debounceMs: 0
             });
@@ -538,7 +499,7 @@ async function applyFontToConfig(font, variantStyle = null) {
             window.updateFrame();
         }
         if (window.UI && UI.statusText) {
-            UI.statusText.innerText = `Da ap dung font "${targetFamilyName}" vao controls.json`;
+            UI.statusText.innerText = `Da ap dung font "${targetFamilyName}" vao style.css`;
             UI.statusText.classList.add('is-success');
             setTimeout(() => UI.statusText.classList.remove('is-success'), 2500);
         }
@@ -574,24 +535,11 @@ async function getNativeTextPresetCatalog() {
     return null;
 }
 
-function isControlsEditorTabActive() {
-    const activeTab = document.querySelector('.editor-tab-btn.active, .json-tab-btn.active');
-    if (activeTab) {
-        const key = String(activeTab.dataset.tab || activeTab.dataset.file || activeTab.textContent || '').trim().toLowerCase();
-        if (key === 'controls') return true;
-    }
-    return Boolean(window.state && String(window.state.activeEditorTab || '').toLowerCase() === 'controls');
+function escHtmlText(s) {
+    return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
-
-function findOrCreateLyricControl(tmplList) {
-    let ctrl = tmplList.find(it => it && String(it.type).toLowerCase() === 'text' && String(it.class || '').split(/\s+/).includes('lyric'))
-        || tmplList.find(it => it && String(it.type).toLowerCase() === 'text' && !it.class && !it.name && !it.id)
-        || tmplList.find(it => it && String(it.type).toLowerCase() === 'text');
-    if (!ctrl) {
-        ctrl = { type: 'text', class: 'lyric' };
-        tmplList.push(ctrl);
-    }
-    return ctrl;
+function escHtmlAttr(s) {
+    return escHtmlText(s).replace(/"/g, '&quot;');
 }
 
 async function applyVisualPreset(vp) {
@@ -600,57 +548,12 @@ async function applyVisualPreset(vp) {
         NativeFontAssets.ensureNativeBinary(vp.fontFamily, Number(vp.fontWeight) || 400, Boolean(vp.italic)).catch(() => false);
     }
     const curMs = Math.max(0, Math.round(typeof getAccurateTimeMs === 'function' ? getAccurateTimeMs() : (window.state?.currentTimeMs || 0)));
-
-    if (isControlsEditorTabActive()) {
-        const rawCtrl = (typeof window.getProjectTabData === 'function')
-            ? window.getProjectTabData('controls')
-            : (window.state && Array.isArray(window.state.templates) ? window.state.templates : []);
-        const ctrlList = Array.isArray(rawCtrl) ? [...rawCtrl] : [];
-        const targetCtrl = findOrCreateLyricControl(ctrlList);
-        targetCtrl.preset = vp.id;
-        if (typeof window.updateProjectTabData === 'function') {
-            window.updateProjectTabData('controls', ctrlList, {
-                highlightSnippet: `"preset": "${vp.id}"`,
-                focusEditor: false,
-                debounceMs: 0
-            });
-        }
-        if (window.UI && UI.statusText) {
-            UI.statusText.innerText = `Da ap dung preset "${vp.id}" vao controls.json`;
-        }
-        return;
-    }
-
     const start = curMs;
     const end = start + 4000;
-    const rawTimeline = (typeof window.getProjectTabData === 'function')
-        ? window.getProjectTabData('timeline')
-        : (window.state && Array.isArray(window.state.timeline) ? window.state.timeline : []);
-    const timelineList = Array.isArray(rawTimeline) ? [...rawTimeline] : [];
-    const newTextItem = {
-        type: 'text',
-        content: vp.label,
-        preset: vp.id,
-        start,
-        end,
-        left: '50cqw',
-        top: '50cqh',
-        'z-index': 10
-    };
-    let insertIdx = timelineList.length;
-    for (let i = 0; i < timelineList.length; i++) {
-        const it = timelineList[i];
-        const s = (it && typeof it.start === 'number') ? it.start : 0;
-        if (s > start) {
-            insertIdx = i;
-            break;
-        }
-    }
-    timelineList.splice(insertIdx, 0, newTextItem);
-    if (typeof window.updateProjectTabData === 'function') {
-        window.updateProjectTabData('timeline', timelineList, {
-            highlightSnippet: `"preset": "${vp.id}"`,
-            startMs: start,
+    const snippet = `<text preset="${escHtmlAttr(vp.id)}" start="${start}" end="${end}" style="left:50cqw; top:50cqh; z-index:10">${escHtmlText(vp.label)}</text>`;
+    if (typeof window.appendToTimelineHtml === 'function') {
+        window.appendToTimelineHtml(snippet, {
+            highlightSnippet: `preset="${vp.id}"`,
             focusEditor: false,
             debounceMs: 0
         });
@@ -663,78 +566,29 @@ async function applyVisualPreset(vp) {
 async function applyMotionPreset(mp) {
     if (!mp || !mp.id || !mp.phase) return;
     const phaseKey = String(mp.phase).toLowerCase(); // 'in' | 'loop' | 'out'
-
-    if (isControlsEditorTabActive()) {
-        const rawCtrl = (typeof window.getProjectTabData === 'function')
-            ? window.getProjectTabData('controls')
-            : (window.state && Array.isArray(window.state.templates) ? window.state.templates : []);
-        const ctrlList = Array.isArray(rawCtrl) ? [...rawCtrl] : [];
-        const targetCtrl = findOrCreateLyricControl(ctrlList);
-        if (targetCtrl[phaseKey] === mp.id) {
-            delete targetCtrl[phaseKey];
-        } else {
-            targetCtrl[phaseKey] = mp.id;
-        }
-        if (typeof window.updateProjectTabData === 'function') {
-            window.updateProjectTabData('controls', ctrlList, {
-                highlightSnippet: `"${phaseKey}": "${mp.id}"`,
-                focusEditor: false,
-                debounceMs: 0
-            });
-        }
-        if (window.UI && UI.statusText) {
-            UI.statusText.innerText = `Da cap nhat "${phaseKey}": "${mp.id}" trong controls.json`;
-        }
-        return;
-    }
-
     const curMs = Math.max(0, Math.round(typeof getAccurateTimeMs === 'function' ? getAccurateTimeMs() : (window.state?.currentTimeMs || 0)));
-    const rawTimeline = (typeof window.getProjectTabData === 'function')
-        ? window.getProjectTabData('timeline')
-        : (window.state && Array.isArray(window.state.timeline) ? window.state.timeline : []);
-    const timelineList = Array.isArray(rawTimeline) ? [...rawTimeline] : [];
-
-    // Prefer a text item active at playhead, else last text item; if none exists, insert a new text item.
-    let targetItem = null;
-    for (let i = timelineList.length - 1; i >= 0; i--) {
-        const it = timelineList[i];
-        if (it && String(it.type).toLowerCase() === 'text') {
-            const s = Number(it.start || 0);
-            const e = Number(it.end || 0);
-            if (curMs >= s && curMs <= e) {
-                targetItem = it;
-                break;
-            }
-            if (!targetItem) targetItem = it;
-        }
-    }
-    if (targetItem) {
-        if (targetItem[phaseKey] === mp.id) {
-            delete targetItem[phaseKey];
-        } else {
-            targetItem[phaseKey] = mp.id;
-        }
-    } else {
+    const curHtml = (typeof window.getProjectTabText === 'function') ? window.getProjectTabText('timeline') : '';
+    const lastTextRx = /<text\b([^>]*)>/gi;
+    let lastMatch = null;
+    let m;
+    while ((m = lastTextRx.exec(curHtml)) !== null) lastMatch = m;
+    if (lastMatch && typeof window.setProjectTabText === 'function') {
+        const attrRx = new RegExp(`\\s+${phaseKey}\\s*=\\s*(?:"[^"]*"|'[^']*'|[^\\s"'>]+)`, 'i');
+        const oldTag = lastMatch[0];
+        const hasSame = new RegExp(`\\b${phaseKey}\\s*=\\s*["']?${mp.id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}["']?`, 'i').test(oldTag);
+        let newAttrs = (lastMatch[1] || '').replace(attrRx, '');
+        if (!hasSame) newAttrs = `${newAttrs} ${phaseKey}="${escHtmlAttr(mp.id)}"`;
+        const nextHtml = curHtml.slice(0, lastMatch.index) + `<text${newAttrs}>` + curHtml.slice(lastMatch.index + oldTag.length);
+        window.setProjectTabText('timeline', nextHtml, {
+            highlightSnippet: `${phaseKey}="${mp.id}"`,
+            focusEditor: false,
+            debounceMs: 0
+        });
+    } else if (typeof window.appendToTimelineHtml === 'function') {
         const defFam = NativeFontAssets.getDefaultFamily() || 'Roboto Condensed';
-        targetItem = {
-            type: 'text',
-            content: mp.label,
-            start: curMs,
-            end: curMs + 4000,
-            left: '50cqw',
-            top: '50cqh',
-            'font-size': 120,
-            'font-family': defFam,
-            color: '#ffffff',
-            'z-index': 10,
-            [phaseKey]: mp.id
-        };
-        timelineList.push(targetItem);
-    }
-    if (typeof window.updateProjectTabData === 'function') {
-        window.updateProjectTabData('timeline', timelineList, {
-            highlightSnippet: `"${phaseKey}": "${mp.id}"`,
-            startMs: Number(targetItem.start || curMs),
+        const snippet = `<text ${phaseKey}="${escHtmlAttr(mp.id)}" start="${curMs}" end="${curMs + 4000}" style="left:50cqw; top:50cqh; font-size:120; font-family:'${escHtmlAttr(defFam)}'; color:#ffffff; z-index:10">${escHtmlText(mp.label)}</text>`;
+        window.appendToTimelineHtml(snippet, {
+            highlightSnippet: `${phaseKey}="${mp.id}"`,
             focusEditor: false,
             debounceMs: 0
         });
@@ -748,38 +602,14 @@ function addTextLayerToTimeline(isHeading = true, customFont = null) {
     const curMs = Math.max(0, Math.round(typeof getAccurateTimeMs === 'function' ? getAccurateTimeMs() : (window.state?.currentTimeMs || 0)));
     const start = curMs;
     const end = start + 5000;
-    const rawTimeline = (typeof window.getProjectTabData === 'function')
-        ? window.getProjectTabData('timeline')
-        : (window.state && Array.isArray(window.state.timeline) ? window.state.timeline : []);
-    const timelineList = Array.isArray(rawTimeline) ? [...rawTimeline] : [];
     const family = customFont || NativeFontAssets.getDefaultFamily() || 'Roboto Condensed';
-    const newTextItem = {
-        type: 'text',
-        content: isHeading ? 'ADD HEADING' : 'Add body text',
-        start,
-        end,
-        left: '50cqw',
-        top: '50cqh',
-        'font-size': isHeading ? 120 : 64,
-        'font-weight': isHeading ? '700' : '400',
-        'font-family': family,
-        color: '#ffffff',
-        'z-index': 10
-    };
-    let insertIdx = timelineList.length;
-    for (let i = 0; i < timelineList.length; i++) {
-        const it = timelineList[i];
-        const s = (it && typeof it.start === 'number') ? it.start : 0;
-        if (s > start) {
-            insertIdx = i;
-            break;
-        }
-    }
-    timelineList.splice(insertIdx, 0, newTextItem);
-    if (typeof window.updateProjectTabData === 'function') {
-        window.updateProjectTabData('timeline', timelineList, {
-            highlightSnippet: `"content": "${newTextItem.content}"`,
-            startMs: start,
+    const label = isHeading ? 'ADD HEADING' : 'Add body text';
+    const fSize = isHeading ? 120 : 64;
+    const fWeight = isHeading ? 700 : 400;
+    const snippet = `<text start="${start}" end="${end}" style="left:50cqw; top:50cqh; font-size:${fSize}; font-weight:${fWeight}; font-family:'${escHtmlAttr(family)}'; color:#ffffff; z-index:10">${escHtmlText(label)}</text>`;
+    if (typeof window.appendToTimelineHtml === 'function') {
+        window.appendToTimelineHtml(snippet, {
+            highlightSnippet: label,
             focusEditor: false,
             debounceMs: 0
         });

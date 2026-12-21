@@ -460,24 +460,62 @@
         }
     }
 
+    function snippetObjToCanonicalHtml(obj, startMsOverride = null, endMsOverride = null) {
+        if (!obj || typeof obj !== 'object') return '';
+        const escHtml = (s) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        const escAttr = (s) => escHtml(s).replace(/"/g, '&quot;');
+        const toKebab = (k) => k.replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase();
+        const rawType = String(obj.type || 'div').toLowerCase();
+        const tag = rawType === 'image' ? 'img' : rawType;
+        const attrKeys = new Set(['id', 'class', 'src', 'start', 'end', 'duration', 'preset', 'in', 'loop', 'out', 'd', 'viewBox', 'composite', 'align', 'volume', 'muted']);
+        const attrs = [];
+        const styles = [];
+        if (tag === 'effect' && obj.effect) attrs.push(`use="${escAttr(obj.effect)}"`);
+        for (const [k, v] of Object.entries(obj)) {
+            if (k === 'type' || k === 'effect' || k === 'content' || k === 'spans' || k === 'inlines' || k === 'effects' || k === 'tracks' || v === undefined || v === null || typeof v === 'object') continue;
+            if (k === 'start' && startMsOverride !== null) { attrs.push(`start="${startMsOverride}"`); continue; }
+            if (k === 'end' && endMsOverride !== null) { attrs.push(`end="${endMsOverride}"`); continue; }
+            if (attrKeys.has(k)) attrs.push(`${k === 'viewBox' ? 'viewBox' : toKebab(k)}="${escAttr(v)}"`);
+            else styles.push(`${toKebab(k)}:${escAttr(v)}`);
+        }
+        if (styles.length > 0) attrs.push(`style="${styles.join('; ')}"`);
+        const open = `<${tag}${attrs.length ? ' ' + attrs.join(' ') : ''}`;
+        if (tag === 'img' || tag === 'path' || tag === 'transition') return `${open} />`;
+        const children = [];
+        if (Array.isArray(obj.effects)) {
+            for (const fx of obj.effects) {
+                if (typeof fx === 'string') children.push(`<effect use="${escAttr(fx)}" />`);
+                else if (fx && typeof fx === 'object') children.push(snippetObjToCanonicalHtml(Object.assign({ type: 'effect' }, fx)));
+            }
+        }
+        if (Array.isArray(obj.spans)) {
+            for (const sp of obj.spans) {
+                const st = sp.start !== undefined ? sp.start : 0;
+                const en = sp.end !== undefined ? sp.end : '100%';
+                children.push(`<span start="${escAttr(st)}" end="${escAttr(en)}">${escHtml(sp.content || '')}</span>`);
+            }
+        } else if (typeof obj.content === 'string') {
+            children.push(escHtml(obj.content));
+        }
+        if (Array.isArray(obj.inlines)) {
+            for (const ch of obj.inlines) children.push(snippetObjToCanonicalHtml(ch));
+        }
+        return `${open}>${children.join('')}</${tag}>`;
+    }
+
     function insertSnippetIntoProject(snippet, btnEl) {
-        const tab = snippet.targetTab || 'timeline';
-        if (typeof window.getProjectTabData !== 'function' || typeof window.updateProjectTabData !== 'function') {
-            copyTextToClipboard(JSON.stringify(snippet.obj, null, 2), btnEl, 'INSERT');
+        let startMs = null, endMs = null;
+        if (snippet.obj && typeof getAccurateTimeMs === 'function' && snippet.obj.start === 0 && typeof snippet.obj.end === 'number') {
+            startMs = Math.max(0, Math.round(getAccurateTimeMs()));
+            endMs = startMs + (snippet.obj.end - snippet.obj.start);
+        }
+        const htmlSnippet = snippet.html || snippetObjToCanonicalHtml(snippet.obj, startMs, endMs);
+        if (typeof window.appendToTimelineHtml !== 'function') {
+            copyTextToClipboard(htmlSnippet, btnEl, 'INSERT');
             return;
         }
-        const cur = window.getProjectTabData(tab);
-        const nextList = Array.isArray(cur) ? cur.slice() : [];
-        const cloned = JSON.parse(JSON.stringify(snippet.obj));
-        if (tab === 'timeline' && typeof getAccurateTimeMs === 'function' && cloned.start === 0 && typeof cloned.end === 'number') {
-            const curMs = Math.max(0, Math.round(getAccurateTimeMs()));
-            const dur = cloned.end - cloned.start;
-            cloned.start = curMs;
-            cloned.end = curMs + dur;
-        }
-        nextList.push(cloned);
-        window.updateProjectTabData(tab, nextList, {
-            highlightSnippet: `"type": "${cloned.type}"`,
+        window.appendToTimelineHtml(htmlSnippet, {
+            highlightSnippet: htmlSnippet.slice(0, 28),
             focusEditor: false,
             debounceMs: 0
         });

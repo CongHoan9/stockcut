@@ -18,6 +18,7 @@ NATIVE_DIR = os.path.dirname(os.path.abspath(__file__))
 SRCS = [
     # 1. Pure Kernel
     'core/memory.cpp',
+    'core/manifest_json.cpp',
     'core/ctrl.cpp',
     'core/vm.cpp',
     'core/calc.cpp',
@@ -41,11 +42,16 @@ SRCS = [
     'effect/graph.cpp',
     'effect/registry.cpp',
     'effect/fuse.cpp',
-    # 6. Timeline, Position, Project & Runtime
+    # 6. Web-Native Frontend (HTML/CSS/JS/GLSL/.stk + O(Delta) IDE) & Timeline/Runtime
+    'lang/doc.cpp',
+    'lang/html.cpp',
+    'lang/css.cpp',
+    'lang/js_lang.cpp',
+    'lang/glsl_lang.cpp',
+    'lang/edit.cpp',
     'timeline/transfer.cpp',
     'timeline/position/pos.cpp',
     'timeline/position/wasm.cpp',
-    'timeline/project/json.cpp',
     'timeline/project/compiler.cpp',
     'timeline/project/duration.cpp',
     'timeline/runtime/runtime.cpp',
@@ -90,6 +96,7 @@ CXXFLAGS = [
     '-Itext',
     '-Iaudio',
     '-Irender',
+    '-Ilang',
     '-Itimeline',
     '-Itimeline/position',
     '-Itimeline/project',
@@ -178,7 +185,7 @@ def file_hash(path):
 def source_manifest():
     root = Path(NATIVE_DIR)
     paths = [p for p in root.rglob('*') if p.is_file() and
-             p.suffix in ('.cpp', '.h', '.hpp', '.inl', '.py', '.js', '.wgsl') and
+             p.suffix in ('.cpp', '.h', '.hpp', '.inl', '.py', '.js') and
              not any(part in ('.build', 'previous', '__pycache__', 'vendor') for part in p.relative_to(root).parts) and
              p.name != 'stockcut.js']
     paths += [p for p in (root.parent / 'LLM' / 'native').glob('*.h*') if p.is_file()]
@@ -229,7 +236,7 @@ def compile_source(source, directory, toolchain, compiler_version):
     obj = directory / 'objects' / (source.replace('/', '_') + '.o')
     obj.parent.mkdir(parents=True, exist_ok=True)
     depfile = obj.with_suffix('.d')
-    flags = CXXFLAGS + (['-fno-builtin'] if source in ('timeline/project/json.cpp', 'timeline/project/duration.cpp') else [])
+    flags = CXXFLAGS + (['-fno-builtin'] if source in ('core/manifest_json.cpp', 'timeline/project/duration.cpp') else [])
     signature = hashlib.sha256(json.dumps([toolchain.emxx, compiler_version, flags]).encode()).hexdigest()
     if object_is_current(obj, depfile, signature):
         return obj

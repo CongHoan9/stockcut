@@ -161,10 +161,10 @@ bool ConfigOptionsMap::set(const char* name, double value) noexcept {
 }
 
 // ----------------------------------------------------------------------------
-// JSON Serialization (1-space indentation strictly matching config.json)
+// HTML Serialization (<config ... />) — ZERO JSON!
 // ----------------------------------------------------------------------------
-u32 ConfigOptionsMap::to_json(char* outBuf, u32 maxLen) const noexcept {
-    if (!outBuf || maxLen < 32) return 0;
+u32 ConfigOptionsMap::to_config_html(char* outBuf, u32 maxLen) const noexcept {
+    if (!outBuf || maxLen < 32u) return 0u;
 
     const ConfigOption* optRatio = find("aspectRatio");
     const ConfigOption* optRes   = find("previewResolution");
@@ -179,24 +179,13 @@ u32 ConfigOptionsMap::to_json(char* outBuf, u32 maxLen) const noexcept {
     const i32 vz      = optVz ? optVz->int_val() : static_cast<i32>(CONFIG_VIEWPORT_ZOOM_DEF);
 
     const int written = std::snprintf(outBuf, maxLen,
-        "{\n"
-        " \"aspectRatio\": \"%s\",\n"
-        " \"previewResolution\": \"%s\",\n"
-        " \"viewport\": {\n"
-        "  \"x\": %d,\n"
-        "  \"y\": %d,\n"
-        "  \"zoom\": %d\n"
-        " }",
+        "<config aspect-ratio=\"%s\" preview-resolution=\"%s\" viewport-x=\"%d\" viewport-y=\"%d\" viewport-zoom=\"%d\"",
         ratio, res, vx, vy, vz
     );
-
-    if (written < 0 || static_cast<u32>(written) >= maxLen) {
-        return 0;
-    }
-
+    if (written < 0 || static_cast<u32>(written) >= maxLen) return 0u;
     u32 curLen = static_cast<u32>(written);
 
-    for (u32 i = 0; i < count_; ++i) {
+    for (u32 i = 0u; i < count_; ++i) {
         const char* nm = names_[i].data();
         if (cstr_iequal(nm, "aspectRatio") ||
             cstr_iequal(nm, "previewResolution") ||
@@ -206,138 +195,75 @@ u32 ConfigOptionsMap::to_json(char* outBuf, u32 maxLen) const noexcept {
             cstr_iequal(nm, "lyricSize")) {
             continue;
         }
-
         const ConfigOption& opt = options_[i];
-        MultiArray<char, CONFIG_JSON_LINE_CAP> lineBuf;
+        MultiArray<char, CONFIG_JSON_LINE_CAP> attrBuf;
         int lLen = 0;
-
         if (opt.type() == OptionType::Spin) {
-            lLen = std::snprintf(lineBuf.data(), CONFIG_JSON_LINE_CAP, ",\n \"%s\": %g", nm, opt.double_val());
+            lLen = std::snprintf(attrBuf.data(), CONFIG_JSON_LINE_CAP, " %s=\"%g\"", nm, opt.double_val());
         } else if (opt.type() == OptionType::Check) {
-            lLen = std::snprintf(lineBuf.data(), CONFIG_JSON_LINE_CAP, ",\n \"%s\": %s", nm, opt.bool_val() ? "true" : "false");
+            lLen = std::snprintf(attrBuf.data(), CONFIG_JSON_LINE_CAP, " %s=\"%s\"", nm, opt.bool_val() ? "true" : "false");
         } else {
-            lLen = std::snprintf(lineBuf.data(), CONFIG_JSON_LINE_CAP, ",\n \"%s\": \"%s\"", nm, opt.string_val());
+            lLen = std::snprintf(attrBuf.data(), CONFIG_JSON_LINE_CAP, " %s=\"%s\"", nm, opt.string_val());
         }
-
-        if (lLen > 0 && curLen + static_cast<u32>(lLen) + 4 < maxLen) {
-            std::memcpy(outBuf + curLen, lineBuf.data(), static_cast<usize>(lLen));
+        if (lLen > 0 && curLen + static_cast<u32>(lLen) + 5u < maxLen) {
+            std::memcpy(outBuf + curLen, attrBuf.data(), static_cast<usize>(lLen));
             curLen += static_cast<u32>(lLen);
         }
     }
-
-    if (curLen + 2 < maxLen) {
-        outBuf[curLen++] = '\n';
-        outBuf[curLen++] = '}';
+    if (curLen + 4u < maxLen) {
+        std::memcpy(outBuf + curLen, " />\n", 4u);
+        curLen += 4u;
         outBuf[curLen] = '\0';
     }
-
     return curLen;
 }
 
-// ----------------------------------------------------------------------------
-// Minimal, robust JSON parser for config.json (Zero dependencies)
-// ----------------------------------------------------------------------------
-namespace {
-    inline const char* skip_ws(const char* p, const char* end) noexcept {
-        while (p < end && is_ascii_space(*p)) ++p;
-        return p;
-    }
+bool ConfigOptionsMap::load_doc(const lang::DocArena& doc) noexcept {
+    if (!doc.isObjectDocument()) return false;
+    u32 cfgNode = INVALID_U32;
+    if (!doc.field(doc.root(), "config", cfgNode) || !doc.isObject(cfgNode)) return false;
 
-    inline const char* parse_string(const char* p, const char* end, char* out, usize maxLen) noexcept {
-        if (p >= end || *p != '"') return nullptr;
-        ++p;
-        usize idx = 0;
-        while (p < end && *p != '"') {
-            if (*p == '\\' && p + 1 < end) {
-                ++p;
-            }
-            if (idx + 1 < maxLen) {
-                out[idx++] = *p;
-            }
-            ++p;
-        }
-        out[idx] = '\0';
-        return (p < end && *p == '"') ? (p + 1) : nullptr;
-    }
+    MultiArray<char, CONFIG_OPTION_KEY_CAP> keyBuf;
+    MultiArray<char, CONFIG_JSON_VAL_CAP> valBuf;
+    u32 cur = doc.first_field(cfgNode);
+    StringSpan kSp{};
+    u32 vNode = INVALID_U32;
+    while (doc.nextObjectField(cur, kSp, vNode)) {
+        if (kSp.empty() || kSp.length >= CONFIG_OPTION_KEY_CAP) continue;
+        std::memcpy(keyBuf.data(), kSp.data, kSp.length);
+        keyBuf[kSp.length] = '\0';
+        if (cstr_iequal(keyBuf.data(), "lyricSize")) continue;
 
-    inline const char* parse_json_scalar(const char* p, const char* end, char* out, usize maxLen) noexcept {
-        if (p >= end) return nullptr;
-        if (*p == '"') {
-            return parse_string(p, end, out, maxLen);
-        }
-        const char* vStart = p;
-        while (p < end && *p != ',' && *p != '}' && !is_ascii_space(*p)) ++p;
-        usize vLen = static_cast<usize>(p - vStart);
-        if (vLen >= maxLen) vLen = maxLen - 1;
-        std::memcpy(out, vStart, vLen);
-        out[vLen] = '\0';
-        return p;
-    }
-} // namespace
-
-bool ConfigOptionsMap::load_json(const char* jsonStr, u32 len) noexcept {
-    if (!jsonStr || len == 0) return false;
-    const char* p = jsonStr;
-    const char* end = jsonStr + len;
-
-    p = skip_ws(p, end);
-    if (p >= end || *p != '{') return false;
-    ++p;
-
-    MultiArray<char, CONFIG_OPTION_KEY_CAP> key;
-    MultiArray<char, CONFIG_JSON_VAL_CAP> val;
-
-    while (p < end) {
-        p = skip_ws(p, end);
-        if (p >= end || *p == '}') break;
-        if (*p == ',') { ++p; continue; }
-
-        p = parse_string(p, end, key.data(), CONFIG_OPTION_KEY_CAP);
-        if (!p) break;
-
-        p = skip_ws(p, end);
-        if (p >= end || *p != ':') break;
-        ++p;
-        p = skip_ws(p, end);
-
-        if (cstr_iequal(key.data(), "lyricSize")) {
-            p = parse_json_scalar(p, end, val.data(), CONFIG_JSON_VAL_CAP);
-            if (!p) break;
-            continue;
-        }
-
-        if (cstr_iequal(key.data(), "viewport") && p < end && *p == '{') {
-            ++p;
-            MultiArray<char, CONFIG_OPTION_KEY_CAP> subKey;
+        if (cstr_iequal(keyBuf.data(), "viewport") && doc.isObject(vNode)) {
+            u32 subCur = doc.first_field(vNode);
+            StringSpan sk{};
+            u32 sv = INVALID_U32;
             MultiArray<char, CONFIG_OPTION_VAL_CAP> fullKey;
-            while (p < end) {
-                p = skip_ws(p, end);
-                if (p >= end || *p == '}') { if (p < end) ++p; break; }
-                if (*p == ',') { ++p; continue; }
-
-                p = parse_string(p, end, subKey.data(), CONFIG_OPTION_KEY_CAP);
-                if (!p) break;
-
-                p = skip_ws(p, end);
-                if (p >= end || *p != ':') break;
-                ++p;
-                p = skip_ws(p, end);
-
-                p = parse_json_scalar(p, end, val.data(), CONFIG_JSON_VAL_CAP);
-                if (!p) break;
-
-                std::snprintf(fullKey.data(), CONFIG_OPTION_VAL_CAP, "viewport.%s", subKey.data());
-                set(fullKey.data(), val.data());
+            while (doc.nextObjectField(subCur, sk, sv)) {
+                u32 vLen = 0u;
+                if (!doc.readStringValue(sv, valBuf.data(), CONFIG_JSON_VAL_CAP, vLen)) continue;
+                std::snprintf(fullKey.data(), CONFIG_OPTION_VAL_CAP, "viewport.%.*s", static_cast<int>(sk.length), sk.data);
+                set(fullKey.data(), valBuf.data());
             }
             continue;
         }
-
-        p = parse_json_scalar(p, end, val.data(), CONFIG_JSON_VAL_CAP);
-        if (!p) break;
-        set(key.data(), val.data());
+        u32 vLen = 0u;
+        if (doc.readStringValue(vNode, valBuf.data(), CONFIG_JSON_VAL_CAP, vLen)) {
+            set(keyBuf.data(), valBuf.data());
+        }
     }
-
     return true;
+}
+
+bool ConfigOptionsMap::load_config_html(const char* htmlStr, u32 len) noexcept {
+    if (!htmlStr || len == 0u) return false;
+    lang::DocArena doc{};
+    lang::LangDiag diag{};
+    MultiArray<char, 128> msg{};
+    if (!lang::compile_project_source(htmlStr, len, doc, diag, msg.data(), static_cast<u32>(msg.size()))) {
+        return false;
+    }
+    return load_doc(doc);
 }
 
 } // namespace stockcut

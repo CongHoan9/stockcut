@@ -197,7 +197,6 @@ template <law::Bitset Mask>
 [[nodiscard]] inline Key compute_static_zobrist(
     const Scene<Mask>& scene,
     const Regime<Mask>& regime,
-    const TextBlock& activeBlk,
     u32 slot
 ) noexcept {
     assert(slot < scene.capacity_slots());
@@ -215,8 +214,9 @@ template <law::Bitset Mask>
         k ^= hzobrist_rot(s, it.rotateDeg);
     }
     if ((vMask & vary::COLOR) == 0u) {
+        // Hash time-invariant base block color; style-segment overrides are factored into styleZobristToken.
         const u32 extraCol = (it.type == MediaType::Text)
-            ? activeBlk.template get_value<u32, text_reg::COLOR>()
+            ? scene.blocks[s].template get_value<u32, text_reg::COLOR>()
             : 0u;
         k ^= hzobrist_resource(s, it.resourceId, extraCol);
     }
@@ -423,7 +423,7 @@ inline void bake_slot(
     }
 
     sync_slot_style(scene, env, s, activeBlk, sl.resolvedResource, sl.resolvedOpacity);
-    sl.staticKey = compute_static_zobrist(scene, regime, activeBlk, s);
+    sl.staticKey = compute_static_zobrist(scene, regime, s);
     bake_slot_occlusion(scene, regime, s);
 }
 
@@ -961,7 +961,7 @@ template <law::Bitset Mask>
     const i32 relStart = static_cast<i32>(winStart - it.startMs);
     const i32 relEnd   = static_cast<i32>(winEnd - it.startMs);
 
-    if (scene.styleCount == 0u) {
+    if (scene.styleCount == 0u && !scene.flows.is_flow(slot)) {
         if (sl.mode == TrackMode::Static) {
             if (scene.blocks[slot].template get_value<float, text_reg::OPACITY>() <= OPACITY_EPSILON) return true;
         } else if (tr.count > 1u && tr.has_frames() && scene.kf.buffer &&
@@ -1112,7 +1112,7 @@ inline void bake_rail(const Scene<Mask>& scene, Regime<Mask>& regime) noexcept {
             const bool unhooked = !hookedView.test_bit(s);
             const Spec* sp      = unhooked ? scene.specs.at(s) : nullptr;
             const bool noProj   = unhooked && !(sp && sp->has_project());
-            if (noProj && !dynCurveView.test_bit(s) && scene.spans[s].cnt <= 1u && !spatialDecompView.test_bit(s)) {
+            if (noProj && !dynCurveView.test_bit(s) && scene.spans[s].cnt <= 1u && !spatialDecompView.test_bit(s) && !scene.flows.is_flow(s)) {
                 const Track& tr = scene.primary_track(s);
                 if (noStyleSegs && sl.mode == TrackMode::Static &&
                     scene.blocks[s].template get_value<float, text_reg::OPACITY>() <= OPACITY_EPSILON) {

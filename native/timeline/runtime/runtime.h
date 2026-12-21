@@ -24,8 +24,8 @@ namespace stockcut {
 template <law::Bitset Mask> class Position;
 }
 
-namespace stockcut::timeline::project {
-class JsonReader;
+namespace stockcut::lang {
+class DocArena;
 }
 
 namespace stockcut::timeline::runtime {
@@ -774,7 +774,7 @@ public:
     ) noexcept;
     RuntimeLoadStatus stage_slot_fx(
         u32 slot, MediaType type, double startMs, double endMs, i32 zIndex, u32 resourceId,
-        const project::JsonReader& json, u32 itemStart, u32 itemEnd,
+        const lang::DocArena& doc, u32 itemNodeId,
         const char* filterCStr = nullptr,
         bool isStandaloneEffect = false,
         i32 orderKey = 0,

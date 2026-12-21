@@ -103,34 +103,11 @@ if (typeof window !== 'undefined') {
         const durMs = sec * 1000;
         const trackTitle = track.name || track.title || 'Audio Track';
         const trackSrc = track.path || track.src || `/Asset/audio/${track.name || trackTitle}`;
-        const newTrack = {
-            type: 'audio',
-            name: trackTitle,
-            title: trackTitle,
-            artist: track.artist || track.type || 'Music',
-            start: curMs,
-            end: curMs + durMs,
-            duration: durMs,
-            src: trackSrc
-        };
-        const rawTimeline = (typeof window.getProjectTabData === 'function')
-            ? window.getProjectTabData('timeline')
-            : (window.state && Array.isArray(window.state.timeline) ? window.state.timeline : []);
-        const timelineList = Array.isArray(rawTimeline) ? [...rawTimeline] : [];
-        let insertIdx = timelineList.length;
-        for (let i = 0; i < timelineList.length; i++) {
-            const it = timelineList[i];
-            const s = (it && typeof it.start === 'number') ? it.start : 0;
-            if (s > curMs) {
-                insertIdx = i;
-                break;
-            }
-        }
-        timelineList.splice(insertIdx, 0, newTrack);
-        if (typeof window.updateProjectTabData === 'function') {
-            window.updateProjectTabData('timeline', timelineList, {
-                highlightSnippet: `"src": "${trackSrc}"`,
-                startMs: curMs,
+        const escAttr = (v) => String(v || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+        const snippet = `<audio src="${escAttr(trackSrc)}" start="${curMs}" end="${curMs + durMs}" volume="1"></audio>`;
+        if (typeof window.appendToTimelineHtml === 'function') {
+            window.appendToTimelineHtml(snippet, {
+                highlightSnippet: `src="${escAttr(trackSrc)}"`,
                 focusEditor: false
             });
         }
@@ -834,31 +811,28 @@ if (typeof window !== 'undefined') {
                     delete window.state.config.baseH;
                     delete window.state.config.width;
                     delete window.state.config.height;
-                    if (typeof fullProjectData !== 'undefined' && fullProjectData && fullProjectData.config) {
-                        fullProjectData.config.aspectRatio = ratio;
-                        delete fullProjectData.config.baseW;
-                        delete fullProjectData.config.baseH;
-                        window.state.ram.projectJson = JSON.stringify(fullProjectData, null, " ");
+                    if (typeof window.upsertConfigAttr === 'function') {
+                        window.upsertConfigAttr('width', null, { syncEngine: false, focusEditor: false });
+                        window.upsertConfigAttr('height', null, { syncEngine: false, focusEditor: false });
+                        window.upsertConfigAttr('aspect-ratio', ratio, { syncEngine: false, focusEditor: false });
                     }
-                    // 1. T?nh to?n l?i baseW, baseH v? renderConfig
                     if (typeof buildRenderConfig === 'function') {
-                        await buildRenderConfig();
+                        await buildRenderConfig(window.state.config);
                     }
-                    // 2. ??y thay ??i l?p t?c v?o C++ Engine Core qua doJsonMove / applyJsonMove (kh?ng ph?i b?m cho vui)
                     const stageW = (window.state.renderConfig && window.state.renderConfig.baseW) || 1920;
                     const stageH = (window.state.renderConfig && window.state.renderConfig.baseH) || 1080;
-                    const currentJson = (window.state.ram && window.state.ram.projectJson) || JSON.stringify(window.state);
-                    if (window.TimelineEngine && typeof window.TimelineEngine.applyJsonMove === 'function') {
+                    const srcBytes = (typeof window.getProjectSourceBytes === 'function') ? window.getProjectSourceBytes() : null;
+                    if (srcBytes && window.TimelineEngine && typeof window.TimelineEngine.applyProjectMove === 'function') {
                         try {
-                            window.TimelineEngine.applyJsonMove(fullProjectData || window.state, currentJson);
+                            window.TimelineEngine.applyProjectMove(srcBytes, { fromIdeTabs: true });
                         } catch (err) {
-                            console.warn('[Aspect Ratio] applyJsonMove warning:', err);
+                            console.warn('[Aspect Ratio] applyProjectMove warning:', err);
                         }
-                    } else if (window.WasmBridge && window.WasmBridge.isReady() && window.WasmBridge.manager && window.WasmBridge.manager.doJsonMove) {
+                    } else if (srcBytes && window.WasmBridge && window.WasmBridge.isReady() && window.WasmBridge.manager && window.WasmBridge.manager.doProjectMove) {
                         try {
-                            window.WasmBridge.manager.doJsonMove(currentJson, stageW, stageH);
+                            window.WasmBridge.manager.doProjectMove(srcBytes, stageW, stageH);
                         } catch (err) {
-                            console.warn('[Aspect Ratio] WasmBridge doJsonMove warning:', err);
+                            console.warn('[Aspect Ratio] WasmBridge doProjectMove warning:', err);
                         }
                     }
                     // 3. Khởi tạo lại kích thước viewport và render khung hình mới
@@ -871,10 +845,6 @@ if (typeof window !== 'undefined') {
                     if (typeof updateFrame === 'function') {
                         const curTime = (typeof getAccurateTimeMs === 'function') ? getAccurateTimeMs() : (window.state.playheadMs || 0);
                         updateFrame(curTime);
-                    }
-                    // 4. Đồng bộ text trong json editor nếu tab config đang mở
-                    if (typeof currentJsonTab !== 'undefined' && currentJsonTab === 'config' && window.UI && UI.jsonEditor) {
-                        UI.jsonEditor.value = JSON.stringify(window.state.config, null, " ");
                     }
                 }
             });

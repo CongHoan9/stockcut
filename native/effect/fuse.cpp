@@ -1176,6 +1176,9 @@ void Plan::compile_chain(
             const auto& sc = fxReg.get_schema<false>(stageSchemaId);
             sk ^= splitmix64(static_cast<u64>(sc.sourceHash) ^ 0xE77EC75C4E4A0001ULL);
         }
+        if (fxReg.project_hook_hash() != 0ULL) {
+            sk ^= splitmix64(fxReg.project_hook_hash() ^ 0x484F4F4B53544700ULL);
+        }
         cur->pipelineKey = rotl64(cur->pipelineKey, 7u) ^ sk;
     }
 
@@ -1579,9 +1582,31 @@ u32 synth_glsl(
         w.append_lit("\nvoid main() {\n    vec2 screenUv = v_uv;\n    vec2 uv = screenUv;\n");
     }
 
+    // Helper: inject project @hook <effect_id>:<stage> snippets directly in 1 GPU pass (0 extra FBO!)
+    auto emit_project_hooks = [&](u32 stageOrd) noexcept {
+        const u32 hCnt = fxReg.project_hook_count();
+        if (hCnt == 0u) return;
+        for (u32 hi = 0u; hi < hCnt; ++hi) {
+            u32 targetH = 0u, stOrd = 0u;
+            const StringSpan body = fxReg.project_hook_at(hi, targetH, stOrd);
+            if (stOrd != stageOrd || body.empty()) continue;
+            bool match = (targetH == 0u);
+            if (!match) {
+                for (u32 i = epoch.stageBegin; i < sEnd; ++i) {
+                    if (plan.stages[i].effectHash == targetH) { match = true; break; }
+                }
+            }
+            if (!match) continue;
+            w.append_lit("    {\n");
+            w.append_n(body.data, body.length);
+            w.append_lit("\n    }\n");
+        }
+    };
+
     // Stage 1: Contravariant Coordinate Diffeomorphism chain (ABI_UV, reverse Z-order)
     if (fullWetSpec) emit_stage_chain<0u, false, true>(w, plan, epoch);
     else             emit_stage_chain<0u, false, false>(w, plan, epoch);
+    emit_project_hooks(0u); // @hook *:uv_warp
 
     // Map UV into local texture UV + branchless Zero-Alpha Border for ItemQuad
     if constexpr (IsItemQuad) {
@@ -1593,6 +1618,7 @@ u32 synth_glsl(
     } else {
         w.append_lit("    vec2 srcUv = clamp(uv, 0.001, 0.999);\n");
     }
+    emit_project_hooks(1u); // @hook *:pre_sample
 
     // Stage 2: Anisotropic / Multi-tap Sampler (0 or 1 ABI_SAMPLE)
     bool emittedSample = false;
@@ -1660,6 +1686,8 @@ u32 synth_glsl(
     // Stage 3: Radiometric & Procedural Color Field chain (ABI_COLOR @ unwarped screenUv)
     if (fullWetSpec) emit_stage_chain<2u, false, true>(w, plan, epoch);
     else             emit_stage_chain<2u, false, false>(w, plan, epoch);
+    emit_project_hooks(2u); // @hook *:post_color
+    emit_project_hooks(3u); // @hook *:mask_alpha
 
     if constexpr (IsItemQuad) {
         w.append_lit("    outColor = col * u_tape[0].w;\n}\n");

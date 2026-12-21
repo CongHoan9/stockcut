@@ -6,6 +6,7 @@
 #include "types.h"
 #include "ds.h"
 #include "parse.h"
+#include "lang/doc.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
@@ -153,15 +154,16 @@ public:
         return (idx < count_) ? &options_[idx] : nullptr;
     }
 
-    u32 to_json(char* outBuf, u32 maxLen) const noexcept;
-    bool load_json(const char* jsonStr, u32 len) noexcept;
+    u32 to_config_html(char* outBuf, u32 maxLen) const noexcept;
+    bool load_config_html(const char* htmlStr, u32 len) noexcept;
+    bool load_doc(const lang::DocArena& doc) noexcept;
 
     u32 snapshot(char* outBuf, u32 maxLen) const noexcept {
-        return to_json(outBuf, maxLen);
+        return to_config_html(outBuf, maxLen);
     }
-    bool restore(const char* snapJson, u32 len) noexcept {
+    bool restore(const char* snapHtml, u32 len) noexcept {
         init_defaults();
-        return load_json(snapJson, len);
+        return load_config_html(snapHtml, len);
     }
 
 private:

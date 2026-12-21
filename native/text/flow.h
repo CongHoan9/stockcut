@@ -41,7 +41,7 @@ constexpr u32 MAX_STEP_STR_BYTES  = 256u * 1024u;
 constexpr u32 MAX_SPANS           = 16384u;
 constexpr u32 MAX_FLOW_GLYPHS     = 65536u;
 constexpr u32 MAX_FLOW_STR_BYTES  = 512u * 1024u;
-constexpr u32 MAX_SPANS_PER_SLOT  = 64u;
+constexpr u32 MAX_SPANS_PER_SLOT  = 256u;
 constexpr u32 MAX_FLOW_LINES      = 64u;
 constexpr u32 FLOW_HORNER_CACHE   = 256u;
 
@@ -129,18 +129,27 @@ struct alignas(32) FlowGlyph {
     u16   ay;      // 22..23 : atlasY
     u16   gw;      // 24..25 : bitmap width
     u16   gh;      // 26..27 : bitmap height
-    u16   charIdx; // 28..29 : HarfBuzz Grapheme Cluster index (preserves Vietnamese!)
-    u16   meta;    // 30..31 : [0..5] lineIdx(6b) | [6..11] spanIdx(6b) | [12..15] flags(4b)
+    u16   charIdx; // 28..29 : [0..11] Grapheme Cluster index (0..4095) | [12..13] spanIdx high 2 bits
+    u16   meta;    // 30..31 : [0..5] lineIdx(6b) | [6..11] spanIdx low 6 bits | [12..15] flags(4b)
 
     [[nodiscard]] constexpr u8 line()  const noexcept { return static_cast<u8>(meta & 0x3Fu); }
-    [[nodiscard]] constexpr u8 span()  const noexcept { return static_cast<u8>((meta >> 6u) & 0x3Fu); }
+    [[nodiscard]] constexpr u8 span()  const noexcept {
+        return static_cast<u8>(((meta >> 6u) & 0x3Fu) | (((charIdx >> 12u) & 0x03u) << 6u));
+    }
+    [[nodiscard]] constexpr u16 char_index() const noexcept { return static_cast<u16>(charIdx & 0x0FFFu); }
     [[nodiscard]] constexpr u8 flags() const noexcept { return static_cast<u8>((meta >> 12u) & 0x0Fu); }
     constexpr void set_line(u8 l) noexcept   { meta = static_cast<u16>((meta & ~0x003Fu) | (l & 0x3Fu)); }
-    constexpr void set_span(u8 s) noexcept   { meta = static_cast<u16>((meta & ~0x0FC0u) | ((static_cast<u16>(s) & 0x3Fu) << 6u)); }
+    constexpr void set_span(u8 s) noexcept   {
+        meta    = static_cast<u16>((meta & ~0x0FC0u) | ((static_cast<u16>(s) & 0x3Fu) << 6u));
+        charIdx = static_cast<u16>((charIdx & ~0x3000u) | (((static_cast<u16>(s) >> 6u) & 0x03u) << 12u));
+    }
     constexpr void set_flags(u8 f) noexcept  { meta = static_cast<u16>((meta & ~0xF000u) | ((static_cast<u16>(f) & 0x0Fu) << 12u)); }
     constexpr void or_flag(u8 f) noexcept    { meta = static_cast<u16>(meta | ((static_cast<u16>(f) & 0x0Fu) << 12u)); }
     constexpr void clear_flag(u8 f) noexcept { meta = static_cast<u16>(meta & ~((static_cast<u16>(f) & 0x0Fu) << 12u)); }
 
+    [[nodiscard]] static constexpr u16 pack_char_span(u16 cIdx, u8 s) noexcept {
+        return static_cast<u16>((cIdx & 0x0FFFu) | (((static_cast<u16>(s) >> 6u) & 0x03u) << 12u));
+    }
     [[nodiscard]] static constexpr u16 pack_meta(u8 l, u8 s, u8 f) noexcept {
         return static_cast<u16>((l & 0x3Fu) | ((static_cast<u16>(s) & 0x3Fu) << 6u) | ((static_cast<u16>(f) & 0x0Fu) << 12u));
     }
@@ -249,7 +258,8 @@ struct FlowSlot {
     float  resolvedBaseline  = 0.0f;
     u32    resolvedLineCount = 0u;
     u64    lastFlowSig       = ~0ULL; // Quantized flowWeight + visibility signature (0 reflow when equal!)
-    u64    lastActiveBB      = 0ULL;  // Spans with flowWeight > 0 OR paintActive
+    u64    lastActiveBB      = 0ULL;  // Low 64 spans active mask (backwards compatible)
+    Mask<u64[4]> lastActiveMask{};    // Full 256-span active mask (per-character lyric styling!)
     float  lastScaleX        = 0.0f;
     u32    lastFontFileCount = 0u;
     u32    lastShapedFileId  = 0u;
@@ -344,9 +354,10 @@ public:
     [[nodiscard]] const GlyphDyn*  dyn_data() const noexcept;
     [[nodiscard]] GlyphDyn*        dyn_data_mut() noexcept;
 
-    // Continuous flowWeight [0..1] + Active Masks
-    [[nodiscard]] float eval_span_flow_weight(u32 slot, u32 localIdx, double nowMs, const TextBlock& parentBlock, float bass = 0.0f) const noexcept;
-    [[nodiscard]] u64   compute_paint_mask(u32 slot, double nowMs) const noexcept;
+    // Continuous flowWeight [0..1] + Active Masks (64-span fast & 256-span full!)
+    [[nodiscard]] float        eval_span_flow_weight(u32 slot, u32 localIdx, double nowMs, const TextBlock& parentBlock, float bass = 0.0f) const noexcept;
+    [[nodiscard]] u64          compute_paint_mask(u32 slot, double nowMs) const noexcept;
+    [[nodiscard]] Mask<u64[4]> compute_paint_mask_256(u32 slot, double nowMs) const noexcept;
 
     // Evaluate Span's Track + VM Tape into SpanEval (0 heap alloc, SIMD128 Horner + VM)
     void eval_span_state(
