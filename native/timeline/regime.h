@@ -162,7 +162,16 @@ struct alignas(64) Regime {
     // 1. Temporal Regime Rail
     MultiArray<Entry[], 64> entries;
     MultiArray<Dir[], 128>  dir;
+    MultiArray<u64[], 64>   staticIslands; // Per-regime up to 2 Static Z-Islands: [0..15]=zLo0, [16..31]=zHi0, [32..47]=zLo1, [48..63]=zHi1 (0xFFFF=empty)
     RailBank                rail;
+
+    static constexpr u64 kEmptyIslands = 0xFFFFFFFFFFFFFFFFULL;
+    [[nodiscard]] static constexpr u64 pack_static_islands(u16 lo0, u16 hi0, u16 lo1 = 0xFFFFu, u16 hi1 = 0xFFFFu) noexcept {
+        return static_cast<u64>(lo0) | (static_cast<u64>(hi0) << 16u) |
+               (static_cast<u64>(lo1) << 32u) | (static_cast<u64>(hi1) << 48u);
+    }
+    [[nodiscard]] static constexpr u16 island_z_lo(u64 w, u32 idx) noexcept { return static_cast<u16>((w >> (idx * 32u)) & 0xFFFFu); }
+    [[nodiscard]] static constexpr u16 island_z_hi(u64 w, u32 idx) noexcept { return static_cast<u16>((w >> (idx * 32u + 16u)) & 0xFFFFu); }
     u32                     count       = 1u;
     u32                     dirCount    = 1u;
     u32                     dirShift    = TIME_CHUNK_SHIFT;
@@ -210,6 +219,7 @@ struct alignas(64) Regime {
     inline void swap_with(Regime& o) noexcept {
         std::swap(entries, o.entries);
         std::swap(dir, o.dir);
+        std::swap(staticIslands, o.staticIslands);
         std::swap(rail, o.rail);
         std::swap(count, o.count);
         std::swap(dirCount, o.dirCount);
@@ -257,12 +267,14 @@ struct alignas(64) Regime {
     }
 
     inline void reset_rail() noexcept {
-        if (entries.capacity() < 1u) entries.ensure_zeroed(1u);
-        if (dir.capacity() < 1u)     dir.ensure_zeroed(1u);
+        if (entries.capacity() < 1u)       entries.ensure_zeroed(1u);
+        if (dir.capacity() < 1u)           dir.ensure_zeroed(1u);
+        if (staticIslands.capacity() < 1u) staticIslands.ensure_zeroed(1u);
         rail.reshape(kRowsPerRegime, static_cast<u32>(kBankBlocks));
         rail.clear_all();
-        entries[0] = Entry{};
-        dir[0]     = { 0u, 0u };
+        entries[0]       = Entry{};
+        dir[0]           = { 0u, 0u };
+        staticIslands[0] = kEmptyIslands;
         count      = 1u;
         dirCount   = 1u;
         dirShift   = TIME_CHUNK_SHIFT;
@@ -270,8 +282,10 @@ struct alignas(64) Regime {
     }
 
     inline void prepare_rail(u32 totalRegimes, u32 bucketCount, u32 shift, u32 maskDepth) noexcept {
-        if (entries.capacity() < totalRegimes) entries.ensure_zeroed(totalRegimes);
-        if (dir.capacity() < bucketCount)      dir.ensure_zeroed(bucketCount);
+        if (entries.capacity() < totalRegimes)       entries.ensure_zeroed(totalRegimes);
+        if (dir.capacity() < bucketCount)            dir.ensure_zeroed(bucketCount);
+        if (staticIslands.capacity() < totalRegimes) staticIslands.ensure_zeroed(totalRegimes);
+        for (u32 i = 0u; i < totalRegimes; ++i) staticIslands[i] = kEmptyIslands;
         const u32 sd = (maskDepth > static_cast<u32>(kBankBlocks)) ? maskDepth : static_cast<u32>(kBankBlocks);
         rail.reshape(totalRegimes * kRowsPerRegime, sd);
         rail.clear_all();

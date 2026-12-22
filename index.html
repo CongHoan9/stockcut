@@ -9,15 +9,68 @@
     <link href="data:," rel="icon"/>
     <!-- Reload Shield: Chống tự động reload khi lưu file project/lyrics trên mọi môi trường -->
     <script src="js/reload-shield.js"></script>
-    <link rel="preload" href="js/stockcut.wasm?v=20261221_v1" as="fetch" crossorigin="anonymous"/>
-    <link rel="preload" href="js/stockcut_runtime.js?v=20261221_v1" as="script"/>
-    <link rel="preload" href="js/render-worker.js?v=20261221_v1" as="script"/>
-    <!-- T=0 Async Pre-Flight: compile stockcut.wasm ONCE (shared Module for Main + Worker) + parallel bootstrap/fonts/effects I/O BEFORE defer scripts finish -->
+    <!-- T=0 1-Shot Hardware Probe + Paired Multi-WASM Pre-Flight (Desktop vs Mobile compile-time arch, 0 runtime isMobile!) -->
     <script>
     (function (w) {
         'use strict';
         var V = '20261221_v1';
-        var wasmUrl = 'js/stockcut.wasm?v=' + V;
+        var arch = 'desktop';
+        var hwCapsMask = 0;
+        var forcedArch = '';
+        try {
+            var sp = new URLSearchParams(w.location ? w.location.search : '');
+            var a = (sp.get('arch') || '').toLowerCase();
+            if (a === 'mobile' || a === 'desktop') forcedArch = a;
+        } catch (_) {}
+        try {
+            var probeCanvas = (typeof OffscreenCanvas === 'function')
+                ? new OffscreenCanvas(1, 1)
+                : (w.document ? w.document.createElement('canvas') : null);
+            var gl = probeCanvas ? probeCanvas.getContext('webgl2', { alpha: false, depth: false, stencil: false, antialias: false }) : null;
+            if (gl) {
+                var dbg = gl.getExtension('WEBGL_debug_renderer_info');
+                var rendererStr = dbg ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || '') : String(gl.getParameter(gl.RENDERER) || '');
+                if (gl.getExtension('WEBGL_compressed_texture_astc')) hwCapsMask |= (1 << 0);
+                if (gl.getExtension('WEBGL_compressed_texture_etc'))  hwCapsMask |= (1 << 1);
+                if (gl.getExtension('EXT_texture_compression_bptc'))  hwCapsMask |= (1 << 2);
+                if (gl.getExtension('WEBGL_compressed_texture_s3tc')) hwCapsMask |= (1 << 3);
+                if (gl.getExtension('EXT_disjoint_timer_query_webgl2')) hwCapsMask |= (1 << 4);
+                if (gl.getExtension('KHR_parallel_shader_compile'))   hwCapsMask |= (1 << 5);
+                if (gl.getExtension('EXT_color_buffer_float'))        hwCapsMask |= (1 << 6);
+                var hasTouch = !!(w.navigator && (w.navigator.maxTouchPoints || 0) > 0);
+                var uaStr = (w.navigator && w.navigator.userAgent) ? w.navigator.userAgent : '';
+                var isIosUa = /iphone|ipad|ipod/i.test(uaStr);
+                var isCoarse = !!(w.matchMedia && w.matchMedia('(pointer: coarse)').matches);
+                var isDesktopOs = /windows|macintosh|x11|cros/i.test(uaStr);
+                if (/adreno|mali|immortalis|powervr|xclipse|tegra/i.test(rendererStr) ||
+                    (/apple gpu/i.test(rendererStr) && (hasTouch || isIosUa))) {
+                    arch = 'mobile';
+                } else if (hasTouch && (isCoarse || !isDesktopOs) && w.screen && Math.min(w.screen.width, w.screen.height) <= 900 && (w.navigator.deviceMemory || 8) <= 6) {
+                    arch = 'mobile';
+                }
+                var lose = gl.getExtension('WEBGL_lose_context');
+                if (lose) lose.loseContext();
+            }
+        } catch (_) {}
+        if (forcedArch) arch = forcedArch;
+        var wasmUrl = 'js/stockcut_' + arch + '.wasm?v=' + V;
+        var runtimeUrl = 'js/stockcut_' + arch + '.js?v=' + V;
+        if (w.document) {
+            var wl = w.document.createElement('link');
+            wl.rel = 'preload';
+            wl.as = 'script';
+            wl.href = 'js/render-worker.js?v=' + V + '&arch=' + arch;
+            (w.document.head || w.document.documentElement).appendChild(wl);
+        }
+        var runtimeReadyPromise = new Promise(function (resolve, reject) {
+            if (!w.document) { resolve(); return; }
+            var s = w.document.createElement('script');
+            s.src = runtimeUrl;
+            s.async = true;
+            s.onload = function () { resolve(); };
+            s.onerror = function () { reject(new Error('Failed to load ' + runtimeUrl)); };
+            (w.document.head || w.document.documentElement).appendChild(s);
+        });
         var isStatic = (w.STOCKCUT_STATIC_ONLY === true) || (w.location && w.location.protocol === 'file:');
         var compileSharedWasm = function () {
             if (typeof fetch !== 'function' || typeof WebAssembly === 'undefined') return Promise.resolve(null);
@@ -37,7 +90,11 @@
         };
         w.__STOCKCUT_BOOT__ = {
             version: V,
+            arch: arch,
+            hwCapsMask: hwCapsMask >>> 0,
             wasmUrl: wasmUrl,
+            runtimeUrl: runtimeUrl,
+            runtimeReadyPromise: runtimeReadyPromise,
             t0: (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now(),
             wasmModulePromise: compileSharedWasm(),
             bootstrapPromise: (!isStatic && typeof fetch === 'function')
@@ -1441,7 +1498,6 @@
 <script defer src="js/templates.js?v=20261201_v4"></script> <!-- Template engine (.hbs, zero CDN block) -->
 <script defer src="js/state.js?v=20261221_v1"></script> <!-- trạng thái dùng chung -->
 <script defer src="js/session-db.js?v=20261202_v2"></script> <!-- IndexedDB: .stockcut profile mirror, user_vault & cache audio -->
-<script defer src="js/stockcut_runtime.js?v=20261221_v1"></script> <!-- Emscripten Stockcut Runtime Factory -->
 <script defer src="js/native-abi.js?v=20261201_v3"></script> <!-- Versioned native memory contract -->
 <script defer src="js/engine-kernel.js?v=20261221_v1"></script> <!-- Single Isomorphic WASM Kernel (Main & Worker shared logic) -->
 <script defer src="js/wasm-bridge.js?v=20261221_v1"></script> <!-- WebAssembly browser adapter -->

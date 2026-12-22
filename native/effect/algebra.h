@@ -110,6 +110,26 @@ constexpr u8 SHAPE_OUTRO_BAR    = 5u; // Outro transition bar & ring
     return ((w & DOM_D0_FULL) == 0ULL) && ((w & (DOM_D1_BOUNDED | DOM_D3_SPARSE)) != 0ULL);
 }
 
+// Phase 4: 2-bit Frequency Tier (packed in EffectSchema::auxSamplerMask[30..31] & Stage::flags[8..9])
+// Pure mathematical classification from algebraWord (0 hardcoded effect names!)
+constexpr u8 FREQ_TIER_FULL_SHARP    = 0u; // Text, border, video, sharp LUT -> always 1x, 1/1
+constexpr u8 FREQ_TIER_MID_FREQ      = 1u; // Smooth distortion / halo sample -> 1/2x under thermal/motion pressure
+constexpr u8 FREQ_TIER_LOW_FREQ      = 2u; // Gaussian / multiscale / mip glow -> 1/2x default on Mobile, 1/4x under load
+constexpr u8 FREQ_TIER_TEMPORAL_SLOW = 3u; // Slow-varying temporal FX -> Analytic Temporal Reprojection eligible
+
+[[nodiscard]] constexpr u8 derive_freq_tier(u64 algWord, u8 abiStage) noexcept {
+    if ((algWord & (TRAIT_GAUSSIAN_CONV | DOM_D4_MULTISCALE | AUX_MIP_PYRAMID)) != 0ULL) {
+        return FREQ_TIER_LOW_FREQ;
+    }
+    if ((algWord & DOM_D5_TEMPORAL) != 0ULL && (abiStage == 1u || abiStage == 3u)) {
+        return FREQ_TIER_TEMPORAL_SLOW;
+    }
+    if ((algWord & DOM_D2_HALO) != 0ULL && abiStage == 1u && (algWord & TRAIT_AFFINE_COLOR) == 0ULL) {
+        return FREQ_TIER_MID_FREQ;
+    }
+    return FREQ_TIER_FULL_SHARP;
+}
+
 // ============================================================================
 // 2. SHARED 8x8 MACRO-TILE SUMMARY (64 BYTES = 1 L1 CACHELINE)
 // ============================================================================
@@ -225,9 +245,8 @@ static_assert(sizeof(TileSum) == 56, "TileSum must be exactly 56 bytes (zero fak
         static constexpr ShapeMaskFn kShapeStrip = [](float, float p1, float, float w, float h, float tSec) noexcept -> u64 {
             const float spd = (p1 > 0.0f) ? p1 : 0.5f;
             const float effMs = tSec * 1000.0f * spd;
-            const float uScale = w / DEFAULT_STAGE_WIDTH_F32;
             const float scanY = 1.0f - std::fmod(effMs, 2000.0f) / 2000.0f;
-            const float stripH = (25.0f * uScale) / h;
+            const float stripH = (25.0f / 1080.0f) * (min(w, h) / max(h, 1.0f));
             u64 m = uv_to_tiles(0.0f, scanY - stripH * 0.5f, 1.0f, scanY + stripH * 0.5f);
             const float step = std::floor(effMs / 200.0f);
             auto prng = [](float s) noexcept -> float {

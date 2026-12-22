@@ -5,8 +5,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const ROOT = path.resolve(__dirname, '..');
-const runtimeFactory = require(path.join(ROOT, 'js', 'stockcut_runtime.js'));
-const wasmBytes = fs.readFileSync(path.join(ROOT, 'js', 'stockcut.wasm'));
+const ARCH_SUFFIX = (process.env.STOCKCUT_ARCH === 'mobile') ? '_mobile' : '';
+const runtimeFactory = require(path.join(ROOT, 'js', ARCH_SUFFIX ? `stockcut${ARCH_SUFFIX}.js` : 'stockcut_runtime.js'));
+const wasmBytes = fs.readFileSync(path.join(ROOT, 'js', `stockcut${ARCH_SUFFIX}.wasm`));
 
 async function main() {
     let hostMemory = null;

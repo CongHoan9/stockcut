@@ -12,6 +12,7 @@
 //    - Toàn bộ effect và post-process dùng chung kQuadVS, xuất ra v_uv [0, 1] chính xác.
 // ============================================================================
 #pragma once
+#include "arch.h"
 #include "ds.h"
 #include "render/state.h"
 #if defined(__EMSCRIPTEN__)
@@ -88,35 +89,39 @@ void main() {
 // - u_gridN <= 1: 4-vertex GL_TRIANGLE_STRIP quad (0 overhead).
 // - u_gridN >  1: N x N x 6 GL_TRIANGLES tessellated mesh for 3D curved deformation (Page Curl / Cloth).
 inline constexpr const char* kItemQuadVS = R"(#version 300 es
-uniform vec4 u_quadRect;   // (x, y, w, h) viewport px (Y-down)
-uniform vec4 u_quadXform;  // (pivotX, pivotY, rotRad, padPx)
-uniform vec3 u_invResZ;    // (2.0 / targetW, -2.0 / targetH, ndcZ)
-uniform int  u_gridN;      // <=1: 4-vtx strip, >1: NxN triangle grid
+uniform vec4 u_quadRect;   // (x_n, y_n, w_n, h_n) normalized [0..1]^2
+uniform vec4 u_quadXform;  // (pivotX_n, pivotY_n, rotRad, padUMin)
+uniform vec4 u_vp;         // (targetW, targetH, 2.0 / targetW, +/-2.0 / targetH)
+uniform vec2 u_gridZ;      // (float(gridN), ndcZ)
 out vec2 v_uv;
 void main() {
+    int gridN = int(u_gridZ.x + 0.5);
     vec2 unitPos;
-    if (u_gridN <= 1) {
+    if (gridN <= 1) {
         unitPos = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
     } else {
         int triVert = gl_VertexID % 6;
         int cellIdx = gl_VertexID / 6;
-        int cx = cellIdx % u_gridN;
-        int cy = cellIdx / u_gridN;
+        int cx = cellIdx % gridN;
+        int cy = cellIdx / gridN;
         int ox = (triVert == 1 || triVert == 3 || triVert == 4) ? 1 : 0;
         int oy = (triVert == 2 || triVert == 4 || triVert == 5) ? 1 : 0;
-        unitPos = vec2(float(cx + ox), float(cy + oy)) / float(u_gridN);
+        unitPos = vec2(float(cx + ox), float(cy + oy)) / float(gridN);
     }
-    float pad = u_quadXform.w;
-    vec2 expOrigin = u_quadRect.xy - vec2(pad);
-    vec2 expSize = u_quadRect.zw + vec2(pad * 2.0);
-    vec2 pixelPos = expOrigin + unitPos * expSize;
-    v_uv = (pixelPos - u_quadRect.xy) / max(u_quadRect.zw, vec2(1.0));
-    vec2 localPos = pixelPos - u_quadXform.xy;
+    vec2 rectOriginPx = u_quadRect.xy * u_vp.xy;
+    vec2 rectSizePx   = u_quadRect.zw * u_vp.xy;
+    float padPx       = u_quadXform.w * min(u_vp.x, u_vp.y);
+    vec2 expOrigin    = rectOriginPx - vec2(padPx);
+    vec2 expSize      = rectSizePx + vec2(padPx * 2.0);
+    vec2 pixelPos     = expOrigin + unitPos * expSize;
+    v_uv = (pixelPos - rectOriginPx) / max(rectSizePx, vec2(1.0));
+    vec2 pivotPx      = u_quadXform.xy * u_vp.xy;
+    vec2 localPos     = pixelPos - pivotPx;
     float c = cos(u_quadXform.z);
     float s = sin(u_quadXform.z);
-    vec2 worldPos = vec2(localPos.x * c - localPos.y * s, localPos.x * s + localPos.y * c) + u_quadXform.xy;
-    float yBias = (u_invResZ.y > 0.0) ? -1.0 : 1.0;
-    gl_Position = vec4(worldPos.x * u_invResZ.x - 1.0, worldPos.y * u_invResZ.y + yBias, u_invResZ.z, 1.0);
+    vec2 worldPos = vec2(localPos.x * c - localPos.y * s, localPos.x * s + localPos.y * c) + pivotPx;
+    float yBias = (u_vp.w > 0.0) ? -1.0 : 1.0;
+    gl_Position = vec4(worldPos.x * u_vp.z - 1.0, worldPos.y * u_vp.w + yBias, u_gridZ.y, 1.0);
 }
 )";
 // Hardware-Instanced Dirty-Tile Quad Vertex Shader (Spatial<16,16> SWAR Disjoint Tile Quads -> 0 glScissor bloat!)
@@ -131,14 +136,14 @@ void main() {
     gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0);
 }
 )";
-// Hardware-Instanced Mega-Item-FX Vertex Shader (32B Half-Cacheline ItemFxInstance, bit-exact float32 rotRad!)
+// Hardware-Instanced Resolution-Independent [0..1]^2 Mega-Item-FX Vertex Shader (32B ItemFxInstance)
 inline constexpr const char* kItemBatchInstancedVS = R"(#version 300 es
-layout(location = 0) in vec4 a_rect;     // (x_q4, y_q4, w_q4, h_q4) 1/4 px
-layout(location = 1) in vec2 a_pivot;    // (pivotX_q4, pivotY_q4) 1/4 px
-layout(location = 2) in float a_rotRad;  // exact float32 rotation (bit-exact cos/sin!)
-layout(location = 3) in vec4 a_aux;      // (uvScaleX_u16, uvScaleY_u16, padPx_q4, ndcZ_u16)
+layout(location = 0) in vec4 a_rect;     // [x_n, y_n, w_n, h_n] Biased Q0.15 or Signed Q3.12
+layout(location = 1) in vec2 a_pivot;    // [pivotX_n, pivotY_n]
+layout(location = 2) in float a_rotRad;  // exact float32 rotation (bit-exact isotropic cos/sin!)
+layout(location = 3) in vec4 a_aux;      // (uvScaleX_u16, uvScaleY_u16, padUMin_u15, ndcZ_u16)
 layout(location = 4) in uvec2 a_meta;    // (packedMeta, colorPacked)
-uniform vec2 u_invRes;                   // (2.0 / targetW, -2.0 / targetH)
+uniform vec4 u_vp;                       // (targetW, targetH, 2.0 / targetW, +/-2.0 / targetH)
 out vec2 v_uv;
 flat out vec3 v_texScale;                // (uvScaleX, uvScaleY, halfTexel)
 flat out mediump vec4 v_color;           // (r, g, b, alpha)
@@ -146,28 +151,44 @@ flat out ivec4 v_info;                   // (texTier, texSlice, mode, fxChainId)
 flat out int v_baseOff;                  // tapeOff
 void main() {
     vec2 unitPos = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
-    vec4 r = a_rect * 0.25;
-    float pad = a_aux.z * 0.25;
-    vec2 expOrigin = r.xy - vec2(pad);
-    vec2 expSize = r.zw + vec2(pad * 2.0);
-    vec2 pixelPos = expOrigin + unitPos * expSize;
-    v_uv = (pixelPos - r.xy) / max(r.zw, vec2(1.0));
-    vec2 pivot = a_pivot * 0.25;
-    vec2 localPos = pixelPos - pivot;
+    uint pm = a_meta.x;
+    bool widePos = (pm & 0x800u) != 0u;
+    vec4 rN = widePos
+        ? (a_rect * (1.0 / 4096.0))
+        : (a_rect * (1.0 / 32768.0) + vec4(0.5, 0.5, 1.0, 1.0));
+    vec2 pivN = widePos
+        ? (a_pivot * (1.0 / 4096.0))
+        : (a_pivot * (1.0 / 32768.0) + vec2(0.5, 0.5));
+    vec2 rOriginPx = rN.xy * u_vp.xy;
+    vec2 rSizePx   = rN.zw * u_vp.xy;
+    float padPx    = a_aux.z * (1.0 / 32768.0) * min(u_vp.x, u_vp.y);
+    vec2 expOrigin = rOriginPx - vec2(padPx);
+    vec2 expSize   = rSizePx + vec2(padPx * 2.0);
+    vec2 pixelPos  = expOrigin + unitPos * expSize;
+    v_uv = (pixelPos - rOriginPx) / max(rSizePx, vec2(1.0));
+    vec2 pivotPx   = pivN * u_vp.xy;
+    vec2 localPos  = pixelPos - pivotPx;
     float c = cos(a_rotRad);
     float s = sin(a_rotRad);
-    vec2 worldPos = vec2(localPos.x * c - localPos.y * s, localPos.x * s + localPos.y * c) + pivot;
-    float ndcZ = a_aux.w * (2.0 / 65535.0) - 1.0;
-    gl_Position = vec4(worldPos * u_invRes + vec2(-1.0, 1.0), ndcZ, 1.0);
-    uint pm = a_meta.x;
-    int texSlice  = int(pm & 0xFFFu);
+    vec2 worldPos = vec2(localPos.x * c - localPos.y * s, localPos.x * s + localPos.y * c) + pivotPx;
+    float ndcZ  = a_aux.w * (2.0 / 65535.0) - 1.0;
+    float yBias = (u_vp.w > 0.0) ? -1.0 : 1.0;
+    gl_Position = vec4(worldPos.x * u_vp.z - 1.0, worldPos.y * u_vp.w + yBias, ndcZ, 1.0);
+    int texSlice  = int(pm & 0x7FFu);
     int texTier   = int((pm >> 12u) & 0x7u);
     int mode      = int((pm >> 15u) & 0x3u);
     int fxChainId = int((pm >> 17u) & 0x1Fu);
     v_info = ivec4(texTier, texSlice, mode, fxChainId);
     v_baseOff = int((pm >> 22u) & 0x3FFu);
-    const float kHalfTex[5] = float[5](0.5 / 512.0, 0.5 / 1024.0, 0.5 / 2048.0, 0.5 / 4096.0, 0.0);
-    v_texScale = vec3(a_aux.xy * (1.0 / 65535.0), kHalfTex[min(texTier, 4)]);
+)"
+#if defined(STOCKCUT_ARCH_MOBILE)
+R"(    const float kHalfTex[5] = float[5](0.5 / 256.0, 0.5 / 512.0, 0.5 / 1024.0, 0.5 / 2048.0, 0.0);
+)"
+#else
+R"(    const float kHalfTex[5] = float[5](0.5 / 512.0, 0.5 / 1024.0, 0.5 / 2048.0, 0.5 / 4096.0, 0.0);
+)"
+#endif
+R"(    v_texScale = vec3(a_aux.xy * (1.0 / 65535.0), kHalfTex[min(texTier, 4)]);
     uint cp = a_meta.y;
     v_color = vec4(
         float(cp & 0xFFu) * (1.0 / 255.0),

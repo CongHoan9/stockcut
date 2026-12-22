@@ -6,6 +6,7 @@
 #include "graph.h"
 #include "gl.h"
 #include "arena.h"
+#include "../core/arch.h"
 #include "../core/vm.h"
 #include "../render/state.h"
 #include <cmath>
@@ -863,7 +864,7 @@ GraphPoolRt* pool_acquire_rt(
 ) noexcept {
     w = max(1u, w);
     h = max(1u, h);
-    const u8 effFmt = (wantFmt == static_cast<u8>(RtFormat::RGBA16F) && gpu.rgba16fOk == 0)
+    const u8 effFmt = (wantFmt == static_cast<u8>(RtFormat::RGBA16F) && (arch::kIsMobile || gpu.rgba16fOk == 0))
                       ? static_cast<u8>(RtFormat::RGBA8) : wantFmt;
 
     // 1. Exact free match (0 GL allocations!)

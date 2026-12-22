@@ -1290,10 +1290,11 @@
         const isPlaying = !!state.isPlaying;
         // 1. Browser Hardware Media Synchronization
         syncMedia(nowMs, isPlaying);
-        // 2. Resolve Viewport Resolution
+        // 2. Resolve Viewport Resolution (live dynamic target matching physical <canvas> size * DPR)
         const cfg = state.config || {};
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
-        const res = resolvePreviewResolution(cfg, baseW, baseH, 1, dpr);
+        const kScale = (state && typeof state.currentScale === 'number' && state.currentScale > 0) ? state.currentScale : 1;
+        const res = resolvePreviewResolution(cfg, baseW, baseH, kScale, dpr);
         const rw = (res && res.w > 0) ? res.w : (baseW > 0 ? baseW : 1920);
         const rh = (res && res.h > 0) ? res.h : (baseH > 0 ? baseH : 1080);
         // 3. 100% C++ Core Engine Execution via CanvasCompositor (Errors surface directly per Rule 11)

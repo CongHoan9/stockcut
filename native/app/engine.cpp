@@ -543,6 +543,21 @@ WASM_EXPORT(wasm_render_init) u32 wasm_render_init() {
 WASM_EXPORT(wasm_render_has_context) u32 wasm_render_has_context() {
     return default_render().has_context() ? 1u : 0u;
 }
+WASM_EXPORT(wasm_render_set_hw_caps) void wasm_render_set_hw_caps(u32 capsMask) {
+    default_render().set_hw_caps(capsMask);
+}
+WASM_EXPORT(wasm_render_get_hw_caps) u32 wasm_render_get_hw_caps() {
+    return default_render().get_hw_caps();
+}
+WASM_EXPORT(wasm_render_set_export_mode) void wasm_render_set_export_mode(u32 enabled) {
+    default_render().set_export_mode(enabled != 0u);
+}
+WASM_EXPORT(wasm_render_get_export_mode) u32 wasm_render_get_export_mode() {
+    return default_render().is_export_mode() ? 1u : 0u;
+}
+WASM_EXPORT(wasm_render_get_arch_id) u32 wasm_render_get_arch_id() {
+    return Render::get_arch_id();
+}
 WASM_EXPORT(wasm_render_sync_glyph_atlas) void wasm_render_sync_glyph_atlas() {
     default_render().sync_glyph_atlas();
 }
@@ -596,6 +611,14 @@ WASM_EXPORT(wasm_render_set_texture_opaque) void wasm_render_set_texture_opaque(
 }
 WASM_EXPORT(wasm_render_register_texture_dims) u32 wasm_render_register_texture_dims(u32 texId, u32 width, u32 height, u32 isDynamic) {
     return default_render().register_texture_dims(texId, width, height, isDynamic != 0u) ? 1u : 0u;
+}
+WASM_EXPORT(wasm_render_register_planar_video) u32 wasm_render_register_planar_video(u32 yTexId, u32 uvTexId, u32 width, u32 height, u32 yuvMatrixMode) {
+    return default_render().register_planar_video_textures(yTexId, uvTexId, width, height, yuvMatrixMode) ? 1u : 0u;
+}
+WASM_EXPORT(wasm_render_upload_compressed_slice) u32 wasm_render_upload_compressed_slice(
+    u32 texId, u32 glFormat, u32 width, u32 height, u32 mipCount, const u8* packedMips, const u32* mipSizes
+) {
+    return default_render().upload_compressed_texture_array_slice(texId, glFormat, width, height, mipCount, packedMips, mipSizes) ? 1u : 0u;
 }
 WASM_EXPORT(wasm_fx_register_static_texture) void wasm_fx_register_static_texture(u32 slot, u32 texId, u32 width, u32 height) {
     default_render().bind_static_texture(slot, texId, width, height);

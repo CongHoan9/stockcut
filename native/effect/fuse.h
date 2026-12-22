@@ -47,6 +47,7 @@ constexpr u32 FUSION_GLSL_SCRATCH_BYTES = 131072u; // 128 KB scratch (fits large
 constexpr u32 FUSION_PIPELINE_TT_SETS   = 64u;
 constexpr u32 FUSION_PIPELINE_TT_WAYS   = 2u;
 constexpr u32 FUSION_MAX_REGIMES        = 512u;  // Up to 256+ effects = 512 invariant intervals
+constexpr u32 TILE_QUAD_MAX_RECTS       = 256u;  // Max merged tile quads per Bitboard Tile Executor draw
 
 // ============================================================================
 // 1. ANONYMOUS EFFECT INVOCATION (64 BYTES = 1 L1 CACHELINE, 32/64-BIT IDENTICAL)
@@ -82,8 +83,14 @@ struct alignas(16) Stage {
     u16 tapeVec4Count;  // 4..5  (Number of vec4s occupied in u_tape[])
     u16 schemaId;       // 6..7  (EffectRegistry schemaId 1..255 when kernelOrdinal==EXTERNAL, else 0)
     u32 effectHash;     // 8..11 (Anonymous canonical hash)
-    u16 flags;          // 12..13
+    u16 flags;          // 12..13 ([0..7] call flags, [8..9] 2-bit FreqTier)
     u16 instanceSlot;   // 14..15 (EffectArena instance slot for regSlab/bitSlab)
+
+    static constexpr u16 kFreqTierShift = 8u;
+    static constexpr u16 kFreqTierMask  = 0x0300u;
+    [[nodiscard]] constexpr u8 freq_tier() const noexcept {
+        return static_cast<u8>((flags >> kFreqTierShift) & 3u);
+    }
 };
 static_assert(sizeof(Stage) == 16, "Stage must be exactly 16 bytes");
 
@@ -162,6 +169,22 @@ struct alignas(64) Plan {
         canDirectPull     = 0u;
         hasAuxTexture     = 0u;
         boundFxArena      = nullptr;
+    }
+
+    // Meet-semilattice frequency tier across all stages in an Epoch:
+    //   - Any FullSharp (0) stage forces the entire epoch to FullSharp (0) so sharp text/LUT never blurs.
+    //   - TemporalSlow (3) holds only when ALL stages are TemporalSlow (3).
+    //   - Otherwise returns the conservative spatial lower bound (MidFreq=1 < LowFreq=2).
+    [[nodiscard]] inline u8 epoch_freq_tier(const Epoch& ep) const noexcept {
+        if (ep.stageCount == 0u) return effect_algebra::FREQ_TIER_FULL_SHARP;
+        const u32 sEnd = min<u32>(static_cast<u32>(ep.stageBegin) + static_cast<u32>(ep.stageCount), stageCount);
+        u8 minTier = effect_algebra::FREQ_TIER_TEMPORAL_SLOW;
+        for (u32 si = ep.stageBegin; si < sEnd; ++si) {
+            const u8 t = stages[si].freq_tier();
+            if (t < minTier) minTier = t;
+            if (minTier == effect_algebra::FREQ_TIER_FULL_SHARP) break;
+        }
+        return minTier;
     }
 
     // Compile arbitrary chain of anonymous EffectInvocations into minimal FusedEpochPlans
@@ -419,59 +442,80 @@ struct alignas(16) TapeSpec {
 
 using TapeProfileTT = cache::TT<TapeSpec, 8u, 2u>;
 
-// 32-byte Half-Cacheline Hardware-Instanced Mega-Item-FX Descriptor (2 quads/CL, bit-exact float32 rotRad!)
+// 32-byte Half-Cacheline Resolution-Independent [0..1]^2 Hardware-Instanced Mega-Item-FX Descriptor
 struct alignas(32) ItemFxInstance {
-    i16   rect[4];     // 0..7:   [x_q4, y_q4, w_q4, h_q4] (1/4 px fixed-point, [-8192, +8191.75] px = 8K UHD)
-    i16   pivot[2];    // 8..11:  [pivotX_q4, pivotY_q4] (1/4 px)
-    float rotRad;      // 12..15: exact float32 rotation (0 CPU trig, bit-exact GPU cos/sin!)
-    u16   aux[4];      // 16..23: [uvScaleX_u16, uvScaleY_u16, padPx_q4, ndcZ_u16]
-    u32   packedMeta;  // 24..27: [0..11]=slice | [12..14]=tier | [15..16]=mode | [17..21]=fxChainId | [22..31]=tapeOff
+    i16   rect[4];     // 0..7:   [x_n, y_n, w_n, h_n] Biased Q0.15 or Signed Q3.12 (bit 11 of packedMeta)
+    i16   pivot[2];    // 8..11:  [pivotX_n, pivotY_n]
+    float rotRad;      // 12..15: exact float32 rotation (0 CPU trig, bit-exact GPU isotropic cos/sin!)
+    u16   aux[4];      // 16..23: [uvScaleX_u16, uvScaleY_u16, padUMin_u15, ndcZ_u16]
+    u32   packedMeta;  // 24..27: [0..10]=slice(11b) | [11]=wideNorm | [12..14]=tier | [15..16]=mode | [17..21]=fxChainId | [22..31]=tapeOff
     u32   colorPacked; // 28..31: RGBA8 (SSOT pure color + alpha)
 
-    static constexpr float kMaxCoord = 8190.0f;
+    static constexpr u32   ITEM_META_WIDE_NORM_BIT = 1u << 11u;
+    static constexpr float kMaxWideNormCoord       = 7.999f;
+    static constexpr float kMaxPadUMin             = 1.9999f;
 
-    [[nodiscard]] [[gnu::always_inline]] static inline bool fits_compact(
-        float x, float y, float w, float h, float pivotX, float pivotY, float padPx
+    [[nodiscard]] [[gnu::always_inline]] static inline bool needs_wide_norm(
+        float xn, float yn, float wn, float hn, float pxn, float pyn
     ) noexcept {
-        return (__builtin_fabsf(x) <= kMaxCoord) &
-               (__builtin_fabsf(y) <= kMaxCoord) &
-               (__builtin_fabsf(w) <= kMaxCoord) &
-               (__builtin_fabsf(h) <= kMaxCoord) &
-               (__builtin_fabsf(pivotX) <= kMaxCoord) &
-               (__builtin_fabsf(pivotY) <= kMaxCoord) &
-               (padPx >= 0.0f) & (padPx <= 16380.0f);
+        return (xn  < -0.5f) | (xn  > 1.49995f) |
+               (yn  < -0.5f) | (yn  > 1.49995f) |
+               (wn  <  0.0f) | (wn  > 1.99995f) |
+               (hn  <  0.0f) | (hn  > 1.99995f) |
+               (pxn < -0.5f) | (pxn > 1.49995f) |
+               (pyn < -0.5f) | (pyn > 1.49995f);
     }
 
-    static constexpr u32 pack_meta(u32 texSlice, u32 texTier, u32 mode, u32 fxChainId, u32 tapeOff) noexcept {
-        return (texSlice & 0xFFFu) |
+    [[nodiscard]] [[gnu::always_inline]] static inline bool fits_compact_norm(
+        float xn, float yn, float wn, float hn, float pxn, float pyn, float padUMin
+    ) noexcept {
+        return (__builtin_fabsf(xn)  <= kMaxWideNormCoord) &
+               (__builtin_fabsf(yn)  <= kMaxWideNormCoord) &
+               (__builtin_fabsf(wn)  <= kMaxWideNormCoord) &
+               (__builtin_fabsf(hn)  <= kMaxWideNormCoord) &
+               (__builtin_fabsf(pxn) <= kMaxWideNormCoord) &
+               (__builtin_fabsf(pyn) <= kMaxWideNormCoord) &
+               (padUMin >= 0.0f) & (padUMin <= kMaxPadUMin);
+    }
+
+    static constexpr u32 pack_meta(
+        u32 texSlice, u32 texTier, u32 mode, u32 fxChainId, u32 tapeOff, bool wideNorm = false
+    ) noexcept {
+        return (texSlice & 0x7FFu) |
+               (wideNorm ? ITEM_META_WIDE_NORM_BIT : 0u) |
                ((texTier & 0x7u) << 12u) |
                ((mode & 0x3u) << 15u) |
                ((fxChainId & 0x1Fu) << 17u) |
                ((tapeOff & 0x3FFu) << 22u);
     }
 
-    [[nodiscard]] [[gnu::always_inline]] static inline i16 pack_q4_unchecked(float px) noexcept {
-        return static_cast<i16>(fast_roundf_hw(px * 4.0f));
+    [[nodiscard]] [[gnu::always_inline]] static inline i16 pack_i16_sat(float v) noexcept {
+        const float c = (v < -32768.0f) ? -32768.0f : ((v > 32767.0f) ? 32767.0f : v);
+        return static_cast<i16>(fast_roundf_hw(c));
     }
 
-    [[gnu::always_inline]] static inline void pack_rect_q4_unchecked(
-        float x, float y, float w, float h, i16 out[4]
+    [[gnu::always_inline]] static inline void pack_rect_norm(
+        float xn, float yn, float wn, float hn, bool wideNorm, i16 out[4]
     ) noexcept {
+        const float mul  = wideNorm ? 4096.0f : 32768.0f;
+        const float bPos = wideNorm ? 0.0f : 0.5f;
+        const float bDim = wideNorm ? 0.0f : 1.0f;
 #if defined(__wasm_simd128__)
-        const v128_t vf = wasm_f32x4_mul(wasm_f32x4_make(x, y, w, h), wasm_f32x4_splat(4.0f));
-        const v128_t vi = wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_nearest(vf));
-        const v128_t v16 = wasm_i16x8_narrow_i32x4(vi, vi);
+        const v128_t vSub = wasm_f32x4_sub(wasm_f32x4_make(xn, yn, wn, hn), wasm_f32x4_make(bPos, bPos, bDim, bDim));
+        const v128_t vf   = wasm_f32x4_mul(vSub, wasm_f32x4_splat(mul));
+        const v128_t vi   = wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_nearest(vf));
+        const v128_t v16  = wasm_i16x8_narrow_i32x4(vi, vi);
         wasm_v128_store64_lane(out, v16, 0);
 #else
-        out[0] = pack_q4_unchecked(x);
-        out[1] = pack_q4_unchecked(y);
-        out[2] = pack_q4_unchecked(w);
-        out[3] = pack_q4_unchecked(h);
+        out[0] = pack_i16_sat((xn - bPos) * mul);
+        out[1] = pack_i16_sat((yn - bPos) * mul);
+        out[2] = pack_i16_sat((wn - bDim) * mul);
+        out[3] = pack_i16_sat((hn - bDim) * mul);
 #endif
     }
 
-    [[nodiscard]] [[gnu::always_inline]] static inline u16 pack_pad_q4(float padPx) noexcept {
-        return static_cast<u16>(fast_roundf_hw(padPx * 4.0f));
+    [[nodiscard]] [[gnu::always_inline]] static inline u16 pack_pad_u15(float padUMin) noexcept {
+        return static_cast<u16>(clamp(fast_roundf_hw(padUMin * 32768.0f), 0.0f, 65535.0f));
     }
 
     [[nodiscard]] [[gnu::always_inline]] static inline u16 pack_unorm16(float v) noexcept {
@@ -501,44 +545,57 @@ struct alignas(32) ItemFxInstance {
 #endif
     }
 
-    [[nodiscard]] [[gnu::always_inline]] static inline bool fits_compact_v4(
-        const Vec4f& r4, const Vec4f& xf, float padPx
+    [[nodiscard]] [[gnu::always_inline]] static inline bool fits_compact_norm_v4(
+        const Vec4f& r4, const Vec4f& xf, float invW, float invH, float padUMin
     ) noexcept {
 #if defined(__wasm_simd128__)
-        const v128_t vRect = wasm_v128_load(&r4);
-        const v128_t vXf   = wasm_v128_load(&xf);
-        const v128_t vPiv  = wasm_i32x4_shuffle(vXf, wasm_f32x4_const_splat(0.0f), 0, 1, 4, 5);
-        const v128_t vMax  = wasm_f32x4_splat(kMaxCoord);
-        const v128_t ok    = wasm_v128_and(
-            wasm_f32x4_le(wasm_f32x4_abs(vRect), vMax),
-            wasm_f32x4_le(wasm_f32x4_abs(vPiv), vMax));
-        return wasm_i32x4_all_true(ok) & (padPx >= 0.0f) & (padPx <= 16380.0f);
+        const v128_t vRN  = wasm_f32x4_mul(wasm_v128_load(&r4), wasm_f32x4_make(invW, invH, invW, invH));
+        const v128_t vXf  = wasm_v128_load(&xf);
+        const v128_t vPN  = wasm_f32x4_mul(wasm_i32x4_shuffle(vXf, wasm_f32x4_const_splat(0.0f), 0, 1, 4, 5),
+                                           wasm_f32x4_make(invW, invH, 0.0f, 0.0f));
+        const v128_t vMax = wasm_f32x4_splat(kMaxWideNormCoord);
+        const v128_t ok   = wasm_v128_and(
+            wasm_f32x4_le(wasm_f32x4_abs(vRN), vMax),
+            wasm_f32x4_le(wasm_f32x4_abs(vPN), vMax));
+        return wasm_i32x4_all_true(ok) & (padUMin >= 0.0f) & (padUMin <= kMaxPadUMin);
 #else
-        return fits_compact(r4.x, r4.y, r4.z, r4.w, xf.x, xf.y, padPx);
+        return fits_compact_norm(r4.x * invW, r4.y * invH, r4.z * invW, r4.w * invH,
+                                 xf.x * invW, xf.y * invH, padUMin);
 #endif
     }
 
     [[gnu::always_inline]] inline void pack_from_v4(
         const Vec4f& r4, const Vec4f& xf, const Vec4f& c4,
-        float uvScaleX, float uvScaleY, float padPx, float ndcZ,
-        u32 metaPacked
+        float invW, float invH,
+        float uvScaleX, float uvScaleY, float padUMin, float ndcZ,
+        u32 baseMeta
     ) noexcept {
 #if defined(__wasm_simd128__)
-        const v128_t vRect  = wasm_v128_load(&r4);
-        const v128_t vXf    = wasm_v128_load(&xf);
-        const v128_t vPiv   = wasm_i32x4_shuffle(vXf, wasm_f32x4_const_splat(0.0f), 0, 1, 4, 5);
-        const v128_t vS4    = wasm_f32x4_splat(4.0f);
-        const v128_t viRect = wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_nearest(wasm_f32x4_mul(vRect, vS4)));
-        const v128_t viPiv  = wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_nearest(wasm_f32x4_mul(vPiv, vS4)));
-        const v128_t v16    = wasm_i16x8_narrow_i32x4(viRect, viPiv);
+        const v128_t vRN   = wasm_f32x4_mul(wasm_v128_load(&r4), wasm_f32x4_make(invW, invH, invW, invH));
+        const v128_t vXf   = wasm_v128_load(&xf);
+        const v128_t vPN   = wasm_f32x4_mul(wasm_i32x4_shuffle(vXf, wasm_f32x4_const_splat(0.0f), 0, 1, 4, 5),
+                                            wasm_f32x4_make(invW, invH, 0.0f, 0.0f));
+        const v128_t okR   = wasm_v128_and(
+            wasm_f32x4_ge(vRN, wasm_f32x4_const(-0.5f, -0.5f, 0.0f, 0.0f)),
+            wasm_f32x4_le(vRN, wasm_f32x4_const(1.49995f, 1.49995f, 1.99995f, 1.99995f)));
+        const v128_t okP   = wasm_v128_and(
+            wasm_f32x4_ge(vPN, wasm_f32x4_const(-0.5f, -0.5f, -0.5f, -0.5f)),
+            wasm_f32x4_le(vPN, wasm_f32x4_const(1.49995f, 1.49995f, 1.49995f, 1.49995f)));
+        const bool widePos = !wasm_i32x4_all_true(wasm_v128_and(okR, okP));
+        const v128_t vRB   = widePos ? wasm_f32x4_const_splat(0.0f) : wasm_f32x4_const(0.5f, 0.5f, 1.0f, 1.0f);
+        const v128_t vPB   = widePos ? wasm_f32x4_const_splat(0.0f) : wasm_f32x4_const(0.5f, 0.5f, 0.0f, 0.0f);
+        const v128_t vSc   = wasm_f32x4_splat(widePos ? 4096.0f : 32768.0f);
+        const v128_t viR   = wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_nearest(wasm_f32x4_mul(wasm_f32x4_sub(vRN, vRB), vSc)));
+        const v128_t viP   = wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_nearest(wasm_f32x4_mul(wasm_f32x4_sub(vPN, vPB), vSc)));
+        const v128_t v16   = wasm_i16x8_narrow_i32x4(viR, viP);
         wasm_v128_store64_lane(rect, v16, 0);
         wasm_v128_store32_lane(pivot, v16, 2);
         rotRad     = xf.z;
         aux[0]     = pack_unorm16(uvScaleX);
         aux[1]     = pack_unorm16(uvScaleY);
-        aux[2]     = pack_pad_q4(padPx);
+        aux[2]     = pack_pad_u15(padUMin);
         aux[3]     = pack_ndc_z(ndcZ);
-        packedMeta = metaPacked;
+        packedMeta = (baseMeta & ~ITEM_META_WIDE_NORM_BIT) | (widePos ? ITEM_META_WIDE_NORM_BIT : 0u);
         const v128_t vCol = wasm_v128_load(&c4);
         const v128_t vf   = wasm_f32x4_add(
             wasm_f32x4_mul(vCol, wasm_f32x4_splat(255.0f)),
@@ -549,15 +606,20 @@ struct alignas(32) ItemFxInstance {
         const v128_t c8   = wasm_u8x16_narrow_i16x8(c16, c16);
         colorPacked = static_cast<u32>(wasm_i32x4_extract_lane(c8, 0));
 #else
-        pack_rect_q4_unchecked(r4.x, r4.y, r4.z, r4.w, rect);
-        pivot[0]    = pack_q4_unchecked(xf.x);
-        pivot[1]    = pack_q4_unchecked(xf.y);
+        const float xn = r4.x * invW, yn = r4.y * invH, wn = r4.z * invW, hn = r4.w * invH;
+        const float pxn = xf.x * invW, pyn = xf.y * invH;
+        const bool widePos = needs_wide_norm(xn, yn, wn, hn, pxn, pyn);
+        pack_rect_norm(xn, yn, wn, hn, widePos, rect);
+        const float mul = widePos ? 4096.0f : 32768.0f;
+        const float bPos = widePos ? 0.0f : 0.5f;
+        pivot[0]    = pack_i16_sat((pxn - bPos) * mul);
+        pivot[1]    = pack_i16_sat((pyn - bPos) * mul);
         rotRad      = xf.z;
         aux[0]      = pack_unorm16(uvScaleX);
         aux[1]      = pack_unorm16(uvScaleY);
-        aux[2]      = pack_pad_q4(padPx);
+        aux[2]      = pack_pad_u15(padUMin);
         aux[3]      = pack_ndc_z(ndcZ);
-        packedMeta  = metaPacked;
+        packedMeta  = (baseMeta & ~ITEM_META_WIDE_NORM_BIT) | (widePos ? ITEM_META_WIDE_NORM_BIT : 0u);
         colorPacked = pack_rgba8(c4.x, c4.y, c4.z, c4.w);
 #endif
     }
@@ -1442,6 +1504,14 @@ public:
         render::StateManager& gpuState,
         const Plan& plan,
         const Epoch& epoch,
+        GLuint inTex,
+        const float* tileUvRects4,
+        u32 rectCount
+    ) noexcept;
+
+    bool draw_tile_program(
+        render::StateManager& gpuState,
+        GLuint prog,
         GLuint inTex,
         const float* tileUvRects4,
         u32 rectCount

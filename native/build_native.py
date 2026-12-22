@@ -125,13 +125,28 @@ LDFLAGS = [
     '-sMODULARIZE=1',
     '-sEXPORT_NAME=createStockcutModule',
     '-sEXPORT_ALL=1',
-    '-sINITIAL_MEMORY=134217728',
-    '-sMAXIMUM_MEMORY=1073741824',
     '-sSTACK_SIZE=4194304',
     '-sALLOW_MEMORY_GROWTH=1',
     '-sDISABLE_EXCEPTION_THROWING=0',
     '-fexceptions'
 ]
+
+ARCH_PROFILES = {
+    'desktop': {
+        'define': '-DSTOCKCUT_ARCH_DESKTOP=1',
+        'ldflags': ['-sINITIAL_MEMORY=134217728', '-sMAXIMUM_MEMORY=1073741824'],
+        'stage_subdir': 'staged',
+        'stem': 'stockcut_desktop',
+        'publish_legacy_alias': True,
+    },
+    'mobile': {
+        'define': '-DSTOCKCUT_ARCH_MOBILE=1',
+        'ldflags': ['-sINITIAL_MEMORY=67108864', '-sMAXIMUM_MEMORY=536870912'],
+        'stage_subdir': 'staged_mobile',
+        'stem': 'stockcut_mobile',
+        'publish_legacy_alias': False,
+    },
+}
 
 LDLIBS = [
     '-L.build/woff2',
@@ -198,7 +213,7 @@ def command_text(command, environment):
     return subprocess.check_output(command, cwd=NATIVE_DIR, env=environment, text=True, stderr=subprocess.STDOUT).strip()
 
 
-def build_metadata(toolchain, sources=None):
+def build_metadata(toolchain, sources=None, arch='desktop', cxxflags=None, ldflags=None):
     try:
         revision = command_text(['git', 'rev-parse', 'HEAD'], toolchain.env)
         dirty = bool(command_text(['git', 'status', '--porcelain', '--untracked-files=normal'], toolchain.env))
@@ -206,7 +221,8 @@ def build_metadata(toolchain, sources=None):
         revision, dirty = None, None
     libraries = {p.name: file_hash(p) for p in sorted((Path(NATIVE_DIR) / '.build' / 'woff2').glob('*.a'))}
     return {
-        'schema_version': 1,
+        'schema_version': 2,
+        'arch': arch,
         'created_utc': datetime.now(timezone.utc).isoformat(),
         'source': sources or source_manifest(),
         'git': {'revision': revision, 'dirty': dirty},
@@ -214,8 +230,8 @@ def build_metadata(toolchain, sources=None):
                       'node': toolchain.node, 'node_version': command_text([toolchain.node, '--version'], toolchain.env)},
         'host': {'system': platform.platform(), 'machine': platform.machine(), 'processor': platform.processor(),
                  'hostname': platform.node(), 'logical_cpus': os.cpu_count(), 'python': platform.python_version()},
-        'compile_flags': CXXFLAGS,
-        'link_flags': LDFLAGS,
+        'compile_flags': list(cxxflags or CXXFLAGS),
+        'link_flags': list(ldflags or LDFLAGS),
         'libraries': libraries,
     }
 
@@ -232,11 +248,11 @@ def object_is_current(obj: Path, depfile: Path, signature: str) -> bool:
         return False
 
 
-def compile_source(source, directory, toolchain, compiler_version):
+def compile_source(source, directory, toolchain, compiler_version, extra_flags=()):
     obj = directory / 'objects' / (source.replace('/', '_') + '.o')
     obj.parent.mkdir(parents=True, exist_ok=True)
     depfile = obj.with_suffix('.d')
-    flags = CXXFLAGS + (['-fno-builtin'] if source in ('core/manifest_json.cpp', 'timeline/project/duration.cpp') else [])
+    flags = CXXFLAGS + list(extra_flags) + (['-fno-builtin'] if source in ('core/manifest_json.cpp', 'timeline/project/duration.cpp') else [])
     signature = hashlib.sha256(json.dumps([toolchain.emxx, compiler_version, flags]).encode()).hexdigest()
     if object_is_current(obj, depfile, signature):
         return obj
@@ -249,19 +265,31 @@ def compile_source(source, directory, toolchain, compiler_version):
     return obj
 
 
-def validate_stage(directory):
+def validate_stage(directory, arch='desktop'):
     metadata = json.loads((directory / 'build.json').read_text(encoding='utf-8'))
-    for name in ('stockcut.js', 'stockcut.wasm'):
-        if metadata.get('artifacts', {}).get(name) != file_hash(directory / name):
+    artifacts = metadata.get('artifacts', {})
+    if not artifacts:
+        raise RuntimeError(f'No artifacts listed in {directory / "build.json"}')
+    for name, expected in artifacts.items():
+        if expected != file_hash(directory / name):
             raise RuntimeError(f'Staged artifact hash mismatch: {name}')
     return metadata
 
 
-def publish(directory):
-    validate_stage(directory)
+def publish(directory, arch='desktop'):
+    metadata = validate_stage(directory, arch)
+    profile = ARCH_PROFILES[arch]
+    stem = profile['stem']
     target = Path(NATIVE_DIR).parent / 'js'
-    # Prepare and verify both files before replacing either. No source rewriting or backups.
-    destinations = (('stockcut.js', 'stockcut_runtime.js'), ('stockcut.wasm', 'stockcut.wasm'))
+    destinations = [
+        (f'{stem}.js', f'{stem}.js'),
+        (f'{stem}.wasm', f'{stem}.wasm'),
+    ]
+    if profile['publish_legacy_alias']:
+        destinations.extend([
+            ('stockcut.js', 'stockcut_runtime.js'),
+            ('stockcut.wasm', 'stockcut.wasm'),
+        ])
     pending = []
     try:
         for source, name in destinations:
@@ -273,39 +301,64 @@ def publish(directory):
     finally:
         for temp, _ in pending:
             temp.unlink(missing_ok=True)
-    print(f'Published runtime and WASM from {directory}; restart the page/worker together.')
+    print(f'Published [{arch}] runtime and WASM from {directory}; restart the page/worker together.')
+
+
+def build_arch(arch, output_dir, args, toolchain, sources):
+    profile = ARCH_PROFILES[arch]
+    directory = (output_dir if output_dir is not None else (Path(NATIVE_DIR) / '.build' / profile['stage_subdir'])).resolve()
+    if args.publish_only:
+        publish(directory, arch)
+        return
+    extra_cxx = [profile['define']]
+    cxxflags = CXXFLAGS + extra_cxx
+    ldflags = LDFLAGS + profile['ldflags']
+    metadata = build_metadata(toolchain, sources, arch=arch, cxxflags=cxxflags, ldflags=ldflags)
+    directory.mkdir(parents=True, exist_ok=True)
+    with ThreadPoolExecutor(max_workers=args.jobs) as executor:
+        objects = list(executor.map(
+            lambda source: compile_source(source, directory, toolchain, metadata['toolchain']['compiler_version'], extra_cxx),
+            SRCS
+        ))
+    stem = profile['stem']
+    output = directory / f'{stem}.js'
+    command = [toolchain.emxx, *cxxflags, *ldflags, '-o', str(output), *map(str, objects), *LDLIBS]
+    subprocess.run(command, cwd=NATIVE_DIR, env=toolchain.env, check=True)
+    artifact_names = [f'{stem}.js', f'{stem}.wasm']
+    if profile['publish_legacy_alias']:
+        # Also link legacy stockcut.{js,wasm} name in staged/ so Emscripten's embedded .wasm filename matches stockcut.wasm
+        legacy_out = directory / 'stockcut.js'
+        legacy_cmd = [toolchain.emxx, *cxxflags, *ldflags, '-o', str(legacy_out), *map(str, objects), *LDLIBS]
+        subprocess.run(legacy_cmd, cwd=NATIVE_DIR, env=toolchain.env, check=True)
+        artifact_names.extend(['stockcut.js', 'stockcut.wasm'])
+    if source_manifest()['sha256'] != sources['sha256']:
+        raise RuntimeError('Sources changed during compilation; rebuild from a stable source tree before publishing.')
+    metadata['link_command'] = command
+    metadata['artifacts'] = {name: file_hash(directory / name) for name in artifact_names}
+    (directory / 'build.json').write_text(json.dumps(metadata, indent=2), encoding='utf-8')
+    print(f'Build [{arch}] staged at {directory}; application artifacts unchanged.')
+    if args.publish:
+        publish(directory, arch)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     add_toolchain_arguments(parser)
-    parser.add_argument('--output-dir', type=Path, default=Path(NATIVE_DIR) / '.build' / 'staged')
+    parser.add_argument('--arch', choices=('desktop', 'mobile', 'all'), default='desktop',
+                        help='Target WASM architecture profile (default: desktop)')
+    parser.add_argument('--output-dir', type=Path, default=None)
     parser.add_argument('--publish', action='store_true', help='Explicitly copy successful staged artifacts to js/')
     parser.add_argument('--publish-only', action='store_true', help='Publish an existing verified stage without compiling')
     args = parser.parse_args(argv)
-    directory = args.output_dir.resolve()
-    if args.publish_only:
-        publish(directory)
-        return 0
     if args.jobs < 1:
         parser.error('--jobs must be positive')
-    toolchain = resolve_toolchain(args.emsdk, args.emxx, args.node)
-    sources = source_manifest()
-    metadata = build_metadata(toolchain, sources)
-    directory.mkdir(parents=True, exist_ok=True)
-    with ThreadPoolExecutor(max_workers=args.jobs) as executor:
-        objects = list(executor.map(lambda source: compile_source(source, directory, toolchain, metadata['toolchain']['compiler_version']), SRCS))
-    output = directory / 'stockcut.js'
-    command = [toolchain.emxx, *CXXFLAGS, *LDFLAGS, '-o', str(output), *map(str, objects), *LDLIBS]
-    subprocess.run(command, cwd=NATIVE_DIR, env=toolchain.env, check=True)
-    if source_manifest()['sha256'] != sources['sha256']:
-        raise RuntimeError('Sources changed during compilation; rebuild from a stable source tree before publishing.')
-    metadata['link_command'] = command
-    metadata['artifacts'] = {name: file_hash(directory / name) for name in ('stockcut.js', 'stockcut.wasm')}
-    (directory / 'build.json').write_text(json.dumps(metadata, indent=2), encoding='utf-8')
-    print(f'Build staged at {directory}; application artifacts unchanged.')
-    if args.publish:
-        publish(directory)
+    arches = ('desktop', 'mobile') if args.arch == 'all' else (args.arch,)
+    if args.output_dir is not None and len(arches) > 1:
+        parser.error('--output-dir cannot be used with --arch all')
+    toolchain = None if args.publish_only else resolve_toolchain(args.emsdk, args.emxx, args.node)
+    sources = None if args.publish_only else source_manifest()
+    for arch in arches:
+        build_arch(arch, args.output_dir, args, toolchain, sources)
     return 0
 
 

@@ -85,8 +85,19 @@ function resolvePreviewResolution(cfg, baseW, baseH, k = 1, dpr = 1) {
             (cfg.previewRes !== undefined ? cfg.previewRes :
                 (cfg['preview-resolution'] !== undefined ? cfg['preview-resolution'] :
                     (cfg.preview_resolution !== undefined ? cfg.preview_resolution : cfg.previewHeight)))) : undefined);
-    // 1. Mặc định khi không khai báo previewResolution: độ phân giải gốc bW x bH
+    // 1. Mặc định khi không khai báo previewResolution:
+    //    - MOBILE build: khớp kích thước vật lý thực tế của <canvas> (auto_viewport, trần bW x bH) để tiết kiệm VRAM/fillrate
+    //    - DESKTOP build: độ phân giải gốc bW x bH (Zero Compromise)
     if (raw === undefined || raw === null || raw === '') {
+        const isMobileBoot = (typeof window !== 'undefined' && window.__STOCKCUT_BOOT__ && window.__STOCKCUT_BOOT__.arch === 'mobile');
+        if (isMobileBoot && k > 0 && dpr > 0) {
+            const factor = Math.min(1.0, k * Math.min(dpr, 2));
+            return {
+                w: Math.max(2, (Math.round(bW * factor) + 1) & ~1),
+                h: Math.max(2, (Math.round(bH * factor) + 1) & ~1),
+                source: 'mobile_auto_viewport'
+            };
+        }
         return {
             w: bW,
             h: bH,

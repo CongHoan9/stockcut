@@ -6,8 +6,9 @@ const path = require('node:path');
 const { performance } = require('node:perf_hooks');
 
 const ROOT = path.resolve(__dirname, '..');
-const runtimeFactory = require(path.join(ROOT, 'js', 'stockcut_runtime.js'));
-const wasmBytes = fs.readFileSync(path.join(ROOT, 'js', 'stockcut.wasm'));
+const ARCH_SUFFIX = (process.env.STOCKCUT_ARCH === 'mobile') ? '_mobile' : '';
+const runtimeFactory = require(path.join(ROOT, 'js', ARCH_SUFFIX ? `stockcut${ARCH_SUFFIX}.js` : 'stockcut_runtime.js'));
+const wasmBytes = fs.readFileSync(path.join(ROOT, 'js', `stockcut${ARCH_SUFFIX}.wasm`));
 
 const IN_NB = 27;
 const OUT_COUNT = 10;
@@ -698,13 +699,21 @@ async function main() {
             assert.equal(dim2 >>> 16, 1024);
             assert.equal(dim2 & 0xFFFF, 1024);
 
-            // 8x zoom (1600px, matching tracks.scale at 100%) upgrades cleanly to 2048x2048 true vector pixels
-            assert.equal(mod._wasm_render_ensure_path_resolution(pathSlot, 1600.0, 1600.0) >>> 0, 1);
-            const dim3 = mod._wasm_render_get_path_raster_dim(pathSlot) >>> 0;
-            assert.equal(dim3 >>> 16, 2048);
-            assert.equal(dim3 & 0xFFFF, 2048);
+            // 8x zoom (1600px): Desktop upgrades to 2048x2048; Mobile caps cleanly at arch::kMaxPathRasterDim (1024x1024)
+            const isMobileArch = (typeof mod._wasm_render_get_arch_id === 'function') && (mod._wasm_render_get_arch_id() === 1);
+            if (isMobileArch) {
+                assert.equal(mod._wasm_render_ensure_path_resolution(pathSlot, 1600.0, 1600.0) >>> 0, 0);
+                const dim3 = mod._wasm_render_get_path_raster_dim(pathSlot) >>> 0;
+                assert.equal(dim3 >>> 16, 1024);
+                assert.equal(dim3 & 0xFFFF, 1024);
+            } else {
+                assert.equal(mod._wasm_render_ensure_path_resolution(pathSlot, 1600.0, 1600.0) >>> 0, 1);
+                const dim3 = mod._wasm_render_get_path_raster_dim(pathSlot) >>> 0;
+                assert.equal(dim3 >>> 16, 2048);
+                assert.equal(dim3 & 0xFFFF, 2048);
+            }
 
-            // Idempotent at cap (20x zoom -> 4000px stays at 2048x2048, GPU analytic super-res takes over cleanly)
+            // Idempotent at cap (20x zoom -> 4000px stays at arch::kMaxPathRasterDim)
             assert.equal(mod._wasm_render_ensure_path_resolution(pathSlot, 4000.0, 4000.0) >>> 0, 0);
 
             // Non-path project reload resets pathCount to 0 cleanly
@@ -713,7 +722,7 @@ async function main() {
             mod._wasm_manager_load_project(imgOnlyBytes.length, 1920.0, 1080.0);
             assert.equal(mod._wasm_pos_get_path_count() >>> 0, 0, 'Non-path project must reset O(1) pathCount === 0');
 
-            console.log('  [RESOLUTION-INDEPENDENT PATH SCALE PASS] 200px -> 512px -> 1024px -> 2048px (hysteresis + cap + O(1) pathCount verified)');
+            console.log(`  [RESOLUTION-INDEPENDENT PATH SCALE PASS] 200px -> 512px -> 1024px${isMobileArch ? ' (mobile cap)' : ' -> 2048px'} (hysteresis + cap + O(1) pathCount verified)`);
         }
     }
 

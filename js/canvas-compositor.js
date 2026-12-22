@@ -18,7 +18,8 @@
     'use strict';
 
     const WORKER_CACHE_VER = (global.__STOCKCUT_BOOT__ && global.__STOCKCUT_BOOT__.version) || '20261216_v1';
-    const WORKER_SCRIPT_URL = `js/render-worker.js?v=${WORKER_CACHE_VER}`;
+    const WORKER_ARCH = (global.__STOCKCUT_BOOT__ && global.__STOCKCUT_BOOT__.arch === 'mobile') ? 'mobile' : 'desktop';
+    const WORKER_SCRIPT_URL = `js/render-worker.js?v=${WORKER_CACHE_VER}&arch=${WORKER_ARCH}`;
 
     let _workerCapabilityChecked = false;
     let _supportsWorkerSurface = false;
@@ -690,7 +691,8 @@
                     type: 'INIT',
                     width: w,
                     height: h,
-                    workspaceRoot: wsRoot
+                    workspaceRoot: wsRoot,
+                    hwCapsMask: (global.__STOCKCUT_BOOT__ && (global.__STOCKCUT_BOOT__.hwCapsMask >>> 0)) || 0
                 };
                 if (this._pendingFontManifest) {
                     initPayload.fontManifest = this._pendingFontManifest;

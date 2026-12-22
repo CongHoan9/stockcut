@@ -905,6 +905,7 @@ u16 EffectRegistry::register_glsl(
     bool explicitProjective = false;
     bool explicitParallel   = false;
     bool explicitScalarsFirst = false;
+    i32  explicitFreqTier   = -1; // -1=auto from algebraWord, 0=sharp, 1=mid, 2=low, 3=temporal
     u32 headerAliasHash = 0u;
     MultiArray<ParsedMetaParam, 64> metaParams{};
     u32 metaParamCount = 0u;
@@ -950,6 +951,10 @@ u16 EffectRegistry::register_glsl(
                 if (str_ieq_contains(d, rem, "projective"))      explicitProjective = true;
                 if (str_ieq_contains(d, rem, "parallel"))        explicitParallel   = true;
                 if (str_ieq_contains(d, rem, "scalars_first"))   explicitScalarsFirst = true;
+                if (str_ieq_contains(d, rem, "tier=sharp"))         explicitFreqTier = static_cast<i32>(effect_algebra::FREQ_TIER_FULL_SHARP);
+                else if (str_ieq_contains(d, rem, "tier=mid"))      explicitFreqTier = static_cast<i32>(effect_algebra::FREQ_TIER_MID_FREQ);
+                else if (str_ieq_contains(d, rem, "tier=low"))      explicitFreqTier = static_cast<i32>(effect_algebra::FREQ_TIER_LOW_FREQ);
+                else if (str_ieq_contains(d, rem, "tier=temporal")) explicitFreqTier = static_cast<i32>(effect_algebra::FREQ_TIER_TEMPORAL_SLOW);
 
                 // Optional `alias=<name>`
                 for (u32 k = 5u; k + 6u < rem; ++k) {
@@ -961,6 +966,14 @@ u16 EffectRegistry::register_glsl(
                         break;
                     }
                 }
+                continue;
+            }
+
+            if (starts_with_n(d, rem, "//@tier") || starts_with_n(d, rem, "// @tier")) {
+                if (str_ieq_contains(d, rem, "sharp"))         explicitFreqTier = static_cast<i32>(effect_algebra::FREQ_TIER_FULL_SHARP);
+                else if (str_ieq_contains(d, rem, "mid"))      explicitFreqTier = static_cast<i32>(effect_algebra::FREQ_TIER_MID_FREQ);
+                else if (str_ieq_contains(d, rem, "low"))      explicitFreqTier = static_cast<i32>(effect_algebra::FREQ_TIER_LOW_FREQ);
+                else if (str_ieq_contains(d, rem, "temporal")) explicitFreqTier = static_cast<i32>(effect_algebra::FREQ_TIER_TEMPORAL_SLOW);
                 continue;
             }
 
@@ -1260,6 +1273,9 @@ u16 EffectRegistry::register_glsl(
         sc.boundedRegIdx  = 0xFFu;
         sc.sourceHash     = srcHash;
         sc.auxSamplerMask = static_cast<u32>(effect_algebra::aux_bits(algWord));
+        sc.set_freq_tier((explicitFreqTier >= 0)
+            ? static_cast<u8>(explicitFreqTier)
+            : effect_algebra::derive_freq_tier(algWord, 3u));
         sc.passBegin      = passBegin;
         sc.passCount      = storedPasses;
         sc.graphId        = 0u;
@@ -1946,6 +1962,9 @@ u16 EffectRegistry::register_glsl(
     sc.boundedRegIdx  = boundedRegIdx;
     sc.sourceHash     = srcHash;
     sc.auxSamplerMask = static_cast<u32>(effect_algebra::aux_bits(algWord));
+    sc.set_freq_tier((explicitFreqTier >= 0)
+        ? static_cast<u8>(explicitFreqTier)
+        : effect_algebra::derive_freq_tier(algWord, abiStage));
     sc.passBegin      = 0u;
     sc.passCount      = 1u;
     sc.graphId        = 0u;
@@ -3491,6 +3510,7 @@ u16 EffectRegistry::register_zip(Span<const u8> zipBytes, u32 extraAliasHash) no
     sc.boundedRegIdx  = 0xFFu;
     sc.sourceHash     = srcHash;
     sc.auxSamplerMask = 0u;
+    sc.set_freq_tier(effect_algebra::derive_freq_tier(algWord, 3u));
     sc.passBegin      = passSliceBegin;
     sc.passCount      = storedPassSlices;
     sc.graphId        = graphId;

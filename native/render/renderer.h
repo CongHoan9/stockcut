@@ -16,6 +16,7 @@
 // ============================================================================
 #pragma once
 #include "types.h"
+#include "arch.h"
 #include "transfer.h"
 #include "shared.h"
 #include "ds.h"
@@ -132,6 +133,11 @@ namespace stockcut
 
         bool init(const char *canvasSelector = "#native-gl-canvas") noexcept;
         [[nodiscard]] bool has_context() const noexcept;
+        void set_hw_caps(u32 capsMask) noexcept;
+        [[nodiscard]] u32 get_hw_caps() const noexcept;
+        void set_export_mode(bool enabled) noexcept;
+        [[nodiscard]] bool is_export_mode() const noexcept;
+        [[nodiscard]] static constexpr u32 get_arch_id() noexcept { return arch::kArchId; }
         void begin_frame(i32 width, i32 height, float r = 0.0f, float g = 0.0f, float b = 0.0f, float a = 1.0f) noexcept;
         void bind_static_texture(u32 slot, u32 texId, u32 width, u32 height) noexcept;
 
@@ -193,7 +199,7 @@ namespace stockcut
             u8* dstRgba) noexcept;
 
         static constexpr u32 kTexArrayTierCount = 4u;
-        static constexpr MultiArray<u32, 4> kTexArrayTierDim = {{ 512u, 1024u, 2048u, 4096u }};
+        static constexpr MultiArray<u32, 4> kTexArrayTierDim = arch::kTexArrayTierDim;
 
         struct TexArrayRef {
             u32   texId;    //  0.. 3 : Source GL_TEXTURE_2D handle (0 = empty bucket)
@@ -215,6 +221,8 @@ namespace stockcut
         static_assert(sizeof(TexArrayRef) == 16 && std::is_standard_layout_v<TexArrayRef>);
 
         bool register_texture_dims(u32 texId, u32 width, u32 height, bool isDynamic = false) noexcept;
+        bool register_planar_video_textures(u32 yTexId, u32 uvTexId, u32 width, u32 height, u32 yuvMatrixMode = 0u) noexcept;
+        bool upload_compressed_texture_array_slice(u32 texId, u32 glFormat, u32 width, u32 height, u32 mipCount, const u8* packedMips, const u32* mipSizes) noexcept;
         [[nodiscard]] const TexArrayRef* lookup_texture_array(u32 texId) const noexcept;
         [[nodiscard]] u32 get_tex_array_handle(u32 tier) const noexcept;
         [[nodiscard]] u32 get_tex_array_slice_count(u32 tier) const noexcept;

@@ -67,6 +67,37 @@ namespace stockcut
     constexpr u32 GLYPH_UPLOAD_STRIDE_F32     = 8u;
     constexpr i32 GL_UNPACK_FLIP_Y_WEBGL_ENUM = 0x9240;
     constexpr u32 CMD_DISPATCH_TABLE_SIZE     = 6u;
+    // Anonymous 192B (12 x uvec4 = 3 L1 cachelines) lossless CSS Surface UBO descriptor (0 new structs, Law Q8!)
+    using GpuSurfBlock = MultiArray<u32, 48>;
+    static_assert(sizeof(GpuSurfBlock) == 192u && std::is_standard_layout_v<GpuSurfBlock>);
+    static constexpr u32 kSurfPageStrideBytes = 16384u; // 4 pages x 16384B = 64KB UBO (aligned <= 256B!)
+    static constexpr u32 kSurfPerPage         = 85u;    // 85 * 192 = 16320B <= 16384B
+    static constexpr u32 kSurfPageCount       = 4u;
+    static constexpr u32 kSurfTotalSlots      = kSurfPerPage * kSurfPageCount; // 340 resident CSS Surface slots
+    static constexpr u32 kSurfUboBinding      = 2u;     // Binding 2 free (3=EffectTape, 4=PullLayers, 5=AudioFft)
+    static constexpr u32 kMaxPlanarVideos     = 64u;
+    // WebGL2 compressed texture internal formats (checked against hwCapsMask_ before glTexStorage3D)
+    static constexpr u32 kGlAstc4x4Rgba       = 0x93B0u; // COMPRESSED_RGBA_ASTC_4x4_KHR
+    static constexpr u32 kGlEtc2Rgba8         = 0x9278u; // COMPRESSED_RGBA8_ETC2_EAC
+    static constexpr u32 kGlEtc2Rgb8          = 0x9274u; // COMPRESSED_RGB8_ETC2
+    static constexpr u32 kGlBptcBc7Rgba       = 0x8E8Cu; // COMPRESSED_RGBA_BPTC_UNORM_EXT
+
+    [[nodiscard]] [[gnu::always_inline]] static inline u16 float_to_half_u16(float v) noexcept {
+        const u32 f    = std::bit_cast<u32>(v);
+        const u32 sign = (f >> 16u) & 0x8000u;
+        const i32 exp  = static_cast<i32>((f >> 23u) & 0xFFu) - 127;
+        const u32 mant = f & 0x7FFFFFu;
+        if (exp > 15) return static_cast<u16>(sign | 0x7BFFu);
+        if (exp < -14) {
+            if (exp < -24) return static_cast<u16>(sign);
+            return static_cast<u16>(sign | ((mant | 0x800000u) >> static_cast<u32>(-14 - exp + 13)));
+        }
+        return static_cast<u16>(sign | ((static_cast<u32>(exp + 15) << 10u) + ((mant + 0x1000u) >> 13u)));
+    }
+    [[nodiscard]] [[gnu::always_inline]] static inline u32 pack_half2x16_u32(float a, float b) noexcept {
+        return static_cast<u32>(float_to_half_u16(a)) | (static_cast<u32>(float_to_half_u16(b)) << 16u);
+    }
+
     // Anonymous 8B texture-array tier state: [0]=glHandle, [1]=(u32(sliceCap)<<16)|sliceUsed.
     using TexArrayTierState = MultiArray<u32, 2>;
     static_assert(sizeof(TexArrayTierState) == 8u && std::is_standard_layout_v<TexArrayTierState>);
@@ -81,7 +112,7 @@ namespace stockcut
         ts[1] = (ts[1] & 0xFFFFu) | (static_cast<u32>(cap) << 16);
     }
     static constexpr MultiArray<u16, 4> kTexArrayInitSlices = {{ 8u, 4u, 2u, 1u }};
-    static constexpr MultiArray<GLsizei, 4> kTexArrayMipLevels = {{ 10, 11, 12, 13 }};
+    static constexpr MultiArray<GLsizei, 4> kTexArrayMipLevels = arch::kTexArrayMipLevels;
     static inline u32 hash_resource_id(u32 id) noexcept {
         return (id * 2654435761u) ^ (id >> 16);
     }
@@ -195,6 +226,20 @@ mediump vec4 sampleBatchTex(int tier, int slice, vec2 uv) {
     if (slice < 2) return (slice == 0) ? texture(u_dynTex0, uv) : texture(u_dynTex1, uv);
     return (slice == 2) ? texture(u_dynTex2, uv) : texture(u_dynTex3, uv);
 }
+mediump vec3 decodePlanarYuv(int tier, int sliceY, vec2 uv) {
+    float yRaw = (sliceY == 0) ? texture(u_dynTex0, uv).r : ((sliceY == 1) ? texture(u_dynTex1, uv).r : texture(u_dynTex2, uv).r);
+    vec2 uvRaw = (sliceY == 0) ? texture(u_dynTex1, uv).rg : ((sliceY == 1) ? texture(u_dynTex2, uv).rg : texture(u_dynTex3, uv).rg);
+    float u = uvRaw.x - 0.5;
+    float v = uvRaw.y - 0.5;
+    if (tier == 6) {
+        return clamp(vec3(yRaw + 1.5748 * v, yRaw - 0.187324 * u - 0.468124 * v, yRaw + 1.8556 * u), 0.0, 1.0);
+    }
+    float y = (yRaw - 0.0627451) * 1.1643836;
+    if (tier == 7) {
+        return clamp(vec3(y + 1.596027 * v, y - 0.391762 * u - 0.812968 * v, y + 2.017232 * u), 0.0, 1.0);
+    }
+    return clamp(vec3(y + 1.792741 * v, y - 0.213249 * u - 0.532909 * v, y + 2.112402 * u), 0.0, 1.0);
+}
 mediump vec4 sampleBatchLod0(int tier, int slice, vec2 uv) {
     if (tier < 4) {
         vec3 tc = vec3(uv, float(slice));
@@ -303,6 +348,11 @@ void main() {
         outColor = vec4(v_color.rgb * opacity, opacity);
         return;
     }
+    if (v_texTier >= 5) {
+        mediump vec3 yuvRgb = decodePlanarYuv(v_texTier, v_texSlice, v_uv);
+        outColor = vec4(yuvRgb * v_color.rgb, 1.0) * opacity;
+        return;
+    }
     vec2 texDims = getBatchTexDims(v_texTier, v_texSlice);
     vec2 texelPos = v_uv * texDims;
     float texelsPerPx = max(length(dFdx(texelPos)), length(dFdy(texelPos)));
@@ -358,6 +408,20 @@ mediump vec4 sampleBatchTex(int tier, int slice, vec2 uv) {
     }
     if (slice < 2) return (slice == 0) ? texture(u_dynTex0, uv) : texture(u_dynTex1, uv);
     return (slice == 2) ? texture(u_dynTex2, uv) : texture(u_dynTex3, uv);
+}
+mediump vec3 decodePlanarYuvOpaque(int tier, int sliceY, vec2 uv) {
+    float yRaw = (sliceY == 0) ? texture(u_dynTex0, uv).r : ((sliceY == 1) ? texture(u_dynTex1, uv).r : texture(u_dynTex2, uv).r);
+    vec2 uvRaw = (sliceY == 0) ? texture(u_dynTex1, uv).rg : ((sliceY == 1) ? texture(u_dynTex2, uv).rg : texture(u_dynTex3, uv).rg);
+    float u = uvRaw.x - 0.5;
+    float v = uvRaw.y - 0.5;
+    if (tier == 6) {
+        return clamp(vec3(yRaw + 1.5748 * v, yRaw - 0.187324 * u - 0.468124 * v, yRaw + 1.8556 * u), 0.0, 1.0);
+    }
+    float y = (yRaw - 0.0627451) * 1.1643836;
+    if (tier == 7) {
+        return clamp(vec3(y + 1.596027 * v, y - 0.391762 * u - 0.812968 * v, y + 2.017232 * u), 0.0, 1.0);
+    }
+    return clamp(vec3(y + 1.792741 * v, y - 0.213249 * u - 0.532909 * v, y + 2.112402 * u), 0.0, 1.0);
 }
 mediump vec3 sampleBatchLod0RGB(int tier, int slice, vec2 uv) {
     if (tier < 4) {
@@ -421,6 +485,11 @@ void main() {
         outColor = vec4(v_color.rgb, 1.0);
         return;
     }
+    if (v_texTier >= 5) {
+        mediump vec3 yuvRgb = decodePlanarYuvOpaque(v_texTier, v_texSlice, v_uv);
+        outColor = vec4(yuvRgb * v_color.rgb, 1.0);
+        return;
+    }
     vec2 texDims = getBatchTexDims(v_texTier, v_texSlice);
     vec2 texelPos = v_uv * texDims;
     float texelsPerPx = max(length(dFdx(texelPos)), length(dFdy(texelPos)));
@@ -439,6 +508,56 @@ void main() {
     outColor = texture(u_tex, v_uv);
 }
 )";
+#if defined(STOCKCUT_ARCH_MOBILE)
+        // Phase 4 (Mobile-Only): 5-Tap Edge-Aware Bilateral Upsample (0 bytes compiled into DESKTOP!)
+        static const char *kBilateralUpsampleFS = R"(#version 300 es
+precision mediump float;
+in vec2 v_uv;
+uniform sampler2D u_lowTex;
+uniform sampler2D u_guideTex;
+uniform vec2 u_lowTexel;
+out vec4 outColor;
+float luma3(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+void main() {
+    vec4 g0 = texture(u_guideTex, v_uv);
+    float gl0 = luma3(g0.rgb);
+    vec2 o[5] = vec2[5](
+        vec2(0.0, 0.0),
+        vec2(u_lowTexel.x, 0.0),
+        vec2(-u_lowTexel.x, 0.0),
+        vec2(0.0, u_lowTexel.y),
+        vec2(0.0, -u_lowTexel.y)
+    );
+    float sw[5] = float[5](0.40, 0.15, 0.15, 0.15, 0.15);
+    vec4 acc = vec4(0.0);
+    float wSum = 0.0;
+    for (int i = 0; i < 5; ++i) {
+        vec2 uv = clamp(v_uv + o[i], vec2(0.0), vec2(1.0));
+        vec4 lowS = texture(u_lowTex, uv);
+        vec4 gS   = texture(u_guideTex, uv);
+        float dL  = abs(luma3(gS.rgb) - gl0);
+        float dA  = abs(gS.a - g0.a);
+        float w   = sw[i] * exp(-24.0 * (dL * dL + dA * dA));
+        acc  += lowS * w;
+        wSum += w;
+    }
+    outColor = (wSum > 1e-5) ? (acc / wSum) : texture(u_lowTex, v_uv);
+}
+)";
+        // Phase 4 (Mobile-Only): Analytic Aspect-Conjugated Temporal Reprojection (0 bytes on DESKTOP!)
+        static const char *kTemporalReprojFS = R"(#version 300 es
+precision mediump float;
+in vec2 v_uv;
+uniform sampler2D u_tex;
+uniform mat2 u_invMat;
+uniform vec2 u_invTrans;
+out vec4 outColor;
+void main() {
+    vec2 uvPrev = u_invMat * (v_uv - vec2(0.5)) + vec2(0.5) + u_invTrans;
+    outColor = texture(u_tex, clamp(uvPrev, vec2(0.0), vec2(1.0)));
+}
+)";
+#endif
         static const char *kBlurFS = R"(#version 300 es
 precision mediump float;
 in vec2 v_uv;
@@ -470,6 +589,7 @@ in highp vec2 v_uv;
 uniform sampler2D u_tex;
 uniform highp vec2 u_texel;
 uniform vec4 u_knee; // (threshold, threshold - knee, 2.0 * knee, 1.0 / (4.0 * knee + 1e-4))
+uniform float u_hdrEnc; // 1.0 for R11F_G11F_B10F, 0.25 for RGBA8 HDR fallback
 out vec4 outColor;
 vec3 sRGBToLinear(vec3 c) {
     vec3 col = max(c, vec3(0.0));
@@ -514,7 +634,7 @@ void main() {
     float w3 = 0.125 * karis(g3);
     float w4 = 0.125 * karis(g4);
     vec3 sum = (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) / (w0 + w1 + w2 + w3 + w4);
-    outColor = vec4(max(sum, vec3(0.0)), 1.0);
+    outColor = vec4(max(sum * u_hdrEnc, vec3(0.0)), 1.0);
 }
 )";
         static const char *kBloomExtractColorFS = R"(#version 300 es
@@ -525,6 +645,7 @@ uniform highp vec2 u_texel;
 uniform vec3 u_tol;        // (tol, tol * 0.15, 1.0 - tol * 0.7)
 uniform vec3 u_targetColor;
 uniform vec3 u_targetNorm; // normalize(u_targetColor + 1e-4) precomputed on CPU!
+uniform float u_hdrEnc;    // 1.0 for R11F_G11F_B10F, 0.25 for RGBA8 HDR fallback
 out vec4 outColor;
 vec3 sRGBToLinear(vec3 c) {
     vec3 col = max(c, vec3(0.0));
@@ -574,7 +695,7 @@ void main() {
     float w3 = 0.125 * karis(g3);
     float w4 = 0.125 * karis(g4);
     vec3 sum = (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) / (w0 + w1 + w2 + w3 + w4);
-    outColor = vec4(max(sum, vec3(0.0)), 1.0);
+    outColor = vec4(max(sum * u_hdrEnc, vec3(0.0)), 1.0);
 }
 )";
         static const char *kBloomDownFS = R"(#version 300 es
@@ -749,33 +870,38 @@ void main() {
     outColor = vec4(finalCol, finalAlpha);
 }
 )";
-        static constexpr u32 kL2TileDim = 1024u;
+        static constexpr u32 kL2TileDim = arch::kL2TileDim;
         using ItemSpecPlanTT = cache::TT<effect::Plan, 4, 2>;
         static const char *kCssSurfaceSdfVS = R"(#version 300 es
 precision highp float;
-uniform vec2 u_invRes;
-uniform vec4 u_box;       // (boxX, boxY, boxW, boxH) origin-subtracted
-uniform vec4 u_pivotRotZ; // (pivotX, pivotY, rotRad, ndcZ)
-uniform vec4 u_pad;       // (padL, padT, padR, padB) in px
+uniform vec4 u_vp;        // (vpW, vpH, 2.0 / vpW, +/-2.0 / vpH)
+uniform vec4 u_box;       // (boxX_n, boxY_n, boxW_n, boxH_n) normalized [0..1]^2
+uniform vec4 u_pivotRotZ; // (pivotX_n, pivotY_n, rotRad, ndcZ)
+uniform vec4 u_pad;       // (padL, padT, padR, padB) in physical px
 uniform vec4 u_fitBox;    // (fx0, fy0, fx1, fy1) normalized [0..1]
 uniform vec4 u_fitUv;     // (u0, v0, u1, v1) scaled & clamped
 out vec2 v_localPos;
 out vec2 v_boxUv;
 out vec2 v_texUv;
+flat out vec2 v_boxPx;
 void main() {
     vec2 corner = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
-    vec2 lp = mix(-u_pad.xy, u_box.zw + u_pad.zw, corner);
+    vec2 boxOriginPx = u_box.xy * u_vp.xy;
+    vec2 boxSizePx   = u_box.zw * u_vp.xy;
+    v_boxPx = boxSizePx;
+    vec2 lp = mix(-u_pad.xy, boxSizePx + u_pad.zw, corner);
     v_localPos = lp;
-    vec2 bn = lp / max(u_box.zw, vec2(0.0001));
+    vec2 bn = lp / max(boxSizePx, vec2(0.0001));
     v_boxUv = bn;
     vec2 fitSize = max(u_fitBox.zw - u_fitBox.xy, vec2(0.0001));
     v_texUv = mix(u_fitUv.xy, u_fitUv.zw, (bn - u_fitBox.xy) / fitSize);
-    vec2 rel = u_box.xy + lp - u_pivotRotZ.xy;
+    vec2 pivPx = u_pivotRotZ.xy * u_vp.xy;
+    vec2 rel = boxOriginPx + lp - pivPx;
     float c = cos(u_pivotRotZ.z);
     float s = sin(u_pivotRotZ.z);
-    vec2 wp = vec2(rel.x * c - rel.y * s, rel.x * s + rel.y * c) + u_pivotRotZ.xy;
-    float yBias = (u_invRes.y > 0.0) ? -1.0 : 1.0;
-    gl_Position = vec4(wp.x * u_invRes.x - 1.0, wp.y * u_invRes.y + yBias, u_pivotRotZ.w, 1.0);
+    vec2 wp = vec2(rel.x * c - rel.y * s, rel.x * s + rel.y * c) + pivPx;
+    float yBias = (u_vp.w > 0.0) ? -1.0 : 1.0;
+    gl_Position = vec4(wp.x * u_vp.z - 1.0, wp.y * u_vp.w + yBias, u_pivotRotZ.w, 1.0);
 }
 )";
 
@@ -784,8 +910,8 @@ precision highp float;
 in vec2 v_localPos;
 in vec2 v_boxUv;
 in vec2 v_texUv;
-uniform vec4 u_box;
-uniform vec4 u_radii;      // (TR, BR, TL, BL) pre-normalized px
+flat in vec2 v_boxPx;
+uniform vec4 u_radii;      // (TR, BR, TL, BL) pre-normalized physical px
 uniform vec4 u_fillCol;
 uniform vec4 u_borderCol;
 uniform vec4 u_shadCol;
@@ -911,6 +1037,20 @@ mediump vec4 sampleSurfaceSuperRes(int tier, int slice, vec2 uv, vec4 uvClamp, b
 }
 
 mediump vec4 sampleSurfaceTex(int tier, int slice, vec2 uv) {
+    if (tier >= 5) {
+        float yRaw = texture(u_dynTex0, uv).r;
+        vec2 uvRaw = texture(u_maskDynTex, uv).rg;
+        float u = uvRaw.x - 0.5;
+        float v = uvRaw.y - 0.5;
+        if (tier == 6) {
+            return vec4(clamp(vec3(yRaw + 1.5748 * v, yRaw - 0.187324 * u - 0.468124 * v, yRaw + 1.8556 * u), 0.0, 1.0), 1.0);
+        }
+        float y = (yRaw - 0.0627451) * 1.1643836;
+        if (tier == 7) {
+            return vec4(clamp(vec3(y + 1.596027 * v, y - 0.391762 * u - 0.812968 * v, y + 2.017232 * u), 0.0, 1.0), 1.0);
+        }
+        return vec4(clamp(vec3(y + 1.792741 * v, y - 0.213249 * u - 0.532909 * v, y + 2.112402 * u), 0.0, 1.0), 1.0);
+    }
     return sampleSurfaceSuperRes(tier, slice, uv, u_uvClamp, false);
 }
 
@@ -1028,7 +1168,7 @@ float gaussCdf(float d, float blur) {
 }
 
 void main() {
-    vec2 halfB = 0.5 * u_box.zw;
+    vec2 halfB = 0.5 * v_boxPx;
     vec2 p = v_localPos - halfB;
     float dBox = sdRoundBox4(p, halfB, u_radii);
     float fillCov = clamp(0.5 - dBox, 0.0, 1.0);
@@ -1064,7 +1204,7 @@ void main() {
     if (bw > 0.0 && bStyle > 0 && u_borderCol.a > 0.0005) {
         borderMask = max(0.0, fillCov - clamp(0.5 - (dBox + bw), 0.0, 1.0));
         if (bStyle >= 2 && borderMask > 0.001) {
-            float w = u_box.z, h = u_box.w;
+            float w = v_boxPx.x, h = v_boxPx.y;
             float rTL = u_radii.z, rTR = u_radii.x, rBR = u_radii.y, rBL = u_radii.w;
             vec2 q = v_localPos;
             float perim = 0.0;
@@ -1119,21 +1259,21 @@ void main() {
     if (clipKind > 0) {
         float dClip = 0.0;
         if (clipKind == 1) {
-            vec2 ctr = u_clipGeom.xy * u_box.zw;
-            float rad = (u_clipGeom.z >= 0.0) ? u_clipGeom.z : (0.5 * min(u_box.z, u_box.w));
+            vec2 ctr = u_clipGeom.xy * v_boxPx;
+            float rad = (u_clipGeom.z >= 0.0) ? u_clipGeom.z : (0.5 * min(v_boxPx.x, v_boxPx.y));
             dClip = length(v_localPos - ctr) - rad;
         } else if (clipKind == 2) {
             vec2 rad = vec2(
-                (u_clipGeom.x >= 0.0) ? u_clipGeom.x : 0.5 * u_box.z,
-                (u_clipGeom.y >= 0.0) ? u_clipGeom.y : 0.5 * u_box.w);
-            vec2 ctr = u_clipGeom.zw * u_box.zw;
+                (u_clipGeom.x >= 0.0) ? u_clipGeom.x : 0.5 * v_boxPx.x,
+                (u_clipGeom.y >= 0.0) ? u_clipGeom.y : 0.5 * v_boxPx.y);
+            vec2 ctr = u_clipGeom.zw * v_boxPx;
             vec2 ep = (v_localPos - ctr) / max(rad, vec2(1e-4));
             float k0 = length(ep);
             float k1 = length(ep / max(rad, vec2(1e-4)));
             dClip = (k1 > 1e-5) ? (k0 * (k0 - 1.0) / k1) : -min(rad.x, rad.y);
         } else {
             vec2 iMin = vec2(u_clipGeom.w, u_clipGeom.x);
-            vec2 iMax = u_box.zw - vec2(u_clipGeom.y, u_clipGeom.z);
+            vec2 iMax = v_boxPx - vec2(u_clipGeom.y, u_clipGeom.z);
             vec2 iHalf = max(vec2(0.0), 0.5 * (iMax - iMin));
             vec2 iCtr = 0.5 * (iMin + iMax);
             float ir = min(max(0.0, u_clipExtra.x), min(iHalf.x, iHalf.y));
@@ -1170,19 +1310,308 @@ void main() {
     outColor = total;
 }
 )";
+        // Dedicated Instanced CSS Surface SDF Shaders (Đòn 3: 192B GpuSurfBlock in 64KB 4-Page UBO Binding 2, 0 glUniform* per card!)
+        static const char *kCssSurfaceInstVS = R"(#version 300 es
+precision highp float;
+layout(std140) uniform SurfBlocks {
+    uvec4 u_surf[1020]; // 85 cards * 12 uvec4 = 16,320B <= 16,384B page
+};
+uniform vec4 u_vp; // (vpW, vpH, 2.0 / vpW, -2.0 / vpH)
+uniform uint u_baseSurfIdx;
+out vec2 v_localPos;
+out vec2 v_boxUv;
+out vec2 v_texUv;
+flat out vec2 v_boxPx;
+flat out uint v_surfBase;
+void main() {
+    uint base = (u_baseSurfIdx + uint(gl_InstanceID)) * 12u;
+    v_surfBase = base;
+    vec4 boxN    = uintBitsToFloat(u_surf[base + 0u]);
+    vec4 pivRotZ = uintBitsToFloat(u_surf[base + 1u]);
+    vec4 pad     = uintBitsToFloat(u_surf[base + 2u]);
+    vec4 fitBox  = uintBitsToFloat(u_surf[base + 4u]);
+    vec4 fitUv   = uintBitsToFloat(u_surf[base + 5u]);
+    vec2 corner  = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
+    vec2 boxOriginPx = boxN.xy * u_vp.xy;
+    vec2 boxSizePx   = boxN.zw * u_vp.xy;
+    v_boxPx = boxSizePx;
+    vec2 lp = mix(-pad.xy, boxSizePx + pad.zw, corner);
+    v_localPos = lp;
+    vec2 bn = lp / max(boxSizePx, vec2(0.0001));
+    v_boxUv = bn;
+    vec2 fitSize = max(fitBox.zw - fitBox.xy, vec2(0.0001));
+    v_texUv = mix(fitUv.xy, fitUv.zw, (bn - fitBox.xy) / fitSize);
+    vec2 pivPx = pivRotZ.xy * u_vp.xy;
+    vec2 rel = boxOriginPx + lp - pivPx;
+    float c = cos(pivRotZ.z);
+    float s = sin(pivRotZ.z);
+    vec2 wp = vec2(rel.x * c - rel.y * s, rel.x * s + rel.y * c) + pivPx;
+    float yBias = (u_vp.w > 0.0) ? -1.0 : 1.0;
+    gl_Position = vec4(wp.x * u_vp.z - 1.0, wp.y * u_vp.w + yBias, pivRotZ.w, 1.0);
+}
+)";
+        static const char *kCssSurfaceInstFS = R"(#version 300 es
+precision highp float;
+layout(std140) uniform SurfBlocks {
+    uvec4 u_surf[1020];
+};
+in vec2 v_localPos;
+in vec2 v_boxUv;
+in vec2 v_texUv;
+flat in vec2 v_boxPx;
+flat in uint v_surfBase;
+uniform highp sampler2DArray u_texArr0;
+uniform highp sampler2DArray u_texArr1;
+uniform highp sampler2DArray u_texArr2;
+uniform highp sampler2DArray u_texArr3;
+uniform sampler2D u_dynTex0;
+out mediump vec4 outColor;
+
+float sdRoundBox4(vec2 p, vec2 b, vec4 r) {
+    r.xy = (p.x > 0.0) ? r.xy : r.zw;
+    r.x  = (p.y > 0.0) ? r.y  : r.x;
+    vec2 q = abs(p) - b + r.x;
+    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r.x;
+}
+float gaussCdf(float d, float blur) {
+    if (blur <= 0.25) return clamp(0.5 - d, 0.0, 1.0);
+    float sigma = max(blur * 0.5, 0.25);
+    float x = clamp(-d / (1.41421356 * sigma), -6.0, 6.0);
+    float g = 0.79788456 * (x + 0.044715 * x * x * x);
+    return clamp(0.5 + 0.5 * tanh(g), 0.0, 1.0);
+}
+vec2 getInstTexDims(int tier) {
+    if (tier < 4) {
+        if (tier == 0) return vec2(textureSize(u_texArr0, 0).xy);
+        if (tier == 1) return vec2(textureSize(u_texArr1, 0).xy);
+        if (tier == 2) return vec2(textureSize(u_texArr2, 0).xy);
+        return vec2(textureSize(u_texArr3, 0).xy);
+    }
+    return vec2(textureSize(u_dynTex0, 0));
+}
+mediump vec4 sampleInstRawLod0(int tier, int slice, vec2 uv) {
+    if (tier < 4) {
+        vec3 tc = vec3(uv, float(slice));
+        if (tier == 0) return textureLod(u_texArr0, tc, 0.0);
+        if (tier == 1) return textureLod(u_texArr1, tc, 0.0);
+        if (tier == 2) return textureLod(u_texArr2, tc, 0.0);
+        return textureLod(u_texArr3, tc, 0.0);
+    }
+    return textureLod(u_dynTex0, uv, 0.0);
+}
+mediump vec4 sampleInstSuperRes(int tier, int slice, vec2 uv, vec4 uvClamp) {
+    vec2 texDims = getInstTexDims(tier);
+    vec2 texelPos = uv * texDims;
+    float texelsPerPx = max(length(dFdx(texelPos)), length(dFdy(texelPos)));
+    if (texelsPerPx >= 0.90) {
+        if (tier < 4) {
+            vec3 tc = vec3(uv, float(slice));
+            if (tier == 0) return texture(u_texArr0, tc);
+            if (tier == 1) return texture(u_texArr1, tc);
+            if (tier == 2) return texture(u_texArr2, tc);
+            return texture(u_texArr3, tc);
+        }
+        return texture(u_dynTex0, uv);
+    }
+    vec2 invDims = 1.0 / texDims;
+    vec2 t = texelPos - 0.5;
+    vec2 f = fract(t);
+    vec2 tc = floor(t) + 0.5;
+    vec2 f2 = f * f;
+    vec2 f3 = f2 * f;
+    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    vec2 w1 = 1.0 + f2 * (-2.5 + 1.5 * f);
+    vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    vec2 w3 = f2 * (-0.5 + 0.5 * f);
+    vec2 w12 = w1 + w2;
+    vec2 o12 = w2 / max(w12, vec2(1e-5));
+    vec2 p0  = clamp((tc - 1.0) * invDims, uvClamp.xy, uvClamp.zw);
+    vec2 p3  = clamp((tc + 2.0) * invDims, uvClamp.xy, uvClamp.zw);
+    vec2 p12 = clamp((tc + o12) * invDims, uvClamp.xy, uvClamp.zw);
+    vec4 tC = sampleInstRawLod0(tier, slice, p12);
+    vec4 tL = sampleInstRawLod0(tier, slice, vec2(p0.x, p12.y));
+    vec4 tR = sampleInstRawLod0(tier, slice, vec2(p3.x, p12.y));
+    vec4 tT = sampleInstRawLod0(tier, slice, vec2(p12.x, p0.y));
+    vec4 tB = sampleInstRawLod0(tier, slice, vec2(p12.x, p3.y));
+    float wc = w12.x * w12.y;
+    float wl = w0.x * w12.y;
+    float wr = w3.x * w12.y;
+    float wt = w12.x * w0.y;
+    float wb = w12.x * w3.y;
+    vec4 cub = (tC * wc + tL * wl + tR * wr + tT * wt + tB * wb) / (wc + wl + wr + wt + wb);
+    vec4 lo5 = min(tC, min(min(tL, tR), min(tT, tB)));
+    vec4 hi5 = max(tC, max(max(tL, tR), max(tT, tB)));
+    cub = clamp(cub, lo5, hi5);
+    float zoomBlend = smoothstep(0.82, 0.40, texelsPerPx);
+    float gradA = max(length(vec2(dFdx(cub.a), dFdy(cub.a))), 1e-5);
+    float texelGradA = gradA / max(texelsPerPx, 1e-5);
+    float crispA = smoothstep(0.10, 0.30, texelGradA) * zoomBlend;
+    float aaAlpha = clamp(0.5 + (cub.a - 0.5) / max(gradA * 1.12, 1e-4), 0.0, 1.0);
+    float finalA = mix(cub.a, aaAlpha, crispA);
+    vec3 straightRgb = clamp(cub.rgb / max(cub.a, 1e-4), vec3(0.0), vec3(1.0));
+    vec3 sC = clamp(tC.rgb / max(tC.a, 1e-4), vec3(0.0), vec3(1.0));
+    vec3 sL = clamp(tL.rgb / max(tL.a, 1e-4), vec3(0.0), vec3(1.0));
+    vec3 sR = clamp(tR.rgb / max(tR.a, 1e-4), vec3(0.0), vec3(1.0));
+    vec3 sT = clamp(tT.rgb / max(tT.a, 1e-4), vec3(0.0), vec3(1.0));
+    vec3 sB = clamp(tB.rgb / max(tB.a, 1e-4), vec3(0.0), vec3(1.0));
+    const vec3 kLum = vec3(0.2126, 0.7152, 0.0722);
+    float lC = dot(sC, kLum), lL = dot(sL, kLum), lR = dot(sR, kLum), lT = dot(sT, kLum), lB = dot(sB, kLum);
+    vec3 darkRgb = sC; float minL = lC;
+    vec3 brightRgb = sC; float maxL = lC;
+    if (lL < minL) { minL = lL; darkRgb = sL; } if (lL > maxL) { maxL = lL; brightRgb = sL; }
+    if (lR < minL) { minL = lR; darkRgb = sR; } if (lR > maxL) { maxL = lR; brightRgb = sR; }
+    if (lT < minL) { minL = lT; darkRgb = sT; } if (lT > maxL) { maxL = lT; brightRgb = sT; }
+    if (lB < minL) { minL = lB; darkRgb = sB; } if (lB > maxL) { maxL = lB; brightRgb = sB; }
+    float cubL = dot(straightRgb, kLum);
+    float gradL = max(length(vec2(dFdx(cubL), dFdy(cubL))), 1e-5);
+    float texelGradL = gradL / max(texelsPerPx, 1e-5);
+    float crispL = smoothstep(0.22, 0.50, maxL - minL) * smoothstep(0.14, 0.36, texelGradL) * smoothstep(0.65, 0.95, lo5.a) * zoomBlend;
+    float aaL = clamp(0.5 + (cubL - 0.5 * (minL + maxL)) / max(gradL * 1.22, 1e-4), 0.0, 1.0);
+    vec3 finalRgb = mix(straightRgb, mix(darkRgb, brightRgb, aaL), crispL * 0.92);
+    return vec4(finalRgb * finalA, finalA);
+}
+void main() {
+    uint b = v_surfBase;
+    vec4 radii    = uintBitsToFloat(u_surf[b + 3u]);
+    vec4 fitBox   = uintBitsToFloat(u_surf[b + 4u]);
+    vec4 uvClamp  = uintBitsToFloat(u_surf[b + 6u]);
+    vec4 shadGeom = uintBitsToFloat(u_surf[b + 7u]);
+    vec4 clipGeom = uintBitsToFloat(u_surf[b + 8u]);
+    uvec4 w9      = u_surf[b + 9u];
+    uvec4 w10     = u_surf[b + 10u];
+    uvec4 w11     = u_surf[b + 11u];
+    float clipP4  = uintBitsToFloat(w9.x);
+    float bw      = uintBitsToFloat(w9.y);
+    uint tMeta    = w9.z;
+    uint fPack    = w9.w;
+    bool hasTex   = (tMeta & 1u) != 0u;
+    int texTier   = int((tMeta >> 1u) & 7u);
+    int texSlice  = int((tMeta >> 4u) & 4095u);
+    int bStyle    = int(fPack & 3u);
+    bool isInset  = ((fPack >> 2u) & 1u) != 0u;
+    int clipKind  = int((fPack >> 3u) & 3u);
+    vec4 fillCol   = vec4(unpackHalf2x16(w10.x), unpackHalf2x16(w10.y));
+    vec4 borderCol = vec4(unpackHalf2x16(w10.z), unpackHalf2x16(w10.w));
+    vec4 shadCol   = vec4(unpackHalf2x16(w11.x), unpackHalf2x16(w11.y));
+
+    vec2 halfB = 0.5 * v_boxPx;
+    vec2 p = v_localPos - halfB;
+    float dBox = sdRoundBox4(p, halfB, radii);
+    float fillCov = clamp(0.5 - dBox, 0.0, 1.0);
+
+    vec4 body = fillCol;
+    if (hasTex) {
+        vec2 fitSz = max(fitBox.zw - fitBox.xy, vec2(0.0001));
+        vec2 inFit = (v_boxUv - fitBox.xy) / fitSz;
+        if (inFit.x >= 0.0 && inFit.x <= 1.0 && inFit.y >= 0.0 && inFit.y <= 1.0) {
+            vec2 uv = clamp(v_texUv, uvClamp.xy, uvClamp.zw);
+            mediump vec4 raw = sampleInstSuperRes(texTier, texSlice, uv, uvClamp);
+            body = vec4(raw.rgb * fillCol.rgb, raw.a) * fillCol.a;
+        } else {
+            body = vec4(0.0);
+        }
+    }
+    if (isInset && shadCol.a > 0.0005) {
+        float sSp = shadGeom.w;
+        vec4 rIn = max(radii - vec4(sSp), vec4(0.0));
+        float dIn = sdRoundBox4(p - shadGeom.xy, max(vec2(0.0), halfB - vec2(sSp)), rIn);
+        float inCov = 1.0 - gaussCdf(dIn, shadGeom.z);
+        vec4 sCol = shadCol * inCov;
+        body = sCol + body * (1.0 - sCol.a);
+    }
+    float borderMask = 0.0;
+    if (bw > 0.0 && bStyle > 0 && borderCol.a > 0.0005) {
+        borderMask = max(0.0, fillCov - clamp(0.5 - (dBox + bw), 0.0, 1.0));
+        if (bStyle >= 2 && borderMask > 0.001) {
+            float w = v_boxPx.x, h = v_boxPx.y;
+            float rTL = radii.z, rTR = radii.x, rBR = radii.y, rBL = radii.w;
+            vec2 q = v_localPos;
+            float perim = 0.0;
+            if (q.y < rTL && q.x < rTL) {
+                perim = rTL * atan(rTL - q.y, rTL - q.x);
+            } else if (q.x <= w - rTR && q.y <= 0.5 * h) {
+                perim = 1.5707963 * rTL + (q.x - rTL);
+            } else if (q.y < rTR && q.x > w - rTR) {
+                perim = 1.5707963 * rTL + max(0.0, w - rTL - rTR) + rTR * atan(q.x - (w - rTR), rTR - q.y);
+            } else if (q.y <= h - rBR && q.x >= 0.5 * w) {
+                perim = 1.5707963 * (rTL + rTR) + max(0.0, w - rTL - rTR) + (q.y - rTR);
+            } else if (q.y > h - rBR && q.x > w - rBR) {
+                perim = 1.5707963 * (rTL + rTR) + max(0.0, w - rTL - rTR) + max(0.0, h - rTR - rBR) + rBR * atan(q.y - (h - rBR), q.x - (w - rBR));
+            } else if (q.x >= rBL && q.y >= 0.5 * h) {
+                perim = 1.5707963 * (rTL + rTR + rBR) + max(0.0, w - rTL - rTR) + max(0.0, h - rTR - rBR) + (w - rBR - q.x);
+            } else if (q.y > h - rBL && q.x < rBL) {
+                perim = 1.5707963 * (rTL + rTR + rBR) + max(0.0, w - rTL - rTR) + max(0.0, h - rTR - rBR) + max(0.0, w - rBL - rBR) + rBL * atan(rBL - q.x, q.y - (h - rBL));
+            } else {
+                perim = 1.5707963 * (rTL + rTR + rBR + rBL) + max(0.0, w - rTL - rTR) + max(0.0, h - rTR - rBR) + max(0.0, w - rBL - rBR) + (h - rBL - q.y);
+            }
+            if (bStyle == 2) {
+                float period = max(4.0, bw * 4.0);
+                float dashLen = bw * 2.4;
+                float ph = mod(perim, period);
+                borderMask *= clamp(min(ph, dashLen - ph) + 0.5, 0.0, 1.0);
+            } else {
+                float period = max(3.0, bw * 2.1);
+                float cell = mod(perim, period) - period * 0.5;
+                float dotD = length(vec2(cell, dBox + bw * 0.5)) - bw * 0.48;
+                borderMask = clamp(0.5 - dotD, 0.0, 1.0) * fillCov;
+            }
+        }
+    }
+    vec4 bCol = borderCol * borderMask;
+    vec4 boxCol = bCol + (body * fillCov) * (1.0 - bCol.a);
+    vec4 total = boxCol;
+    if (!isInset && shadCol.a > 0.0005) {
+        float sSp = shadGeom.w;
+        vec4 rOut = vec4(
+            (radii.x > 0.0) ? max(0.0, radii.x + sSp) : 0.0,
+            (radii.y > 0.0) ? max(0.0, radii.y + sSp) : 0.0,
+            (radii.z > 0.0) ? max(0.0, radii.z + sSp) : 0.0,
+            (radii.w > 0.0) ? max(0.0, radii.w + sSp) : 0.0);
+        float dOut = sdRoundBox4(p - shadGeom.xy, max(vec2(0.0), halfB + vec2(sSp)), rOut);
+        float outCov = gaussCdf(dOut, shadGeom.z) * (1.0 - fillCov);
+        total = boxCol + (shadCol * outCov);
+    }
+    if (clipKind > 0) {
+        float dClip = 0.0;
+        if (clipKind == 1) {
+            vec2 ctr = clipGeom.xy * v_boxPx;
+            float rad = (clipGeom.z >= 0.0) ? clipGeom.z : (0.5 * min(v_boxPx.x, v_boxPx.y));
+            dClip = length(v_localPos - ctr) - rad;
+        } else if (clipKind == 2) {
+            vec2 rad = vec2(
+                (clipGeom.x >= 0.0) ? clipGeom.x : 0.5 * v_boxPx.x,
+                (clipGeom.y >= 0.0) ? clipGeom.y : 0.5 * v_boxPx.y);
+            vec2 ctr = clipGeom.zw * v_boxPx;
+            vec2 ep = (v_localPos - ctr) / max(rad, vec2(1e-4));
+            float k0 = length(ep);
+            float k1 = length(ep / max(rad, vec2(1e-4)));
+            dClip = (k1 > 1e-5) ? (k0 * (k0 - 1.0) / k1) : -min(rad.x, rad.y);
+        } else {
+            vec2 iMin = vec2(clipGeom.w, clipGeom.x);
+            vec2 iMax = v_boxPx - vec2(clipGeom.y, clipGeom.z);
+            vec2 iHalf = max(vec2(0.0), 0.5 * (iMax - iMin));
+            vec2 iCtr = 0.5 * (iMin + iMax);
+            float ir = min(max(0.0, clipP4), min(iHalf.x, iHalf.y));
+            dClip = sdRoundBox4(v_localPos - iCtr, iHalf, vec4(ir));
+        }
+        total *= clamp(0.5 - dClip, 0.0, 1.0);
+    }
+    outColor = total;
+}
+)";
 
         static inline void compute_surface_shadow_pad(
-            const Surface& sf, float& outL, float& outT, float& outR, float& outB) noexcept
+            const Surface& sf, float& outL, float& outT, float& outR, float& outB, float unitScale = 1.0f) noexcept
         {
             outL = outT = outR = outB = 0.0f;
             if (!sf.get_value<bool, surf::bit::HAS_SHADOW, 1>() ||
                 sf.get_value<bool, surf::bit::SHADOW_IN, 1>()) return;
             const u32 sc = sf.get_value<u32, surf::reg::SHADOW_COLOR>();
             if ((sc >> 24) == 0u) return;
-            const float ox = sf.get_value<float, surf::reg::SHADOW_OFF_X>();
-            const float oy = sf.get_value<float, surf::reg::SHADOW_OFF_Y>();
-            const float bl = max(0.0f, sf.get_value<float, surf::reg::SHADOW_BLUR>());
-            const float sp = sf.get_value<float, surf::reg::SHADOW_SPREAD>();
+            const float ox = sf.get_value<float, surf::reg::SHADOW_OFF_X>() * unitScale;
+            const float oy = sf.get_value<float, surf::reg::SHADOW_OFF_Y>() * unitScale;
+            const float bl = max(0.0f, sf.get_value<float, surf::reg::SHADOW_BLUR>() * unitScale);
+            const float sp = sf.get_value<float, surf::reg::SHADOW_SPREAD>() * unitScale;
             const float ext = max(0.0f, sp + bl * 1.6f + 2.0f);
             outL = max(0.0f, ext - ox);
             outR = max(0.0f, ext + ox);
@@ -1480,9 +1909,9 @@ void main() {
                 outUvScaleY = 1.0f;
                 outHalfTexel = 0.0f;
                 if (renderMode == QUAD_MODE_COLOR || texId == 0u) return true;
-                const Render::TexArrayRef* ta = (!needsDynSampler2D)
-                    ? host.lookup_texture_array(texId) : nullptr;
-                if (ta != nullptr && ta->is_array_slice())
+                const Render::TexArrayRef* ta = host.lookup_texture_array(texId);
+                if (ta != nullptr && ta->tier >= 5u) return false; // Planar Y+UV decoded via RGBA8 / kBatchFS
+                if (!needsDynSampler2D && ta != nullptr && ta->is_array_slice())
                 {
                     outTier      = ta->tier;
                     outSlice     = ta->slice;
@@ -1517,7 +1946,14 @@ void main() {
                 const Vec4f r4 = qp.rect4[idx];
                 if (r4.z <= 0.0f || r4.w <= 0.0f) return false;
                 const Vec4f xf = qp.xform4[idx];
-                if (!effect::ItemFxInstance::fits_compact_v4(r4, xf, static_cast<float>(spec.padPx))) [[unlikely]]
+                const float padPxPhys = static_cast<float>(spec.padPx) * host.currentUnitScale_;
+                const float padUMin   = padPxPhys * host.batchInvMinDim_;
+                const float preOx     = host.active_origin_x();
+                const float preOy     = host.active_origin_y();
+                const Vec4f preR4Loc{ r4.x - preOx, r4.y - preOy, r4.z, r4.w };
+                const Vec4f preXfLoc{ xf.x - preOx, xf.y - preOy, xf.z, xf.w };
+                if (!effect::ItemFxInstance::fits_compact_norm_v4(
+                        preR4Loc, preXfLoc, host.batchInvW_, host.batchInvH_, padUMin)) [[unlikely]]
                 {
                     return false;
                 }
@@ -1549,6 +1985,10 @@ void main() {
                 if (!opaquePass && instCount == 0u && host.instanced_batch().count() > 0u)
                 {
                     host.flush_plain_batch_only(whiteTex);
+                }
+                if (host.surfBatchCount_ > 0u) [[unlikely]]
+                {
+                    host.flush_css_surface_batch(whiteTex);
                 }
 
                 const Blend desiredBlend = spec.hw_blend() ? spec.blend() : Blend::Normal;
@@ -1746,7 +2186,8 @@ void main() {
                     const Vec4f xfLoc{ xf.x - ox, xf.y - oy, xf.z, xf.w };
                     effect::ItemFxInstance& dst = instances[instCount++];
                     dst.pack_from_v4(
-                        r4Loc, xfLoc, c4, uvScaleX, uvScaleY, static_cast<float>(spec.padPx), ndcZ,
+                        r4Loc, xfLoc, c4, host.batchInvW_, host.batchInvH_,
+                        uvScaleX, uvScaleY, padUMin, ndcZ,
                         effect::ItemFxInstance::pack_meta(texSlice, texTier, m.renderMode, foundChain, fxTapeOff));
                     batchSpecMask |= static_cast<u16>(
                         ((m.renderMode != QUAD_MODE_COLOR) ? (1u << min<u32>(texTier, 4u)) : 0u) |
@@ -1772,7 +2213,8 @@ void main() {
                 const float oy = host.active_origin_y();
                 const Vec4f r4{ qp.rect4[idx].x - ox, qp.rect4[idx].y - oy, qp.rect4[idx].z, qp.rect4[idx].w };
                 const Vec4f xf{ qp.xform4[idx].x - ox, qp.xform4[idx].y - oy, qp.xform4[idx].z, qp.xform4[idx].w };
-                if (!effect::ItemFxInstance::fits_compact_v4(r4, xf, 0.0f)) [[unlikely]]
+                if (!effect::ItemFxInstance::fits_compact_norm_v4(
+                        r4, xf, host.batchInvW_, host.batchInvH_, 0.0f)) [[unlikely]]
                 {
                     flush_and_reset(host, whiteTex);
                     return false;
@@ -1803,7 +2245,8 @@ void main() {
                     : 0.0f;
                 effect::ItemFxInstance& dst = instances[instCount++];
                 dst.pack_from_v4(
-                    r4, xf, c4, uvScaleX, uvScaleY, 0.0f, ndcZ,
+                    r4, xf, c4, host.batchInvW_, host.batchInvH_,
+                    uvScaleX, uvScaleY, 0.0f, ndcZ,
                     effect::ItemFxInstance::pack_meta(texSlice, texTier, m.renderMode, 0u, 0u));
                 batchSpecMask |= static_cast<u16>(
                     ((m.renderMode != QUAD_MODE_COLOR) ? (1u << min<u32>(texTier, 4u)) : 0u) |
@@ -2178,10 +2621,14 @@ void main() {
         GlyphCacheMask usedGlyphCacheBB_{};
         alignas(64) MultiArray<float, MAX_GLYPHS_PER_CACHED_RUN * GLYPH_UPLOAD_STRIDE_F32> glyphUploadScratch_{};
         alignas(64) MultiArray<float, MAX_LINES_PER_CACHED_RUN> lineWidthsScratch_{};
-        GLint locInstancedInvRes_ = -1;
+        GLint locInstancedVp_ = -1;
         GLint locInstancedInvMaxZ_ = -1;
-        GLint locOpaqueInvRes_ = -1;
+        GLint locOpaqueVp_ = -1;
         GLint locOpaqueInvMaxZ_ = -1;
+        float batchInvW_ = 1.0f / 1920.0f;
+        float batchInvH_ = 1.0f / 1080.0f;
+        float batchInvMinDim_ = 1.0f / 1080.0f;
+        float currentUnitScale_ = 1.0f;
         GLint locCopyTex_ = -1;
         GLint locBlurTex_ = -1;
         GLint locBlurTexel_ = -1;
@@ -2192,11 +2639,15 @@ void main() {
         GLint locBloomExtTex_ = -1;
         GLint locBloomExtTexel_ = -1;
         GLint locBloomExtKnee_ = -1;
+        GLint locBloomExtHdrEnc_ = -1;
         GLint locBloomExtColTex_ = -1;
         GLint locBloomExtColTexel_ = -1;
         GLint locBloomExtColTol_ = -1;
         GLint locBloomExtColTarget_ = -1;
         GLint locBloomExtColTargetNorm_ = -1;
+        GLint locBloomExtColHdrEnc_ = -1;
+        bool  bloomHdrFloatOk_ = true;
+        bool  bloomHdrProbed_  = false;
         GLint locBloomDownTex_ = -1;
         GLint locBloomDownTexel_ = -1;
         GLint locBloomUpInPlaceTex_ = -1;
@@ -2244,8 +2695,9 @@ void main() {
         u32    historyH_[2]   = { 0u, 0u };
         u32    historyReadIdx_ = 0u;
         bool   inHistoryWarmup_ = false;
+        u32    hwCapsMask_ = 0u;
         GLuint cssSurfaceProgram_ = 0u;
-        GLint  locCssInvRes_ = -1;
+        GLint  locCssVp_ = -1;
         GLint  locCssBox_ = -1;
         GLint  locCssPivotRotZ_ = -1;
         GLint  locCssPad_ = -1;
@@ -2269,6 +2721,67 @@ void main() {
         GLint  locCssMaskTexMeta_ = -1;
         GLint  locCssMix_ = -1;
         GLint  locCssMixOff_ = -1;
+        // Đòn 3: Instanced CSS Surface SDF UBO Pool (4 pages x 85 cards = 340 resident cards, Delta-Only!)
+        GLuint cssSurfaceInstProgram_ = 0u;
+        GLint  locCssInstVp_          = -1;
+        GLint  locCssInstBase_        = -1;
+        GLuint surfUbo_               = 0u;
+        AlignedPtr<GpuSurfBlock[]>    surfUboCpu_{};
+        MultiArray<Key, kSurfTotalSlots> surfBlockKey_{};
+        Mask<u64[6]>                  surfBlockDirty_{};
+        u32    surfPage_              = 0u;
+        u32    surfBasePage_          = 0u;
+        u32    surfFramePagesUsed_    = 0u;
+        bool   surfFrameHadUpload_    = false;
+        u32    surfBatchStart_        = 0u;
+        u32    surfBatchCount_        = 0u;
+        GLuint surfBatchDynTex_       = 0u;
+        u32    lastCssInstVpW_        = 0u;
+        u32    lastCssInstVpH_        = 0u;
+        // Đòn 1B & Đòn 2: Planar Y+UV pairs (yTexId | uvTexId<<32) & per-tier compressed format tracking (0 new structs!)
+        MultiArray<u64, kMaxPlanarVideos> planarUvPairs_{};
+        MultiArray<u32, 4> texArrayTierFmt_{};
+        MultiArray<u8, 4>  texArrayTierCompressed_{};
+        MultiArray<u8, 4>  texArrayTierMips_{};
+        // Đòn 4 & Phase 3B: Tile-Copy Program (kTileQuadVS + kCopyFS) & Persistent 1:1 Regime Atlas Pages (0 new structs!)
+        GLuint tileCopyProgram_       = 0u;
+        MultiArray<GLuint, arch::kRegimeAtlasPages> regimeAtlasFbo_{};
+        MultiArray<GLuint, arch::kRegimeAtlasPages> regimeAtlasTex_{};
+        cache::TT<u64, 2, 4>          regimeAtlasTT_{}; // 8 fixed slots = 2 pages x (2x2 tiles) of arch::kRegimeAtlasDim^2
+        MultiArray<u64, 8>            regimeAtlasOwnerKey_{};
+        u32                           regimeAtlasNextSlot_ = 0u;
+        bool                          isExport_            = false;
+#if defined(STOCKCUT_ARCH_MOBILE)
+        // Phase 4 (Mobile-Only): GPU LMR Bilateral Upsample & Isolated Analytic Temporal Reprojection
+        // (0 bytes compiled into STOCKCUT_ARCH_DESKTOP; isolated from historyFbo_[2] of AUX_HISTORY_RING!)
+        GLuint bilateralProgram_      = 0u;
+        GLint  locBilateralLowTexel_  = -1;
+        GLuint lmrFbo_                = 0u;
+        GLuint lmrTex_                = 0u;
+        u32    lmrW_                  = 0u;
+        u32    lmrH_                  = 0u;
+        GLuint temporalReprojProgram_ = 0u;
+        GLint  locReprojInvMat_       = -1;
+        GLint  locReprojInvTrans_     = -1;
+        GLuint reprojFbo_[2]          = { 0u, 0u };
+        GLuint reprojTex_[2]          = { 0u, 0u };
+        u32    reprojW_[2]            = { 0u, 0u };
+        u32    reprojH_[2]            = { 0u, 0u };
+        u32    reprojReadIdx_         = 0u;
+        Key    reprojPrevRegimeSig_   = 0ULL;
+        u32    reprojFrameCounter_    = 0u;
+        u32    reprojLastFrameTick_   = 0u;
+        u32    currentFrameTick_      = 0u;
+        u64    reprojPrevFgDirtyScr_  = 0ULL;
+        float  reprojPrevCam_[4]      = { 0.5f, 0.5f, 1.0f, 0.0f };
+        float  reprojCurCam_[4]       = { 0.5f, 0.5f, 1.0f, 0.0f };
+        u64    reprojFgDirtyScr_      = 0ULL;
+        u8     activeLmrScaleTier_    = 0u;
+        u8     activeLmrShadeRate_    = 0u;
+        bool   reprojSingleAffineOk_  = false;
+        bool   frameIsSeeked_         = false;
+        float  lastMaxPoseVel_        = 0.0f;
+#endif
 
         AlignedPtr<u8[]> pathRgba_{};
         usize pathCap_ = 0u;
@@ -2324,7 +2837,7 @@ void main() {
             const u32 t = static_cast<u32>(__builtin_ctz(m));
             m &= (m - 1u);
             const GLuint h = texArrayTiers_[t][0];
-            if (h != 0u && ta_slice_cap(texArrayTiers_[t]) > 0u)
+            if (h != 0u && ta_slice_cap(texArrayTiers_[t]) > 0u && texArrayTierCompressed_[t] == 0u)
             {
                 gpuState_.bind_texture_array_dynamic(t, h);
                 glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
@@ -2577,7 +3090,7 @@ void main() {
             flush_batch_pass(whiteTex);
             if (wasOpaque) item_fx_batcher().opaquePass = true;
 
-            const float pad = customRect ? 0.0f : static_cast<float>(spec.padPx);
+            const float pad = customRect ? 0.0f : static_cast<float>(spec.padPx) * currentUnitScale_;
             const bool needAuxBackdrop =
                 ((spec.flags & spec_f::BACKDROP) != 0u) || (spec.blendVal == static_cast<u8>(Blend::Shader));
             if (needAuxBackdrop)
@@ -2618,7 +3131,45 @@ void main() {
                 itemPlan, calls, callCnt, itemW, itemH, effect_algebra::TileSum::full_active(), &activePos.fx_arena());
             if (itemPlan.epochCount == 0u) return false;
 
-            const GLuint inTex = (customInTex != 0u) ? customInTex : ((texId != 0u) ? texId : whiteTex);
+            // P0-4: Decode Planar Y(R8)+UV(RG8) video (tier >= 5) into RGBA8 scratch RT in native Y-down orientation
+            // before running any single-sampler2D item shader (prevents solid-red monochrome sampling!).
+            u32 planarRtIdx = INVALID_U32;
+            GLuint inTex = (customInTex != 0u) ? customInTex : ((texId != 0u) ? texId : whiteTex);
+            if (customInTex == 0u && texId != 0u)
+            {
+                if (const Render::TexArrayRef* taP = lookup_texture_array(texId); taP != nullptr && taP->tier >= 5u)
+                {
+                    const u32 decW = max<u32>(1u, static_cast<u32>(taP->nat_width() > 0.0f ? taP->nat_width() : static_cast<float>(itemW)));
+                    const u32 decH = max<u32>(1u, static_cast<u32>(taP->nat_height() > 0.0f ? taP->nat_height() : static_cast<float>(itemH)));
+                    planarRtIdx = acquire_group_rt(decW, decH);
+                    const GLuint pFbo = groupRtPool_[planarRtIdx].fbo;
+                    const GLuint pTex = groupRtPool_[planarRtIdx].tex;
+                    const GLuint savedFbo = gpuState_.currentFbo;
+                    const u32    savedW   = gpuState_.currentViewportW;
+                    const u32    savedH   = gpuState_.currentViewportH;
+                    const bool   savedSc  = gpuState_.scissorEnabled;
+                    const bool   savedDt  = gpuState_.depthTestEnabled;
+                    const bool   savedDw  = gpuState_.depthWriteEnabled;
+                    const bool   savedBl  = gpuState_.blendEnabled;
+                    gpuState_.bind_framebuffer(pFbo, decW, decH);
+                    if constexpr (arch::kAggressiveTbdrDiscard) { gpuState_.discard_color_attachment(GL_FRAMEBUFFER); }
+                    gpuState_.set_scissor<false>();
+                    gpuState_.set_depth_test<false>();
+                    gpuState_.set_blend<false>();
+                    const Surface identSf{};
+                    draw_css_surface_quad(
+                        identSf, 0.0f, 0.0f, static_cast<float>(decW), static_cast<float>(decH),
+                        static_cast<float>(decW) * 0.5f, static_cast<float>(decH) * 0.5f, 0.0f,
+                        0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
+                        texId, QUAD_MODE_TEXTURE, 0u, 0.0f, whiteTex, nullptr, true, nullptr);
+                    gpuState_.bind_framebuffer(savedFbo, savedW, savedH);
+                    if (savedSc) gpuState_.set_scissor<true>();
+                    if (savedDt) gpuState_.set_depth_test<true>();
+                    if (savedDw) gpuState_.set_depth_write<true>(); else gpuState_.set_depth_write<false>();
+                    if (savedBl) gpuState_.set_blend<true>(); else gpuState_.set_blend<false>();
+                    inTex = pTex;
+                }
+            }
             const float invTargetW2    =  2.0f / static_cast<float>(targetW);
             const float negInvTargetH2 = -2.0f / static_cast<float>(targetH);
             const float ndcZ = (currentInvMaxZ_ > 0.0f)
@@ -2741,6 +3292,10 @@ void main() {
                 if (rtB != INVALID_U32) release_group_rt(rtB);
             }
 
+            if (planarRtIdx != INVALID_U32)
+            {
+                release_group_rt(planarRtIdx);
+            }
             if (constAlphaBlend || activeBlend_ != Blend::Normal)
             {
                 gpuState_.set_blend_func_separate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
@@ -3127,6 +3682,11 @@ void main() {
         template <bool OpaquePass = false>
         void begin_batch_pass(u32 width, u32 height, float invMaxZ = 0.0f) noexcept
         {
+            const float fW = static_cast<float>(max<u32>(1u, width));
+            const float fH = static_cast<float>(max<u32>(1u, height));
+            batchInvW_      = 1.0f / fW;
+            batchInvH_      = 1.0f / fH;
+            batchInvMinDim_ = 1.0f / min(fW, fH);
             activeBlend_ = Blend::Normal;
             currentInvMaxZ_ = invMaxZ;
             item_fx_batcher().opaquePass = OpaquePass;
@@ -3138,7 +3698,7 @@ void main() {
                     gpuState_.use_program(currentBatchProgram_);
                     if (lastOpaqueResW_ != width || lastOpaqueResH_ != height)
                     {
-                        glUniform2f(locOpaqueInvRes_, 2.0f / static_cast<float>(width), -2.0f / static_cast<float>(height));
+                        glUniform4f(locOpaqueVp_, fW, fH, 2.0f * batchInvW_, -2.0f * batchInvH_);
                         lastOpaqueResW_ = width;
                         lastOpaqueResH_ = height;
                     }
@@ -3157,7 +3717,7 @@ void main() {
                     gpuState_.use_program(currentBatchProgram_);
                     if (lastInstancedResW_ != width || lastInstancedResH_ != height)
                     {
-                        glUniform2f(locInstancedInvRes_, 2.0f / static_cast<float>(width), -2.0f / static_cast<float>(height));
+                        glUniform4f(locInstancedVp_, fW, fH, 2.0f * batchInvW_, -2.0f * batchInvH_);
                         lastInstancedResW_ = width;
                         lastInstancedResH_ = height;
                     }
@@ -3172,8 +3732,16 @@ void main() {
             boundTexCount_ = 0;
             currentQuadZRank_ = 0u;
         }
+        template <bool FlushSurf = true>
         void flush_plain_batch_only(GLuint whiteTex) noexcept
         {
+            if constexpr (FlushSurf)
+            {
+                if (surfBatchCount_ > 0u) [[unlikely]]
+                {
+                    flush_css_surface_batch(whiteTex, false);
+                }
+            }
             const u32 count = instanced_batch().count();
             if (count == 0)
             {
@@ -3199,6 +3767,10 @@ void main() {
         }
         void flush_batch_pass(GLuint whiteTex) noexcept
         {
+            if (surfBatchCount_ > 0u) [[unlikely]]
+            {
+                flush_css_surface_batch(whiteTex);
+            }
             if (item_fx_batcher().opaquePass)
             {
                 // Phase-1 Early-Z: flush ultra-light plain opaque quads FIRST to populate Hi-Z before opaque ItemFX!
@@ -3230,6 +3802,10 @@ void main() {
             y -= oy;
             pivotX -= ox;
             pivotY -= oy;
+            if (surfBatchCount_ > 0u) [[unlikely]]
+            {
+                flush_css_surface_batch(whiteTex);
+            }
             if (!item_fx_batcher().opaquePass && item_fx_batcher().chainCount > 0u) [[unlikely]]
             {
                 item_fx_batcher().flush_and_reset(*this, whiteTex);
@@ -3244,7 +3820,33 @@ void main() {
             if (mode != QUAD_MODE_COLOR && texId != 0)
             {
                 const Render::TexArrayRef *ta = lookup_texture_array(texId);
-                if (ta != nullptr && ta->is_array_slice())
+                if (ta != nullptr && ta->tier >= 5u) [[unlikely]]
+                {
+                    // Đòn 1B: Planar Y(R8) + UV(RG8) atomic 2-slot reservation in boundTextures_[4]
+                    const GLuint uvTex = static_cast<GLuint>(lookup_planar_uv(texId));
+                    i32 found = -1;
+                    for (u32 i = 0u; i + 1u < boundTexCount_; ++i)
+                    {
+                        if (boundTextures_[i] == texId && boundTextures_[i + 1u] == uvTex)
+                        {
+                            found = static_cast<i32>(i);
+                            break;
+                        }
+                    }
+                    if (found < 0)
+                    {
+                        if (boundTexCount_ + 2u > MAX_DYN_TEX_SLOTS)
+                        {
+                            flush_plain_batch_only(whiteTex);
+                        }
+                        found = static_cast<i32>(boundTexCount_);
+                        boundTextures_[boundTexCount_++] = texId;
+                        boundTextures_[boundTexCount_++] = (uvTex != 0u) ? uvTex : whiteTex;
+                    }
+                    texTier  = ta->tier;
+                    texSlice = static_cast<u32>(found);
+                }
+                else if (ta != nullptr && ta->is_array_slice())
                 {
                     texTier  = ta->tier;
                     texSlice = ta->slice;
@@ -3298,7 +3900,7 @@ void main() {
                     r, g, b, a,
                     texTier, texSlice, mode, bgPacked,
                     uvLeft, uvTop, uvRight, uvBottom,
-                    currentQuadZRank_)) [[unlikely]]
+                    currentQuadZRank_, batchInvW_, batchInvH_)) [[unlikely]]
             {
                 // Batch full (MAX_INSTANCED_QUADS reached): flush & push into fresh ring slice (0 fallback!)
                 flush_plain_batch_only(whiteTex);
@@ -3308,7 +3910,7 @@ void main() {
                     r, g, b, a,
                     texTier, texSlice, mode, bgPacked,
                     uvLeft, uvTop, uvRight, uvBottom,
-                    currentQuadZRank_);
+                    currentQuadZRank_, batchInvW_, batchInvH_);
             }
         }
         // Zero-shuffle SIMD128 hot path straight from aligned SoA Vec4f planes (r4, xf, c4) with unit Y-flip UV (0,1,1,0)!
@@ -3316,6 +3918,10 @@ void main() {
             const Vec4f& r4, const Vec4f& xf, const Vec4f& c4,
             GLuint texId, u32 mode, GLuint whiteTex) noexcept
         {
+            if (surfBatchCount_ > 0u) [[unlikely]]
+            {
+                flush_css_surface_batch(whiteTex);
+            }
             if (!item_fx_batcher().opaquePass && item_fx_batcher().chainCount > 0u) [[unlikely]]
             {
                 item_fx_batcher().flush_and_reset(*this, whiteTex);
@@ -3365,11 +3971,13 @@ void main() {
             adjXf = Vec4f{ xf.x - ox, xf.y - oy, xf.z, xf.w };
 #endif
             if (!instanced_batch().push_quad_unit_flip_v4(
-                    adjR4, adjXf, c4, texTier, texSlice, mode, currentQuadZRank_)) [[unlikely]]
+                    adjR4, adjXf, c4, batchInvW_, batchInvH_,
+                    texTier, texSlice, mode, currentQuadZRank_)) [[unlikely]]
             {
                 flush_plain_batch_only(whiteTex);
                 instanced_batch().push_quad_unit_flip_v4(
-                    adjR4, adjXf, c4, texTier, texSlice, mode, currentQuadZRank_);
+                    adjR4, adjXf, c4, batchInvW_, batchInvH_,
+                    texTier, texSlice, mode, currentQuadZRank_);
             }
         }
         inline void emit_text_glyphs(
@@ -4033,8 +4641,8 @@ void main() {
 
             const Render::TexArrayRef* ta = (texId != 0u) ? lookup_texture_array(texId) : nullptr;
             if (!ta) return;
-            const float natW = max(1.0f, ta->nat_width());
-            const float natH = max(1.0f, ta->nat_height());
+            const float natW = max(1.0f, ta->nat_width() * currentUnitScale_);
+            const float natH = max(1.0f, ta->nat_height() * currentUnitScale_);
             const float posX = clamp(sf.get_value<float, surf::reg::OBJ_POS_X>(), 0.0f, 1.0f);
             const float posY = clamp(sf.get_value<float, surf::reg::OBJ_POS_Y>(), 0.0f, 1.0f);
 
@@ -4081,7 +4689,7 @@ void main() {
             cssSurfaceProgram_ = effect::link_effect_program(kCssSurfaceSdfVS, kCssSurfaceSdfFS);
             if (!cssSurfaceProgram_) return false;
             gpuState_.use_program(cssSurfaceProgram_);
-            locCssInvRes_     = glGetUniformLocation(cssSurfaceProgram_, "u_invRes");
+            locCssVp_         = glGetUniformLocation(cssSurfaceProgram_, "u_vp");
             locCssBox_        = glGetUniformLocation(cssSurfaceProgram_, "u_box");
             locCssPivotRotZ_  = glGetUniformLocation(cssSurfaceProgram_, "u_pivotRotZ");
             locCssPad_        = glGetUniformLocation(cssSurfaceProgram_, "u_pad");
@@ -4120,6 +4728,112 @@ void main() {
             if (lMixB >= 0) glUniform1i(lMixB, 7);
             return true;
         }
+        inline bool ensure_css_surface_inst_program() noexcept {
+            if (cssSurfaceInstProgram_ != 0u && surfUbo_ != 0u) [[likely]] return true;
+            if (cssSurfaceInstProgram_ == 0u) {
+                cssSurfaceInstProgram_ = effect::link_effect_program(kCssSurfaceInstVS, kCssSurfaceInstFS);
+                if (!cssSurfaceInstProgram_) return false;
+                gpuState_.use_program(cssSurfaceInstProgram_);
+                locCssInstVp_   = glGetUniformLocation(cssSurfaceInstProgram_, "u_vp");
+                locCssInstBase_ = glGetUniformLocation(cssSurfaceInstProgram_, "u_baseSurfIdx");
+                const GLuint blkIdx = glGetUniformBlockIndex(cssSurfaceInstProgram_, "SurfBlocks");
+                if (blkIdx != GL_INVALID_INDEX) glUniformBlockBinding(cssSurfaceInstProgram_, blkIdx, kSurfUboBinding);
+                static constexpr const char *kArrNames[4] = { "u_texArr0", "u_texArr1", "u_texArr2", "u_texArr3" };
+                for (u32 ti = 0u; ti < 4u; ++ti) {
+                    const GLint l = glGetUniformLocation(cssSurfaceInstProgram_, kArrNames[ti]);
+                    if (l >= 0) glUniform1i(l, static_cast<GLint>(ti));
+                }
+                const GLint lDyn = glGetUniformLocation(cssSurfaceInstProgram_, "u_dynTex0");
+                if (lDyn >= 0) glUniform1i(lDyn, 4);
+                lastCssInstVpW_ = 0u;
+                lastCssInstVpH_ = 0u;
+            }
+            if (surfUbo_ == 0u) {
+                glGenBuffers(1, &surfUbo_);
+                glBindBuffer(GL_UNIFORM_BUFFER, surfUbo_);
+                glBufferData(GL_UNIFORM_BUFFER, static_cast<GLsizeiptr>(kSurfPageCount * kSurfPageStrideBytes), nullptr, GL_DYNAMIC_DRAW);
+                glBindBuffer(GL_UNIFORM_BUFFER, 0);
+            }
+            if (!surfUboCpu_) {
+                surfUboCpu_ = make_unique_aligned_uninit<GpuSurfBlock[]>(kSurfTotalSlots);
+                std::memset(surfUboCpu_.get(), 0, kSurfTotalSlots * sizeof(GpuSurfBlock));
+                std::memset(surfBlockKey_.data(), 0, sizeof(surfBlockKey_));
+                surfBlockDirty_.clear();
+            }
+            return true;
+        }
+        inline void flush_css_surface_batch(GLuint whiteTex, bool advancePage = false) noexcept {
+            const u32 count = surfBatchCount_;
+            if (count == 0u) return;
+            const u32 startInPage = surfBatchStart_;
+            surfBatchCount_ = 0u;
+            const GLuint dynTex = surfBatchDynTex_;
+            surfBatchDynTex_ = 0u;
+#if defined(STOCKCUT_HAS_GLES3)
+            if (!ensure_css_surface_inst_program()) return;
+            const u32 page      = surfPage_;
+            const u32 pageBase  = page * kSurfPerPage;
+            const u32 baseSlot  = pageBase + startInPage;
+            const u32 endSlot   = baseSlot + count;
+            const u32 pageBytes = page * kSurfPageStrideBytes;
+            // Delta-Only Coalesced UBO Upload: 0 bytes glBufferSubData on static cards!
+            bool boundBuf = false;
+            u32 s = baseSlot;
+            while (s < endSlot) {
+                if (!surfBlockDirty_.test_bit(s)) { ++s; continue; }
+                const u32 runStart = s;
+                while (s < endSlot && surfBlockDirty_.test_bit(s)) {
+                    surfBlockDirty_.clear_bit(s);
+                    ++s;
+                }
+                if (!boundBuf) {
+                    glBindBuffer(GL_UNIFORM_BUFFER, surfUbo_);
+                    boundBuf = true;
+                }
+                const GLintptr off = static_cast<GLintptr>(pageBytes + (runStart - pageBase) * sizeof(GpuSurfBlock));
+                const GLsizeiptr sz = static_cast<GLsizeiptr>((s - runStart) * sizeof(GpuSurfBlock));
+                glBufferSubData(GL_UNIFORM_BUFFER, off, sz, surfUboCpu_.get() + runStart);
+            }
+            if (boundBuf) {
+                glBindBuffer(GL_UNIFORM_BUFFER, 0);
+                surfFrameHadUpload_ = true;
+            }
+
+            const u32 vpW = gpuState_.currentViewportW > 0u ? gpuState_.currentViewportW : 1920u;
+            const u32 vpH = gpuState_.currentViewportH > 0u ? gpuState_.currentViewportH : 1080u;
+            gpuState_.use_program(cssSurfaceInstProgram_);
+            if (lastCssInstVpW_ != vpW || lastCssInstVpH_ != vpH) {
+                const float fW = static_cast<float>(vpW);
+                const float fH = static_cast<float>(vpH);
+                glUniform4f(locCssInstVp_, fW, fH, 2.0f / fW, -2.0f / fH);
+                lastCssInstVpW_ = vpW;
+                lastCssInstVpH_ = vpH;
+            }
+            glUniform1ui(locCssInstBase_, startInPage);
+            gpuState_.bind_ubo_range(kSurfUboBinding, surfUbo_, static_cast<GLintptr>(pageBytes), static_cast<GLsizeiptr>(kSurfPageStrideBytes));
+            for (u32 t = 0u; t < Render::kTexArrayTierCount; ++t) {
+                gpuState_.bind_texture_array_dynamic(t, get_tex_array_handle(t));
+            }
+            gpuState_.bind_texture_dynamic(4u, (dynTex != 0u) ? dynTex : whiteTex);
+            gpuState_.bind_vao(get_quad_vao());
+            glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, static_cast<GLsizei>(count));
+            surfBatchStart_ = startInPage + count;
+            if (advancePage || surfBatchStart_ >= kSurfPerPage) {
+                surfPage_ = (surfPage_ + 1u) & (kSurfPageCount - 1u);
+                surfBatchStart_ = 0u;
+                ++surfFramePagesUsed_;
+            }
+#else
+            (void)whiteTex; (void)advancePage; (void)dynTex; (void)startInPage;
+#endif
+        }
+        [[nodiscard]] inline u32 lookup_planar_uv(u32 yTexId) const noexcept {
+            for (u32 i = 0u; i < kMaxPlanarVideos; ++i) {
+                const u64 p = planarUvPairs_[i];
+                if (static_cast<u32>(p) == yTexId) return static_cast<u32>(p >> 32u);
+            }
+            return 0u;
+        }
         // Anonymous 28B backdrop SDF composite payload (0 new structs, Law Q8):
         // [0]=mode (1=mix(B,F,m), 2=hw_blend, 3=hw_blend annihilating), [1]=vx0, [2]=targetH-vy1,
         // [3]=bx0, [4]=targetH-1-by0, [5]=fTex, [6]=bTex
@@ -4143,13 +4857,18 @@ void main() {
             assert(mixMode == 0 || !yDownFbo);
             const u32 vpW = gpuState_.currentViewportW > 0u ? gpuState_.currentViewportW : 1920u;
             const u32 vpH = gpuState_.currentViewportH > 0u ? gpuState_.currentViewportH : 1080u;
+            const float fVpW = static_cast<float>(vpW);
+            const float fVpH = static_cast<float>(vpH);
+            const float invVpW = 1.0f / fVpW;
+            const float invVpH = 1.0f / fVpH;
+            const float uSc = currentUnitScale_;
 
-            // CSS Backgrounds & Borders Level 3 proportional corner radius clamp
+            // CSS Backgrounds & Borders Level 3 proportional corner radius clamp (aspect-safe u_min scaled!)
             const Vec4f rad4 = sf.get_value<Vec4f, surf::reg::RADIUS_TL>();
-            float rTL = max(0.0f, rad4.x);
-            float rTR = max(0.0f, rad4.y);
-            float rBR = max(0.0f, rad4.z);
-            float rBL = max(0.0f, rad4.w);
+            float rTL = max(0.0f, rad4.x * uSc);
+            float rTR = max(0.0f, rad4.y * uSc);
+            float rBR = max(0.0f, rad4.z * uSc);
+            float rBL = max(0.0f, rad4.w * uSc);
             float fScale = 1.0f;
             if (rTL + rTR > bw) fScale = min(fScale, bw / (rTL + rTR));
             if (rBL + rBR > bw) fScale = min(fScale, bw / (rBL + rBR));
@@ -4158,7 +4877,7 @@ void main() {
             rTL *= fScale; rTR *= fScale; rBR *= fScale; rBL *= fScale;
 
             float padL = 0.0f, padT = 0.0f, padR = 0.0f, padB = 0.0f;
-            compute_surface_shadow_pad(sf, padL, padT, padR, padB);
+            compute_surface_shadow_pad(sf, padL, padT, padR, padB, uSc);
             padL = max(padL, 1.5f); padT = max(padT, 1.5f);
             padR = max(padR, 1.5f); padB = max(padB, 1.5f);
             if (mixMode == 3) {
@@ -4177,7 +4896,9 @@ void main() {
             if (hasTex) {
                 resolve_object_fit(bw, bh, texId, sf, fitBox, fitUv);
                 const Render::TexArrayRef* ta = lookup_texture_array(texId);
-                if (ta != nullptr && ta->is_array_slice()) {
+                if (ta != nullptr && ta->tier >= 5u) {
+                    texTier = ta->tier;
+                } else if (ta != nullptr && ta->is_array_slice()) {
                     texTier = ta->tier;
                     texSlice = ta->slice;
                     const float halfTex = 0.5f / static_cast<float>(Render::kTexArrayTierDim[ta->tier]);
@@ -4196,34 +4917,164 @@ void main() {
             const ColorRGBA sc = sf.get_value<bool, surf::bit::HAS_SHADOW, 1>()
                 ? rgba::premult(rgba::from_packed(sf.get_value<u32, surf::reg::SHADOW_COLOR>()), itemOpacity)
                 : ColorRGBA{0.0f, 0.0f, 0.0f, 0.0f};
-            const float bwPx = sf.get_value<bool, surf::bit::HAS_BORDER, 1>() ? max(0.0f, sf.get_value<float, surf::reg::BORDER_WIDTH>()) : 0.0f;
+            const float bwPx = sf.get_value<bool, surf::bit::HAS_BORDER, 1>() ? max(0.0f, sf.get_value<float, surf::reg::BORDER_WIDTH>() * uSc) : 0.0f;
             const u8 bStyle  = sf.get_value<u8, surf::bit::STROKE_LO, 2>();
             const bool isInset = sf.get_value<bool, surf::bit::SHADOW_IN, 1>();
             const u8 clipK = sf.get_value<bool, surf::bit::HAS_CLIP, 1>() ? sf.get_value<u8, surf::bit::CLIP_LO, 2>() : 0u;
             const float ndcZ = (invMaxZ > 0.0f) ? (0.995f - static_cast<float>(zRank + 1u) * invMaxZ) : 0.0f;
 
+            float cp0 = sf.get_value<float, surf::reg::CLIP_P0>();
+            float cp1 = sf.get_value<float, surf::reg::CLIP_P1>();
+            float cp2 = sf.get_value<float, surf::reg::CLIP_P2>();
+            float cp3 = sf.get_value<float, surf::reg::CLIP_P3>();
+            float cp4 = sf.get_value<float, surf::reg::CLIP_P4>();
+            if (clipK == 1u) {
+                if (cp2 >= 0.0f) cp2 *= uSc;
+            } else if (clipK == 2u) {
+                if (cp0 >= 0.0f) cp0 *= uSc;
+                if (cp1 >= 0.0f) cp1 *= uSc;
+            } else if (clipK == 3u) {
+                cp0 *= uSc; cp1 *= uSc; cp2 *= uSc; cp3 *= uSc; cp4 *= uSc;
+            }
+
+            // Đòn 3: Instanced GpuSurfBlock UBO Fast Path (0 per-card glUniform*, 85 cards/page, Delta-Only upload!)
+            const u32 mHandleCheck = sf.get_value<bool, surf::bit::HAS_MASK, 1>() ? sf.get_value<u32, surf::reg::MASK_HANDLE>() : 0u;
+            const bool hasMaskCheck = (mHandleCheck != 0u && maskSlab != nullptr);
+            if (!yDownFbo && mixMode == 0 && !hasMaskCheck && texTier <= 4u && ensure_css_surface_inst_program()) [[likely]] {
+                const GLuint needDyn = (hasTex && texTier == 4u) ? static_cast<GLuint>(texId) : 0u;
+                if (needDyn != 0u && surfBatchDynTex_ != 0u && surfBatchDynTex_ != needDyn) {
+                    flush_css_surface_batch(whiteTex, false);
+                }
+                if (surfBatchStart_ + surfBatchCount_ >= kSurfPerPage) {
+                    flush_css_surface_batch(whiteTex, true);
+                }
+                if (needDyn != 0u) surfBatchDynTex_ = needDyn;
+                GpuSurfBlock blk{};
+                blk[0]  = std::bit_cast<u32>((bx - originX) * invVpW);
+                blk[1]  = std::bit_cast<u32>((by - originY) * invVpH);
+                blk[2]  = std::bit_cast<u32>(bw * invVpW);
+                blk[3]  = std::bit_cast<u32>(bh * invVpH);
+                blk[4]  = std::bit_cast<u32>((pivotX - originX) * invVpW);
+                blk[5]  = std::bit_cast<u32>((pivotY - originY) * invVpH);
+                blk[6]  = std::bit_cast<u32>(rotRad);
+                blk[7]  = std::bit_cast<u32>(ndcZ);
+                blk[8]  = std::bit_cast<u32>(padL);
+                blk[9]  = std::bit_cast<u32>(padT);
+                blk[10] = std::bit_cast<u32>(padR);
+                blk[11] = std::bit_cast<u32>(padB);
+                blk[12] = std::bit_cast<u32>(rTR);
+                blk[13] = std::bit_cast<u32>(rBR);
+                blk[14] = std::bit_cast<u32>(rTL);
+                blk[15] = std::bit_cast<u32>(rBL);
+                blk[16] = std::bit_cast<u32>(fitBox.x);
+                blk[17] = std::bit_cast<u32>(fitBox.y);
+                blk[18] = std::bit_cast<u32>(fitBox.z);
+                blk[19] = std::bit_cast<u32>(fitBox.w);
+                blk[20] = std::bit_cast<u32>(fitUv.x);
+                blk[21] = std::bit_cast<u32>(fitUv.y);
+                blk[22] = std::bit_cast<u32>(fitUv.z);
+                blk[23] = std::bit_cast<u32>(fitUv.w);
+                blk[24] = std::bit_cast<u32>(minU);
+                blk[25] = std::bit_cast<u32>(minV);
+                blk[26] = std::bit_cast<u32>(maxU);
+                blk[27] = std::bit_cast<u32>(maxV);
+                blk[28] = std::bit_cast<u32>(sf.get_value<float, surf::reg::SHADOW_OFF_X>() * uSc);
+                blk[29] = std::bit_cast<u32>(sf.get_value<float, surf::reg::SHADOW_OFF_Y>() * uSc);
+                blk[30] = std::bit_cast<u32>(max(0.0f, sf.get_value<float, surf::reg::SHADOW_BLUR>() * uSc));
+                blk[31] = std::bit_cast<u32>(sf.get_value<float, surf::reg::SHADOW_SPREAD>() * uSc);
+                blk[32] = std::bit_cast<u32>(cp0);
+                blk[33] = std::bit_cast<u32>(cp1);
+                blk[34] = std::bit_cast<u32>(cp2);
+                blk[35] = std::bit_cast<u32>(cp3);
+                blk[36] = std::bit_cast<u32>(cp4);
+                blk[37] = std::bit_cast<u32>(bwPx);
+                blk[38] = (hasTex ? 1u : 0u) | ((texTier & 7u) << 1u) | ((texSlice & 4095u) << 4u);
+                blk[39] = (static_cast<u32>(bStyle) & 3u) | (isInset ? 4u : 0u) | ((static_cast<u32>(clipK) & 3u) << 3u);
+                blk[40] = pack_half2x16_u32(fillR, fillG);
+                blk[41] = pack_half2x16_u32(fillB, fillA);
+                blk[42] = pack_half2x16_u32(bc.x, bc.y);
+                blk[43] = pack_half2x16_u32(bc.z, bc.w);
+                blk[44] = pack_half2x16_u32(sc.x, sc.y);
+                blk[45] = pack_half2x16_u32(sc.z, sc.w);
+                blk[46] = 0u;
+                blk[47] = 0u;
+                u64 h = 0x53555246424C4B31ULL;
+                for (u32 wi = 0u; wi < 48u; ++wi) {
+                    h = (h ^ static_cast<u64>(blk[wi])) * 1099511628211ULL;
+                }
+                h |= 1ULL;
+                const u32 slotIdx = surfPage_ * kSurfPerPage + surfBatchStart_ + surfBatchCount_;
+                if (surfBlockKey_[slotIdx] != h) {
+                    surfUboCpu_[slotIdx] = blk;
+                    surfBlockKey_[slotIdx] = h;
+                    surfBlockDirty_.set_bit(slotIdx);
+                }
+                ++surfBatchCount_;
+                return;
+            }
+            if (surfBatchCount_ > 0u) flush_css_surface_batch(whiteTex, false);
+
+            // P1-4: If Planar Y+UV video (tier >= 5) ALSO uses a CSS mask-image, pre-decode Y+UV -> RGBA8 RT
+            // after flushing pending batches so unit 5 stays 100% free for u_maskDynTex (0 magenta clobber!).
+            u32 planarMaskRtIdx = INVALID_U32;
+            u32 effectiveTexId  = texId;
+            if (hasTex && texTier >= 5u && hasMaskCheck) {
+                const Render::TexArrayRef* taP = lookup_texture_array(texId);
+                const u32 decW = max<u32>(1u, static_cast<u32>((taP && taP->nat_width() > 0.0f) ? taP->nat_width() : bw));
+                const u32 decH = max<u32>(1u, static_cast<u32>((taP && taP->nat_height() > 0.0f) ? taP->nat_height() : bh));
+                planarMaskRtIdx = acquire_group_rt(decW, decH);
+                const GLuint pFbo = groupRtPool_[planarMaskRtIdx].fbo;
+                const GLuint pTex = groupRtPool_[planarMaskRtIdx].tex;
+                const GLuint savedFbo = gpuState_.currentFbo;
+                const u32    savedW   = gpuState_.currentViewportW;
+                const u32    savedH   = gpuState_.currentViewportH;
+                const bool   savedSc  = gpuState_.scissorEnabled;
+                const bool   savedDt  = gpuState_.depthTestEnabled;
+                const bool   savedDw  = gpuState_.depthWriteEnabled;
+                const bool   savedBl  = gpuState_.blendEnabled;
+                gpuState_.bind_framebuffer(pFbo, decW, decH);
+                if constexpr (arch::kAggressiveTbdrDiscard) { gpuState_.discard_color_attachment(GL_FRAMEBUFFER); }
+                gpuState_.set_scissor<false>();
+                gpuState_.set_depth_test<false>();
+                gpuState_.set_blend<false>();
+                const Surface identSf{};
+                draw_css_surface_quad(
+                    identSf, 0.0f, 0.0f, static_cast<float>(decW), static_cast<float>(decH),
+                    static_cast<float>(decW) * 0.5f, static_cast<float>(decH) * 0.5f, 0.0f,
+                    0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
+                    texId, QUAD_MODE_TEXTURE, 0u, 0.0f, whiteTex, nullptr, true, nullptr);
+                gpuState_.bind_framebuffer(savedFbo, savedW, savedH);
+                if (savedSc) gpuState_.set_scissor<true>();
+                if (savedDt) gpuState_.set_depth_test<true>();
+                if (savedDw) gpuState_.set_depth_write<true>(); else gpuState_.set_depth_write<false>();
+                if (savedBl) gpuState_.set_blend<true>(); else gpuState_.set_blend<false>();
+                effectiveTexId = pTex;
+                texTier = 4u;
+            }
+
             gpuState_.use_program(cssSurfaceProgram_);
             for (u32 t = 0u; t < Render::kTexArrayTierCount; ++t) {
                 gpuState_.bind_texture_array_dynamic(t, get_tex_array_handle(t));
             }
-            gpuState_.bind_texture_dynamic(4u, (hasTex && texTier == 4u) ? static_cast<GLuint>(texId) : whiteTex);
+            gpuState_.bind_texture_dynamic(4u, (hasTex && texTier >= 4u) ? static_cast<GLuint>(effectiveTexId) : whiteTex);
             gpuState_.bind_vao(get_quad_vao());
 
-            glUniform2f(locCssInvRes_, 2.0f / static_cast<float>(vpW), (yDownFbo ? 2.0f : -2.0f) / static_cast<float>(vpH));
-            glUniform4f(locCssBox_, bx - originX, by - originY, bw, bh);
-            glUniform4f(locCssPivotRotZ_, pivotX - originX, pivotY - originY, rotRad, ndcZ);
+            glUniform4f(locCssVp_, fVpW, fVpH, 2.0f * invVpW, (yDownFbo ? 2.0f : -2.0f) * invVpH);
+            glUniform4f(locCssBox_, (bx - originX) * invVpW, (by - originY) * invVpH, bw * invVpW, bh * invVpH);
+            glUniform4f(locCssPivotRotZ_, (pivotX - originX) * invVpW, (pivotY - originY) * invVpH, rotRad, ndcZ);
             glUniform4f(locCssPad_, padL, padT, padR, padB);
             glUniform4f(locCssRadii_, rTR, rBR, rTL, rBL);
             glUniform4f(locCssFillCol_, fillR, fillG, fillB, fillA);
             glUniform4f(locCssBorderCol_, bc.x, bc.y, bc.z, bc.w);
             glUniform4f(locCssShadCol_, sc.x, sc.y, sc.z, sc.w);
             glUniform4f(locCssShadGeom_,
-                        sf.get_value<float, surf::reg::SHADOW_OFF_X>(), sf.get_value<float, surf::reg::SHADOW_OFF_Y>(),
-                        max(0.0f, sf.get_value<float, surf::reg::SHADOW_BLUR>()), sf.get_value<float, surf::reg::SHADOW_SPREAD>());
+                        sf.get_value<float, surf::reg::SHADOW_OFF_X>() * uSc,
+                        sf.get_value<float, surf::reg::SHADOW_OFF_Y>() * uSc,
+                        max(0.0f, sf.get_value<float, surf::reg::SHADOW_BLUR>() * uSc),
+                        sf.get_value<float, surf::reg::SHADOW_SPREAD>() * uSc);
             glUniform4f(locCssEdgeParams_, bwPx, static_cast<float>(bStyle), isInset ? 1.0f : 0.0f, static_cast<float>(clipK));
-            glUniform4f(locCssClipGeom_, sf.get_value<float, surf::reg::CLIP_P0>(), sf.get_value<float, surf::reg::CLIP_P1>(),
-                        sf.get_value<float, surf::reg::CLIP_P2>(), sf.get_value<float, surf::reg::CLIP_P3>());
-            glUniform4f(locCssClipExtra_, sf.get_value<float, surf::reg::CLIP_P4>(), 0.0f, 0.0f, 0.0f);
+            glUniform4f(locCssClipGeom_, cp0, cp1, cp2, cp3);
+            glUniform4f(locCssClipExtra_, cp4, 0.0f, 0.0f, 0.0f);
             glUniform4f(locCssFitUv_, fitUv.x, fitUv.y, fitUv.z, fitUv.w);
             glUniform4f(locCssFitBox_, fitBox.x, fitBox.y, fitBox.z, fitBox.w);
             glUniform4f(locCssUvClamp_, minU, minV, maxU, maxV);
@@ -4288,7 +5139,8 @@ void main() {
                     glUniform4i(locCssMaskTexMeta_, mTexId != 0u ? 1 : 0, static_cast<GLint>(mTexTier),
                                 static_cast<GLint>(mTexSlice), mTexLayerIdx);
             } else if (locCssMaskCount_ >= 0) {
-                gpuState_.bind_texture_dynamic(5u, whiteTex);
+                const GLuint planarUv = (hasTex && texTier >= 5u) ? static_cast<GLuint>(lookup_planar_uv(texId)) : 0u;
+                gpuState_.bind_texture_dynamic(5u, (planarUv != 0u) ? planarUv : whiteTex);
                 glUniform1i(locCssMaskCount_, 0);
             }
             const GLuint histTex = historyTex_[historyReadIdx_];
@@ -4309,6 +5161,9 @@ void main() {
                 if (mixMode == 1) {
                     gpuState_.bind_texture_dynamic(7u, hasHist7 ? histTex : whiteTex);
                 }
+            }
+            if (planarMaskRtIdx != INVALID_U32) {
+                release_group_rt(planarMaskRtIdx);
             }
 #else
             (void)sf; (void)bx; (void)by; (void)bw; (void)bh; (void)pivotX; (void)pivotY; (void)rotRad;
@@ -4497,10 +5352,10 @@ void main() {
                                 if (prevW == 0u || prevH == 0u) return false;
                                 const float ox = active_origin_x();
                                 const float oy = active_origin_y();
-                                float sPad = static_cast<float>(max<u16>(slotSpec->padPx, slotSpec->haloPx)) + 4.0f;
+                                float sPad = static_cast<float>(max<u16>(slotSpec->padPx, slotSpec->haloPx)) * currentUnitScale_ + 4.0f;
                                 if (surfPtr) {
                                     float pL = 0.0f, pT = 0.0f, pR = 0.0f, pB = 0.0f;
-                                    compute_surface_shadow_pad(*surfPtr, pL, pT, pR, pB);
+                                    compute_surface_shadow_pad(*surfPtr, pL, pT, pR, pB, currentUnitScale_);
                                     sPad = max(sPad, max(max(pL, pR), max(pT, pB)) + 2.0f);
                                 }
                                 float minX = tBx, minY = tBy, maxX = tBx + tBw, maxY = tBy + tBh;
@@ -4706,23 +5561,20 @@ void main() {
                                 {
                                     const i32 outW = vx1 - vx0;
                                     const i32 outH = vy1 - vy0;
-                                    const i32 capPad = static_cast<i32>(max<u16>(slotSpec->padPx, slotSpec->haloPx));
-                                    const i32 bx0 = vx0 - capPad;
-                                    const i32 by0 = vy0 - capPad;
-                                    const i32 fullW = outW + capPad * 2;
-                                    const i32 fullH = outH + capPad * 2;
-                                    const i32 cx0 = clamp<i32>(bx0, 0, static_cast<i32>(targetW));
-                                    const i32 cy0 = clamp<i32>(by0, 0, static_cast<i32>(targetH));
+                                    const i32 capPad = static_cast<i32>(std::ceil(static_cast<float>(max<u16>(slotSpec->padPx, slotSpec->haloPx)) * currentUnitScale_));
+                                    const i32 cx0 = clamp<i32>(vx0 - capPad, 0, static_cast<i32>(targetW));
+                                    const i32 cy0 = clamp<i32>(vy0 - capPad, 0, static_cast<i32>(targetH));
                                     const i32 cx1 = clamp<i32>(vx1 + capPad, 0, static_cast<i32>(targetW));
                                     const i32 cy1 = clamp<i32>(vy1 + capPad, 0, static_cast<i32>(targetH));
-                                    const i32 dx0 = cx0 - bx0;
-                                    const i32 dy0 = cy0 - by0;
-                                    const i32 dx1 = dx0 + (cx1 - cx0);
-                                    const i32 dy1 = dy0 + (cy1 - cy0);
+                                    const i32 visW = cx1 - cx0;
+                                    const i32 visH = cy1 - cy0;
+                                    assert(visW > 0 && visH > 0);
                                     const i32 glCy0 = static_cast<i32>(targetH) - cy1;
                                     const i32 glCy1 = static_cast<i32>(targetH) - cy0;
 
-                                    const u32 bgRtIdx = acquire_group_rt(static_cast<u32>(fullW), static_cast<u32>(fullH));
+                                    // Đòn 5 Zero-Blit: allocate bgRt to exact visible intersection (visW x visH) + 1 single blit
+                                    // + hardware GL_CLAMP_TO_EDGE (eliminates all 8 edge-clamp glBlitFramebuffer stalls!)
+                                    const u32 bgRtIdx = acquire_group_rt(static_cast<u32>(visW), static_cast<u32>(visH));
                                     // Copy GL handles by value so subsequent acquire_group_rt() pool growth cannot dangle references.
                                     const GLuint bgFbo = groupRtPool_[bgRtIdx].fbo;
                                     const GLuint bgTex = groupRtPool_[bgRtIdx].tex;
@@ -4732,23 +5584,16 @@ void main() {
                                     gpuState_.set_scissor<false>();
                                     glBindFramebuffer(GL_READ_FRAMEBUFFER, targetFbo);
                                     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, bgFbo);
-                                    // Interior Y-flip blit (screen-oriented targetFbo -> self-dual Y-down bgRt)
-                                    glBlitFramebuffer(cx0, glCy1, cx1, glCy0, dx0, dy0, dx1, dy1, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-                                    // WebGL2-safe edge-clamp extension (READ=targetFbo != DRAW=bgRt) so blur/halo never bleeds dark borders!
-                                    if (dx0 > 0)     glBlitFramebuffer(cx0,     glCy1,     cx0 + 1, glCy0,     0,   dy0, dx0,   dy1,   GL_COLOR_BUFFER_BIT, GL_NEAREST);
-                                    if (dx1 < fullW) glBlitFramebuffer(cx1 - 1, glCy1,     cx1,     glCy0,     dx1, dy0, fullW, dy1,   GL_COLOR_BUFFER_BIT, GL_NEAREST);
-                                    if (dy0 > 0)     glBlitFramebuffer(cx0,     glCy1,     cx1,     glCy1 - 1, dx0, 0,   dx1,   dy0,   GL_COLOR_BUFFER_BIT, GL_NEAREST);
-                                    if (dy1 < fullH) glBlitFramebuffer(cx0,     glCy0 + 1, cx1,     glCy0,     dx0, dy1, dx1,   fullH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-                                    if (dx0 > 0     && dy0 > 0)     glBlitFramebuffer(cx0,     glCy1 - 1, cx0 + 1, glCy1,     0,   0,   dx0,   dy0,   GL_COLOR_BUFFER_BIT, GL_NEAREST);
-                                    if (dx1 < fullW && dy0 > 0)     glBlitFramebuffer(cx1 - 1, glCy1 - 1, cx1,     glCy1,     dx1, 0,   fullW, dy0,   GL_COLOR_BUFFER_BIT, GL_NEAREST);
-                                    if (dx0 > 0     && dy1 < fullH) glBlitFramebuffer(cx0,     glCy0,     cx0 + 1, glCy0 + 1, 0,   dy1, dx0,   fullH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-                                    if (dx1 < fullW && dy1 < fullH) glBlitFramebuffer(cx1 - 1, glCy0,     cx1,     glCy0 + 1, dx1, dy1, fullW, fullH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                                    if constexpr (arch::kAggressiveTbdrDiscard) {
+                                        gpuState_.discard_color_attachment(GL_DRAW_FRAMEBUFFER);
+                                    }
+                                    glBlitFramebuffer(cx0, glCy1, cx1, glCy0, 0, 0, visW, visH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
                                     gpuState_.invalidate_fbo();
 
-                                    const Vec4f capRect{ static_cast<float>(bx0) + ox,
-                                                         static_cast<float>(by0) + oy,
-                                                         static_cast<float>(fullW),
-                                                         static_cast<float>(fullH) };
+                                    const Vec4f capRect{ static_cast<float>(cx0) + ox,
+                                                         static_cast<float>(cy0) + oy,
+                                                         static_cast<float>(visW),
+                                                         static_cast<float>(visH) };
                                     i32 scX0 = vx0;
                                     i32 scY0 = static_cast<i32>(targetH) - vy1;
                                     i32 scX1 = vx1;
@@ -4784,6 +5629,9 @@ void main() {
                                                 static_cast<u32>(outW), static_cast<u32>(outH), vOx, vOy);
                                             targetStack_.push(fFrame);
                                             gpuState_.bind_framebuffer(fFbo, static_cast<u32>(outW), static_cast<u32>(outH));
+                                            if constexpr (arch::kAggressiveTbdrDiscard) {
+                                                gpuState_.discard_color_attachment(GL_FRAMEBUFFER);
+                                            }
                                             gpuState_.set_depth_test<false>();
                                             gpuState_.set_blend<false>();
                                             glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
@@ -4819,8 +5667,8 @@ void main() {
                                                     mixMode,
                                                     vx0,
                                                     static_cast<i32>(targetH) - vy1,
-                                                    bx0,
-                                                    static_cast<i32>(targetH) - 1 - by0,
+                                                    cx0,
+                                                    static_cast<i32>(targetH) - 1 - cy0,
                                                     static_cast<i32>(fTex),
                                                     static_cast<i32>(bgTex)
                                                 }};
@@ -4908,8 +5756,8 @@ void main() {
                                 if (item_fx_batcher().chainCount > 0u) item_fx_batcher().flush_and_reset(*this, whiteTex);
                                 flush_plain_batch_only(whiteTex);
                                 float pL = 0.0f, pT = 0.0f, pR = 0.0f, pB = 0.0f;
-                                compute_surface_shadow_pad(*surfPtr, pL, pT, pR, pB);
-                                const float symPad = max<float>(static_cast<float>(slotSpec->padPx),
+                                compute_surface_shadow_pad(*surfPtr, pL, pT, pR, pB, currentUnitScale_);
+                                const float symPad = max<float>(static_cast<float>(slotSpec->padPx) * currentUnitScale_,
                                                                 max(max(pL, pR), max(pT, pB)));
                                 const u32 haloU = static_cast<u32>(std::ceil(symPad));
                                 const u32 rtW = max<u32>(1u, static_cast<u32>(std::ceil(boundsW)) + haloU * 2u);
@@ -4923,6 +5771,9 @@ void main() {
                                 const u32    rtIdx   = acquire_group_rt(rtW, rtH);
                                 const PassRenderTarget &prt = groupRtPool_[rtIdx];
                                 gpuState_.bind_framebuffer(prt.fbo, rtW, rtH);
+                                if constexpr (arch::kAggressiveTbdrDiscard) {
+                                    gpuState_.discard_color_attachment(GL_FRAMEBUFFER);
+                                }
                                 gpuState_.set_scissor<false>();
                                 gpuState_.set_depth_test<false>();
                                 gpuState_.set_blend<false>();
@@ -5012,7 +5863,8 @@ void main() {
                     if (hasSdfEdge) [[unlikely]]
                     {
                         if (item_fx_batcher().chainCount > 0u) item_fx_batcher().flush_and_reset(*this, whiteTex);
-                        flush_plain_batch_only(whiteTex);
+                        // Preserve pending CSS surface batch so consecutive cards coalesce up to 85 instances/draw!
+                        flush_plain_batch_only<false>(whiteTex);
                         const float itemOp = (m.slot != ROOT_SLOT_SENTINEL) ? pos.frame_blocks()[m.slot].get_value<float, fb_reg::OPACITY>() : a;
                         if constexpr (kHasSpec) { if (hwBlend != Blend::Normal) [[unlikely]] apply_blend(hwBlend, whiteTex); }
                         draw_css_surface_quad(*surfPtr, boundsX, boundsY, boundsW, boundsH, pivotX, pivotY, rotRad,
@@ -5134,11 +5986,40 @@ void main() {
             gpuState_.discard_color_attachment(GL_FRAMEBUFFER);
             return &t;
         }
+        inline bool probe_bloom_hdr_ok() noexcept
+        {
+            if (bloomHdrProbed_) [[likely]] return bloomHdrFloatOk_;
+            bloomHdrProbed_ = true;
+            if constexpr (arch::kIsMobile)
+            {
+                if ((hwCapsMask_ & arch::HW_CAP_CB_FLOAT) == 0u)
+                {
+                    bloomHdrFloatOk_ = false;
+                    return false;
+                }
+            }
+            GLuint testTex = 0u, testFbo = 0u;
+            glGenTextures(1, &testTex);
+            glGenFramebuffers(1, &testFbo);
+            gpuState_.bind_texture<0>(testTex);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_R11F_G11F_B10F, 4, 4, 0, GL_RGB, GL_UNSIGNED_INT_10F_11F_11F_REV, nullptr);
+            glBindFramebuffer(GL_FRAMEBUFFER, testFbo);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, testTex, 0);
+            const bool ok = (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glDeleteFramebuffers(1, &testFbo);
+            glDeleteTextures(1, &testTex);
+            gpuState_.bind_texture<0>(0);
+            gpuState_.invalidate_fbo();
+            bloomHdrFloatOk_ = ok;
+            return ok;
+        }
         PassRenderTarget &bind_bloom_mip_target(u32 lvl, u32 width, u32 height) noexcept
         {
             assert(lvl < timeline::runtime::RUNTIME_MAX_DOWNSAMPLE_LEVELS);
             PassRenderTarget &t = bloomMipTargets_[lvl];
-            ensure_fbo_target_fmt(t.fbo, t.tex, t.width, t.height, t.internalFmt, width, height, GL_LINEAR, GL_R11F_G11F_B10F);
+            const GLenum fmt = probe_bloom_hdr_ok() ? GL_R11F_G11F_B10F : GL_RGBA8;
+            ensure_fbo_target_fmt(t.fbo, t.tex, t.width, t.height, t.internalFmt, width, height, GL_LINEAR, fmt);
             gpuState_.bind_framebuffer(t.fbo, width, height);
             gpuState_.discard_color_attachment(GL_FRAMEBUFFER);
             return t;
@@ -5613,8 +6494,9 @@ void main() {
                 float uvScaleX = 1.0f, uvScaleY = 1.0f, halfTexel = 0.0f;
                 if (m.renderMode != QUAD_MODE_COLOR && cTexId != 0u)
                 {
-                    const Render::TexArrayRef *ta = (!needsDynSampler2D) ? lookup_texture_array(cTexId) : nullptr;
-                    if (ta != nullptr && ta->is_array_slice())
+                    const Render::TexArrayRef *ta = lookup_texture_array(cTexId);
+                    if (ta != nullptr && ta->tier >= 5u) return false; // Planar Y+UV decoded via RGBA8 / kBatchFS
+                    if (!needsDynSampler2D && ta != nullptr && ta->is_array_slice())
                     {
                         texTier   = ta->tier;
                         texSlice  = ta->slice;
@@ -5641,7 +6523,7 @@ void main() {
                 }
 
                 effect::PullLayerDesc &L = pullLayers[pullCount++];
-                const float padPx = sp ? static_cast<float>(sp->padPx) : 0.0f;
+                const float padPx = sp ? (static_cast<float>(sp->padPx) * currentUnitScale_) : 0.0f;
                 if constexpr (IsGroupPull)
                 {
                     L.set_2d_rect(r4.x - dstOriginX, r4.y - dstOriginY, r4.z, r4.w,
@@ -5889,9 +6771,9 @@ void main() {
         gpuTimer_.init();
         vsyncPacer_.reset();
         frameJit_.reset();
-        locInstancedInvRes_ = glGetUniformLocation(instancedProgram_, "u_invRes");
+        locInstancedVp_ = glGetUniformLocation(instancedProgram_, "u_vp");
         locInstancedInvMaxZ_ = glGetUniformLocation(instancedProgram_, "u_invMaxZ");
-        locOpaqueInvRes_ = glGetUniformLocation(instancedOpaqueProgram_, "u_invRes");
+        locOpaqueVp_ = glGetUniformLocation(instancedOpaqueProgram_, "u_vp");
         locOpaqueInvMaxZ_ = glGetUniformLocation(instancedOpaqueProgram_, "u_invMaxZ");
         locCopyTex_ = glGetUniformLocation(copyProgram_, "u_tex");
         locBlurTex_ = glGetUniformLocation(blurProgram_, "u_tex");
@@ -5903,11 +6785,13 @@ void main() {
         locBloomExtTex_ = glGetUniformLocation(bloomExtractProgram_, "u_tex");
         locBloomExtTexel_ = glGetUniformLocation(bloomExtractProgram_, "u_texel");
         locBloomExtKnee_ = glGetUniformLocation(bloomExtractProgram_, "u_knee");
+        locBloomExtHdrEnc_ = glGetUniformLocation(bloomExtractProgram_, "u_hdrEnc");
         locBloomExtColTex_ = glGetUniformLocation(bloomExtractColorProgram_, "u_tex");
         locBloomExtColTexel_ = glGetUniformLocation(bloomExtractColorProgram_, "u_texel");
         locBloomExtColTol_ = glGetUniformLocation(bloomExtractColorProgram_, "u_tol");
         locBloomExtColTarget_ = glGetUniformLocation(bloomExtractColorProgram_, "u_targetColor");
         locBloomExtColTargetNorm_ = glGetUniformLocation(bloomExtractColorProgram_, "u_targetNorm");
+        locBloomExtColHdrEnc_ = glGetUniformLocation(bloomExtractColorProgram_, "u_hdrEnc");
         locBloomDownTex_ = glGetUniformLocation(bloomDownProgram_, "u_tex");
         locBloomDownTexel_ = glGetUniformLocation(bloomDownProgram_, "u_texel");
         locBloomUpInPlaceTex_ = glGetUniformLocation(bloomUpInPlaceProgram_, "u_tex");
@@ -6011,6 +6895,9 @@ void main() {
             for (u32 ti = 0u; ti < kTexArrayTierCount; ++ti)
             {
                 if (texArrayTiers_[ti][0] == 0u) texArrayTiers_[ti][0] = dummyArr;
+                texArrayTierFmt_[ti] = 0u;
+                texArrayTierCompressed_[ti] = 0u;
+                texArrayTierMips_[ti] = 0u;
             }
         }
         // 5. Native FreeType/HarfBuzz R8 Glyph Atlas Texture (4-byte aligned, 2048px wide)
@@ -6117,6 +7004,12 @@ void main() {
         lastL0VisualExactKey_ = 0ULL;
         dirty256_.invalidate_seed();
         gpuSurfaceTT_.invalidate_entries();
+        regimeAtlasTT_.invalidate_entries();
+        std::memset(regimeAtlasOwnerKey_.data(), 0, sizeof(regimeAtlasOwnerKey_));
+        regimeAtlasNextSlot_ = 0u;
+#if defined(STOCKCUT_ARCH_MOBILE)
+        reprojPrevRegimeSig_ = 0ULL;
+#endif
         if (itemSpecPlanTT_) itemSpecPlanTT_->invalidate_entries();
         if (pos_ && slot < pos_->capacity_slots())
         {
@@ -6128,6 +7021,9 @@ void main() {
         gpuTimer_.poll_completed(vsyncTs, [&](Key sig, u8 armId, u8 /*tier*/, float gpuMs, float cpuMs) noexcept {
             if (sig != 0ULL) {
                 frameJit_.record_sample(sig, armId, gpuMs, cpuMs, vsyncPacer_.vsyncPeriodMs, lastFrameHadInvariantTape_);
+#if defined(STOCKCUT_ARCH_MOBILE)
+                frameJit_.update_lmr_policy(sig, vsyncPacer_.vsyncPeriodMs, lastMaxPoseVel_);
+#endif
             }
             vsyncPacer_.on_frame_cost_observed(gpuMs, cpuMs);
         });
@@ -6214,6 +7110,8 @@ void main() {
         gpuState_.bind_vao(quadVao_);
 
         (void)bind_bloom_mip_target(0u, mipW[0], mipH[0]);
+        const float hdrEnc = bloomHdrFloatOk_ ? 1.0f : 0.25f;
+        const float hdrDec = bloomHdrFloatOk_ ? 1.0f : 4.0f;
         const float invBw = 1.0f / static_cast<float>(max<u32>(1u, bw));
         const float invBh = 1.0f / static_cast<float>(max<u32>(1u, bh));
         if (useColor)
@@ -6227,6 +7125,7 @@ void main() {
             const float nr = bop[3].x + 1e-4f, ng = bop[3].y + 1e-4f, nb = bop[3].z + 1e-4f;
             const float invLen = 1.0f / std::sqrt(nr * nr + ng * ng + nb * nb);
             glUniform3f(locBloomExtColTargetNorm_, nr * invLen, ng * invLen, nb * invLen);
+            if (locBloomExtColHdrEnc_ >= 0) glUniform1f(locBloomExtColHdrEnc_, hdrEnc);
         }
         else
         {
@@ -6236,6 +7135,7 @@ void main() {
             const float thr = bop[2].y;
             const float knee = max(0.05f, thr * 0.5f);
             glUniform4f(locBloomExtKnee_, thr, thr - knee, 2.0f * knee, 1.0f / (4.0f * knee + 1e-4f));
+            if (locBloomExtHdrEnc_ >= 0) glUniform1f(locBloomExtHdrEnc_, hdrEnc);
         }
         glDrawArrays(GL_TRIANGLES, 0, 3);
 
@@ -6277,7 +7177,7 @@ void main() {
         {
             gpuState_.use_program(bloomCompositeNoAaProgram_);
             glUniform2f(locBloomCompNoAaGlowTexel_, 1.0f / static_cast<float>(glowRt.width), 1.0f / static_cast<float>(glowRt.height));
-            glUniform1f(locBloomCompNoAaScale_, bop[1].w * bop[2].x * 2.1f);
+            glUniform1f(locBloomCompNoAaScale_, bop[1].w * bop[2].x * 2.1f * hdrDec);
             glUniform1f(locBloomCompNoAaEnv_, bop[3].w);
         }
         else
@@ -6286,7 +7186,7 @@ void main() {
             glUniform2f(locBloomCompTexel_, invBw, invBh);
             glUniform2f(locBloomCompGlowTexel_, 1.0f / static_cast<float>(glowRt.width), 1.0f / static_cast<float>(glowRt.height));
             glUniform1f(locBloomCompIntensity_, bop[1].w);
-            glUniform1f(locBloomCompFactor_, bop[2].x);
+            glUniform1f(locBloomCompFactor_, bop[2].x * hdrDec);
             glUniform1f(locBloomCompAa_, bop[2].w);
             glUniform1f(locBloomCompEnv_, bop[3].w);
         }
@@ -6332,6 +7232,45 @@ void main() {
         if (!initialized_ || !texId)
             return;
         set_texture_opaque(texId, false);
+        // P1-6: Clear planar Y+UV pair & remove from texArrayTable_ via backward-shift deletion so recycled GL IDs never alias stale metadata!
+        for (u32 i = 0u; i < kMaxPlanarVideos; ++i)
+        {
+            const u64 p = planarUvPairs_[i];
+            if (p != 0ULL && (static_cast<u32>(p) == texId || static_cast<u32>(p >> 32u) == texId))
+            {
+                planarUvPairs_[i] = 0ULL;
+            }
+        }
+        if (texArrayTable_.capacity() > 0u)
+        {
+            const u32 mask = texArrayTable_.capacity() - 1u;
+            u32 idx = hash_resource_id(texId) & mask;
+            while (texArrayTable_[idx].texId != 0u)
+            {
+                if (texArrayTable_[idx].texId == texId)
+                {
+                    u32 hole = idx;
+                    u32 cur  = (idx + 1u) & mask;
+                    while (texArrayTable_[cur].texId != 0u)
+                    {
+                        const u32 home = hash_resource_id(texArrayTable_[cur].texId) & mask;
+                        const bool cyclicOk = (cur >= hole)
+                            ? (home <= hole || home > cur)
+                            : (home <= hole && home > cur);
+                        if (cyclicOk)
+                        {
+                            texArrayTable_[hole] = texArrayTable_[cur];
+                            hole = cur;
+                        }
+                        cur = (cur + 1u) & mask;
+                    }
+                    texArrayTable_[hole] = TexArrayRef{};
+                    if (texArrayCount_ > 0u) --texArrayCount_;
+                    break;
+                }
+                idx = (idx + 1u) & mask;
+            }
+        }
         GLuint t = static_cast<GLuint>(texId);
         glDeleteTextures(1, &t);
         gpuState_.invalidate_texture<0>();
@@ -6339,11 +7278,163 @@ void main() {
         (void)texId;
 #endif
     }
+    bool register_planar_video_textures(u32 yTexId, u32 uvTexId, u32 width, u32 height, u32 yuvMatrixMode = 0u) noexcept
+    {
+        if (yTexId == 0u || uvTexId == 0u || width == 0u || height == 0u) return false;
+        const u16 tier = static_cast<u16>(5u + min<u32>(yuvMatrixMode, 2u)); // 5=BT.709 Lim, 6=BT.709 Full, 7=BT.601 Lim
+        if (texArrayTable_.capacity() == 0u || (texArrayCount_ + 1u) * 2u >= texArrayTable_.capacity()) [[unlikely]]
+        {
+            const u32 curCap = texArrayTable_.capacity();
+            rehash_u32_table(texArrayTable_, curCap == 0u ? 64u : (curCap << 1u), [](const Render::TexArrayRef& e) noexcept { return e.texId; });
+        }
+        const u32 mask = texArrayTable_.capacity() - 1u;
+        u32 idx = hash_resource_id(yTexId) & mask;
+        for (;;)
+        {
+            TexArrayRef& e = texArrayTable_[idx];
+            if (e.texId == yTexId)
+            {
+                e = TexArrayRef{ yTexId, tier, 0xFFFFu, static_cast<float>(width), static_cast<float>(height) };
+                break;
+            }
+            if (e.texId == 0u)
+            {
+                e = TexArrayRef{ yTexId, tier, 0xFFFFu, static_cast<float>(width), static_cast<float>(height) };
+                ++texArrayCount_;
+                break;
+            }
+            idx = (idx + 1u) & mask;
+        }
+        const u64 pair = static_cast<u64>(yTexId) | (static_cast<u64>(uvTexId) << 32u);
+        u32 emptySlot = kMaxPlanarVideos;
+        for (u32 i = 0u; i < kMaxPlanarVideos; ++i)
+        {
+            if (static_cast<u32>(planarUvPairs_[i]) == yTexId) { planarUvPairs_[i] = pair; emptySlot = i; break; }
+            if (planarUvPairs_[i] == 0ULL && emptySlot == kMaxPlanarVideos) emptySlot = i;
+        }
+        if (emptySlot < kMaxPlanarVideos) planarUvPairs_[emptySlot] = pair;
+        set_texture_opaque(yTexId, true);
+        ++mediaEpoch_;
+        if (mediaEpoch_ == 0u) mediaEpoch_ = 1u;
+        return true;
+    }
+    bool upload_compressed_texture_array_slice(
+        u32 texId, u32 glFormat, u32 width, u32 height, u32 mipCount,
+        const u8* packedMips, const u32* mipSizes) noexcept
+    {
+        if (texId == 0u || width == 0u || height == 0u || mipCount == 0u || !packedMips || !mipSizes) return false;
+        if (width > arch::kTexArrayMaxDim || height > arch::kTexArrayMaxDim) return false;
+        // Hardware capability gate (strictly verified against T=0 WebGL2 extension probe!)
+        const bool fmtOk =
+            (glFormat == kGlAstc4x4Rgba && (hwCapsMask_ & arch::HW_CAP_ASTC) != 0u) ||
+            ((glFormat == kGlEtc2Rgba8 || glFormat == kGlEtc2Rgb8) && (hwCapsMask_ & arch::HW_CAP_ETC2) != 0u) ||
+            (glFormat == kGlBptcBc7Rgba && (hwCapsMask_ & arch::HW_CAP_BPTC_BC7) != 0u);
+        if (!fmtOk) return false;
+
+        const u32 maxDim = max(width, height);
+        const u16 tier = (maxDim <= kTexArrayTierDim[0]) ? 0u
+                       : (maxDim <= kTexArrayTierDim[1]) ? 1u
+                       : (maxDim <= kTexArrayTierDim[2]) ? 2u : 3u;
+        const u32 tierDim = kTexArrayTierDim[tier];
+        if (width != tierDim || height != tierDim) return false; // Pre-compressed KTX2/.stk slices match tier dim!
+        TexArrayTierState& ts = texArrayTiers_[tier];
+        const u16 curCap = ta_slice_cap(ts);
+        const u32 clampedMips = min<u32>(mipCount, static_cast<u32>(kTexArrayMipLevels[tier]));
+        // P0-1: Gate on real allocated capacity (curCap > 0), NOT dummyArr (ts[0] != 0)!
+        if (curCap > 0u)
+        {
+            if (texArrayTierFmt_[tier] != glFormat) return false;
+            if (clampedMips != static_cast<u32>(texArrayTierMips_[tier])) return false;
+        }
+
+        if (texArrayTable_.capacity() == 0u || (texArrayCount_ + 1u) * 2u >= texArrayTable_.capacity()) [[unlikely]]
+        {
+            const u32 curTableCap = texArrayTable_.capacity();
+            rehash_u32_table(texArrayTable_, curTableCap == 0u ? 64u : (curTableCap << 1u), [](const Render::TexArrayRef& e) noexcept { return e.texId; });
+        }
+        const u32 mask = texArrayTable_.capacity() - 1u;
+        u32 idx = hash_resource_id(texId) & mask;
+        u16 slice = 0u;
+        bool isExistingOnTier = false;
+        TexArrayRef* slotPtr = nullptr;
+        for (;;)
+        {
+            TexArrayRef& e = texArrayTable_[idx];
+            if (e.texId == texId)
+            {
+                slotPtr = &e;
+                if (e.tier == tier && e.is_array_slice())
+                {
+                    slice = e.slice;
+                    isExistingOnTier = true;
+                }
+                break;
+            }
+            if (e.texId == 0u)
+            {
+                slotPtr = &e;
+                break;
+            }
+            idx = (idx + 1u) & mask;
+        }
+        // Validate capacity BEFORE mutating texArrayTable_ or ta_alloc_slice (0 corrupted out-of-bounds slices!)
+        if (!isExistingOnTier)
+        {
+            const u16 nextSlice = ta_slice_used(ts);
+            if (curCap > 0u && nextSlice >= curCap) return false;
+            slice = ta_alloc_slice(ts);
+            if (slotPtr->texId == 0u) ++texArrayCount_;
+        }
+        *slotPtr = TexArrayRef{ texId, tier, slice, 1.0f, 1.0f };
+        ++mediaEpoch_;
+        if (mediaEpoch_ == 0u) mediaEpoch_ = 1u;
+#if defined(STOCKCUT_HAS_GLES3)
+        if (initialized_)
+        {
+            if (curCap == 0u)
+            {
+                const u16 initCap = max<u16>(kTexArrayInitSlices[tier], static_cast<u16>(slice + 1u));
+                GLuint newTex = 0u;
+                glGenTextures(1, &newTex);
+                glBindTexture(GL_TEXTURE_2D_ARRAY, newTex);
+                glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, (clampedMips > 1u) ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_LEVEL, static_cast<GLint>(clampedMips - 1u));
+                glTexStorage3D(GL_TEXTURE_2D_ARRAY, static_cast<GLsizei>(clampedMips), static_cast<GLenum>(glFormat),
+                               static_cast<GLsizei>(tierDim), static_cast<GLsizei>(tierDim), static_cast<GLsizei>(initCap));
+                ts[0] = newTex;
+                ta_set_cap(ts, initCap);
+                texArrayTierFmt_[tier] = glFormat;
+                texArrayTierCompressed_[tier] = 1u;
+                texArrayTierMips_[tier] = static_cast<u8>(clampedMips);
+            }
+            glBindTexture(GL_TEXTURE_2D_ARRAY, ts[0]);
+            const u8* ptr = packedMips;
+            u32 mw = width, mh = height;
+            for (u32 lv = 0u; lv < clampedMips; ++lv)
+            {
+                const u32 sz = mipSizes[lv];
+                glCompressedTexSubImage3D(
+                    GL_TEXTURE_2D_ARRAY, static_cast<GLint>(lv), 0, 0, static_cast<GLint>(slice),
+                    static_cast<GLsizei>(mw), static_cast<GLsizei>(mh), 1,
+                    static_cast<GLenum>(glFormat), static_cast<GLsizei>(sz), ptr);
+                ptr += sz;
+                mw = max<u32>(1u, mw >> 1u);
+                mh = max<u32>(1u, mh >> 1u);
+            }
+            glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+            gpuState_.invalidate_texture_array(tier);
+        }
+#endif
+        return true;
+    }
     bool register_texture_dims(u32 texId, u32 width, u32 height, bool isDynamic = false) noexcept
     {
         if (texId == 0u || width == 0u || height == 0u)
             return false;
-        const bool useDyn2D = isDynamic || (width > 4096u || height > 4096u);
+        const bool useDyn2D = isDynamic || (width > arch::kTexArrayMaxDim || height > arch::kTexArrayMaxDim);
 
         if (texArrayTable_.capacity() == 0u || (texArrayCount_ + 1u) * 2u >= texArrayTable_.capacity()) [[unlikely]]
         {
@@ -6377,7 +7468,14 @@ void main() {
         }
 
         const u32 maxDim = max(width, height);
-        const u16 tier = (maxDim <= 512u) ? 0u : (maxDim <= 1024u) ? 1u : (maxDim <= 2048u) ? 2u : 3u;
+        const u16 tier = (maxDim <= kTexArrayTierDim[0]) ? 0u
+                       : (maxDim <= kTexArrayTierDim[1]) ? 1u
+                       : (maxDim <= kTexArrayTierDim[2]) ? 2u : 3u;
+        // If this tier already owns a compressed ASTC/ETC2/BC7 array, keep uncompressed RGBA8 textures on dyn2D (tier 4)!
+        if (texArrayTierCompressed_[tier] != 0u)
+        {
+            return register_texture_dims(texId, width, height, true);
+        }
         const u32 tierDim = kTexArrayTierDim[tier];
         const float uvScaleX = static_cast<float>(width)  / static_cast<float>(tierDim);
         const float uvScaleY = static_cast<float>(height) / static_cast<float>(tierDim);
@@ -6448,6 +7546,8 @@ void main() {
                 }
                 ts[0] = newTex;
                 ta_set_cap(ts, newCap);
+                texArrayTierFmt_[tier] = GL_RGBA8;
+                texArrayTierCompressed_[tier] = 0u;
             }
             if (!texArrayReadFbo_) glGenFramebuffers(1, &texArrayReadFbo_);
             glBindFramebuffer(GL_READ_FRAMEBUFFER, texArrayReadFbo_);
@@ -6611,6 +7711,12 @@ void main() {
         if (mediaEpoch_ == 0u) mediaEpoch_ = 1u;
         if (mgr_) mgr_->gpuQuadStream().reset();
         gpuSurfaceTT_.invalidate_entries();
+        regimeAtlasTT_.invalidate_entries();
+        std::memset(regimeAtlasOwnerKey_.data(), 0, sizeof(regimeAtlasOwnerKey_));
+        regimeAtlasNextSlot_ = 0u;
+#if defined(STOCKCUT_ARCH_MOBILE)
+        reprojPrevRegimeSig_ = 0ULL;
+#endif
         lastParamKey_ = 0ULL;
         lastL0RegimeToken_ = 0ULL;
         lastL0VisualExactKey_ = 0ULL;
@@ -6692,18 +7798,19 @@ void main() {
         if ((st[3] & 8u) == 0u) return false;
         const PathResPack& cur = slotPathRes_[slot];
         const u32 curMax = max(cur[0], cur[1]);
-        if (curMax >= 2048u) return false;
+        if (curMax >= arch::kMaxPathRasterDim) return false;
         const float needMax = max(screenW, screenH);
         if (needMax <= static_cast<float>(curMax) * 1.15f) return false;
-        const u32 wantLongest = (needMax <= 512.0f) ? 512u
-                              : (needMax <= 1024.0f) ? 1024u
-                              : 2048u;
+        const u32 rawWant = (needMax <= 512.0f) ? 512u
+                          : (needMax <= 1024.0f) ? 1024u
+                          : 2048u;
+        const u32 wantLongest = min(rawWant, arch::kMaxPathRasterDim);
         if (wantLongest <= curMax) return false;
         const float aspect = screenW / screenH;
         u32 wantW = wantLongest;
         u32 wantH = wantLongest;
-        if (aspect >= 1.0f) wantH = std::clamp<u32>(static_cast<u32>(static_cast<float>(wantLongest) / aspect + 0.5f), 4u, 2048u);
-        else                wantW = std::clamp<u32>(static_cast<u32>(static_cast<float>(wantLongest) * aspect + 0.5f), 4u, 2048u);
+        if (aspect >= 1.0f) wantH = std::clamp<u32>(static_cast<u32>(static_cast<float>(wantLongest) / aspect + 0.5f), 4u, arch::kMaxPathRasterDim);
+        else                wantW = std::clamp<u32>(static_cast<u32>(static_cast<float>(wantLongest) * aspect + 0.5f), 4u, arch::kMaxPathRasterDim);
         if (wantW <= cur[0] && wantH <= cur[1]) return false;
         const Vec4f& vb = slotPathVb_[slot];
         (void)rasterize_path_slot(
@@ -6712,6 +7819,12 @@ void main() {
             st[0], st[1], std::bit_cast<float>(st[2]),
             st[3] & 1u, (st[3] >> 1u) & 3u);
         gpuSurfaceTT_.invalidate_entries();
+        regimeAtlasTT_.invalidate_entries();
+        std::memset(regimeAtlasOwnerKey_.data(), 0, sizeof(regimeAtlasOwnerKey_));
+        regimeAtlasNextSlot_ = 0u;
+#if defined(STOCKCUT_ARCH_MOBILE)
+        reprojPrevRegimeSig_ = 0ULL;
+#endif
         return true;
     }
     [[nodiscard]] u32 get_path_raster_dim(u32 slot) const noexcept
@@ -6879,6 +7992,30 @@ void main() {
             if (surf.fbo != 0u) { GLuint f = surf.fbo; glDeleteFramebuffers(1, &f); }
             if (surf.tex != 0u) { GLuint t = surf.tex; glDeleteTextures(1, &t); }
         });
+        for (u32 pi = 0u; pi < arch::kRegimeAtlasPages; ++pi)
+        {
+            if (regimeAtlasFbo_[pi] != 0u) { glDeleteFramebuffers(1, &regimeAtlasFbo_[pi]); regimeAtlasFbo_[pi] = 0u; }
+            if (regimeAtlasTex_[pi] != 0u) { glDeleteTextures(1, &regimeAtlasTex_[pi]);     regimeAtlasTex_[pi] = 0u; }
+        }
+        regimeAtlasTT_.invalidate_entries();
+        std::memset(regimeAtlasOwnerKey_.data(), 0, sizeof(regimeAtlasOwnerKey_));
+        regimeAtlasNextSlot_ = 0u;
+#if defined(STOCKCUT_ARCH_MOBILE)
+        if (lmrFbo_ != 0u) { glDeleteFramebuffers(1, &lmrFbo_); lmrFbo_ = 0u; }
+        if (lmrTex_ != 0u) { glDeleteTextures(1, &lmrTex_);     lmrTex_ = 0u; }
+        lmrW_ = 0u;
+        lmrH_ = 0u;
+        for (u32 ri = 0u; ri < 2u; ++ri)
+        {
+            if (reprojFbo_[ri] != 0u) { glDeleteFramebuffers(1, &reprojFbo_[ri]); reprojFbo_[ri] = 0u; }
+            if (reprojTex_[ri] != 0u) { glDeleteTextures(1, &reprojTex_[ri]);     reprojTex_[ri] = 0u; }
+            reprojW_[ri] = 0u;
+            reprojH_[ri] = 0u;
+        }
+        reprojReadIdx_ = 0u;
+        reprojPrevRegimeSig_ = 0ULL;
+        reprojFrameCounter_ = 0u;
+#endif
 #if defined(__EMSCRIPTEN__)
         fuseGpu_.release_graph_targets();
 #endif
@@ -6932,8 +8069,20 @@ void main() {
         }
         usedGlyphCacheBB_.clear();
         gpuSurfaceTT_.invalidate_entries();
+        regimeAtlasTT_.invalidate_entries();
+        std::memset(regimeAtlasOwnerKey_.data(), 0, sizeof(regimeAtlasOwnerKey_));
+        regimeAtlasNextSlot_ = 0u;
         if (itemSpecPlanTT_) itemSpecPlanTT_->invalidate_entries();
         zobristPyramid_.clear();
+        std::memset(surfBlockKey_.data(), 0, sizeof(surfBlockKey_));
+        surfBlockDirty_.clear();
+        surfPage_ = 0u;
+        surfBasePage_ = 0u;
+        surfFramePagesUsed_ = 0u;
+        surfFrameHadUpload_ = false;
+        surfBatchStart_ = 0u;
+        surfBatchCount_ = 0u;
+        surfBatchDynTex_ = 0u;
         lastParamKey_ = 0;
         lastL0RegimeToken_ = 0ULL;
         lastL0SpecsEpoch_ = 0u;
@@ -6961,6 +8110,14 @@ void main() {
         activeJitTier_ = render::JIT_TIER_COLD;
         lastFrameHadInvariantTape_ = false;
         lastObservedTier2Deopts_ = 0u;
+#if defined(STOCKCUT_ARCH_MOBILE)
+        reprojPrevRegimeSig_ = 0ULL;
+        reprojFrameCounter_ = 0u;
+        activeLmrScaleTier_ = 0u;
+        activeLmrShadeRate_ = 0u;
+        reprojSingleAffineOk_ = false;
+        lastMaxPoseVel_ = 0.0f;
+#endif
         gpuState_.invalidate_all();
         if (mgr_) mgr_->slot_tracker().reset();
         effect_engine_init();
@@ -7124,20 +8281,20 @@ void main() {
         const float tbFontSize = tb.get_value<float, text_reg::FONT_SIZE>();
         const float rawItemScale = std::fabs(tb.get_value<float, text_reg::SCALE_X>());
         const float itemScale = (rawItemScale > 0.01f && std::isfinite(rawItemScale)) ? rawItemScale : 1.0f;
+        // P1-3: Always enforce arch::kMaxGlyphPx (384 Desktop / 128 Mobile) unconditionally!
+        constexpr float kMaxAtlasGlyphPx = static_cast<float>(arch::kMaxGlyphPx);
+        const float safeFs = std::max(1.0f, tbFontSize);
+        const float maxScaleForAtlas = std::max(0.01f, kMaxAtlasGlyphPx / safeFs);
         const float desiredScale = safeSx * itemScale;
-        float rasterScale = desiredScale;
-        float renderScale = 1.0f;
+        float rasterScale = std::min(desiredScale, maxScaleForAtlas);
         if (itemScale > 1.005f)
         {
-            // Power-of-sqrt(2) FreeType raster tiers up to 384px true pixels -> crisp glyphs + 0 atlas thrashing!
-            constexpr float kMaxAtlasGlyphPx = 384.0f;
-            const float safeFs = std::max(1.0f, tbFontSize);
-            const float maxScaleForAtlas = kMaxAtlasGlyphPx / safeFs;
+            // Power-of-sqrt(2) FreeType raster tiers up to arch::kMaxGlyphPx -> crisp glyphs + 0 atlas thrashing!
             const float rawTier = std::ceil(std::log2(itemScale) * 2.0f);
             const float quantizedItemScale = std::exp2(rawTier * 0.5f);
-            rasterScale = std::min(safeSx * quantizedItemScale, std::max(safeSx, maxScaleForAtlas));
-            renderScale = desiredScale / std::max(0.01f, rasterScale);
+            rasterScale = std::min(safeSx * quantizedItemScale, maxScaleForAtlas);
         }
+        const float renderScale = desiredScale / std::max(0.01f, rasterScale);
         const u32 curFontFiles = font::FontMap::instance().loadedFileCount();
         const u32 existingCache = get_slot_glyph_cache(slot);
         if (!src.dirty &&
@@ -7341,7 +8498,7 @@ void main() {
                         float padPx = 0.0f;
                         if constexpr (HasSpec) {
                             if (!isOpaque && (fl & QCMD_HAS_SPEC) != 0u) {
-                                padPx = static_cast<float>(ctx.pos.specs().at<false>(m.slot).padPx);
+                                padPx = static_cast<float>(ctx.pos.specs().at<false>(m.slot).padPx) * currentUnitScale_;
                             }
                         }
                         float ox0 = 0.0f, oy0 = 0.0f, ox1 = 0.0f, oy1 = 0.0f;
@@ -7425,7 +8582,7 @@ void main() {
                         {
                             if (!isOpaque && (fl & QCMD_HAS_SPEC) != 0u)
                             {
-                                padPx = static_cast<float>(ctx.pos.specs().at<false>(m.slot).padPx);
+                                padPx = static_cast<float>(ctx.pos.specs().at<false>(m.slot).padPx) * currentUnitScale_;
                             }
                         }
                         float ox0 = 0.0f, oy0 = 0.0f, ox1 = 0.0f, oy1 = 0.0f;
@@ -7617,13 +8774,13 @@ void main() {
                 {
                     // Complex object (Text / FlowText / CSS Surface / Mask / Clip-Path / Units / CSS Filter):
                     // Capture its exact 100%-resolution rendered bitmap ONCE and reuse for BOTH projection & real draw!
-                    float padPx = static_cast<float>(sp.padPx);
+                    float padPx = static_cast<float>(sp.padPx) * currentUnitScale_;
                     if ((fl & QCMD_HAS_SURFACE) != 0u)
                     {
                         if (const Surface* sf = ctx.pos.find_surface(m.slot))
                         {
                             float pL = 0.0f, pT = 0.0f, pR = 0.0f, pB = 0.0f;
-                            compute_surface_shadow_pad(*sf, pL, pT, pR, pB);
+                            compute_surface_shadow_pad(*sf, pL, pT, pR, pB, currentUnitScale_);
                             padPx = max(padPx, max(max(pL, pR), max(pT, pB)));
                         }
                     }
@@ -7930,46 +9087,72 @@ void main() {
                         const u64 sigHi = (static_cast<u64>(ci) << 32u) | static_cast<u64>(n);
                         if (__builtin_expect(instanced_batch().is_retained(sigLo, sigHi), 1))
                         {
-                            // True O(dirty) CPU + O(dirtyChunks) Coalesced Bitboard VBO Upload (0 full loop, 0 realloc!)
-                            render::Quad *const dst = instanced_batch().staging_data();
-                            u64 dirtyChunks = 0ULL;
-                            (ctx.state.dirtyBB & ctx.qs.emitted_bb()).for_each_active([&](u32 slot) noexcept {
+                            // P1-2: If any dirty quad crosses deep-zoom >8x, rebuild via push_quad with fresh unclipped UVs!
+                            bool needDeepZoomRebuild = false;
+                            const auto dirtyEmitted = ctx.state.dirtyBB & ctx.qs.emitted_bb();
+                            dirtyEmitted.for_each_active([&](u32 slot) noexcept {
                                 const u32 qIdx = ctx.qs.cmd_index_of(slot);
-                                assert(qIdx < n);
                                 if (qIdx < ci) return;
-                                const u32 instIdx = qIdx - ci;
-                                dirtyChunks |= (1ULL << (instIdx >> render::Batch<>::kChunkShift));
-                                if ((ctx.qp.flags[qIdx] & QFLAG_PURE_BOX) != 0u) [[likely]] {
-                                    dst[instIdx].patch_rect_pivot_v4(ctx.qp.rect4[qIdx], ctx.qp.xform4[qIdx]);
-                                } else {
-                                    dst[instIdx].patch_geom_color_v4(ctx.qp.rect4[qIdx], ctx.qp.xform4[qIdx], ctx.qp.color4[qIdx]);
+                                const Vec4f& r4 = ctx.qp.rect4[qIdx];
+                                if (ctx.qp.xform4[qIdx].z == 0.0f && r4.z > 0.0f && r4.w > 0.0f &&
+                                    ((__builtin_fabsf(r4.x * batchInvW_) > 7.99f) | (__builtin_fabsf(r4.y * batchInvH_) > 7.99f) |
+                                     (r4.z * batchInvW_ > 7.99f) | (r4.w * batchInvH_ > 7.99f)))
+                                {
+                                    needDeepZoomRebuild = true;
                                 }
                             });
-                            instanced_batch().mark_dirty_chunks(dirtyChunks);
-                            gpuState_.use_program(currentBatchProgram_);
-                            for (u32 t = 0u; t < Render::kTexArrayTierCount; ++t) {
-                                gpuState_.bind_texture_array_dynamic(t, get_tex_array_handle(t));
+                            if (!needDeepZoomRebuild) [[likely]]
+                            {
+                                // True O(dirty) CPU + O(dirtyChunks) Coalesced Bitboard VBO Upload (0 full loop, 0 realloc!)
+                                render::Quad *const dst = instanced_batch().staging_data();
+                                u64 dirtyChunks = 0ULL;
+                                dirtyEmitted.for_each_active([&](u32 slot) noexcept {
+                                    const u32 qIdx = ctx.qs.cmd_index_of(slot);
+                                    assert(qIdx < n);
+                                    if (qIdx < ci) return;
+                                    const u32 instIdx = qIdx - ci;
+                                    dirtyChunks |= (1ULL << (instIdx >> render::Batch<>::kChunkShift));
+                                    if ((ctx.qp.flags[qIdx] & QFLAG_PURE_BOX) != 0u) [[likely]] {
+                                        dst[instIdx].patch_rect_pivot_v4(ctx.qp.rect4[qIdx], ctx.qp.xform4[qIdx], batchInvW_, batchInvH_);
+                                    } else {
+                                        dst[instIdx].patch_geom_color_v4(ctx.qp.rect4[qIdx], ctx.qp.xform4[qIdx], ctx.qp.color4[qIdx], batchInvW_, batchInvH_);
+                                    }
+                                });
+                                instanced_batch().mark_dirty_chunks(dirtyChunks);
+                                gpuState_.use_program(currentBatchProgram_);
+                                for (u32 t = 0u; t < Render::kTexArrayTierCount; ++t) {
+                                    gpuState_.bind_texture_array_dynamic(t, get_tex_array_handle(t));
+                                }
+                                const u32 dynCnt = instanced_batch().dyn_tex_count();
+                                for (u32 i = 0u; i < MAX_DYN_TEX_SLOTS; ++i) {
+                                    const GLuint dTex = (i < dynCnt) ? instanced_batch().dyn_tex(i) : whiteTex_;
+                                    assert(dTex != 0u);
+                                    gpuState_.bind_texture_dynamic(4u + i, dTex);
+                                }
+                                gpuState_.bind_vao(instanced_batch().current_vao());
+                                instanced_batch().flush_retained();
+                                boundTexCount_ = 0u;
+                                return;
                             }
-                            const u32 dynCnt = instanced_batch().dyn_tex_count();
-                            for (u32 i = 0u; i < MAX_DYN_TEX_SLOTS; ++i) {
-                                const GLuint dTex = (i < dynCnt) ? instanced_batch().dyn_tex(i) : whiteTex_;
-                                assert(dTex != 0u);
-                                gpuState_.bind_texture_dynamic(4u + i, dTex);
-                            }
-                            gpuState_.bind_vao(instanced_batch().current_vao());
-                            instanced_batch().flush_retained();
-                            boundTexCount_ = 0u;
-                            return;
+                            instanced_batch().clear_retained();
                         }
+                        bool anyDeepZoom = false;
                         for (; ci < n; ++ci)
                         {
                             if (ci + 4u < n) [[likely]] {
                                 __builtin_prefetch(&ctx.qp.rect4[ci + 4u], 0, 1);
                                 __builtin_prefetch(&ctx.qp.color4[ci + 4u], 0, 1);
                             }
+                            const Vec4f& r4 = ctx.qp.rect4[ci];
+                            if (ctx.qp.xform4[ci].z == 0.0f && r4.z > 0.0f && r4.w > 0.0f &&
+                                ((__builtin_fabsf(r4.x * batchInvW_) > 7.99f) | (__builtin_fabsf(r4.y * batchInvH_) > 7.99f) |
+                                 (r4.z * batchInvW_ > 7.99f) | (r4.w * batchInvH_ > 7.99f)))
+                            {
+                                anyDeepZoom = true;
+                            }
                             push_render_command<RENDER_CAP_NONE>(ctx.pos, ctx.qp, ci, glyphAtlasTex_, whiteTex_);
                         }
-                        if (instanced_batch().count() == spanN)
+                        if (!anyDeepZoom && instanced_batch().count() == spanN)
                         {
                             instanced_batch().retain(sigLo, sigHi, spanN, boundTextures_.data(), boundTexCount_);
                         }
@@ -7979,6 +9162,214 @@ void main() {
                         }
                         flush_batch_pass(whiteTex_);
                         return;
+                    }
+                }
+                // Phase 3B: Persistent 1:1 Regime Atlas Memoization for Static Z-Islands (e.g. video z=0 + 15 static UI layers z=1..15 -> 1 Quad!)
+                if constexpr (!Scissored)
+                {
+                    const u64 islandWord = ctx.pos.current_static_islands();
+                    // P1-5: Skip Regime Atlas while animated passthrough <div> groups mutate child rects dynamically
+                    if (islandWord != Regime<>::kEmptyIslands && targetStack_.empty() &&
+                        ctx.pos.scopes().hasAnyDynamicGroup == 0u && n >= 2u)
+                    {
+                        u32 islCmdLo[2] = { INVALID_U32, INVALID_U32 };
+                        u32 islCmdHi[2] = { INVALID_U32, INVALID_U32 };
+                        for (u32 ii = 0u; ii < 2u; ++ii)
+                        {
+                            const u16 zLo = Regime<>::island_z_lo(islandWord, ii);
+                            const u16 zHi = Regime<>::island_z_hi(islandWord, ii);
+                            if (zLo == 0xFFFFu || zHi <= zLo) continue;
+                            u32 lo = INVALID_U32, hi = 0u, cnt = 0u;
+                            bool contiguous = true;
+                            for (u32 k = ci; k < n; ++k)
+                            {
+                                const u16 sl = ctx.qp.meta[k].slot;
+                                if (sl == ROOT_SLOT_SENTINEL) continue;
+                                const u32 rk = static_cast<u32>(ctx.pos.slot_to_z_rank(sl));
+                                if (rk >= zLo && rk <= zHi)
+                                {
+                                    if (lo == INVALID_U32) lo = k;
+                                    else if (k != hi + 1u) { contiguous = false; break; }
+                                    hi = k;
+                                    ++cnt;
+                                }
+                            }
+                            if (contiguous && cnt >= 2u && lo != INVALID_U32)
+                            {
+                                islCmdLo[ii] = lo;
+                                islCmdHi[ii] = hi;
+                            }
+                        }
+                        if (islCmdLo[0] != INVALID_U32 || islCmdLo[1] != INVALID_U32)
+                        {
+                            const u32 curRegTopo = ctx.pos.current_regime().topoId;
+                            for (; ci < n; )
+                            {
+                                u32 matchIsl = INVALID_U32;
+                                if (ci == islCmdLo[0]) matchIsl = 0u;
+                                else if (ci == islCmdLo[1]) matchIsl = 1u;
+                                if (matchIsl != INVALID_U32)
+                                {
+                                    const u32 lo = islCmdLo[matchIsl];
+                                    const u32 hi = islCmdHi[matchIsl];
+                                    float ax0 = static_cast<float>(ctx.width), ay0 = static_cast<float>(ctx.height);
+                                    float ax1 = 0.0f, ay1 = 0.0f;
+                                    Key islHash = hash_mix64(
+                                        (static_cast<u64>(curRegTopo) << 32u) | (static_cast<u64>(lo) << 16u) | hi,
+                                        (static_cast<u64>(ctx.width) << 32u) | static_cast<u64>(ctx.height));
+                                    islHash = hash_mix64(islHash, static_cast<u64>(mediaEpoch_));
+                                    bool boundsOk = true;
+                                    for (u32 k = lo; k <= hi; ++k)
+                                    {
+                                        if (ctx.qp.meta[k].visible == 0u) continue;
+                                        const Vec4f& rk4 = ctx.qp.rect4[k];
+                                        const Vec4f& xk4 = ctx.qp.xform4[k];
+                                        float padPx = 2.0f;
+                                        if ((ctx.qp.flags[k] & QCMD_HAS_SURFACE) != 0u)
+                                        {
+                                            if (const Surface* sf = ctx.pos.find_surface(ctx.qp.meta[k].slot))
+                                            {
+                                                float pL = 0.0f, pT = 0.0f, pR = 0.0f, pB = 0.0f;
+                                                compute_surface_shadow_pad(*sf, pL, pT, pR, pB, currentUnitScale_);
+                                                padPx = max(padPx, max(max(pL, pR), max(pT, pB)) + 2.0f);
+                                            }
+                                        }
+                                        // P0-5: Include text glyph overflow pad so descenders/italic overhang never clip at atlas border
+                                        if (ctx.qp.meta[k].opCode == CMD_DRAW_TEXT)
+                                        {
+                                            padPx = max(padPx, max(32.0f * currentUnitScale_, rk4.w * 0.12f));
+                                        }
+                                        float ox0 = 0.0f, oy0 = 0.0f, ox1 = 0.0f, oy1 = 0.0f, ix0 = 0.0f, iy0 = 0.0f, ix1 = 0.0f, iy1 = 0.0f;
+                                        compute_quad_outer_and_inner(rk4, xk4, padPx, false, ox0, oy0, ox1, oy1, ix0, iy0, ix1, iy1);
+                                        ax0 = min(ax0, ox0); ay0 = min(ay0, oy0);
+                                        ax1 = max(ax1, ox1); ay1 = max(ay1, oy1);
+                                        const u64 geomHash = hash_mix64(
+                                            (static_cast<u64>(std::bit_cast<u32>(rk4.x)) << 32u) | std::bit_cast<u32>(rk4.y),
+                                            (static_cast<u64>(std::bit_cast<u32>(rk4.z)) << 32u) | std::bit_cast<u32>(rk4.w)) ^
+                                            hash_mix64(
+                                            (static_cast<u64>(std::bit_cast<u32>(xk4.x)) << 32u) | std::bit_cast<u32>(xk4.y),
+                                            (static_cast<u64>(std::bit_cast<u32>(xk4.z)) << 32u) | std::bit_cast<u32>(xk4.w));
+                                        islHash = hash_mix64(islHash, ctx.pos.slot_leaf_hash(ctx.qp.meta[k].slot) ^ (static_cast<u64>(ctx.qp.texIds[k]) << 32u) ^ geomHash);
+                                    }
+                                    const i32 px0 = clamp<i32>(static_cast<i32>(std::floor(ax0)), 0, static_cast<i32>(ctx.width));
+                                    const i32 py0 = clamp<i32>(static_cast<i32>(std::floor(ay0)), 0, static_cast<i32>(ctx.height));
+                                    const i32 px1 = clamp<i32>(static_cast<i32>(std::ceil(ax1)),  0, static_cast<i32>(ctx.width));
+                                    const i32 py1 = clamp<i32>(static_cast<i32>(std::ceil(ay1)),  0, static_cast<i32>(ctx.height));
+                                    const u32 tileW = (px1 > px0) ? static_cast<u32>(px1 - px0) : 0u;
+                                    const u32 tileH = (py1 > py0) ? static_cast<u32>(py1 - py0) : 0u;
+                                    // Strict 1:1 physical pixel law: never downscale! Skip if island > arch::kRegimeAtlasDim
+                                    if (tileW == 0u || tileH == 0u || tileW > arch::kRegimeAtlasDim || tileH > arch::kRegimeAtlasDim)
+                                    {
+                                        boundsOk = false;
+                                    }
+                                    if (boundsOk)
+                                    {
+                                        islHash |= 1ULL;
+                                        u32 physSlot = INVALID_U32;
+                                        if (auto* hit = regimeAtlasTT_.probe_direct(islHash))
+                                        {
+                                            const u32 cand = static_cast<u32>((hit->payload >> 32u) & 7u);
+                                            if (regimeAtlasOwnerKey_[cand] == islHash &&
+                                                static_cast<u32>(hit->payload & 0xFFFFu) == tileW &&
+                                                static_cast<u32>((hit->payload >> 16u) & 0xFFFFu) == tileH &&
+                                                regimeAtlasTex_[cand >> 2u] != 0u)
+                                            {
+                                                physSlot = cand;
+                                            }
+                                        }
+                                        constexpr u32 kCellDim = arch::kRegimeAtlasDim;
+                                        constexpr u32 kPageDim = arch::kRegimeAtlasPageDim;
+                                        if (physSlot == INVALID_U32)
+                                        {
+                                            // Miss -> bake 1:1 physical pixels into 2x2 cell of persistent GL_TEXTURE_2D page
+                                            physSlot = (regimeAtlasNextSlot_++) & 7u;
+                                            const u32 page = physSlot >> 2u;
+                                            const u32 cellX = (physSlot & 1u) * kCellDim;
+                                            const u32 cellY = ((physSlot >> 1u) & 1u) * kCellDim;
+                                            if (regimeAtlasTex_[page] == 0u)
+                                            {
+                                                glGenTextures(1, &regimeAtlasTex_[page]);
+                                                glGenFramebuffers(1, &regimeAtlasFbo_[page]);
+                                                gpuState_.bind_texture<0>(regimeAtlasTex_[page]);
+                                                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                                                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                                                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                                                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                                                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(kPageDim), static_cast<GLsizei>(kPageDim), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+                                                glBindFramebuffer(GL_FRAMEBUFFER, regimeAtlasFbo_[page]);
+                                                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, regimeAtlasTex_[page], 0);
+                                                gpuState_.bind_texture<0>(0);
+                                                gpuState_.invalidate_fbo();
+                                            }
+                                            flush_batch_pass(whiteTex_);
+                                            const RenderSurfaceFrame islFrame = make_surface_frame(
+                                                regimeAtlasFbo_[page], 0u, regimeAtlasTex_[page], 0u, INVALID_U32, INVALID_U32,
+                                                tileW, tileH, static_cast<float>(px0), static_cast<float>(py0));
+                                            targetStack_.push(islFrame);
+                                            gpuState_.bind_framebuffer(regimeAtlasFbo_[page], kPageDim, kPageDim);
+                                            glViewport(static_cast<GLint>(cellX), static_cast<GLint>(cellY), static_cast<GLsizei>(tileW), static_cast<GLsizei>(tileH));
+                                            gpuState_.currentViewportW = tileW;
+                                            gpuState_.currentViewportH = tileH;
+                                            gpuState_.set_scissor<true>();
+                                            glScissor(static_cast<GLint>(cellX), static_cast<GLint>(cellY), static_cast<GLsizei>(tileW), static_cast<GLsizei>(tileH));
+                                            gpuState_.set_depth_test<false>();
+                                            gpuState_.set_blend<false>();
+                                            glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+                                            glClear(GL_COLOR_BUFFER_BIT);
+                                            gpuState_.set_blend<true>();
+                                            gpuState_.set_blend_func_separate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+                                            begin_batch_pass<false>(tileW, tileH, 0.0f);
+                                            for (u32 k = lo; k <= hi; ++k)
+                                            {
+                                                push_render_command<Caps>(ctx.pos, ctx.qp, k, glyphAtlasTex_, whiteTex_);
+                                            }
+                                            flush_batch_pass(whiteTex_);
+                                            (void)targetStack_.pop();
+
+                                            // P0-5: Force StateManager to restore glViewport(0, 0, ctx.width, ctx.height) even if tileW==ctx.width && tileH==ctx.height!
+                                            gpuState_.currentViewportW = 0u;
+                                            gpuState_.currentViewportH = 0u;
+                                            gpuState_.bind_framebuffer(ctx.primaryFbo, ctx.width, ctx.height);
+                                            gpuState_.set_scissor<false>();
+                                            gpuState_.set_depth_test<false>();
+                                            gpuState_.set_blend<true>();
+                                            gpuState_.set_blend_func_separate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+                                            begin_batch_pass<false>(ctx.width, ctx.height, 0.0f);
+
+                                            regimeAtlasOwnerKey_[physSlot] = islHash;
+                                            const u64 payload = static_cast<u64>(tileW) |
+                                                                (static_cast<u64>(tileH) << 16u) |
+                                                                (static_cast<u64>(physSlot) << 32u);
+                                            (void)regimeAtlasTT_.write(islHash, payload);
+                                        }
+                                        // Emit 1 single 32B Quad sampling the 1:1 Regime Atlas cell via texTier == 4 (0 extra shaders!)
+                                        const u32 page = physSlot >> 2u;
+                                        const u32 cellX = (physSlot & 1u) * kCellDim;
+                                        const u32 cellY = ((physSlot >> 1u) & 1u) * kCellDim;
+                                        const float invP = 1.0f / static_cast<float>(kPageDim);
+                                        const float u0 = static_cast<float>(cellX) * invP;
+                                        const float u1 = static_cast<float>(cellX + tileW) * invP;
+                                        // FBO writes Y-up (top of tile = cellY + tileH, bottom = cellY) -> sample top-to-bottom!
+                                        const float vTop = static_cast<float>(cellY + tileH) * invP;
+                                        const float vBot = static_cast<float>(cellY) * invP;
+                                        push_batch_quad(
+                                            static_cast<float>(px0), static_cast<float>(py0),
+                                            static_cast<float>(tileW), static_cast<float>(tileH),
+                                            static_cast<float>(px0) + static_cast<float>(tileW) * 0.5f,
+                                            static_cast<float>(py0) + static_cast<float>(tileH) * 0.5f,
+                                            0.0f, 1.0f, 1.0f, 1.0f, 1.0f,
+                                            regimeAtlasTex_[page], static_cast<float>(QUAD_MODE_TEXTURE), 0u,
+                                            u0, vTop, u1, vBot, whiteTex_);
+                                        ci = hi + 1u;
+                                        continue;
+                                    }
+                                }
+                                push_render_command<Caps>(ctx.pos, ctx.qp, ci, glyphAtlasTex_, whiteTex_);
+                                ++ci;
+                            }
+                            flush_batch_pass(whiteTex_);
+                            return;
+                        }
                     }
                 }
                 for (; ci < n; ++ci)
@@ -8248,6 +9639,82 @@ void main() {
 #endif
     }
 
+    static inline u32 merge_u64_tile_rects(u64 mask, float* outRects4) noexcept
+    {
+        u32 count = 0u;
+        while (mask != 0ULL)
+        {
+            const u32 bit = static_cast<u32>(__builtin_ctzll(mask));
+            const u32 r0  = bit >> 3u;
+            const u32 c0  = bit & 7u;
+            const u8 rowBits = static_cast<u8>((mask >> (r0 << 3u)) & 0xFFULL);
+            u32 c1 = c0;
+            while (c1 + 1u < 8u && ((rowBits >> (c1 + 1u)) & 1u) != 0u) ++c1;
+            const u64 runRowMask = ((1ULL << (c1 - c0 + 1u)) - 1ULL) << c0;
+            u32 r1 = r0;
+            while (r1 + 1u < 8u && (((mask >> ((r1 + 1u) << 3u)) & runRowMask) == runRowMask)) ++r1;
+            for (u32 r = r0; r <= r1; ++r) mask &= ~(runRowMask << (r << 3u));
+            outRects4[count * 4u + 0u] = static_cast<float>(c0) * 0.125f;
+            outRects4[count * 4u + 1u] = static_cast<float>(r0) * 0.125f;
+            outRects4[count * 4u + 2u] = static_cast<float>(c1 - c0 + 1u) * 0.125f;
+            outRects4[count * 4u + 3u] = static_cast<float>(r1 - r0 + 1u) * 0.125f;
+            ++count;
+        }
+        return count;
+    }
+
+    inline GLuint ensure_tile_copy_program() noexcept
+    {
+        if (tileCopyProgram_ == 0u) [[unlikely]]
+        {
+            tileCopyProgram_ = effect::link_effect_program(effect::kTileQuadVS, kCopyFS);
+            if (tileCopyProgram_ != 0u)
+            {
+                gpuState_.use_program(tileCopyProgram_);
+                const GLint loc = glGetUniformLocation(tileCopyProgram_, "u_tex");
+                if (loc >= 0) glUniform1i(loc, 0);
+            }
+        }
+        return tileCopyProgram_;
+    }
+
+#if defined(STOCKCUT_ARCH_MOBILE)
+    inline GLuint ensure_bilateral_program() noexcept
+    {
+        if (bilateralProgram_ == 0u) [[unlikely]]
+        {
+            bilateralProgram_ = effect::link_effect_program(effect::kQuadVS, kBilateralUpsampleFS);
+            if (bilateralProgram_ != 0u)
+            {
+                gpuState_.use_program(bilateralProgram_);
+                const GLint lLow = glGetUniformLocation(bilateralProgram_, "u_lowTex");
+                const GLint lG   = glGetUniformLocation(bilateralProgram_, "u_guideTex");
+                if (lLow >= 0) glUniform1i(lLow, 0);
+                if (lG >= 0)   glUniform1i(lG, 1);
+                locBilateralLowTexel_ = glGetUniformLocation(bilateralProgram_, "u_lowTexel");
+            }
+        }
+        return bilateralProgram_;
+    }
+
+    inline GLuint ensure_temporal_reproj_program() noexcept
+    {
+        if (temporalReprojProgram_ == 0u) [[unlikely]]
+        {
+            temporalReprojProgram_ = effect::link_effect_program(effect::kTileQuadVS, kTemporalReprojFS);
+            if (temporalReprojProgram_ != 0u)
+            {
+                gpuState_.use_program(temporalReprojProgram_);
+                const GLint lTex = glGetUniformLocation(temporalReprojProgram_, "u_tex");
+                if (lTex >= 0) glUniform1i(lTex, 0);
+                locReprojInvMat_   = glGetUniformLocation(temporalReprojProgram_, "u_invMat");
+                locReprojInvTrans_ = glGetUniformLocation(temporalReprojProgram_, "u_invTrans");
+            }
+        }
+        return temporalReprojProgram_;
+    }
+#endif
+
     void execute_fuse_epoch_loop(
         const effect::Plan &fplan,
         u8 firstInTarget,
@@ -8257,7 +9724,8 @@ void main() {
         bool isTailToScreen,
         const PassContext &execCtx,
         Telemetry &telem,
-        u8 &liveSceneTarget) noexcept
+        u8 &liveSceneTarget,
+        bool allowMobileOpt = true) noexcept
     {
 #if defined(STOCKCUT_HAS_GLES3)
         u8 curTarget = firstInTarget;
@@ -8295,8 +9763,277 @@ void main() {
             {
                 outTarget = begin_fullscreen_pass<false>(synthPass, inTex);
             }
-            fuseGpu_.run(gpuState_, fplan, ep, inTex, nullptr);
-            finish_fullscreen_pass(outTarget);
+            const GLuint dstFbo = gpuState_.currentFbo;
+            bool ranTiled = false;
+
+#if defined(STOCKCUT_ARCH_MOBILE)
+            // Phase 4 (Mobile-Only Live Preview): Analytic Temporal Reprojection & GPU LMR + 5-Tap Bilateral Upsample
+            // Unconditionally bypassed when isExport_, blitToScreen==0 (activeRegimeSig_==0), AUX_HISTORY_RING, or !allowMobileOpt!
+            if (allowMobileOpt && !isExport_ && activeRegimeSig_ != 0ULL &&
+                (ep.auxMask & effect_algebra::AUX_HISTORY_RING) == 0ULL &&
+                ep.isGeomBarrier == 0u && passW >= 128u && passH >= 128u)
+            {
+                const u8 epTier = fplan.epoch_freq_tier(ep);
+
+                // 4.2 Analytic Temporal Reprojection (TemporalSlow + valid camera/static-bg contract)
+                if (epTier == effect_algebra::FREQ_TIER_TEMPORAL_SLOW &&
+                    activeLmrShadeRate_ > 0u &&
+                    reprojSingleAffineOk_ &&
+                    fplan.epochCount == 1u)
+                {
+                    const u32 rate     = static_cast<u32>(activeLmrShadeRate_) + 1u; // 2 or 3
+                    const u32 readIdx  = reprojReadIdx_ & 1u;
+                    const u32 writeIdx = readIdx ^ 1u;
+                    ensure_fbo_target(reprojFbo_[writeIdx], reprojTex_[writeIdx],
+                                      reprojW_[writeIdx], reprojH_[writeIdx], passW, passH, GL_LINEAR);
+                    const bool hasPrev = (reprojTex_[readIdx] != 0u) &&
+                                         (reprojW_[readIdx] == passW) &&
+                                         (reprojH_[readIdx] == passH) &&
+                                         (reprojPrevRegimeSig_ == activeRegimeSig_) &&
+                                         (activeRegimeSig_ != 0ULL) &&
+                                         (reprojLastFrameTick_ + 1u == currentFrameTick_) &&
+                                         !frameIsSeeked_;
+                    const float dx     = reprojCurCam_[0] - reprojPrevCam_[0];
+                    const float dy     = reprojCurCam_[1] - reprojPrevCam_[1];
+                    const float ratio  = reprojCurCam_[2] / max(reprojPrevCam_[2], 1e-4f);
+                    const float dTheta = reprojCurCam_[3] - reprojPrevCam_[3];
+                    const bool forceFull = !hasPrev ||
+                                           ((reprojFrameCounter_ % rate) == 0u) ||
+                                           (__builtin_fabsf(dx) > 0.15f) ||
+                                           (__builtin_fabsf(dy) > 0.15f) ||
+                                           (__builtin_fabsf(dTheta) > 0.25f) ||
+                                           (__builtin_fabsf(ratio - 1.0f) > 0.20f);
+                    const float A    = static_cast<float>(passW) / max(static_cast<float>(passH), 1.0f);
+                    const float invA = 1.0f / max(A, 1e-4f);
+                    const float invR = 1.0f / max(ratio, 0.05f);
+                    const float cT   = std::cos(dTheta);
+                    const float sT   = std::sin(dTheta);
+                    // P0-6: Exact inverse M_uv^-1 in GL Y-up UV space for clockwise screen rotation (+dTheta):
+                    // Forward map is du' = r*(c*du + (s/A)*dv), dv' = r*(-A*s*du + c*dv)
+                    // => Inverse map is du = (1/r)*(c*du' - (s/A)*dv'), dv = (1/r)*(A*s*du' + c*dv')!
+                    const float m00 =  invR * cT;
+                    const float m01 = -invR * sT * invA;
+                    const float m10 =  invR * sT * A;
+                    const float m11 =  invR * cT;
+                    const float tx  =  dx;
+                    const float ty  = -dy; // GL UV +Y is upward
+                    const float invTransX = -(m00 * tx + m01 * ty);
+                    const float invTransY = -(m10 * tx + m11 * ty);
+
+                    u64 edgeDisoccGL = 0ULL;
+                    if (!forceFull &&
+                        (__builtin_fabsf(dx) > 1e-4f || __builtin_fabsf(dy) > 1e-4f ||
+                         __builtin_fabsf(dTheta) > 1e-4f || __builtin_fabsf(ratio - 1.0f) > 1e-3f))
+                    {
+                        for (u32 tyi = 0u; tyi < 8u; ++tyi)
+                        {
+                            const float v0 = static_cast<float>(tyi) * 0.125f - 0.5f;
+                            const float v1 = v0 + 0.125f;
+                            for (u32 txi = 0u; txi < 8u; ++txi)
+                            {
+                                const float u0 = static_cast<float>(txi) * 0.125f - 0.5f;
+                                const float u1 = u0 + 0.125f;
+                                bool outOfBounds = false;
+                                const float cu[4] = { u0, u1, u0, u1 };
+                                const float cv[4] = { v0, v0, v1, v1 };
+                                for (u32 k = 0u; k < 4u; ++k)
+                                {
+                                    const float pu = m00 * cu[k] + m01 * cv[k] + 0.5f + invTransX;
+                                    const float pv = m10 * cu[k] + m11 * cv[k] + 0.5f + invTransY;
+                                    if (pu < 0.005f || pu > 0.995f || pv < 0.005f || pv > 0.995f)
+                                    {
+                                        outOfBounds = true;
+                                        break;
+                                    }
+                                }
+                                if (outOfBounds) edgeDisoccGL |= (1ULL << (tyi * 8u + txi));
+                            }
+                        }
+                    }
+                    // Sync screen top-down dirty mask to GL UV bottom-up tile grid via __builtin_bswap64!
+                    const u64 disoccGL = forceFull
+                        ? ~0ULL
+                        : (edgeDisoccGL | __builtin_bswap64(reprojFgDirtyScr_));
+
+                    gpuState_.bind_framebuffer(reprojFbo_[writeIdx], passW, passH);
+                    gpuState_.discard_color_attachment();
+                    gpuState_.set_scissor<false>();
+                    gpuState_.set_blend<false>();
+                    gpuState_.set_depth_test<false>();
+                    gpuState_.bind_vao(get_quad_vao());
+
+                    if (disoccGL == ~0ULL)
+                    {
+                        fuseGpu_.run(gpuState_, fplan, ep, inTex, nullptr);
+                        glDrawArrays(GL_TRIANGLES, 0, 3);
+                    }
+                    else
+                    {
+                        u64 fxTiles = (ep.isBounded != 0u) ? ep.tileMask64 : ~0ULL;
+                        if (fxTiles != ~0ULL && fxTiles != 0ULL && ep.has_sample_stage())
+                        {
+                            const u32 minTilePx = max<u32>(1u, min(passW, passH) >> 3u);
+                            if (minTilePx < 96u)
+                            {
+                                const u32 extraR = min<u32>(6u, ((96u + minTilePx - 1u) / minTilePx) - 1u);
+                                fxTiles = Spatial<64>(fxTiles).dilate_n(extraR).value;
+                            }
+                        }
+                        const u64 bgTiles     = ~fxTiles;
+                        const u64 reprojTiles = fxTiles & ~disoccGL;
+                        const u64 shadeTiles  = fxTiles & disoccGL;
+                        float tileRects[effect::TILE_QUAD_MAX_RECTS * 4u];
+
+                        if (bgTiles != 0ULL)
+                        {
+                            const GLuint copyProg = ensure_tile_copy_program();
+                            const u32 bgCnt = merge_u64_tile_rects(bgTiles, tileRects);
+                            if (copyProg != 0u && bgCnt > 0u)
+                            {
+                                (void)fuseGpu_.draw_tile_program(gpuState_, copyProg, inTex, tileRects, bgCnt);
+                            }
+                        }
+                        if (reprojTiles != 0ULL)
+                        {
+                            const GLuint reprojProg = ensure_temporal_reproj_program();
+                            const u32 rCnt = merge_u64_tile_rects(reprojTiles, tileRects);
+                            if (reprojProg != 0u && rCnt > 0u)
+                            {
+                                gpuState_.use_program(reprojProg);
+                                const float matCol[4] = { m00, m10, m01, m11 };
+                                if (locReprojInvMat_ >= 0)   glUniformMatrix2fv(locReprojInvMat_, 1, GL_FALSE, matCol);
+                                if (locReprojInvTrans_ >= 0) glUniform2f(locReprojInvTrans_, invTransX, invTransY);
+                                (void)fuseGpu_.draw_tile_program(gpuState_, reprojProg, reprojTex_[readIdx], tileRects, rCnt);
+                            }
+                        }
+                        if (shadeTiles != 0ULL)
+                        {
+                            const u32 sCnt = merge_u64_tile_rects(shadeTiles, tileRects);
+                            if (sCnt > 0u)
+                            {
+                                (void)fuseGpu_.run_tile_quads(gpuState_, fplan, ep, inTex, tileRects, sCnt);
+                            }
+                        }
+                    }
+
+                    // Copy freshly reprojected/shaded buffer to actual epoch destination
+                    gpuState_.bind_framebuffer(dstFbo, passW, passH);
+                    if (!directScanoutFinal) gpuState_.discard_color_attachment();
+                    gpuState_.set_scissor<false>();
+                    gpuState_.set_blend<false>();
+                    gpuState_.set_depth_test<false>();
+                    gpuState_.bind_vao(get_quad_vao());
+                    gpuState_.use_program(copyProgram_);
+                    gpuState_.bind_texture<0>(reprojTex_[writeIdx]);
+                    glDrawArrays(GL_TRIANGLES, 0, 3);
+
+                    reprojReadIdx_       = writeIdx;
+                    reprojPrevRegimeSig_ = activeRegimeSig_;
+                    reprojLastFrameTick_ = currentFrameTick_;
+                    ++reprojFrameCounter_;
+                    for (u32 ci = 0u; ci < 4u; ++ci) reprojPrevCam_[ci] = reprojCurCam_[ci];
+                    ranTiled = true;
+                }
+
+                // 4.1 GPU LMR Half/Quarter-Res + 5-Tap Edge-Aware Bilateral Upsample
+                if (!ranTiled)
+                {
+                    u32 lmrShift = 0u;
+                    if (epTier == effect_algebra::FREQ_TIER_LOW_FREQ)
+                    {
+                        lmrShift = (activeLmrScaleTier_ >= 2u) ? 2u : 1u; // 1/2x default, 1/4x under load
+                    }
+                    else if (epTier == effect_algebra::FREQ_TIER_MID_FREQ && activeLmrScaleTier_ >= 1u)
+                    {
+                        lmrShift = 1u;
+                    }
+                    if (lmrShift > 0u)
+                    {
+                        const GLuint bilProg = ensure_bilateral_program();
+                        if (bilProg != 0u)
+                        {
+                            const u32 lowW = max<u32>(32u, passW >> lmrShift);
+                            const u32 lowH = max<u32>(32u, passH >> lmrShift);
+                            ensure_fbo_target(lmrFbo_, lmrTex_, lmrW_, lmrH_, lowW, lowH, GL_LINEAR);
+                            gpuState_.bind_framebuffer(lmrFbo_, lowW, lowH);
+                            gpuState_.discard_color_attachment();
+                            gpuState_.set_scissor<false>();
+                            gpuState_.set_blend<false>();
+                            gpuState_.set_depth_test<false>();
+                            gpuState_.bind_vao(get_quad_vao());
+                            fuseGpu_.run(gpuState_, fplan, ep, inTex, nullptr);
+                            glDrawArrays(GL_TRIANGLES, 0, 3);
+
+                            gpuState_.bind_framebuffer(dstFbo, passW, passH);
+                            if (!directScanoutFinal) gpuState_.discard_color_attachment();
+                            gpuState_.set_scissor<false>();
+                            gpuState_.set_blend<false>();
+                            gpuState_.set_depth_test<false>();
+                            gpuState_.bind_vao(get_quad_vao());
+                            gpuState_.use_program(bilProg);
+                            gpuState_.bind_texture<0>(lmrTex_);
+                            gpuState_.bind_texture<1>(inTex);
+                            if (locBilateralLowTexel_ >= 0)
+                            {
+                                glUniform2f(locBilateralLowTexel_, 1.0f / static_cast<float>(lowW), 1.0f / static_cast<float>(lowH));
+                            }
+                            glDrawArrays(GL_TRIANGLES, 0, 3);
+                            gpuState_.bind_texture<1>(historyTex_[historyReadIdx_]);
+                            ranTiled = true;
+                        }
+                    }
+                }
+            }
+#else
+            (void)allowMobileOpt;
+            (void)dstFbo;
+#endif
+
+            // Đòn 4: WebGL2 u64 Bitboard Tile Executor (multi-tile halo dilation + ~tileMask copy -> 0 ping-pong garbage!)
+            if (!ranTiled && ep.isGeomBarrier == 0u && ep.isBounded != 0u && ep.tileMask64 != ~0ULL)
+            {
+                u64 activeTiles = ep.tileMask64;
+                if (activeTiles != 0ULL && ep.has_sample_stage())
+                {
+                    const u32 minTilePx = max<u32>(1u, min(passW, passH) >> 3u);
+                    // Multi-tile halo dilation guard (fx_tile_mask already applied 1-tile dilation; add extra rings on small viewports)
+                    if (minTilePx < 96u)
+                    {
+                        const u32 extraR = min<u32>(6u, ((96u + minTilePx - 1u) / minTilePx) - 1u);
+                        activeTiles = Spatial<64>(activeTiles).dilate_n(extraR).value;
+                    }
+                }
+                const u32 activeCnt = static_cast<u32>(BitOps<u64>::popcount64(activeTiles));
+                if (activeCnt == 0u)
+                {
+                    gpuState_.use_program(copyProgram_);
+                    gpuState_.bind_texture<0>(inTex);
+                    glDrawArrays(GL_TRIANGLES, 0, 3);
+                    ranTiled = true;
+                }
+                else if (activeCnt <= 48u)
+                {
+                    const GLuint copyTileProg = ensure_tile_copy_program();
+                    if (copyTileProg != 0u)
+                    {
+                        float bgRects[effect::TILE_QUAD_MAX_RECTS * 4u];
+                        float fgRects[effect::TILE_QUAD_MAX_RECTS * 4u];
+                        const u32 bgCnt = merge_u64_tile_rects(~activeTiles, bgRects);
+                        const u32 fgCnt = merge_u64_tile_rects(activeTiles, fgRects);
+                        if (bgCnt > 0u)
+                        {
+                            (void)fuseGpu_.draw_tile_program(gpuState_, copyTileProg, inTex, bgRects, bgCnt);
+                        }
+                        ranTiled = fuseGpu_.run_tile_quads(gpuState_, fplan, ep, inTex, fgRects, fgCnt);
+                    }
+                }
+            }
+            if (!ranTiled)
+            {
+                gpuState_.bind_vao(get_quad_vao());
+                fuseGpu_.run(gpuState_, fplan, ep, inTex, nullptr);
+                finish_fullscreen_pass(outTarget);
+            }
             if (ep.isGeomBarrier != 0u)
             {
                 gpuState_.bind_texture<3>(0);
@@ -9076,11 +10813,13 @@ void main() {
                     // PHA 3 (A1): L2-Resident Tiled Multi-Pass Ping-Pong (512x512 FBO pair = 2 MB inside GPU L2 Cache!):
                     // Governed by Jit (JIT_ARM_L2_TILED) + exact u_srcChunkClamp -> 0 garbage-pixel border bleed!
                     u16 l2HaloPx = 0u;
+                    constexpr u64 kL2MinPixels = arch::kIsMobile ? (1280ULL * 720ULL) : (3840ULL * 2160ULL);
+                    constexpr u64 kL2BudgetThresh = arch::kL2TileBudgetBytes;
                     bool canL2Tile = targetStack_.empty() &&
                                      (activeJitArm_ == render::JIT_ARM_L2_TILED || activeRegimeSig_ == 0ULL) &&
                                      (fplan.epochCount >= 3u ||
-                                      (fplan.epochCount >= 2u && static_cast<u64>(passW) * static_cast<u64>(passH) >= 3840ULL * 2160ULL)) &&
-                                     (static_cast<u64>(passW) * static_cast<u64>(passH) * 4ULL > limits::Spatial::CHUNK_GPU_L2_BYTES);
+                                      (fplan.epochCount >= 2u && static_cast<u64>(passW) * static_cast<u64>(passH) >= kL2MinPixels)) &&
+                                     (static_cast<u64>(passW) * static_cast<u64>(passH) * 4ULL > kL2BudgetThresh);
                     if (canL2Tile)
                     {
                         u32 totalHalo = 0u;
@@ -9197,6 +10936,9 @@ void main() {
                                 // Epoch 0: full-res firstInTex -> l2TileFbo_[0] (in GPU L2!)
                                 gpuState_.set_scissor<false>();
                                 gpuState_.bind_framebuffer(l2TileFbo_[0], tc.haloW, tc.haloH);
+                                if constexpr (arch::kAggressiveTbdrDiscard) {
+                                    gpuState_.discard_color_attachment(GL_FRAMEBUFFER);
+                                }
                                 fuseGpu_.run(gpuState_, fplan, fplan.epochs[0], firstInTex, haloDstXform, kFullXform, kFullXform);
                                 glDrawArrays(GL_TRIANGLES, 0, 3);
 
@@ -9205,6 +10947,9 @@ void main() {
                                 {
                                     const u32 nextPing = tilePing ^ 1u;
                                     gpuState_.bind_framebuffer(l2TileFbo_[nextPing], tc.haloW, tc.haloH);
+                                    if constexpr (arch::kAggressiveTbdrDiscard) {
+                                        gpuState_.discard_color_attachment(GL_FRAMEBUFFER);
+                                    }
                                     fuseGpu_.run(gpuState_, fplan, fplan.epochs[ei], l2TileTex_[tilePing], haloDstXform, haloSrcXform, haloSrcClamp);
                                     glDrawArrays(GL_TRIANGLES, 0, 3);
                                     tilePing = nextPing;
@@ -9504,7 +11249,7 @@ void main() {
                 previewFxIdx = nextIdx;
                 execute_fuse_epoch_loop(
                     previewFxPlans[nextIdx], firstIn, finalOut, width, height,
-                    false, previewCtx, previewTelem, liveSceneTarget);
+                    false, previewCtx, previewTelem, liveSceneTarget, false);
                 ++p;
                 continue;
             }
@@ -9722,7 +11467,13 @@ void main() {
             telem.dirtyCount = 0;
             telem.frameIndex = 0;
             gpuSurfaceTT_.invalidate_entries();
-        if (itemSpecPlanTT_) itemSpecPlanTT_->invalidate_entries();
+            regimeAtlasTT_.invalidate_entries();
+            std::memset(regimeAtlasOwnerKey_.data(), 0, sizeof(regimeAtlasOwnerKey_));
+            regimeAtlasNextSlot_ = 0u;
+#if defined(STOCKCUT_ARCH_MOBILE)
+            reprojPrevRegimeSig_ = 0ULL;
+#endif
+            if (itemSpecPlanTT_) itemSpecPlanTT_->invalidate_entries();
             zobristPyramid_.clear();
             lastParamKey_ = 0;
             lastL0RegimeToken_ = 0ULL;
@@ -9747,7 +11498,13 @@ void main() {
             else
             {
                 gpuSurfaceTT_.invalidate_entries();
-        if (itemSpecPlanTT_) itemSpecPlanTT_->invalidate_entries();
+                regimeAtlasTT_.invalidate_entries();
+                std::memset(regimeAtlasOwnerKey_.data(), 0, sizeof(regimeAtlasOwnerKey_));
+                regimeAtlasNextSlot_ = 0u;
+#if defined(STOCKCUT_ARCH_MOBILE)
+                reprojPrevRegimeSig_ = 0ULL;
+#endif
+                if (itemSpecPlanTT_) itemSpecPlanTT_->invalidate_entries();
             }
             zobristPyramid_.clear();
             lastParamKey_ = 0;
@@ -9848,6 +11605,22 @@ void main() {
         currentFrameNowMs_   = nowMs;
         currentFrameTimeSec_ = static_cast<float>(nowMs * 0.001);
         currentFrameBass_    = pos.music_script().sample_level(nowMs >= 0.0 ? nowMs : 0.0);
+        // P2-3: Pin static CSS surfaces to identical UBO pages (0B upload), rotate across 4 pages when animated (0 GPU sync stall!)
+        if (surfFrameHadUpload_ && surfFramePagesUsed_ <= 2u)
+        {
+            const u32 step = max<u32>(1u, surfFramePagesUsed_);
+            surfBasePage_ = (surfBasePage_ + step) & (kSurfPageCount - 1u);
+        }
+        surfPage_            = surfBasePage_;
+        surfFramePagesUsed_  = 0u;
+        surfFrameHadUpload_  = false;
+        surfBatchStart_      = 0u;
+        surfBatchCount_      = 0u;
+        surfBatchDynTex_     = 0u;
+        {
+            const float stMin = min(max(1.0f, pos.stage_w()), max(1.0f, pos.stage_h()));
+            currentUnitScale_ = min(static_cast<float>(width), static_cast<float>(height)) / stMin;
+        }
         auto textBinder = [&](u32 slot, float scaleX, u16 &outGlyphSlot, u32 &outAtlasTex) noexcept {
             ensure_slot_text_shaped(slot, scaleX);
             const u32 gSlot = get_slot_glyph_cache(slot);
@@ -9887,9 +11660,9 @@ void main() {
                     float padPx = 0.0f;
                     if ((qpPre.flags[ci] & QCMD_HAS_SPEC) != 0u)
                     {
-                        padPx = static_cast<float>(pos.specs().template at<false>(s).padPx);
+                        padPx = static_cast<float>(pos.specs().template at<false>(s).padPx) * currentUnitScale_;
                     }
-                    if (qpPre.meta[ci].opCode == CMD_DRAW_TEXT) padPx += max(16.0f, r4.w * 0.12f);
+                    if (qpPre.meta[ci].opCode == CMD_DRAW_TEXT) padPx += max(16.0f * currentUnitScale_, r4.w * 0.12f);
                     float ox0 = 0.0f, oy0 = 0.0f, ox1 = 0.0f, oy1 = 0.0f;
                     float ix0 = 0.0f, iy0 = 0.0f, ix1 = 0.0f, iy1 = 0.0f;
                     compute_quad_outer_and_inner(r4, qpPre.xform4[ci], padPx, false,
@@ -10096,12 +11869,13 @@ void main() {
         const float jitOpaqueArea = jitArea.x;
         const float jitTotalArea  = jitArea.y;
         const bool hasProjective = (streamCapsMask & QCMD_HAS_PROJ) != 0u;
+        constexpr u64 kDirty256MinPixels = arch::kIsMobile ? (1280ULL * 720ULL) : (1920ULL * 1080ULL);
         const bool localized256GeomOk =
             (!isSeeked) && (sceneValid != 0u) && (!usesHistoryRing) && (!hasPostProcessingEffect) &&
             (!hasIsolatedGroups) && (!hasActiveGroupMotion) && (!hasProjective) &&
             (blitToScreen != 0u) && (plan.passCount == 0u) && (cmdCount > 0u) &&
             (movingVisCount > 0u) && (movingVisCount * 2u < visualLayersCount) &&
-            (static_cast<u64>(width) * static_cast<u64>(height) >= 1920ULL * 1080ULL);
+            (static_cast<u64>(width) * static_cast<u64>(height) >= kDirty256MinPixels);
 
         // Compute structural stage-FX topology key (100% independent of nowMs / animated floats!)
         const auto activePostFxBB = nextSt.activeBB & scene_rt().post_fx_slots_bb();
@@ -10163,9 +11937,10 @@ void main() {
         {
             eligibleArmMask |= render::jit_arm_bit(render::JIT_ARM_DIRTY_256);
         }
+        constexpr u64 kJitL2MinPixels = arch::kIsMobile ? (1280ULL * 720ULL) : (3840ULL * 2160ULL);
         if (!hasIsolatedGroups && hasPostProcessingEffect &&
-            (plan.stageFxCount >= 3u || (plan.stageFxCount >= 2u && jitFramePixels >= 3840ULL * 2160ULL)) &&
-            (jitFramePixels * 4ULL > limits::Spatial::CHUNK_GPU_L2_BYTES))
+            (plan.stageFxCount >= 3u || (plan.stageFxCount >= 2u && jitFramePixels >= kJitL2MinPixels)) &&
+            (jitFramePixels * 4ULL > arch::kL2TileBudgetBytes))
         {
             eligibleArmMask |= render::jit_arm_bit(render::JIT_ARM_L2_TILED);
         }
@@ -10182,6 +11957,122 @@ void main() {
         activeJitArm_    = chosenArm;
         executedJitArm_  = chosenArm;
         activeJitTier_   = frameJit_.lastTierState;
+
+#if defined(STOCKCUT_ARCH_MOBILE)
+        frameIsSeeked_    = isSeeked;
+        currentFrameTick_ = frameTick;
+        if (!isExport_ && blitToScreen != 0u && hasPostProcessingEffect)
+        {
+            const float invW = 1.0f / max(static_cast<float>(width), 1.0f);
+            const float invH = 1.0f / max(static_cast<float>(height), 1.0f);
+            float maxVel = 0.0f;
+            u64 curFgDirtyScr = 0ULL;
+            if (movingVisCount == 0u)
+            {
+                reprojSingleAffineOk_ = true;
+                reprojCurCam_[0] = 0.5f;
+                reprojCurCam_[1] = 0.5f;
+                reprojCurCam_[2] = 1.0f;
+                reprojCurCam_[3] = 0.0f;
+            }
+            else if (movingVisCount == 1u && visualLayersCount == 1u)
+            {
+                // P0-6: Full-screen analytic camera warp ONLY when the single moving layer IS the sole visual layer
+                // (never warps static background underneath!) and has no video/opacity/text-content mutation!
+                reprojSingleAffineOk_ = false;
+                for (u32 ci = 0u; ci < cmdCount; ++ci)
+                {
+                    const QuadMeta& qm = qp.meta[ci];
+                    if (qm.slot != ROOT_SLOT_SENTINEL && qm.visible != 0u && movingVisBB.test_bit(qm.slot))
+                    {
+                        const bool isVideo = (pos.item(qm.slot).type == MediaType::Video);
+                        const bool nonAffineMut = isVideo ||
+                                                  nextSt.dirtyOpacityBB.test_bit(qm.slot) ||
+                                                  (qm.opCode == CMD_DRAW_TEXT && activeIntrinsicVis.test_bit(qm.slot));
+                        if (!nonAffineMut)
+                        {
+                            const Vec4f r4 = qp.rect4[ci];
+                            const Vec4f xf = qp.xform4[ci];
+                            reprojCurCam_[0] = (r4.x + r4.z * 0.5f) * invW;
+                            reprojCurCam_[1] = (r4.y + r4.w * 0.5f) * invH;
+                            reprojCurCam_[2] = max(r4.z * invW, 0.01f);
+                            reprojCurCam_[3] = xf.z;
+                            reprojSingleAffineOk_ = true;
+                            if (reprojPrevRegimeSig_ == activeRegimeSig_ && activeRegimeSig_ != 0ULL)
+                            {
+                                maxVel = max(__builtin_fabsf(reprojCurCam_[0] - reprojPrevCam_[0]),
+                                             __builtin_fabsf(reprojCurCam_[1] - reprojPrevCam_[1]));
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            else
+            {
+                // P0-6: Static background + 1..N moving foreground layers -> keep identity camera (0 static bg warp!)
+                // and mark union(prev, curr) foreground tiles (dilated 1 ring) in reprojFgDirtyScr_ for fresh shading!
+                reprojCurCam_[0] = 0.5f;
+                reprojCurCam_[1] = 0.5f;
+                reprojCurCam_[2] = 1.0f;
+                reprojCurCam_[3] = 0.0f;
+                for (u32 ci = 0u; ci < cmdCount; ++ci)
+                {
+                    const QuadMeta& qm = qp.meta[ci];
+                    if (qm.slot != ROOT_SLOT_SENTINEL && qm.visible != 0u && movingVisBB.test_bit(qm.slot))
+                    {
+                        const Vec4f r4 = qp.rect4[ci];
+                        float ox0 = 0.0f, oy0 = 0.0f, ox1 = 0.0f, oy1 = 0.0f, ix0 = 0.0f, iy0 = 0.0f, ix1 = 0.0f, iy1 = 0.0f;
+                        compute_quad_outer_and_inner(r4, qp.xform4[ci], 4.0f * currentUnitScale_, false,
+                                                     ox0, oy0, ox1, oy1, ix0, iy0, ix1, iy1);
+                        curFgDirtyScr |= Spatial<64>::from_aabb_outer(
+                            ox0, oy0, ox1, oy1,
+                            static_cast<float>(width), static_cast<float>(height)).value;
+                    }
+                }
+                const u64 unionFgScr = Spatial<64>(curFgDirtyScr | reprojPrevFgDirtyScr_).dilate_n(1u).value;
+                const u32 dirtyTileCnt = static_cast<u32>(BitOps<u64>::popcount64(unionFgScr));
+                // Reproject static background tiles whenever moving foreground occupies <= 50% of screen!
+                reprojSingleAffineOk_ = (dirtyTileCnt <= 32u);
+                reprojFgDirtyScr_     = unionFgScr;
+                maxVel = 0.02f;
+            }
+            if (movingVisCount == 0u || (movingVisCount == 1u && visualLayersCount == 1u))
+            {
+                reprojFgDirtyScr_ = 0ULL;
+            }
+            reprojPrevFgDirtyScr_ = curFgDirtyScr;
+            lastMaxPoseVel_       = maxVel;
+            if (activeRegimeSig_ != 0ULL)
+            {
+                frameJit_.update_lmr_policy(activeRegimeSig_, vsyncPacer_.vsyncPeriodMs, maxVel);
+                if (const auto* jr = frameJit_.find_entry(activeRegimeSig_))
+                {
+                    activeLmrScaleTier_ = jr->lmr_scale_tier();
+                    activeLmrShadeRate_ = jr->lmr_shade_rate();
+                }
+                else
+                {
+                    activeLmrScaleTier_ = 0u;
+                    activeLmrShadeRate_ = 0u;
+                }
+            }
+            else
+            {
+                activeLmrScaleTier_ = 0u;
+                activeLmrShadeRate_ = 0u;
+            }
+        }
+        else
+        {
+            // Export mode or non-post-FX frame: strictly disable LMR & Reprojection!
+            activeLmrScaleTier_   = 0u;
+            activeLmrShadeRate_   = 0u;
+            reprojSingleAffineOk_ = false;
+            reprojFgDirtyScr_     = 0ULL;
+            lastMaxPoseVel_       = 0.0f;
+        }
+#endif
 
         const bool localized256Eligible = localized256GeomOk && (chosenArm == render::JIT_ARM_DIRTY_256);
 
@@ -10214,9 +12105,9 @@ void main() {
                 float padPx = 2.0f;
                 if ((qp.flags[ci] & QCMD_HAS_SPEC) != 0u)
                 {
-                    padPx += static_cast<float>(pos.specs().template at<false>(m.slot).padPx);
+                    padPx += static_cast<float>(pos.specs().template at<false>(m.slot).padPx) * currentUnitScale_;
                 }
-                if (m.opCode == CMD_DRAW_TEXT) padPx += max(32.0f, r4.w * 0.12f);
+                if (m.opCode == CMD_DRAW_TEXT) padPx += max(32.0f * currentUnitScale_, r4.w * 0.12f);
                 float ox0 = 0.0f, oy0 = 0.0f, ox1 = 0.0f, oy1 = 0.0f;
                 float ix0 = 0.0f, iy0 = 0.0f, ix1 = 0.0f, iy1 = 0.0f;
                 compute_quad_outer_and_inner(r4, qp.xform4[ci], padPx, false,
@@ -10698,6 +12589,10 @@ void main() {
     u32 Render::alloc_texture() noexcept { return ensure_impl().alloc_texture(); }
     void Render::bind_texture(u32 texId) noexcept { ensure_impl().bind_texture(texId); }
     void Render::free_texture(u32 texId) noexcept { ensure_impl().free_texture(texId); }
+    void Render::set_hw_caps(u32 capsMask) noexcept { ensure_impl().hwCapsMask_ = capsMask; }
+    u32 Render::get_hw_caps() const noexcept { return impl_ ? impl_->hwCapsMask_ : 0u; }
+    void Render::set_export_mode(bool enabled) noexcept { ensure_impl().isExport_ = enabled; }
+    bool Render::is_export_mode() const noexcept { return impl_ ? impl_->isExport_ : false; }
     void Render::prepare_texture_upload(u32 texId, bool flipY, bool premulAlpha) noexcept { ensure_impl().prepare_texture_upload(texId, flipY, premulAlpha); }
     void Render::notify_slot_media_updated(u32 slot) noexcept { ensure_impl().notify_slot_media_updated(slot); }
     u32 Render::on_vsync_begin(double vsyncTs, u32 isInteractive) noexcept { return ensure_impl().on_vsync_begin(vsyncTs, isInteractive); }
@@ -10709,6 +12604,8 @@ void main() {
         return ensure_impl().render_effect_preview(effectId, srcTexId, width, height, nowMs, durMs, bassLevelOverride, bassHitOverride, dstRgba);
     }
     bool Render::register_texture_dims(u32 texId, u32 width, u32 height, bool isDynamic) noexcept { return ensure_impl().register_texture_dims(texId, width, height, isDynamic); }
+    bool Render::register_planar_video_textures(u32 yTexId, u32 uvTexId, u32 width, u32 height, u32 yuvMatrixMode) noexcept { return ensure_impl().register_planar_video_textures(yTexId, uvTexId, width, height, yuvMatrixMode); }
+    bool Render::upload_compressed_texture_array_slice(u32 texId, u32 glFormat, u32 width, u32 height, u32 mipCount, const u8* packedMips, const u32* mipSizes) noexcept { return ensure_impl().upload_compressed_texture_array_slice(texId, glFormat, width, height, mipCount, packedMips, mipSizes); }
     const Render::TexArrayRef* Render::lookup_texture_array(u32 texId) const noexcept { return impl_ ? impl_->lookup_texture_array(texId) : nullptr; }
     u32 Render::get_tex_array_handle(u32 tier) const noexcept { return impl_ ? impl_->get_tex_array_handle(tier) : 0u; }
     u32 Render::get_tex_array_slice_count(u32 tier) const noexcept { return impl_ ? impl_->get_tex_array_slice_count(tier) : 0u; }

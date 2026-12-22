@@ -380,8 +380,8 @@ struct Outline {
     i32 hit_test(const Position<>& pos, float stageX, float stageY) noexcept {
         i32 bestTopLevel = -1;
         i32 bestZ = -999999;
-        constexpr float stageW = 1920.0f;
-        constexpr float stageH = 1080.0f;
+        const float stageW = (pos.stage_w() > 0.0f) ? pos.stage_w() : 1920.0f;
+        const float stageH = (pos.stage_h() > 0.0f) ? pos.stage_h() : 1080.0f;
 
         DefaultSlotMask occ = pos.populated_slots();
         while (occ) {
@@ -414,8 +414,8 @@ struct Outline {
 
         if (maxX - minX < 4.0f || maxY - minY < 4.0f) return 0u;
 
-        constexpr float stageW = 1920.0f;
-        constexpr float stageH = 1080.0f;
+        const float stageW = (pos.stage_w() > 0.0f) ? pos.stage_w() : 1920.0f;
+        const float stageH = (pos.stage_h() > 0.0f) ? pos.stage_h() : 1080.0f;
 
         DefaultSlotMask occ = pos.populated_slots();
         while (occ && hitCount < MAX_SELECTED_INPUT) {

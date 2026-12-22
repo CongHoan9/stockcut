@@ -18,6 +18,12 @@ const WORKER_CACHE_VER = (() => {
     const m = search.match(/[?&]v=([^&]+)/);
     return m ? m[1] : '20261216_v1';
 })();
+const WORKER_ARCH = (() => {
+    const search = (typeof self !== 'undefined' && self.location && typeof self.location.search === 'string') ? self.location.search : '';
+    const m = search.match(/[?&]arch=(desktop|mobile)/i);
+    return m ? m[1].toLowerCase() : '';
+})();
+const WORKER_RUNTIME_JS = WORKER_ARCH ? `stockcut_${WORKER_ARCH}.js` : 'stockcut_runtime.js';
 
 function resolveWorkerScriptUrl(filename) {
     const pathname = (typeof self !== 'undefined' && self.location && self.location.pathname) ? self.location.pathname : '';
@@ -31,7 +37,7 @@ if (typeof self !== 'undefined' && typeof importScripts === 'function') {
     if (typeof self.StockcutAbi === 'undefined') toImport.push(resolveWorkerScriptUrl('native-abi.js'));
     if (typeof self.EngineKernel === 'undefined') toImport.push(resolveWorkerScriptUrl('engine-kernel.js'));
     if (typeof self.SharedChannel === 'undefined') toImport.push(resolveWorkerScriptUrl('shared-channel.js'));
-    if (typeof self.createStockcutModule !== 'function') toImport.push(resolveWorkerScriptUrl('stockcut_runtime.js'));
+    if (typeof self.createStockcutModule !== 'function') toImport.push(resolveWorkerScriptUrl(WORKER_RUNTIME_JS));
     if (toImport.length > 0) {
         importScripts.apply(self, toImport);
     }
@@ -51,6 +57,7 @@ let lastRenderedNowMs = 0;
 let lastWorkerProject = null;
 let lastWorkerMusicScript = null;
 let frameTick = 0;
+let workerHwCapsMask = 0;
 
 function getWorkerKernel() {
     if (!workerKernel && typeof self !== 'undefined' && self.EngineKernel && typeof self.EngineKernel.create === 'function') {
@@ -890,7 +897,7 @@ async function initWasmInWorker(wasmBinary = null, fontManifest = null, compiled
             const missing = [];
             if (typeof self.StockcutAbi === 'undefined') missing.push(resolveWorkerScriptUrl('native-abi.js'));
             if (typeof self.EngineKernel === 'undefined') missing.push(resolveWorkerScriptUrl('engine-kernel.js'));
-            if (typeof self.createStockcutModule !== 'function') missing.push(resolveWorkerScriptUrl('stockcut_runtime.js'));
+            if (typeof self.createStockcutModule !== 'function') missing.push(resolveWorkerScriptUrl(WORKER_RUNTIME_JS));
             if (missing.length > 0) importScripts.apply(self, missing);
         }
         if (typeof self.createStockcutModule !== 'function') {
@@ -932,6 +939,23 @@ async function initWasmInWorker(wasmBinary = null, fontManifest = null, compiled
         if (wasmModule._wasm_render_init) {
             const initOk = wasmModule._wasm_render_init();
             if (!initOk) console.warn('[RenderWorker] wasm_render_init failed on OffscreenCanvas');
+        }
+        if (wasmModule._wasm_render_set_hw_caps) {
+            let caps = 0;
+            // Always enable & probe extensions on THIS Worker's real WebGL2 context (never trust a destroyed 1x1 probe!)
+            if (gl) {
+                if (gl.getExtension('WEBGL_compressed_texture_astc')) caps |= (1 << 0);
+                if (gl.getExtension('WEBGL_compressed_texture_etc'))  caps |= (1 << 1);
+                if (gl.getExtension('EXT_texture_compression_bptc'))  caps |= (1 << 2);
+                if (gl.getExtension('WEBGL_compressed_texture_s3tc')) caps |= (1 << 3);
+                if (gl.getExtension('EXT_disjoint_timer_query_webgl2')) caps |= (1 << 4);
+                if (gl.getExtension('KHR_parallel_shader_compile'))   caps |= (1 << 5);
+                if (gl.getExtension('EXT_color_buffer_float'))        caps |= (1 << 6);
+            } else {
+                caps = workerHwCapsMask >>> 0;
+            }
+            workerHwCapsMask = caps >>> 0;
+            wasmModule._wasm_render_set_hw_caps(caps >>> 0);
         }
         wasmReady = true;
         if (fontManifest) {
@@ -1718,6 +1742,7 @@ self.onmessage = async function (e) {
             break;
         }
         case 'INIT': {
+            workerHwCapsMask = (data.hwCapsMask >>> 0) || 0;
             if (typeof data.workspaceRoot === 'string' && data.workspaceRoot) {
                 workerWorkspaceRoot = data.workspaceRoot.replace(/\\/g, '/').replace(/\/+$/, '');
             }
@@ -1859,8 +1884,8 @@ self.onmessage = async function (e) {
                         if (typeof bitmap.close === 'function') bitmap.close();
                         break;
                     }
-                    // Zero-Flip Upload Law: VideoFrame / ImageBitmap uploads raw Y-down (UNPACK_FLIP_Y_WEBGL = false -> 100% GPU DMA zero-copy!)
-                    prepareTextureUpload(texId, false, true);
+                    // Zero-Flip & Zero-Premul Upload Law: opaque VideoFrame / ImageBitmap uploads raw Y-down with premul=false -> true GPU SharedImage zero-copy!
+                    prepareTextureUpload(texId, false, false);
                     if (!prev || prev.w !== texW || prev.h !== texH || prev.dw !== dispW || prev.dh !== dispH) {
                         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
                         workerVideoDims.set(texId, { w: texW, h: texH, dw: dispW, dh: dispH, ts: frameTs });
@@ -1985,10 +2010,19 @@ self.onmessage = async function (e) {
             let bmp = null;
             let drawn = 0;
             if (wasmReady && wasmModule && gl && wasmModule._wasm_render_read_scene_rgba && wasmModule._malloc) {
-                drawn = renderFrameInWorker(data.nowMs || 0, w, h, 0, 0, 0, 0, 1, false, 0);
-                const ptr = ensureExportScratch((w * h * 4) >>> 0);
-                if (ptr && wasmModule._wasm_render_read_scene_rgba(ptr, w >>> 0, h >>> 0)) {
-                    bmp = await copyRgbaScratchToImageBitmap(ptr, w, h);
+                if (wasmModule._wasm_render_set_export_mode) {
+                    wasmModule._wasm_render_set_export_mode(1);
+                }
+                try {
+                    drawn = renderFrameInWorker(data.nowMs || 0, w, h, 0, 0, 0, 0, 1, false, 0);
+                    const ptr = ensureExportScratch((w * h * 4) >>> 0);
+                    if (ptr && wasmModule._wasm_render_read_scene_rgba(ptr, w >>> 0, h >>> 0)) {
+                        bmp = await copyRgbaScratchToImageBitmap(ptr, w, h);
+                    }
+                } finally {
+                    if (wasmModule._wasm_render_set_export_mode) {
+                        wasmModule._wasm_render_set_export_mode(0);
+                    }
                 }
             }
             if (bmp) {

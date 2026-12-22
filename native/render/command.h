@@ -274,12 +274,31 @@ public:
         const u32 curSpecsEpoch  = pos.specs().epoch();
         const u32 curUnitsEpoch  = pos.units().epoch();
         const u64 curDimKey      = (static_cast<u64>(width) << 32) | static_cast<u64>(height);
-        const bool sameRegimeFast =
+        const bool sameTopology  =
             (&pos == lastPosPtr_) &&
             (curRegimeToken == lastRegimeToken_) &&
             (curSpecsEpoch == lastSpecsEpoch_) &&
-            (curUnitsEpoch == lastUnitsEpoch_) &&
-            (curDimKey == lastDimKey_);
+            (curUnitsEpoch == lastUnitsEpoch_);
+        // Resolution-Independent Resize Fast Path: rescale cached plane coords in-place WITHOUT bumping streamTopoGen_,
+        // so GPU retained [0..1]^2 VBO hits 100% with 0-byte re-upload (only 16B u_vp uniform changes)!
+        if (__builtin_expect(sameTopology && curDimKey != lastDimKey_ && !lastHasActiveText_ && count_ > 0u, 0)) {
+            const float oldW = static_cast<float>(static_cast<u32>(lastDimKey_ >> 32));
+            const float oldH = static_cast<float>(static_cast<u32>(lastDimKey_));
+            if (oldW > 0.0f && oldH > 0.0f) {
+                const float rx = static_cast<float>(width)  / oldW;
+                const float ry = static_cast<float>(height) / oldH;
+                Vec4f* const rects  = stream_.v4_data<0>();
+                Vec4f* const xforms = stream_.v4_data<1>();
+                for (u32 i = 0u; i < count_; ++i) {
+                    rects[i].x  *= rx; rects[i].y  *= ry;
+                    rects[i].z  *= rx; rects[i].w  *= ry;
+                    xforms[i].x *= rx; xforms[i].y *= ry;
+                }
+                lastDimKey_ = curDimKey;
+                recompute_area_summary();
+            }
+        }
+        const bool sameRegimeFast = sameTopology && (curDimKey == lastDimKey_);
 
         if (__builtin_expect(sameRegimeFast, 1)) {
             if (__builtin_expect((st.stateFlags & STATE_FLAG_HAS_DIRTY) == 0u &&

@@ -104,20 +104,21 @@
     let _compiledModulePromise = null;
     let _compiledModuleSync = null;
 
-    function compileSharedWasmModule(wasmUrl = `js/stockcut.wasm?v=${ABI_BUILD_VERSION}`) {
+    function compileSharedWasmModule(wasmUrl) {
         if (_compiledModulePromise) return _compiledModulePromise;
         const boot = global.__STOCKCUT_BOOT__;
-        if (boot && boot.wasmModulePromise && (!wasmUrl || wasmUrl === boot.wasmUrl)) {
+        const resolvedUrl = wasmUrl || (boot && boot.wasmUrl) || `js/stockcut.wasm?v=${ABI_BUILD_VERSION}`;
+        if (boot && boot.wasmModulePromise && (!wasmUrl || resolvedUrl === boot.wasmUrl)) {
             _compiledModulePromise = Promise.resolve(boot.wasmModulePromise).then((mod) => {
                 if (mod) {
                     _compiledModuleSync = mod;
                     return mod;
                 }
-                return fetchAndCompileWasm(wasmUrl);
+                return fetchAndCompileWasm(resolvedUrl);
             });
             return _compiledModulePromise;
         }
-        _compiledModulePromise = fetchAndCompileWasm(wasmUrl);
+        _compiledModulePromise = fetchAndCompileWasm(resolvedUrl);
         return _compiledModulePromise;
     }
 
@@ -142,14 +143,19 @@
         return mod;
     }
 
-    function initWasm(wasmUrl = `js/stockcut.wasm?v=${ABI_BUILD_VERSION}`) {
+    function initWasm(wasmUrl) {
         if (_initPromise) return _initPromise;
-        const modPromise = compileSharedWasmModule(wasmUrl);
+        const boot = global.__STOCKCUT_BOOT__;
+        const resolvedWasmUrl = wasmUrl || (boot && boot.wasmUrl) || `js/stockcut.wasm?v=${ABI_BUILD_VERSION}`;
+        const modPromise = compileSharedWasmModule(resolvedWasmUrl);
         _initPromise = (async () => {
             try {
+                if (boot && boot.runtimeReadyPromise) {
+                    await boot.runtimeReadyPromise;
+                }
                 let runtimeFactory = global.createStockcutModule;
                 if (typeof runtimeFactory !== 'function') {
-                    const url = `js/stockcut_runtime.js?v=${ABI_BUILD_VERSION}`;
+                    const url = (boot && boot.runtimeUrl) || `js/stockcut_runtime.js?v=${ABI_BUILD_VERSION}`;
                     await new Promise((resolve, reject) => {
                         const script = document.createElement('script');
                         script.src = url;

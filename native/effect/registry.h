@@ -498,12 +498,25 @@ struct alignas(64) EffectSchema {
     u8  gateRegIdx;     // 42     : Reg index of primary intensity/amount gate (or 0xFF)
     u8  boundedRegIdx;  // 43     : Reg index of radius bound (or 0xFF)
     u32 sourceHash;     // 44..47 : Raw source/zip FNV-1a hash (hot-reload detection)
-    u32 auxSamplerMask; // 48..51 : Pre-baked auxiliary sampler dependency bits
+    u32 auxSamplerMask; // 48..51 : [0..29] Aux sampler bits, [30..31] 2-bit FreqTier (abiStage untouched!)
     u16 passBegin;      // 52..53 : First index in Registry::passes_
     u8  passCount;      // 54     : Number of shader passes (1 for Fast-Tier, N for Graph-Tier)
     u8  graphId;        // 55     : 0 = Fast-Tier 1-pass fusion; 1..255 = Graph-Tier EffectGraphDesc
     u32 stageMeta;      // 56..59 : Packed stage register offsets (e.g. pack_proj_regs for SCHEMA_FLAG_PROJECTIVE)
     u32 schemaRevision; // 60..63 : Monotonic registration/hot-reload revision counter
+
+    static constexpr u32 kAuxBitsMask  = 0x3FFFFFFFu;
+    static constexpr u32 kFreqTierShift = 30u;
+
+    [[nodiscard]] constexpr u8  freq_tier() const noexcept {
+        return static_cast<u8>((auxSamplerMask >> kFreqTierShift) & 3u);
+    }
+    [[nodiscard]] constexpr u32 aux_bits_u32() const noexcept {
+        return auxSamplerMask & kAuxBitsMask;
+    }
+    inline void set_freq_tier(u8 tier) noexcept {
+        auxSamplerMask = (auxSamplerMask & kAuxBitsMask) | (static_cast<u32>(tier & 3u) << kFreqTierShift);
+    }
 };
 static_assert(sizeof(EffectSchema) == 64 && alignof(EffectSchema) == 64 && std::is_standard_layout_v<EffectSchema>);
 

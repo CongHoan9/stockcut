@@ -13,6 +13,7 @@
 #pragma once
 
 #include "types.h"
+#include "arch.h"
 #include "ds.h"
 #include "concepts.h"
 #include "calc.h"
@@ -118,6 +119,7 @@ struct alignas(64) Regime {
     u8    runnerUpArm      = JIT_ARM_DIRECT_PAINTER;
     u8    tier2State       = JIT_TIER_COLD;
     u8    driftTrigger     = 0u;
+    u8    lmrPacked        = 0u; // Offset 19 (0B struct growth!): [0..1] scaleTier, [2..3] shadeRate, [4..7] holdHalf
 
     // Per-arm telemetry histories
     MultiArray<float, JIT_ARM_COUNT>                 emaGpuMs{};
@@ -305,6 +307,52 @@ struct alignas(64) Regime {
         }
     }
 
+    // Phase 4: Mobile-Only GPU LMR Policy (0 bytes compiled into STOCKCUT_ARCH_DESKTOP!)
+    [[nodiscard]] constexpr u8 lmr_scale_tier() const noexcept {
+        if constexpr (arch::kEnableGpuLmr) return static_cast<u8>(lmrPacked & 3u);
+        return 0u;
+    }
+    [[nodiscard]] constexpr u8 lmr_shade_rate() const noexcept {
+        if constexpr (arch::kEnableTemporalReproj) return static_cast<u8>((lmrPacked >> 2u) & 3u);
+        return 0u;
+    }
+    [[nodiscard]] constexpr u8 lmr_hold_half() const noexcept {
+        return static_cast<u8>((lmrPacked >> 4u) & 15u);
+    }
+
+    inline void update_lmr_policy(float vsyncPeriodMs, float maxPoseVel) noexcept {
+#if defined(STOCKCUT_ARCH_MOBILE)
+        u8 scaleTier = static_cast<u8>(lmrPacked & 3u);
+        u8 shadeRate = static_cast<u8>((lmrPacked >> 2u) & 3u);
+        u8 holdHalf  = static_cast<u8>((lmrPacked >> 4u) & 15u);
+        if ((totalFrames & 1u) == 0u && holdHalf > 0u) --holdHalf;
+
+        const float g = (activeArm < JIT_ARM_COUNT && samples[activeArm] > 0u) ? emaGpuMs[activeArm] : 0.0f;
+        const bool overloaded = (activeArm < JIT_ARM_COUNT && samples[activeArm] >= 2u) &&
+                                (g > vsyncPeriodMs * 0.85f || driftTrigger != 0u);
+        if (overloaded) {
+            if (scaleTier < 2u) ++scaleTier;
+            if (shadeRate < 2u && (g > vsyncPeriodMs * 0.95f || driftTrigger != 0u)) ++shadeRate;
+            holdHalf = 15u;
+        }
+        if (maxPoseVel > 0.015f) {
+            if (scaleTier < 1u) scaleTier = 1u;
+            if (holdHalf < 4u) holdHalf = 4u;
+        }
+        if (!overloaded && holdHalf == 0u && activeArm < JIT_ARM_COUNT &&
+            samples[activeArm] >= 4u && g > 0.0f && g < vsyncPeriodMs * 0.55f &&
+            maxPoseVel <= 0.008f) {
+            if (shadeRate > 0u)      --shadeRate;
+            else if (scaleTier > 0u) --scaleTier;
+            holdHalf = 15u;
+        }
+        lmrPacked = static_cast<u8>((scaleTier & 3u) | ((shadeRate & 3u) << 2u) | ((holdHalf & 15u) << 4u));
+#else
+        (void)vsyncPeriodMs;
+        (void)maxPoseVel;
+#endif
+    }
+
     // Provide calibrated cost + P95 safety margin to Pacer!
     inline void predict_budget(u8 armId, float& outCpuMs, float& outGpuMs, float& outSafetyMs) const noexcept {
         if (armId < JIT_ARM_COUNT && samples[armId] > 0u) {
@@ -319,6 +367,8 @@ struct alignas(64) Regime {
         }
     }
 };
+static_assert(sizeof(Regime) == 128 && offsetof(Regime, lmrPacked) == 19u,
+              "Regime must stay 128 bytes with lmrPacked in offset-19 padding slot");
 
 // ============================================================================
 // 3. Jit<Sets, Ways>: Top-Level Self-Evaluating Continuous JIT Controller
@@ -417,6 +467,16 @@ struct alignas(64) Jit {
     [[nodiscard]] inline Regime* find_entry(Key sig) noexcept {
         auto* e = profiles.probe_direct(sig);
         return e ? &e->payload : nullptr;
+    }
+
+    inline void update_lmr_policy(Key sig, float vsyncPeriodMs, float maxPoseVel) noexcept {
+#if defined(STOCKCUT_ARCH_MOBILE)
+        if (auto* entry = profiles.probe_direct(sig)) {
+            entry->payload.update_lmr_policy(vsyncPeriodMs, maxPoseVel);
+        }
+#else
+        (void)sig; (void)vsyncPeriodMs; (void)maxPoseVel;
+#endif
     }
 };
 

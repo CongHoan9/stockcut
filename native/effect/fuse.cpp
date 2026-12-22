@@ -443,7 +443,7 @@ vec4 fx_smp_io(sampler2D s, vec2 uv, int o) {
     vec4 b2 = u_tape[o + 6]; // bar2
     vec4 l1 = u_tape[o + 7]; // line1
     vec4 l2 = u_tape[o + 8]; // line2
-    vec2 baseDim = vec2(1920.0, 1080.0);
+    vec2 baseDim = u_res / max(g0.w, 1e-5);
     vec4 baseCol = vec4(0.0, 0.0, 0.0, 1.0);
     if (g0.x > 0.0001) {
         vec2 suv = uv;
@@ -1023,16 +1023,18 @@ void Plan::compile_chain(
                 const u16 writtenVec4s = pack_invocation_to_tape(
                     inv, kOrd, width, height, paramTape.data() + (tapeVec4Used * 4u), availVec4s, fxArena
                 );
+                const auto& sc = fxReg.get_schema<false>(inv.schemaId);
                 if (writtenVec4s > 0u) {
                     tapeVec4Used += writtenVec4s;
                     cur->tapeVec4Count += writtenVec4s;
+                    const u16 stFlags = static_cast<u16>((inv.flags & 0x00FFu) |
+                        (static_cast<u16>(sc.freq_tier()) << Stage::kFreqTierShift));
                     stages[stageCount++] = Stage{
                         kOrd, 3u, relOff, writtenVec4s,
-                        inv.schemaId, inv.effectHash, inv.flags, inv.instanceSlot
+                        inv.schemaId, inv.effectHash, stFlags, inv.instanceSlot
                     };
                     cur->stageCount++;
                 }
-                const auto& sc = fxReg.get_schema<false>(inv.schemaId);
                 cur->pipelineKey = stage_key(256u + static_cast<u32>(inv.schemaId), 3u, 0u) ^
                                    splitmix64(static_cast<u64>(sc.sourceHash) ^ 0x4D554C5449504153ULL);
             } else {
@@ -1158,9 +1160,14 @@ void Plan::compile_chain(
         cur->tapeVec4Count += writtenVec4s;
         const u32 posInEpoch = cur->stageCount;
         const u16 stageSchemaId = (kOrd == KERNEL_ORD_EXTERNAL) ? inv.schemaId : 0u;
+        const u8 stageFreqTier = (kOrd == KERNEL_ORD_EXTERNAL && stageSchemaId != 0u)
+            ? fxReg.get_schema<false>(stageSchemaId).freq_tier()
+            : derive_freq_tier(alg, targetAbiStage);
+        const u16 stageFlags = static_cast<u16>((inv.flags & 0x00FFu) |
+            (static_cast<u16>(stageFreqTier) << Stage::kFreqTierShift));
         stages[stageCount++] = Stage{
             kOrd, targetAbiStage, relOff, writtenVec4s,
-            stageSchemaId, inv.effectHash, inv.flags, inv.instanceSlot
+            stageSchemaId, inv.effectHash, stageFlags, inv.instanceSlot
         };
         cur->abiStageMask |= static_cast<u8>(1u << targetAbiStage);
         cur->stageCount++;
@@ -2572,7 +2579,6 @@ constexpr u32 PARAM_TAPE_UBO_RING_DEPTH     = 16u;
 constexpr u32 PULL_LAYER_UBO_RING_DEPTH     = 8u;
 constexpr u32 AUDIO_FFT_UBO_RING_DEPTH      = 8u;
 constexpr u32 ITEM_BATCH_RING_DEPTH         = 8u;
-constexpr u32 TILE_QUAD_MAX_RECTS           = 256u;
 constexpr u32 MAX_ASYNC_COMPILE_JOBS        = 8u;
 constexpr u32 MAX_CACHED_STD_CHUNK_PROGRAMS = 64u;
 constexpr u32 MAX_CACHED_PULL_PROGRAMS      = 128u;
@@ -2686,8 +2692,9 @@ struct alignas(64) FuseGpu::Impl {
     Ring<GLuint, ITEM_BATCH_RING_DEPTH>     itemBatchVaoRing_{};
     Ring<GLuint, ITEM_BATCH_RING_DEPTH>     itemBatchVboRing_{};
 
-    GLuint tileQuadVao_    = 0u;
-    GLuint tileQuadVbo_    = 0u;
+    Ring<GLuint, 4> tileQuadVaoRing_{};
+    Ring<GLuint, 4> tileQuadVboRing_{};
+    bool            tileQuadRingInited_ = false;
     u64    lastTapeHash_   = 0ULL;
     u32    lastTapeVec4s_  = 0u;
     u64    lastPullHash_   = 0ULL;
@@ -2875,8 +2882,8 @@ struct alignas(64) FuseGpu::Impl {
         itemQuadLocs_[slot] = ItemQuadProgramLocs{ {
             glGetUniformLocation(prog, "u_quadRect"),
             glGetUniformLocation(prog, "u_quadXform"),
-            glGetUniformLocation(prog, "u_invResZ"),
-            glGetUniformLocation(prog, "u_gridN")
+            glGetUniformLocation(prog, "u_vp"),
+            glGetUniformLocation(prog, "u_gridZ")
         } };
         pd.auxSlot = static_cast<u16>(slot);
         pd.flags   = static_cast<u16>(1u | 4u | 8u);
@@ -2905,7 +2912,7 @@ struct alignas(64) FuseGpu::Impl {
         const u32 slot = (itemBatchLocCount_ < MAX_CACHED_ITEM_BATCH_PROGRAMS)
             ? (itemBatchLocCount_++)
             : (MAX_CACHED_ITEM_BATCH_PROGRAMS - 1u);
-        itemBatchLocs_[slot] = glGetUniformLocation(prog, "u_invRes");
+        itemBatchLocs_[slot] = glGetUniformLocation(prog, "u_vp");
         return PipeData{
             prog,
             static_cast<i16>(locRes),
@@ -2963,8 +2970,8 @@ struct alignas(64) FuseGpu::Impl {
         audioFftUboRing_.reset();
         itemBatchVaoRing_.reset();
         itemBatchVboRing_.reset();
-        tileQuadVao_ = 0u;
-        tileQuadVbo_ = 0u;
+        tileQuadVaoRing_.reset();
+        tileQuadVboRing_.reset();
         lastTapeHash_ = 0ULL;
         lastTapeVec4s_ = 0u;
         lastPullHash_ = 0ULL;
@@ -3337,6 +3344,49 @@ struct alignas(64) FuseGpu::Impl {
         }
     }
 
+    inline void ensure_tile_quad_ring() noexcept {
+        if (tileQuadRingInited_) [[likely]] return;
+        tileQuadRingInited_ = true;
+        glGenVertexArrays(4, tileQuadVaoRing_.data());
+        glGenBuffers(4, tileQuadVboRing_.data());
+        for (u32 i = 0u; i < 4u; ++i) {
+            glBindVertexArray(tileQuadVaoRing_[i]);
+            glBindBuffer(GL_ARRAY_BUFFER, tileQuadVboRing_[i]);
+            glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(TILE_QUAD_MAX_RECTS * 16u), nullptr, GL_STREAM_DRAW);
+            glEnableVertexAttribArray(0);
+            glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 16, reinterpret_cast<const void*>(0));
+            glVertexAttribDivisor(0, 1);
+        }
+        glBindVertexArray(0);
+    }
+
+    inline void submit_tile_quad_rects(render::StateManager& gpuState, const float* tileUvRects4, u32 rectCount) noexcept {
+        ensure_tile_quad_ring();
+        tileQuadVaoRing_.advance();
+        tileQuadVboRing_.advance();
+        gpuState.bind_vao(tileQuadVaoRing_.current());
+        glBindBuffer(GL_ARRAY_BUFFER, tileQuadVboRing_.current());
+        glBufferSubData(GL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(rectCount * 16u), tileUvRects4);
+        glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, static_cast<GLsizei>(rectCount));
+    }
+
+    bool draw_tile_program(
+        render::StateManager& gpuState,
+        GLuint prog,
+        GLuint inTex,
+        const float* tileUvRects4,
+        u32 rectCount
+    ) noexcept {
+        assert(fusionInited_);
+        if (prog == 0u || !tileUvRects4 || rectCount == 0u || rectCount > TILE_QUAD_MAX_RECTS) {
+            return false;
+        }
+        gpuState.use_program(prog);
+        gpuState.bind_texture<0>(inTex);
+        submit_tile_quad_rects(gpuState, tileUvRects4, rectCount);
+        return true;
+    }
+
     bool run_tile_quads(
         render::StateManager& gpuState,
         const Plan& plan,
@@ -3363,18 +3413,6 @@ struct alignas(64) FuseGpu::Impl {
             entry = tt.write(tileKey, build_standard_pipe_data(gpuState, prog));
         }
 
-        if (tileQuadVao_ == 0u) [[unlikely]] {
-            glGenVertexArrays(1, &tileQuadVao_);
-            glGenBuffers(1, &tileQuadVbo_);
-            glBindVertexArray(tileQuadVao_);
-            glBindBuffer(GL_ARRAY_BUFFER, tileQuadVbo_);
-            glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(TILE_QUAD_MAX_RECTS * 16u), nullptr, GL_STREAM_DRAW);
-            glEnableVertexAttribArray(0);
-            glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 16, reinterpret_cast<const void*>(0));
-            glVertexAttribDivisor(0, 1);
-            glBindVertexArray(0);
-        }
-
         if (epoch.tapeVec4Count > 0u) {
             upload_effect_tape_ubo(gpuState, plan.paramTape.data() + (epoch.tapeVec4Begin * 4u), epoch.tapeVec4Count);
         }
@@ -3392,11 +3430,7 @@ struct alignas(64) FuseGpu::Impl {
             gpuState.bind_texture<4>(noiseAtlasTex_);
         }
 
-        gpuState.bind_vao(tileQuadVao_);
-        glBindBuffer(GL_ARRAY_BUFFER, tileQuadVbo_);
-        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(TILE_QUAD_MAX_RECTS * 16u), nullptr, GL_STREAM_DRAW);
-        glBufferSubData(GL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(rectCount * 16u), tileUvRects4);
-        glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, static_cast<GLsizei>(rectCount));
+        submit_tile_quad_rects(gpuState, tileUvRects4, rectCount);
         return true;
     }
 
@@ -3442,10 +3476,15 @@ struct alignas(64) FuseGpu::Impl {
 
         assert(pd.auxSlot < MAX_CACHED_ITEM_QUAD_PROGRAMS);
         const ItemQuadProgramLocs& locs = itemQuadLocs_[pd.auxSlot];
-        if (locs[0] >= 0) glUniform4f(locs[0], quadX, quadY, quadW, quadH);
-        if (locs[1] >= 0) glUniform4f(locs[1], pivotX, pivotY, rotRad, padPx);
-        if (locs[2] >= 0) glUniform3f(locs[2], invTargetW2, negInvTargetH2, ndcZ);
-        if (locs[3] >= 0) glUniform1i(locs[3], static_cast<GLint>(gridN));
+        const float invW = 0.5f * invTargetW2;
+        const float invH = 0.5f * __builtin_fabsf(negInvTargetH2);
+        const float fW   = (invW > 0.0f) ? (1.0f / invW) : 1.0f;
+        const float fH   = (invH > 0.0f) ? (1.0f / invH) : 1.0f;
+        const float invMinDim = 1.0f / max(1.0f, min(fW, fH));
+        if (locs[0] >= 0) glUniform4f(locs[0], quadX * invW, quadY * invH, quadW * invW, quadH * invH);
+        if (locs[1] >= 0) glUniform4f(locs[1], pivotX * invW, pivotY * invH, rotRad, padPx * invMinDim);
+        if (locs[2] >= 0) glUniform4f(locs[2], fW, fH, invTargetW2, negInvTargetH2);
+        if (locs[3] >= 0) glUniform2f(locs[3], static_cast<float>(gridN), ndcZ);
 
         if (noiseAtlasTex_ != 0u) {
             gpuState.bind_texture<4>(noiseAtlasTex_);
@@ -3499,12 +3538,14 @@ struct alignas(64) FuseGpu::Impl {
 
         if (pd.lastResW != static_cast<u16>(viewportW) || pd.lastResH != static_cast<u16>(viewportH)) {
             assert(pd.auxSlot < MAX_CACHED_ITEM_BATCH_PROGRAMS);
-            const ItemBatchProgramLocs locInvRes = itemBatchLocs_[pd.auxSlot];
+            const ItemBatchProgramLocs locVp = itemBatchLocs_[pd.auxSlot];
+            const float fW = static_cast<float>(viewportW);
+            const float fH = static_cast<float>(viewportH);
             if (pd.locRes >= 0) {
-                glUniform2f(pd.locRes, static_cast<float>(viewportW), static_cast<float>(viewportH));
+                glUniform2f(pd.locRes, fW, fH);
             }
-            if (locInvRes >= 0) {
-                glUniform2f(locInvRes, 2.0f / static_cast<float>(viewportW), -2.0f / static_cast<float>(viewportH));
+            if (locVp >= 0) {
+                glUniform4f(locVp, fW, fH, 2.0f / fW, -2.0f / fH);
             }
             pd.lastResW = static_cast<u16>(viewportW);
             pd.lastResH = static_cast<u16>(viewportH);
@@ -3839,6 +3880,15 @@ bool FuseGpu::run_tile_quads(
     u32 rectCount
 ) noexcept {
     return ensure_impl().run_tile_quads(gpuState, plan, epoch, inTex, tileUvRects4, rectCount);
+}
+bool FuseGpu::draw_tile_program(
+    render::StateManager& gpuState,
+    GLuint prog,
+    GLuint inTex,
+    const float* tileUvRects4,
+    u32 rectCount
+) noexcept {
+    return ensure_impl().draw_tile_program(gpuState, prog, inTex, tileUvRects4, rectCount);
 }
 bool FuseGpu::run_item_quad(
     render::StateManager& gpuState,

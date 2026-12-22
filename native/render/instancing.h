@@ -3,16 +3,17 @@
 // HARDWARE INSTANCED QUAD RENDERING (SINGLE 32B HALF-CACHELINE CONTRACT, 0 FALLBACK)
 // ----------------------------------------------------------------------------
 // Zero-Fallback Unified 32-byte Packet (2 quads per L1 cacheline, 1 VS, 1 VAO ring):
-//   - i16[4] rect   : 1/4 px [-8192..+8191.75] (8K UHD) OR bit30=1 -> 2px [-65536..+65534] (64K zoom)
+//   - i16[4] rect   : Normalized [0..1]^2 Biased Q0.15 (x,y in [-0.5..+1.5), w,h in [0..+2.0)) OR bit30=1 -> Signed Q3.12 [-8..+8)
 //   - u16[4] uv     : UNORM16 [0..1] OR bit31=1 -> [-8..+8] signed-biased tiled UV
-//   - i16[2] pivot  : same posScale as rect (bit30)
-//   - float  rotRad : exact IEEE-754 float32 rotation (0 CPU trig, bit-exact GPU cos/sin)
+//   - i16[2] pivot  : same normalized range as rect (bit30)
+//   - float  rotRad : exact IEEE-754 float32 rotation (0 CPU trig, bit-exact GPU isotropic cos/sin)
 //   - u32 colorPacked : RGBA8 (or mode==2: 15-bit hole | 1-bit circle | 8-bit alpha)
-//   - u32 packedMeta  : mode[0..2] | tier[3..5] | slice[6..16] | zRank[17..29] | scale2x[30] | uvWide8[31]
+//   - u32 packedMeta  : mode[0..2] | tier[3..5] | slice[6..16] | zRank[17..29] | wideNorm[30] | uvWide8[31]
 // ============================================================================
 #pragma once
 
 #include "types.h"
+#include "arch.h"
 #include "ds.h"
 #include "concepts.h"
 #include "calc.h"
@@ -35,52 +36,41 @@ namespace render {
 
 constexpr u32 MAX_INSTANCED_QUADS = 4096;
 constexpr u32 INSTANCE_RING_DEPTH = 8;
-constexpr float QUAD_COMPACT_MAX_COORD = 8190.0f;
-constexpr u32 QUAD_META_COORD_2X_BIT = 1u << 30u; // bit30: 2.0 px step => [-65536..+65534] px (64K zoom)
-constexpr u32 QUAD_META_UV_WIDE8_BIT = 1u << 31u; // bit31: [-8..+8] UV range via (u * 16.0 - 8.0)
+constexpr u32 QUAD_META_WIDE_NORM_BIT = 1u << 30u; // bit30: 0=Biased Q0.15 [-0.5..1.5)/[0..2.0), 1=Signed Q3.12 [-8..+8)
+constexpr u32 QUAD_META_UV_WIDE8_BIT  = 1u << 31u; // bit31: [-8..+8] UV range via (u * 16.0 - 8.0)
 
 // ============================================================================
-// 1. Quad (EXACT 32B = 1/2 L1 CACHELINE, 0 FALLBACK STRUCTS!)
+// 1. Quad (EXACT 32B = 1/2 L1 CACHELINE, RESOLUTION-INDEPENDENT [0..1]^2!)
 // ============================================================================
 struct alignas(32) Quad {
-    i16   rect[4];      // Offset  0.. 7: [x, y, w, h] quantized (1/4 px or 2 px)
+    i16   rect[4];      // Offset  0.. 7: [x_n, y_n, w_n, h_n] quantized (Biased Q0.15 or Signed Q3.12)
     u16   uv[4];        // Offset  8..15: [u0, v0, u1, v1] (unorm16 [0..1] or [-8..+8])
-    i16   pivot[2];     // Offset 16..19: [pivotX, pivotY] quantized
+    i16   pivot[2];     // Offset 16..19: [pivotX_n, pivotY_n] quantized
     float rotRad;       // Offset 20..23: exact IEEE-754 float32 rotation
     u32   colorPacked;  // Offset 24..27: RGBA8 (or mode==2 mask metadata)
-    u32   packedMeta;   // Offset 28..31: mode[0..2]|tier[3..5]|slice[6..16]|zRank[17..29]|scale2x[30]|uvWide8[31]
+    u32   packedMeta;   // Offset 28..31: mode[0..2]|tier[3..5]|slice[6..16]|zRank[17..29]|wideNorm[30]|uvWide8[31]
 
     static constexpr u32 pack_meta(
         u32 mode, u32 texTier, u32 texSlice, u32 zRank,
-        bool coord2x = false, bool uvWide8 = false
+        bool wideNorm = false, bool uvWide8 = false
     ) noexcept {
         return (mode & 7u) |
                ((texTier & 7u) << 3u) |
                ((texSlice & 2047u) << 6u) |
                ((zRank & 8191u) << 17u) |
-               (coord2x ? QUAD_META_COORD_2X_BIT : 0u) |
+               (wideNorm ? QUAD_META_WIDE_NORM_BIT : 0u) |
                (uvWide8 ? QUAD_META_UV_WIDE8_BIT : 0u);
     }
 
-    [[nodiscard]] [[gnu::always_inline]] static inline bool needs_coord_2x(
-        float x, float y, float w, float h, float pivotX, float pivotY
+    [[nodiscard]] [[gnu::always_inline]] static inline bool needs_wide_norm(
+        float xn, float yn, float wn, float hn, float pxn, float pyn
     ) noexcept {
-#if defined(__wasm_simd128__)
-        const v128_t vMax  = wasm_f32x4_splat(QUAD_COMPACT_MAX_COORD);
-        const v128_t vRect = wasm_f32x4_make(x, y, w, h);
-        const v128_t vPiv  = wasm_f32x4_make(pivotX, pivotY, 0.0f, 0.0f);
-        const v128_t ok    = wasm_v128_and(
-            wasm_f32x4_le(wasm_f32x4_abs(vRect), vMax),
-            wasm_f32x4_le(wasm_f32x4_abs(vPiv), vMax));
-        return !wasm_i32x4_all_true(ok);
-#else
-        return (__builtin_fabsf(x) > QUAD_COMPACT_MAX_COORD) |
-               (__builtin_fabsf(y) > QUAD_COMPACT_MAX_COORD) |
-               (__builtin_fabsf(w) > QUAD_COMPACT_MAX_COORD) |
-               (__builtin_fabsf(h) > QUAD_COMPACT_MAX_COORD) |
-               (__builtin_fabsf(pivotX) > QUAD_COMPACT_MAX_COORD) |
-               (__builtin_fabsf(pivotY) > QUAD_COMPACT_MAX_COORD);
-#endif
+        return (xn  < -0.5f) | (xn  > 1.49995f) |
+               (yn  < -0.5f) | (yn  > 1.49995f) |
+               (wn  <  0.0f) | (wn  > 1.99995f) |
+               (hn  <  0.0f) | (hn  > 1.99995f) |
+               (pxn < -0.5f) | (pxn > 1.49995f) |
+               (pyn < -0.5f) | (pyn > 1.49995f);
     }
 
     [[nodiscard]] [[gnu::always_inline]] static inline bool needs_uv_wide(
@@ -98,21 +88,29 @@ struct alignas(32) Quad {
 #endif
     }
 
-    // Zero-shuffle SIMD128 packer straight from aligned SoA Vec4f planes (r4, xf, c4) with unit Y-flip UV (0,1,1,0)
+    // Zero-shuffle SIMD128 packer straight from aligned SoA Vec4f planes into normalized [0..1]^2 Biased Q0.15 / Q3.12
     [[gnu::always_inline]] inline void pack_unit_flip_v4(
-        const Vec4f& r4, const Vec4f& xf, const Vec4f& c4, u32 baseMeta
+        const Vec4f& r4, const Vec4f& xf, const Vec4f& c4,
+        float invW, float invH, u32 baseMeta
     ) noexcept {
 #if defined(__wasm_simd128__)
-        const v128_t vRect = wasm_v128_load(&r4);
+        const v128_t vInvR = wasm_f32x4_make(invW, invH, invW, invH);
+        const v128_t vInvP = wasm_f32x4_make(invW, invH, 0.0f, 0.0f);
+        const v128_t vRN   = wasm_f32x4_mul(wasm_v128_load(&r4), vInvR);
         const v128_t vXf   = wasm_v128_load(&xf);
-        const v128_t vPiv  = wasm_i32x4_shuffle(vXf, wasm_f32x4_const_splat(0.0f), 0, 1, 4, 5);
-        const v128_t vMax  = wasm_f32x4_splat(QUAD_COMPACT_MAX_COORD);
-        const bool widePos = !wasm_i32x4_all_true(wasm_v128_and(
-            wasm_f32x4_le(wasm_f32x4_abs(vRect), vMax),
-            wasm_f32x4_le(wasm_f32x4_abs(vPiv), vMax)));
-        const v128_t vScale = wasm_f32x4_splat(widePos ? 0.5f : 4.0f);
-        const v128_t viRect = wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_nearest(wasm_f32x4_mul(vRect, vScale)));
-        const v128_t viPiv  = wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_nearest(wasm_f32x4_mul(vPiv, vScale)));
+        const v128_t vPN   = wasm_f32x4_mul(wasm_i32x4_shuffle(vXf, wasm_f32x4_const_splat(0.0f), 0, 1, 4, 5), vInvP);
+        const v128_t vRMin = wasm_f32x4_const(-0.5f, -0.5f, 0.0f, 0.0f);
+        const v128_t vRMax = wasm_f32x4_const(1.49995f, 1.49995f, 1.99995f, 1.99995f);
+        const v128_t vPMin = wasm_f32x4_const(-0.5f, -0.5f, -0.5f, -0.5f);
+        const v128_t vPMax = wasm_f32x4_const(1.49995f, 1.49995f, 1.49995f, 1.49995f);
+        const v128_t okR   = wasm_v128_and(wasm_f32x4_ge(vRN, vRMin), wasm_f32x4_le(vRN, vRMax));
+        const v128_t okP   = wasm_v128_and(wasm_f32x4_ge(vPN, vPMin), wasm_f32x4_le(vPN, vPMax));
+        const bool widePos = !wasm_i32x4_all_true(wasm_v128_and(okR, okP));
+        const v128_t vRBias = widePos ? wasm_f32x4_const_splat(0.0f) : wasm_f32x4_const(0.5f, 0.5f, 1.0f, 1.0f);
+        const v128_t vPBias = widePos ? wasm_f32x4_const_splat(0.0f) : wasm_f32x4_const(0.5f, 0.5f, 0.0f, 0.0f);
+        const v128_t vScale = wasm_f32x4_splat(widePos ? 4096.0f : 32768.0f);
+        const v128_t viRect = wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_nearest(wasm_f32x4_mul(wasm_f32x4_sub(vRN, vRBias), vScale)));
+        const v128_t viPiv  = wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_nearest(wasm_f32x4_mul(wasm_f32x4_sub(vPN, vPBias), vScale)));
         const v128_t v16    = wasm_i16x8_narrow_i32x4(viRect, viPiv);
         wasm_v128_store64_lane(rect, v16, 0);
         wasm_v128_store32_lane(pivot, v16, 2);
@@ -131,51 +129,61 @@ struct alignas(32) Quad {
             const v128_t c8   = wasm_u8x16_narrow_i16x8(c16, c16);
             colorPacked = static_cast<u32>(wasm_i32x4_extract_lane(c8, 0));
         }
-        packedMeta = baseMeta | (widePos ? QUAD_META_COORD_2X_BIT : 0u);
+        packedMeta = baseMeta | (widePos ? QUAD_META_WIDE_NORM_BIT : 0u);
 #else
-        const bool widePos = needs_coord_2x(r4.x, r4.y, r4.z, r4.w, xf.x, xf.y);
-        const float mul = widePos ? 0.5f : 4.0f;
-        pack_rect_scaled(r4.x, r4.y, r4.z, r4.w, mul, rect);
+        const float xn = r4.x * invW, yn = r4.y * invH, wn = r4.z * invW, hn = r4.w * invH;
+        const float pxn = xf.x * invW, pyn = xf.y * invH;
+        const bool widePos = needs_wide_norm(xn, yn, wn, hn, pxn, pyn);
+        pack_rect_norm(xn, yn, wn, hn, widePos, rect);
         uv[0] = 0u; uv[1] = 0u; uv[2] = 65535u; uv[3] = 65535u;
-        pivot[0] = pack_i16_sat(xf.x * mul);
-        pivot[1] = pack_i16_sat(xf.y * mul);
+        pack_pivot_norm(pxn, pyn, widePos, pivot);
         rotRad = xf.z;
         colorPacked = pack_rgba8(c4.x, c4.y, c4.z, c4.w);
-        packedMeta = baseMeta | (widePos ? QUAD_META_COORD_2X_BIT : 0u);
+        packedMeta = baseMeta | (widePos ? QUAD_META_WIDE_NORM_BIT : 0u);
 #endif
     }
 
-    // In-place 12B SIMD128 delta patch for QFLAG_PURE_BOX quads (preserves UV, rotRad, color, texTier, texSlice, mode!)
-    [[gnu::always_inline]] inline void patch_rect_pivot_v4(const Vec4f& r4, const Vec4f& xf) noexcept {
+    // In-place 12B SIMD128 delta patch for QFLAG_PURE_BOX quads (normalized [0..1]^2, preserves UV/rotRad/color/meta!)
+    // Deep-zoom >8x quads bypass PATCH_DIRECT at renderer.cpp so UV is never double-clipped across frames.
+    [[gnu::always_inline]] inline void patch_rect_pivot_v4(
+        const Vec4f& r4, const Vec4f& xf, float invW, float invH
+    ) noexcept {
 #if defined(__wasm_simd128__)
-        const v128_t vRect = wasm_v128_load(&r4);
+        const v128_t vInvR = wasm_f32x4_make(invW, invH, invW, invH);
+        const v128_t vInvP = wasm_f32x4_make(invW, invH, 0.0f, 0.0f);
+        const v128_t vRN   = wasm_f32x4_mul(wasm_v128_load(&r4), vInvR);
         const v128_t vXf   = wasm_v128_load(&xf);
-        const v128_t vPiv  = wasm_i32x4_shuffle(vXf, wasm_f32x4_const_splat(0.0f), 0, 1, 4, 5);
-        const v128_t vMax  = wasm_f32x4_splat(QUAD_COMPACT_MAX_COORD);
-        const bool widePos = !wasm_i32x4_all_true(wasm_v128_and(
-            wasm_f32x4_le(wasm_f32x4_abs(vRect), vMax),
-            wasm_f32x4_le(wasm_f32x4_abs(vPiv), vMax)));
-        const v128_t vScale = wasm_f32x4_splat(widePos ? 0.5f : 4.0f);
-        const v128_t viRect = wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_nearest(wasm_f32x4_mul(vRect, vScale)));
-        const v128_t viPiv  = wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_nearest(wasm_f32x4_mul(vPiv, vScale)));
+        const v128_t vPN   = wasm_f32x4_mul(wasm_i32x4_shuffle(vXf, wasm_f32x4_const_splat(0.0f), 0, 1, 4, 5), vInvP);
+        const v128_t vRMin = wasm_f32x4_const(-0.5f, -0.5f, 0.0f, 0.0f);
+        const v128_t vRMax = wasm_f32x4_const(1.49995f, 1.49995f, 1.99995f, 1.99995f);
+        const v128_t vPMin = wasm_f32x4_const(-0.5f, -0.5f, -0.5f, -0.5f);
+        const v128_t vPMax = wasm_f32x4_const(1.49995f, 1.49995f, 1.49995f, 1.49995f);
+        const v128_t okR   = wasm_v128_and(wasm_f32x4_ge(vRN, vRMin), wasm_f32x4_le(vRN, vRMax));
+        const v128_t okP   = wasm_v128_and(wasm_f32x4_ge(vPN, vPMin), wasm_f32x4_le(vPN, vPMax));
+        const bool widePos = !wasm_i32x4_all_true(wasm_v128_and(okR, okP));
+        const v128_t vRBias = widePos ? wasm_f32x4_const_splat(0.0f) : wasm_f32x4_const(0.5f, 0.5f, 1.0f, 1.0f);
+        const v128_t vPBias = widePos ? wasm_f32x4_const_splat(0.0f) : wasm_f32x4_const(0.5f, 0.5f, 0.0f, 0.0f);
+        const v128_t vScale = wasm_f32x4_splat(widePos ? 4096.0f : 32768.0f);
+        const v128_t viRect = wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_nearest(wasm_f32x4_mul(wasm_f32x4_sub(vRN, vRBias), vScale)));
+        const v128_t viPiv  = wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_nearest(wasm_f32x4_mul(wasm_f32x4_sub(vPN, vPBias), vScale)));
         const v128_t v16    = wasm_i16x8_narrow_i32x4(viRect, viPiv);
         wasm_v128_store64_lane(rect, v16, 0);
         wasm_v128_store32_lane(pivot, v16, 2);
 #else
-        const bool widePos = needs_coord_2x(r4.x, r4.y, r4.z, r4.w, xf.x, xf.y);
-        const float mul = widePos ? 0.5f : 4.0f;
-        pack_rect_scaled(r4.x, r4.y, r4.z, r4.w, mul, rect);
-        pivot[0] = pack_i16_sat(xf.x * mul);
-        pivot[1] = pack_i16_sat(xf.y * mul);
+        const float xn = r4.x * invW, yn = r4.y * invH, wn = r4.z * invW, hn = r4.w * invH;
+        const float pxn = xf.x * invW, pyn = xf.y * invH;
+        const bool widePos = needs_wide_norm(xn, yn, wn, hn, pxn, pyn);
+        pack_rect_norm(xn, yn, wn, hn, widePos, rect);
+        pack_pivot_norm(pxn, pyn, widePos, pivot);
 #endif
-        packedMeta = (packedMeta & ~QUAD_META_COORD_2X_BIT) | (widePos ? QUAD_META_COORD_2X_BIT : 0u);
+        packedMeta = (packedMeta & ~QUAD_META_WIDE_NORM_BIT) | (widePos ? QUAD_META_WIDE_NORM_BIT : 0u);
     }
 
     // In-place SIMD128 delta patch for geometry + rotation + color (preserves UV, texTier, texSlice, mode!)
     [[gnu::always_inline]] inline void patch_geom_color_v4(
-        const Vec4f& r4, const Vec4f& xf, const Vec4f& c4
+        const Vec4f& r4, const Vec4f& xf, const Vec4f& c4, float invW, float invH
     ) noexcept {
-        patch_rect_pivot_v4(r4, xf);
+        patch_rect_pivot_v4(r4, xf, invW, invH);
         rotRad = xf.z;
 #if defined(__wasm_simd128__)
         const v128_t vCol = wasm_v128_load(&c4);
@@ -197,20 +205,33 @@ struct alignas(32) Quad {
         return static_cast<i16>(fast_roundf_hw(c));
     }
 
-    [[gnu::always_inline]] static inline void pack_rect_scaled(
-        float x, float y, float w, float h, float mul, i16 out[4]
+    [[gnu::always_inline]] static inline void pack_rect_norm(
+        float xn, float yn, float wn, float hn, bool wideNorm, i16 out[4]
     ) noexcept {
+        const float mul  = wideNorm ? 4096.0f : 32768.0f;
+        const float bPos = wideNorm ? 0.0f : 0.5f;
+        const float bDim = wideNorm ? 0.0f : 1.0f;
 #if defined(__wasm_simd128__)
-        const v128_t vf = wasm_f32x4_mul(wasm_f32x4_make(x, y, w, h), wasm_f32x4_splat(mul));
-        const v128_t vi = wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_nearest(vf));
-        const v128_t v16 = wasm_i16x8_narrow_i32x4(vi, vi);
+        const v128_t vSub = wasm_f32x4_sub(wasm_f32x4_make(xn, yn, wn, hn), wasm_f32x4_make(bPos, bPos, bDim, bDim));
+        const v128_t vf   = wasm_f32x4_mul(vSub, wasm_f32x4_splat(mul));
+        const v128_t vi   = wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_nearest(vf));
+        const v128_t v16  = wasm_i16x8_narrow_i32x4(vi, vi);
         wasm_v128_store64_lane(out, v16, 0);
 #else
-        out[0] = pack_i16_sat(x * mul);
-        out[1] = pack_i16_sat(y * mul);
-        out[2] = pack_i16_sat(w * mul);
-        out[3] = pack_i16_sat(h * mul);
+        out[0] = pack_i16_sat((xn - bPos) * mul);
+        out[1] = pack_i16_sat((yn - bPos) * mul);
+        out[2] = pack_i16_sat((wn - bDim) * mul);
+        out[3] = pack_i16_sat((hn - bDim) * mul);
 #endif
+    }
+
+    [[gnu::always_inline]] static inline void pack_pivot_norm(
+        float pxn, float pyn, bool wideNorm, i16 out[2]
+    ) noexcept {
+        const float mul  = wideNorm ? 4096.0f : 32768.0f;
+        const float bPos = wideNorm ? 0.0f : 0.5f;
+        out[0] = pack_i16_sat((pxn - bPos) * mul);
+        out[1] = pack_i16_sat((pyn - bPos) * mul);
     }
 
     [[gnu::always_inline]] static inline void pack_uv_u16(
@@ -266,14 +287,14 @@ static_assert(law::Packet<Quad> &&
               offsetof(Quad, packedMeta) == 28u,
               "Quad must be a 32-byte Packet (1/2 L1 cacheline)");
 
-// Single Unified Vertex Shader ES 3.00 (covers 1/4px 8K UHD, 2px 64K zoom, [0..1] & [-8..+8] UV — ZERO fallback!)
+// Single Unified Resolution-Independent [0..1]^2 Vertex Shader ES 3.00 (Biased Q0.15 / Signed Q3.12 + Isotropic Rotation!)
 inline constexpr const char* kInstancedQuadVS = R"(#version 300 es
-layout(location = 0) in vec4 a_inst_rect;        // x, y, w, h (1/4 px or 2 px)
+layout(location = 0) in vec4 a_inst_rect;        // [x_n, y_n, w_n, h_n] Biased Q0.15 or Signed Q3.12
 layout(location = 1) in vec4 a_inst_uv;          // u0, v0, u1, v1 (HW unorm16)
-layout(location = 2) in vec2 a_inst_pivot;       // pivotX, pivotY
-layout(location = 3) in float a_inst_rot;        // exact float32 rotation (0 CPU trig, bit-exact GPU cos/sin!)
+layout(location = 2) in vec2 a_inst_pivot;       // [pivotX_n, pivotY_n]
+layout(location = 3) in float a_inst_rot;        // exact float32 rotation (0 CPU trig, bit-exact GPU isotropic cos/sin!)
 layout(location = 4) in uvec2 a_inst_color_meta; // (colorPacked, packedMeta)
-uniform vec2 u_invRes;                           // (2.0 / W, -2.0 / H)
+uniform vec4 u_vp;                               // (vpW, vpH, 2.0 / vpW, +/-2.0 / vpH)
 uniform float u_invMaxZ;                         // 1.98 / float(maxZ + 2), or 0.0 when Early-Z disabled
 
 out vec2 v_uv;
@@ -294,8 +315,15 @@ void main() {
     v_texSlice = int((meta >> 6u) & 2047u);
     int zRank  = int((meta >> 17u) & 8191u);
 
-    const float kHalfTex[5] = float[5](0.5 / 512.0, 0.5 / 1024.0, 0.5 / 2048.0, 0.5 / 4096.0, 0.0);
-    vec2 rawUv = mix(a_inst_uv.xy, a_inst_uv.zw, unitPos);
+)"
+#if defined(STOCKCUT_ARCH_MOBILE)
+R"(    const float kHalfTex[5] = float[5](0.5 / 256.0, 0.5 / 512.0, 0.5 / 1024.0, 0.5 / 2048.0, 0.0);
+)"
+#else
+R"(    const float kHalfTex[5] = float[5](0.5 / 512.0, 0.5 / 1024.0, 0.5 / 2048.0, 0.5 / 4096.0, 0.0);
+)"
+#endif
+R"(    vec2 rawUv = mix(a_inst_uv.xy, a_inst_uv.zw, unitPos);
     if ((meta & 0x80000000u) != 0u) {
         rawUv = rawUv * 16.0 - 8.0;
     }
@@ -313,13 +341,21 @@ void main() {
         float((cp >> 24u) & 0xFFu) * (1.0 / 255.0)
     );
 
-    float posScale = ((meta & 0x40000000u) != 0u) ? 2.0 : 0.25;
-    vec2 pivot = a_inst_pivot * posScale;
-    vec2 localPos = (a_inst_rect.xy + unitPos * a_inst_rect.zw) * posScale - pivot;
+    bool widePos = (meta & 0x40000000u) != 0u;
+    vec4 rN = widePos
+        ? (a_inst_rect * (1.0 / 4096.0))
+        : (a_inst_rect * (1.0 / 32768.0) + vec4(0.5, 0.5, 1.0, 1.0));
+    vec2 pivN = widePos
+        ? (a_inst_pivot * (1.0 / 4096.0))
+        : (a_inst_pivot * (1.0 / 32768.0) + vec2(0.5, 0.5));
+    vec2 posN    = rN.xy + unitPos * rN.zw;
+    vec2 pivPx   = pivN * u_vp.xy;
+    vec2 localPx = (posN - pivN) * u_vp.xy;
     float c = cos(a_inst_rot);
     float s = sin(a_inst_rot);
-    vec2 worldPos = vec2(localPos.x * c - localPos.y * s, localPos.x * s + localPos.y * c) + pivot;
-    vec2 clip = worldPos * u_invRes + vec2(-1.0, 1.0);
+    vec2 worldPx = vec2(localPx.x * c - localPx.y * s, localPx.x * s + localPx.y * c) + pivPx;
+    float yBias = (u_vp.w > 0.0) ? -1.0 : 1.0;
+    vec2 clip = vec2(worldPx.x * u_vp.z - 1.0, worldPx.y * u_vp.w + yBias);
     float ndcZ = (u_invMaxZ > 0.0) ? (0.995 - float(zRank + 1) * u_invMaxZ) : 0.0;
     gl_Position = vec4(clip, ndcZ, 1.0);
 }
@@ -416,41 +452,72 @@ public:
     [[nodiscard]] GLuint current_vbo() const noexcept { return vboRing_.current(); }
     [[nodiscard]] Quad* staging_data() noexcept { return stagingBuffer_.data(); }
 
-    // Unified 100% single-path packer (0 overflow fallback; returns false ONLY if batch is full!)
+    // Unified 100% single-path normalized [0..1]^2 packer (0 overflow fallback; returns false ONLY if batch is full!)
     inline bool push_quad(
         float x, float y, float w, float h,
         float pivotX, float pivotY, float rotRad,
         float r, float g, float b, float a,
         u32 texTier, u32 texSlice, u32 mode, u32 bgPacked,
         float uv0, float v0, float uv1, float v1,
-        u32 zRank = 0u
+        u32 zRank = 0u,
+        float invW = 1.0f, float invH = 1.0f
     ) noexcept {
         (void)bgPacked;
         if (instanceCount_ >= MaxQuads) [[unlikely]] return false;
         retainedCount_ = 0u;
-        const bool widePos = Quad::needs_coord_2x(x, y, w, h, pivotX, pivotY);
+        float xn  = x * invW;
+        float yn  = y * invH;
+        float wn  = w * invW;
+        float hn  = h * invH;
+        float pxn = pivotX * invW;
+        float pyn = pivotY * invH;
+        // Axis-aligned deep zoom (>8x): CPU frustum clip back to [0..1] + linear UV interp -> Mode 0 (0.0586 px @ 1080p!)
+        if (rotRad == 0.0f && wn > 1e-6f && hn > 1e-6f &&
+            ((__builtin_fabsf(xn) > 7.99f) | (__builtin_fabsf(yn) > 7.99f) |
+             (wn > 7.99f) | (hn > 7.99f))) [[unlikely]] {
+            const float x1 = xn + wn;
+            const float y1 = yn + hn;
+            const float cx0 = max(0.0f, xn), cy0 = max(0.0f, yn);
+            const float cx1 = min(1.0f, x1), cy1 = min(1.0f, y1);
+            if (cx1 <= cx0 || cy1 <= cy0) return true;
+            const float tx0 = (cx0 - xn) / wn, tx1 = (cx1 - xn) / wn;
+            const float ty0 = (cy0 - yn) / hn, ty1 = (cy1 - yn) / hn;
+            const float du = uv1 - uv0, dv = v1 - v0;
+            uv1 = uv0 + du * tx1; uv0 = uv0 + du * tx0;
+            v1  = v0  + dv * ty1; v0  = v0  + dv * ty0;
+            xn = cx0; yn = cy0; wn = cx1 - cx0; hn = cy1 - cy0;
+            pxn = xn + wn * 0.5f; pyn = yn + hn * 0.5f;
+        }
+        const bool widePos = Quad::needs_wide_norm(xn, yn, wn, hn, pxn, pyn);
         const bool wideUv  = Quad::needs_uv_wide(uv0, v0, uv1, v1);
-        const float mul = widePos ? 0.5f : 4.0f;
         Quad& inst = stagingBuffer_[instanceCount_++];
-        Quad::pack_rect_scaled(x, y, w, h, mul, inst.rect);
+        Quad::pack_rect_norm(xn, yn, wn, hn, widePos, inst.rect);
         Quad::pack_uv_u16(uv0, v0, uv1, v1, wideUv, inst.uv);
-        inst.pivot[0] = Quad::pack_i16_sat(pivotX * mul);
-        inst.pivot[1] = Quad::pack_i16_sat(pivotY * mul);
-        inst.rotRad   = rotRad;
+        Quad::pack_pivot_norm(pxn, pyn, widePos, inst.pivot);
+        inst.rotRad      = rotRad;
         inst.colorPacked = Quad::pack_rgba8(r, g, b, a);
-        inst.packedMeta = Quad::pack_meta(mode, texTier, texSlice, zRank, widePos, wideUv);
+        inst.packedMeta  = Quad::pack_meta(mode, texTier, texSlice, zRank, widePos, wideUv);
         return true;
     }
 
-    // Zero-shuffle SIMD128 fast path for aligned SoA Vec4f planes with unit Y-flip UV (0,1,1,0)
+    // Zero-shuffle SIMD128 fast path for aligned SoA Vec4f planes into normalized [0..1]^2 with unit UV (0,0,1,1)
     [[gnu::always_inline]] inline bool push_quad_unit_flip_v4(
         const Vec4f& r4, const Vec4f& xf, const Vec4f& c4,
+        float invW, float invH,
         u32 texTier, u32 texSlice, u32 mode, u32 zRank = 0u
     ) noexcept {
         if (instanceCount_ >= MaxQuads) [[unlikely]] return false;
+        // Axis-aligned deep zoom (>8x): delegate to frustum-clipped push_quad so Q3.12 i16 NEVER saturates!
+        if (xf.z == 0.0f && r4.z > 0.0f && r4.w > 0.0f &&
+            ((__builtin_fabsf(r4.x * invW) > 7.99f) | (__builtin_fabsf(r4.y * invH) > 7.99f) |
+             (r4.z * invW > 7.99f) | (r4.w * invH > 7.99f))) [[unlikely]] {
+            return push_quad(r4.x, r4.y, r4.z, r4.w, xf.x, xf.y, 0.0f,
+                             c4.x, c4.y, c4.z, c4.w, texTier, texSlice, mode, 0u,
+                             0.0f, 0.0f, 1.0f, 1.0f, zRank, invW, invH);
+        }
         retainedCount_ = 0u;
         Quad& inst = stagingBuffer_[instanceCount_++];
-        inst.pack_unit_flip_v4(r4, xf, c4, Quad::pack_meta(mode, texTier, texSlice, zRank));
+        inst.pack_unit_flip_v4(r4, xf, c4, invW, invH, Quad::pack_meta(mode, texTier, texSlice, zRank));
         return true;
     }
 

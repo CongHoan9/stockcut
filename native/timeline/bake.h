@@ -14,6 +14,7 @@
 #pragma once
 
 #include "regime.h"
+#include "../core/arch.h"
 #include "../cache/zobrist.h"
 #include <algorithm>
 #include <cmath>
@@ -1378,6 +1379,118 @@ inline void bake_rail(const Scene<Mask>& scene, Regime<Mask>& regime) noexcept {
         } else {
             e.stepGen = static_cast<u8>(Gen::Multi);
         }
+
+        // Phase 3B: Regime Static Z-Island Detection (up to 2 contiguous static runs per regime, all 7 soundness checks!)
+        u64 packedIslands = R::kEmptyIslands;
+        if (e.styleSegIdx == INVALID_U32 && liveVis >= 2u && regime.zRankCount >= 2u) {
+            u16 bestLo[2] = { 0xFFFFu, 0xFFFFu };
+            u16 bestHi[2] = { 0xFFFFu, 0xFFFFu };
+            u32 bestLen[2] = { 0u, 0u };
+            bool seenDynamicBelow = false;
+            u16 runLo = 0xFFFFu;
+            u16 runHi = 0xFFFFu;
+            u32 runLen = 0u;
+            u32 runTransCount = 0u;
+            bool runBottomOpaque = false;
+            Rect<float> runOpaqueRect{ 0.0f, 0.0f, 0.0f, 0.0f };
+
+            auto flushRun = [&]() noexcept {
+                if (runLen >= 2u) {
+                    const u32 slotIdx = (bestLen[0] <= bestLen[1]) ? 0u : 1u;
+                    if (runLen > bestLen[slotIdx]) {
+                        bestLo[slotIdx] = runLo;
+                        bestHi[slotIdx] = runHi;
+                        bestLen[slotIdx] = runLen;
+                    }
+                }
+                runLo = 0xFFFFu; runHi = 0xFFFFu; runLen = 0u;
+                runTransCount = 0u; runBottomOpaque = false;
+                runOpaqueRect = Rect<float>{ 0.0f, 0.0f, 0.0f, 0.0f };
+            };
+
+            const u32 rankCnt = static_cast<u32>(regime.zRankCount);
+            for (u32 rk = 0u; rk < rankCnt; ++rk) {
+                const u32 s = static_cast<u32>(regime.rankToSlot[rk]);
+                if (!tmpActive.test_bit(s) || !visualView.test_bit(s) || tmpCulled.test_bit(s)) continue;
+                const auto& it = scene.items[s];
+                const auto& sl = regime.slots[s];
+                const bool isDynamic = tmpVarying.test_bit(s) ||
+                                       (it.type == MediaType::Video) ||
+                                       (sl.mode != TrackMode::Static);
+                bool eligible = !isDynamic &&
+                                !scene.flows.is_flow(s) &&
+                                !scene.steps.has_steps(s) &&
+                                (scene.units.slot(s) == nullptr);
+                bool slotOpaque = (it.type == MediaType::Background) &&
+                                  ((it.resourceId >> 24) == 255u) &&
+                                  (it.rotateDeg == 0.0f && it.spinSpeed == 0.0f) &&
+                                  (sl.resolvedOpacity >= OPACITY_OPAQUE_MIN);
+                if (const Spec* sp = scene.specs.at(s); eligible && sp != nullptr) {
+                    // Unconditional Blend::Normal, no sub-pass GPU FX (avoids nested FBO viewport reset inside atlas cell),
+                    // no backdrop/adjustment, no time/audio/project FX.
+                    if (sp->hw_blend() || sp->blend() != Blend::Normal ||
+                        sp->has_any_gpu_fx() || sp->has_time_fx() || sp->has_project() || sp->needs_backdrop() ||
+                        (sp->auxMask & (effect_algebra::AUX_HISTORY_RING | effect_algebra::AUX_AUDIO_FFT)) != 0ULL) {
+                        eligible = false;
+                    }
+                }
+                bool hasOuterShadow = false;
+                if (const Surface* sf = scene.surfaces.find(s); eligible && sf != nullptr) {
+                    if (surf::has_alpha_cut(*sf)) slotOpaque = false;
+                    if (sf->template get_value<bool, surf::bit::HAS_SHADOW, 1>() &&
+                        !sf->template get_value<bool, surf::bit::SHADOW_IN, 1>()) {
+                        hasOuterShadow = true;
+                    }
+                }
+                if (!eligible) {
+                    flushRun();
+                    if (isDynamic) seenDynamicBelow = true;
+                    continue;
+                }
+                if constexpr (arch::kIsDesktop) {
+                    // Desktop Bit-Exact MAE == 0.0 soundness policy:
+                    // Either every translucent layer is 100% contained inside an opaque unrotated island bottom (0 overhang premul error),
+                    // OR the island contains at most 1 translucent layer total (exact against any stage bg or lower layer!).
+                    if (runLen == 0u) {
+                        runLo = static_cast<u16>(rk);
+                        runHi = static_cast<u16>(rk);
+                        runLen = 1u;
+                        runBottomOpaque = slotOpaque;
+                        runOpaqueRect = slotOpaque ? sl.aabb : Rect<float>{ 0.0f, 0.0f, 0.0f, 0.0f };
+                        runTransCount = slotOpaque ? 0u : 1u;
+                    } else {
+                        const bool containedInOpaque = runBottomOpaque && !hasOuterShadow &&
+                            (sl.aabb.x0 >= runOpaqueRect.x0 && sl.aabb.y0 >= runOpaqueRect.y0 &&
+                             sl.aabb.x1 <= runOpaqueRect.x1 && sl.aabb.y1 <= runOpaqueRect.y1);
+                        const u32 nextTrans = runTransCount + ((slotOpaque || containedInOpaque) ? 0u : 1u);
+                        if (nextTrans > 1u) {
+                            flushRun();
+                            runLo = static_cast<u16>(rk);
+                            runHi = static_cast<u16>(rk);
+                            runLen = 1u;
+                            runBottomOpaque = slotOpaque;
+                            runOpaqueRect = slotOpaque ? sl.aabb : Rect<float>{ 0.0f, 0.0f, 0.0f, 0.0f };
+                            runTransCount = slotOpaque ? 0u : 1u;
+                        } else {
+                            runHi = static_cast<u16>(rk);
+                            ++runLen;
+                            runTransCount = nextTrans;
+                        }
+                    }
+                } else {
+                    if (runLen == 0u) { runLo = static_cast<u16>(rk); }
+                    runHi = static_cast<u16>(rk);
+                    ++runLen;
+                }
+            }
+            flushRun();
+            if (bestLo[0] != 0xFFFFu && bestLo[1] != 0xFFFFu && bestLo[1] < bestLo[0]) {
+                std::swap(bestLo[0], bestLo[1]);
+                std::swap(bestHi[0], bestHi[1]);
+            }
+            packedIslands = R::pack_static_islands(bestLo[0], bestHi[0], bestLo[1], bestHi[1]);
+        }
+        regime.staticIslands[r] = packedIslands;
     }
 
     {

@@ -6,8 +6,9 @@ const path = require('node:path');
 const { performance } = require('node:perf_hooks');
 
 const ROOT = path.resolve(__dirname, '..');
-const runtimeFactory = require(path.join(ROOT, 'js', 'stockcut_runtime.js'));
-const wasmBytes = fs.readFileSync(path.join(ROOT, 'js', 'stockcut.wasm'));
+const ARCH_SUFFIX = (process.env.STOCKCUT_ARCH === 'mobile') ? '_mobile' : '';
+const runtimeFactory = require(path.join(ROOT, 'js', ARCH_SUFFIX ? `stockcut${ARCH_SUFFIX}.js` : 'stockcut_runtime.js'));
+const wasmBytes = fs.readFileSync(path.join(ROOT, 'js', `stockcut${ARCH_SUFFIX}.wasm`));
 
 const TAB_CONFIG   = 0;
 const TAB_TIMELINE = 1;

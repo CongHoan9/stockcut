@@ -228,6 +228,9 @@ public:
     [[nodiscard]] [[gnu::always_inline]] inline const typename RegimeT::Entry& current_regime() const noexcept {
         return regime_->entry(regimeId_);
     }
+    [[nodiscard]] [[gnu::always_inline]] inline u64 current_static_islands() const noexcept {
+        return (regime_ && regimeId_ < regime_->count) ? regime_->staticIslands[regimeId_] : RegimeT::kEmptyIslands;
+    }
     [[nodiscard]] [[gnu::always_inline]] inline u64 regime_token() const noexcept {
         return regimeToken_;
     }
